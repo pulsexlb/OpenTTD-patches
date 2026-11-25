@@ -1,4 +1,5 @@
 /* Real native arrivals and PXP split/couple lifecycle; no forced speed or position. */
+#include "bridge_layers.inc"
 #include "timetable_cmd.h"
 #include "waypoint_cmd.h"
 #include "newgrf_station.h"
@@ -38,6 +39,7 @@ void StationServiceDrivingTick()
 {
  if (HasModalProgress() || _generating_world) return;
  const std::string mode = std::getenv("PXP_SERVICE_MODE");
+ if (mode == "bridge-layers") { bridge_layers::Tick(); return; }
  const bool split = mode != "station";
  const bool reload = std::getenv("PXP_SERVICE_RELOAD") != nullptr;
  const bool checkpoint_coupling = mode.starts_with("recouple-checkpoint");
