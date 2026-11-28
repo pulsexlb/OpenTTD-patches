@@ -100,25 +100,6 @@ static StationSpec::TileFlags GetStationTileFlags(StationGfx gfx, const StationS
 bool _town_noise_no_update = false;
 
 /**
- * Check whether the given tile is a hangar.
- * @param t the tile to of whether it is a hangar.
- * @pre IsTileType(t, TileType::Station)
- * @return true if and only if the tile is a hangar.
- */
-bool IsHangar(TileIndex t)
-{
-	assert_tile(IsTileType(t, TileType::Station), t);
-
-	/* If the tile isn't an airport there's no chance it's a hangar. */
-	if (!IsAirport(t)) return false;
-
-	const Station *st = Station::GetByTile(t);
-	const AirportSpec *as = st->airport.GetSpec();
-
-	return st->airport.hangar != nullptr && st->airport.hangar->xy == TileIndex(t);
-}
-
-/**
  * Look for a station owned by the given company around the given tile area.
  * @param ta the area to search over
  * @param closest_station the closest owned station found so far
@@ -4187,11 +4168,12 @@ static void DrawTile_Airport(TileInfo *ti)
 			AirportTiles at = GetTileAirportGfx(ti->tile);
 			DiagDirection dir = GetAirportTileRotation(ti->tile);
 			switch (at) {
+				/* A missing NewGRF may leave a frame outside the built-in sequence. */
 				case ATTG_NO_CATCH_FLAG:
-					t = &_airtype_display_datas_flags[to_underlying(dir)][GetAnimationFrame(ti->tile)];
+					t = &_airtype_display_datas_flags[to_underlying(dir)][std::min<size_t>(GetAnimationFrame(ti->tile), std::size(_airtype_display_datas_flag_NE) - 1)];
 					break;
 				case ATTG_NO_CATCH_RADAR:
-					t = &_airtype_display_datas_radar[GetAnimationFrame(ti->tile)];
+					t = &_airtype_display_datas_radar[std::min<size_t>(GetAnimationFrame(ti->tile), std::size(_airtype_display_datas_radar) - 1)];
 					break;
 				case ATTG_NO_CATCH_TOWER:
 					total_offset = ati->base_sprites.ground[0] + (HasAirportGroundSnow(ti->tile) ? 4 : 0);
@@ -4261,9 +4243,15 @@ static void DrawTile_Airport(TileInfo *ti)
 /** @copydoc DrawTileProc */
 static void DrawTile_Station(TileInfo *ti, DrawTileProcParams params)
 {
-	if (IsAirportTile(ti->tile) && HasAirtypeGfx(ti->tile)) {
-		DrawTile_Airport(ti);
-		return;
+	if (IsAirportTile(ti->tile)) {
+		if (const AirportTileGraphics *graphics = GetAirportTileGraphics(ti->tile); graphics != nullptr) {
+			const StationGfx gfx = ResolveAirportTileGraphics(*graphics);
+			if (gfx != INVALID_AIRPORTTILE && DrawNewAirportTile(ti, Station::GetByTile(ti->tile), AirportTileSpec::Get(gfx))) return;
+		}
+		if (HasAirtypeGfx(ti->tile)) {
+			DrawTile_Airport(ti);
+			return;
+		}
 	}
 
 	const NewGRFSpriteLayout *layout = nullptr;
@@ -4322,21 +4310,24 @@ static void DrawTile_Station(TileInfo *ti, DrawTileProcParams params)
 			assert(ats->grf_prop.subst_id != INVALID_AIRPORTTILE);
 			gfx = ats->grf_prop.subst_id;
 		}
+		const auto animation_frame = [ti](const auto &frames) {
+			return &frames[std::min<size_t>(GetAnimationFrame(ti->tile), std::size(frames) - 1)];
+		};
 		switch (gfx) {
 			case APT_RADAR_GRASS_FENCE_SW:
-				t = &_station_display_datas_airport_radar_grass_fence_sw[GetAnimationFrame(ti->tile)];
+				t = animation_frame(_station_display_datas_airport_radar_grass_fence_sw);
 				break;
 			case APT_GRASS_FENCE_NE_FLAG:
-				t = &_station_display_datas_airport_flag_grass_fence_ne[GetAnimationFrame(ti->tile)];
+				t = animation_frame(_station_display_datas_airport_flag_grass_fence_ne);
 				break;
 			case APT_RADAR_FENCE_SW:
-				t = &_station_display_datas_airport_radar_fence_sw[GetAnimationFrame(ti->tile)];
+				t = animation_frame(_station_display_datas_airport_radar_fence_sw);
 				break;
 			case APT_RADAR_FENCE_NE:
-				t = &_station_display_datas_airport_radar_fence_ne[GetAnimationFrame(ti->tile)];
+				t = animation_frame(_station_display_datas_airport_radar_fence_ne);
 				break;
 			case APT_GRASS_FENCE_NE_FLAG_2:
-				t = &_station_display_datas_airport_flag_grass_fence_ne_2[GetAnimationFrame(ti->tile)];
+				t = animation_frame(_station_display_datas_airport_flag_grass_fence_ne_2);
 				break;
 		}
 	}
@@ -4670,7 +4661,7 @@ static void GetTileDesc_Station(TileIndex tile, TileDesc &td)
 					break;
 				}
 			}
-			str = (IsHangar(tile) ? STR_LAI_STATION_DESCRIPTION_AIRCRAFT_HANGAR : STR_LAI_STATION_DESCRIPTION_AIRPORT);
+			str = IsHangarTile(tile) ? STR_LAI_STATION_DESCRIPTION_AIRCRAFT_HANGAR : STR_LAI_STATION_DESCRIPTION_AIRPORT;
 			break;
 		}
 		case StationType::Truck:    str = STR_LAI_STATION_DESCRIPTION_TRUCK_LOADING_AREA; break;
@@ -4861,8 +4852,7 @@ static bool ClickTile_Station(TileIndex tile)
 	if (bst->facilities.Test(StationFacility::Waypoint)) {
 		ShowWaypointWindow(Waypoint::From(bst));
 	} else if (IsHangarTile(tile)) {
-		const Station *st = Station::From(bst);
-		ShowDepotWindow(st->airport.hangar != nullptr ? st->airport.hangar->xy : tile, VehicleType::Aircraft);
+		ShowDepotWindow(tile, VehicleType::Aircraft);
 	} else {
 		ShowStationViewWindow(bst->index);
 	}

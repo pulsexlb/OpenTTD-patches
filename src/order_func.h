@@ -18,6 +18,7 @@
 void StartRemoveOrderFromAllVehiclesBatch();
 void StopRemoveOrderFromAllVehiclesBatch();
 void RemoveOrderFromAllVehicles(OrderType type, DestinationID destination, bool hangar = false);
+void RepairDormantOrderStationReferences();
 void InvalidateVehicleOrder(const Vehicle *v, int data);
 Owner GetOrderListReferenceOwner(const OrderList *ol);
 void InvalidatePrimaryOrderSharingWindows(OrderListID home);

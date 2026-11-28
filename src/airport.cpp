@@ -11,6 +11,8 @@
 #include "station_base.h"
 #include "depot_base.h"
 #include "air_map.h"
+#include "animated_tile_func.h"
+#include "newgrf_airporttiles.h"
 #include "order_backup.h"
 #include "order_func.h"
 #include "settings_type.h"
@@ -249,101 +251,70 @@ void UpdateTracks(TileIndex tile)
 }
 
 /**
- * Get the start or end of a runway.
- * @param tile Tile belonging a runway.
+ * Find a runway extremity in the given direction, without crossing a gap or station boundary.
+ * @param tile Tile belonging to the runway.
  * @param dir Direction to follow.
- * @return a runway extreme.
+ * @return The extreme, or INVALID_TILE if the runway is incomplete in that direction.
  */
 TileIndex GetRunwayExtreme(TileIndex tile, DiagDirection dir)
 {
-	assert(IsAirportTile(tile) && IsRunway(tile));
+	if (!IsValidTile(tile) || !IsAirportTile(tile) || !IsRunway(tile) || !IsValidDiagDirection(dir)) return INVALID_TILE;
 
-	TileIndexDiff delta = TileOffsByDiagDir(dir);
-	TileIndex t = tile;
-
-	for (;;) {
-		assert(IsAirportTile(t));
-		assert(IsRunway(t));
-		if (IsRunwayExtreme(t)) {
-			DiagDirection last_dir = GetRunwayExtremeDirection(t);
-			if (IsRunwayEnd(t)) {
-				if (last_dir == dir) return t;
-				assert(last_dir == ReverseDiagDir(dir));
-			} else {
-				assert(IsRunwayStart(t));
-				if (last_dir == ReverseDiagDir(dir)) return t;
-				assert(last_dir == dir);
-			}
-		}
-		t += delta;
+	DiagDirection runway_dir = dir;
+	if (IsRunwayExtreme(tile)) {
+		runway_dir = GetRunwayExtremeDirection(tile);
+		if (dir != runway_dir && dir != ReverseDiagDir(runway_dir)) return INVALID_TILE;
+	} else if (!HasTrackdir(GetRunwayTrackdirs(tile), DiagDirToDiagTrackdir(dir))) {
+		runway_dir = ReverseDiagDir(dir);
 	}
-}
 
-/**
- * Check if a tile is a valid continuation of a runway.
- * The tile \a test_tile is a valid continuation to \a runway, if all of the following are true:
- * \li \a test_tile is an airport tile
- * \li \a test_tile and \a start_tile are in the same station
- * \li the tracks on \a test_tile and \a start_tile are in the same direction
- * @param test_tile Tile to test
- * @param start_tile Depot tile to compare with
- * @pre IsAirport && IsRunwayStart(start_tile)
- * @return true if the two tiles are compatible
- */
-inline bool IsCompatibleRunwayTile(TileIndex test_tile, TileIndex start_tile)
-{
-	assert(IsAirportTile(start_tile) && IsRunwayStart(start_tile));
-	return IsAirportTile(test_tile) &&
-			GetStationIndex(test_tile) == GetStationIndex(start_tile) &&
-			(GetRunwayTrackdirs(start_tile) & GetRunwayTrackdirs(test_tile)) != TRACKDIR_BIT_NONE;
+	const StationID station = GetStationIndex(tile);
+	const Trackdir runway_td = DiagDirToDiagTrackdir(runway_dir);
+	const TileIndexDiffC step = TileIndexDiffCByDiagDir(dir);
+	const bool towards_end = dir == runway_dir;
+	for (TileIndex t = tile; IsValidTile(t) && IsAirportTileOfStation(t, station) && IsRunway(t); t = TileAddWrap(t, step.x, step.y)) {
+		if (IsPlainRunway(t)) {
+			if (!HasTrackdir(GetRunwayTrackdirs(t), runway_td)) break;
+		} else {
+			if (GetRunwayExtremeDirection(t) != runway_dir) break;
+			if (IsRunwayEnd(t) == towards_end) return t;
+			if (t != tile) break;
+		}
+	}
+	return INVALID_TILE;
 }
 
 /**
  * Get the runway length.
- * @param tile Runway start tile
- * @return the length of the runway.
+ * @param tile Runway start tile.
+ * @return The length of the runway, or zero if it is incomplete.
  */
 uint GetRunwayLength(TileIndex tile)
 {
-	assert(IsAirport(tile) && IsRunwayStart(tile));
-	DiagDirection dir = GetRunwayExtremeDirection(tile);
-	assert(IsValidDiagDirection(dir));
-
-	uint length = 1;
-	[[maybe_unused]] TileIndex start_tile = tile;
-
-	do {
-		length++;
-		tile += TileOffsByDiagDir(dir);
-		assert(IsCompatibleRunwayTile(tile, start_tile));
-	} while (!IsRunwayEnd(tile));
-
-	return length;
+	if (!IsValidTile(tile) || !IsAirportTile(tile) || !IsRunwayStart(tile)) return 0;
+	const TileIndex end = GetRunwayExtreme(tile, GetRunwayExtremeDirection(tile));
+	return IsValidTile(end) ? DistanceManhattan(tile, end) + 1 : 0;
 }
 
-/**
- * Set the reservation for a complete station platform.
- * @pre IsRailStationTile(start)
- * @param tile starting tile of the platform
- * @param b the state the reservation should be set to
- */
+/** Set the reservation for a complete runway. */
 void SetRunwayReservation(TileIndex tile, bool b)
 {
-	assert(IsRunwayExtreme(tile));
-	DiagDirection runway_dir = GetRunwayExtremeDirection(tile);
-	if (IsRunwayEnd(tile)) runway_dir = ReverseDiagDir(runway_dir);
-	TileIndexDiff diff = TileOffsByDiagDir(runway_dir);
+	if (!IsValidTile(tile) || !IsAirportTile(tile) || !IsRunwayExtreme(tile)) return;
+	DiagDirection dir = GetRunwayExtremeDirection(tile);
+	if (IsRunwayEnd(tile)) dir = ReverseDiagDir(dir);
+	const TileIndex end = GetRunwayExtreme(tile, dir);
+	if (!IsValidTile(end)) return;
 
-	do {
-		assert(IsAirportTile(tile));
-		assert(!HasAirportTrackReserved(tile));
-		SetReservationAsRunway(tile, b);
-		if (_show_airport_tracks) MarkTileDirtyByTile(tile);
-		tile = TileAdd(tile, diff);
-	} while (!IsRunwayExtreme(tile));
-
-	SetReservationAsRunway(tile, b);
-	if (_show_airport_tracks) MarkTileDirtyByTile(tile);
+	const TileArea area(tile, end);
+	if (b) {
+		for (TileIndex t : area) {
+			if (HasAirportTrackReserved(t)) return;
+		}
+	}
+	for (TileIndex t : area) {
+		SetReservationAsRunway(t, b);
+		if (_show_airport_tracks) MarkTileDirtyByTile(t);
+	}
 }
 
 /**
@@ -438,15 +409,25 @@ void Station::LoadAirportTilesFromSpec(TileArea ta, DiagDirection rotation, AirT
 			continue;
 		}
 
+		const AirportTileSpec *old_spec = force_airtype_gfx ? AirportTileSpec::GetByTile(t) : nullptr;
+
 		t.m5() = 0;
 
 		SB(_me[t].m6, 3, 3, to_underlying(StationType::Airport));
 		SetAirType(t, airtype);
 		SetAirportTileType(t, airport_tile_desc->type);
 
-		bool airtype_gfx = force_airtype_gfx || airtype != as->airtype || airport_tile_desc->gfx[static_cast<size_t>(rotation)] == INVALID_AIRPORTTILE;
+		const AirportTiles gfx = airport_tile_desc->gfx[to_underlying(rotation)];
+		const bool airtype_gfx = force_airtype_gfx || airtype != as->airtype || gfx == INVALID_AIRPORTTILE;
 		SetAirGfxType(t, airtype_gfx);
-		SetTileAirportGfx(t, airtype_gfx ? airport_tile_desc->at_gfx : airport_tile_desc->gfx[static_cast<size_t>(rotation)]);
+		SetTileAirportGfx(t, airtype_gfx ? airport_tile_desc->at_gfx : gfx);
+
+		/* Only the appearance of infrastructure is carried over to a custom airport. */
+		std::optional<AirportTileGraphics> graphics;
+		if (force_airtype_gfx && IsInfrastructure(t)) {
+			graphics = MakeAirportTileGraphics(this->airport.type, this->airport.layout, static_cast<uint16_t>(pos), rotation);
+		}
+		InstallAirportTileGraphics(this, t, graphics ? &*graphics : nullptr);
 
 		switch (GetAirportTileType(t)) {
 			case ATT_INFRASTRUCTURE_WITH_CATCH:
@@ -486,6 +467,8 @@ void Station::LoadAirportTilesFromSpec(TileArea ta, DiagDirection rotation, AirT
 		if (!IsInfrastructure(t)) {
 			SetAirportTileTracks(t, RotateTrackBits(airport_tile_desc->trackbits, rotation));
 		}
+
+		if (force_airtype_gfx && old_spec != AirportTileSpec::GetByTile(t)) ResetAirportTileAnimation(t);
 
 		written_tiles++;
 	}
@@ -627,8 +610,7 @@ bool Station::ConvertAirportToCustom(bool verify_tiles)
 	}
 	if (airtype == INVALID_AIRTYPE || airtype >= AIRTYPE_END) airtype = as->GetCustomAirType();
 
-	/* Rebuild the tiles with the air type graphics, i.e. without the (NewGRF) graphics of
-	 * the layout, and then turn the airport into a custom airport. */
+	/* Rebuild the tiles with AirType graphics, keeping NewGRF infrastructure as appearance only. */
 	this->airport.layout = layout;
 	this->airport.rotation = static_cast<Direction>(rotation);
 	this->LoadAirportTilesFromSpec(this->airport, static_cast<DiagDirection>(rotation), airtype, true);
@@ -721,10 +703,9 @@ void Station::UpdateAirportDataStructure()
 			OrderBackup::Reset(this->airport.hangar->xy, false);
 			RemoveOrderFromAllVehicles(OT_GOTO_DEPOT, DestinationID(this->index), true);
 			TraceRestrictRemoveDestinationID(TROCAF_DEPOT, this->airport.hangar->index);
-			CloseWindowById(WindowClass::VehicleDepot, this->airport.hangar->xy.base());
 			if (this->owner < CompanyID::End() || this->owner == OWNER_NONE) {
 				CloseWindowById(GetWindowClassForVehicleType(VehicleType::Aircraft),
-						VehicleListIdentifier(VehicleListType::Depot, VehicleType::Aircraft, this->owner, this->airport.hangar->index).ToWindowNumber());
+						VehicleListIdentifier(VehicleListType::Depot, VehicleType::Aircraft, this->owner, this->index).ToWindowNumber());
 			}
 			delete this->airport.hangar;
 			this->airport.hangar = nullptr;
@@ -757,6 +738,7 @@ void Station::UpdateAirportDataStructure()
 			case ATT_HANGAR_EXTENDED:
 				assert(this->airport.HasHangar());
 				this->airport.hangar->xy = t;
+				InvalidateWindowData(WindowClass::BuildVehicle, t.base());
 				break;
 
 			case ATT_APRON_NORMAL:
@@ -780,8 +762,6 @@ void Station::UpdateAirportDataStructure()
 			default: break;
 		}
 	}
-
-	if (this->airport.hangar != nullptr) InvalidateWindowData(WindowClass::BuildVehicle, this->airport.hangar->index);
 
 	if (this->airport.HasLandingRunway() != allow_landing) {
 		ToggleBit(this->airport.flags, AFB_LANDING_RUNWAY);
@@ -864,6 +844,10 @@ StationGfx GetAirportGfx(TileIndex t)
 	assert(IsTileType(t, TileType::Station));
 	assert(IsAirport(t));
 
+	if (const AirportTileGraphics *graphics = GetAirportTileGraphics(t); graphics != nullptr) {
+		StationGfx gfx = ResolveAirportTileGraphics(*graphics);
+		if (gfx != INVALID_AIRPORTTILE) return gfx;
+	}
 	if (!HasAirtypeGfx(t)) return GetTranslatedAirportTileID(GetTileAirportGfx(t));
 
 	switch (GetAirportTileType(t)) {

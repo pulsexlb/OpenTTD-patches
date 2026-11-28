@@ -50,10 +50,9 @@
 #include "scope_info.h"
 #include "scope.h"
 #include "core/checksum_func.hpp"
-static void AdvanceWagonsAfterCouple(Train *v);
 static void MoveTrainToPosition(Train *v, int x, int y);
 static bool RepairVehicleTrackBit(Train *w, const Train *hint);
-static void RespaceVehicleTo(Train *v, const Train *target, int offset);
+static bool RespaceVehicleTo(Train *v, const Train *target, int offset, bool trial = false);
 #include "debug_dbg_assert.h"
 #include "debug_settings.h"
 #include "train_settings.h"
@@ -132,6 +131,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse = true); // Also us
 static TileIndex TrainApproachingCrossingTile(const Train *v);
 static void CheckIfTrainNeedsService(Train *v);
 static void CheckNextTrainTile(Train *moving_front);
+static bool IsHoldingForCouple(const Train *train);
 extern TileIndex VehiclePosTraceRestrictPreviousSignalCallback(const Train *v, const void *, TraceRestrictPBSEntrySignalAuxField mode);
 static void TrainEnterStation(Train *v, StationID station);
 static void ReverseTrainDirection(Train *consist, bool during_split = false);
@@ -1344,9 +1344,6 @@ static void AdvanceLookAheadPosition(Train *v)
 static const uint16_t _breakdown_speeds[16] = {
 	225, 210, 195, 180, 165, 150, 135, 120, 105, 90, 75, 60, 45, 30, 15, 15
 };
-
-
-static bool IsHoldingForCouple(const Train *train);
 
 /** Resolve a layered station or through route from a native reservation boundary. */
 static std::vector<UndergroundRouteStep> GetBuriedRouteFromBoundary(const Train *train, TileIndex tile, Trackdir td, TileIndex mouth)
@@ -4759,7 +4756,7 @@ static void RecheckSignalsAndTryReserve(Train *consist)
 	 * existing body/braking reservation intact, but do not acquire a new path
 	 * in the old direction. The completed turnaround re-enters here after
 	 * clearing Reversing and reserves from the new moving front. */
-	if (consist->flags.Test(VehicleRailFlag::Reversing)) return;
+	if (consist->flags.Any({VehicleRailFlag::Reversing, VehicleRailFlag::SameDirDecouplePending}) || IsHoldingForCouple(consist)) return;
 
 	Train *moving_front = consist->GetMovingFront();
 
@@ -5260,8 +5257,8 @@ static void CheckNextTrainTile(Train *moving_front)
 
 	Train *consist = moving_front->Primary();
 
-	/* Exit if we are currently in a waiting order */
-	if (consist->current_order.IsType(OT_WAITING)) return;
+	/* Do not extend a parked train's path, or a split trailer's shared path. */
+	if (consist->current_order.IsType(OT_WAITING) || consist->flags.Test(VehicleRailFlag::SameDirDecouplePending) || IsHoldingForCouple(consist)) return;
 
 	/* Exit if we are on a station tile and are going to stop. */
 	if (HasStationTileRail(moving_front->tile) && consist->current_order.ShouldStopAtStation(consist, GetStationIndex(moving_front->tile), IsRailWaypoint(moving_front->tile))) return;
@@ -5675,21 +5672,17 @@ static void ClearPathReservation(const Train *v, TileIndex tile, Trackdir track_
 {
 	if (IsTileType(tile, TileType::TunnelBridge)) {
 		if (IsTrackAcrossTunnelBridge(tile, TrackdirToTrack(track_dir))) {
+			if (!IsTunnelBridgeWithSignalSimulation(tile)) {
+				if (tunbridge_clear_unsignaled_other_end) TryClearUnsignalledRailTunnelBridgeReservation(tile, v);
+				return;
+			}
 			UnreserveBridgeTunnelTile(tile);
 
-			if (IsTunnelBridgeWithSignalSimulation(tile)) {
-				/* Are we just leaving a tunnel/bridge? */
-				if (TrackdirExitsTunnelBridge(tile, track_dir)) {
-					TileIndex end = GetOtherTunnelBridgeEnd(tile);
-					bool free = TunnelBridgeIsFree(tile, end, v, TBIFM_ACROSS_ONLY).Succeeded();
-					HandleLastTunnelBridgeSignals(tile, end, ReverseDiagDir(GetTunnelBridgeDirection(tile)), free);
-				}
-			} else if (tunbridge_clear_unsignaled_other_end) {
+			/* Are we just leaving a signalled tunnel/bridge? */
+			if (TrackdirExitsTunnelBridge(tile, track_dir)) {
 				TileIndex end = GetOtherTunnelBridgeEnd(tile);
-				UnreserveAcrossRailTunnelBridge(end);
-				if (_settings_client.gui.show_track_reservation) {
-					MarkTileDirtyByTile(end, VMDF_NOT_MAP_MODE);
-				}
+				bool free = TunnelBridgeIsFree(tile, end, v, TBIFM_ACROSS_ONLY).Succeeded();
+				HandleLastTunnelBridgeSignals(tile, end, ReverseDiagDir(GetTunnelBridgeDirection(tile)), free);
 			}
 
 			if (_settings_client.gui.show_track_reservation || IsTunnelBridgeSignalSimulationBidirectional(tile)) {
@@ -5717,6 +5710,40 @@ static void ClearPathReservation(const Train *v, TileIndex tile, Trackdir track_
 	}
 }
 
+/** Resolve both reserved endpoints before modifying an unsignalled crossing. */
+static bool ReleaseUnsignalledCrossing(const Train *v, TileIndex &tile, Trackdir &td)
+{
+	CFollowTrackRail crossing(v, v->GetIndirectCompatibleRailTypes());
+	if (!crossing.Follow(tile, td) || !(crossing.is_tunnel || crossing.is_bridge)) return false;
+	const TrackdirBits far_reserved = crossing.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(crossing.new_tile));
+	if (far_reserved == TRACKDIR_BIT_NONE || KillFirstBit(far_reserved) != TRACKDIR_BIT_NONE) return false;
+	if (!TryClearUnsignalledRailTunnelBridgeReservation(tile)) return false;
+	tile = crossing.new_tile;
+	td = FindFirstTrackdir(far_reserved);
+	return true;
+}
+
+/** Resolve a physical reservation anchor without guessing a different track on a stale vehicle tile. */
+static Trackdir GetTrainReservationAnchor(const Train *part)
+{
+	const TileIndex tile = part->tile;
+	if (!IsValidTile(tile)) return INVALID_TRACKDIR;
+	if (part->track == TRACK_BIT_DEPOT) return IsRailDepotTile(tile) ? part->GetVehicleTrackdir() : INVALID_TRACKDIR;
+	if (!IsValidDirection(part->direction)) return INVALID_TRACKDIR;
+	if (part->track & TRACK_BIT_WORMHOLE) {
+		if (!IsRailTunnelBridgeTile(tile)) return INVALID_TRACKDIR;
+		const TrackBits across = GetAcrossTunnelBridgeTrackBits(tile);
+		const TrackBits track = part->track == TRACK_BIT_WORMHOLE ? across : part->track & TRACK_BIT_MASK;
+		if (track == TRACK_BIT_NONE || KillFirstBit(track) != TRACK_BIT_NONE || (track & across) == TRACK_BIT_NONE) return INVALID_TRACKDIR;
+		return TrackDirectionToTrackdir(FindFirstTrack(track), part->GetMovingDirection());
+	}
+
+	const TrackBits track = part->track;
+	if (track == TRACK_BIT_NONE || (track & TRACK_BIT_MASK) != track || KillFirstBit(track) != TRACK_BIT_NONE) return INVALID_TRACKDIR;
+	const Trackdir td = part->GetVehicleTrackdir();
+	return IsValidTrackdir(td) && (GetTileTrackdirBits(tile, TransportType::Rail, 0) & TrackdirToTrackdirBits(td)) != TRACKDIR_BIT_NONE ? td : INVALID_TRACKDIR;
+}
+
 /**
  * Free the reserved path in front of a vehicle.
  * @param consist %Train owning the reserved path.
@@ -5727,6 +5754,12 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 {
 	assert(consist->IsPrimaryVehicle());
 
+	/* A same-direction trailer has not acquired a forward path. Ownerless
+	 * platform bits may still connect to the leader or an approaching train. */
+	if (consist->flags.Test(VehicleRailFlag::SameDirDecouplePending)) {
+		consist->lookahead.reset();
+		return;
+	}
 	bool releasing_buried_exit = false;
 	if (origin == INVALID_TILE) {
 		if (consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) {
@@ -5748,30 +5781,37 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 	}
 
 	const Train *moving_front = consist->GetMovingFront();
-	TileIndex moving_tile = moving_front->tile;
+	const TileIndex moving_tile = moving_front->tile;
+	if (!IsValidTile(moving_tile)) return;
+
+	const bool use_moving_front = origin == INVALID_TILE;
+	const Trackdir front_td = use_moving_front || orig_td == INVALID_TRACKDIR ? GetTrainReservationAnchor(moving_front) : INVALID_TRACKDIR;
+	if ((use_moving_front || orig_td == INVALID_TRACKDIR) && !IsValidTrackdir(front_td)) return;
 
 	bool free_origin_tunnel_bridge = false;
 
-	if (origin == INVALID_TILE && (moving_front->track & TRACK_BIT_WORMHOLE) && IsTunnelBridgeWithSignalSimulation(moving_tile)) {
+	if (use_moving_front && (moving_front->track & TRACK_BIT_WORMHOLE) && IsTunnelBridgeWithSignalSimulation(moving_tile)) {
 		TileIndex other_end = GetOtherTunnelBridgeEnd(moving_tile);
 		Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(moving_tile));
-		DiagDirection axial_dir = DirToDiagDirAlongAxis(consist->GetMovingDirection(), axis);
+		DiagDirection axial_dir = DirToDiagDirAlongAxis(moving_front->GetMovingDirection(), axis);
 		TileIndex exit = moving_tile;
 		TileIndex entrance = other_end;
 		if (axial_dir == GetTunnelBridgeDirection(moving_tile)) std::swap(exit, entrance);
-		if (GetTrainClosestToTunnelBridgeEnd(exit, entrance) == consist) {
-			origin = exit;
-			TrackBits tracks = GetAcrossTunnelBridgeTrackBits(origin);
-			orig_td = ReverseTrackdir(TrackExitdirToTrackdir(FindFirstTrack(tracks), GetTunnelBridgeDirection(origin)));
-			free_origin_tunnel_bridge = true;
-		} else {
-			return;
+		if (GetTrainClosestToTunnelBridgeEnd(exit, entrance) != consist) return;
+		origin = exit;
+		TrackBits tracks = GetAcrossTunnelBridgeTrackBits(origin) & TrackToTrackBits(TrackdirToTrack(front_td));
+		if (tracks == TRACK_BIT_NONE) {
+			tracks = GetAcrossTunnelBridgeTrackBits(origin);
+			if (tracks == TRACK_BIT_NONE || KillFirstBit(tracks) != TRACK_BIT_NONE) return;
 		}
+		orig_td = ReverseTrackdir(TrackExitdirToTrackdir(FindFirstTrack(tracks), GetTunnelBridgeDirection(origin)));
+		free_origin_tunnel_bridge = true;
 	}
 
 	TileIndex tile = origin != INVALID_TILE ? origin : moving_tile;
-	Trackdir  td = orig_td != INVALID_TRACKDIR ? orig_td : moving_front->GetVehicleTrackdir();
-	bool      free_tile = tile != moving_tile || !(IsRailStationTile(moving_tile) || IsTileType(moving_tile, TileType::TunnelBridge));
+	Trackdir td = orig_td != INVALID_TRACKDIR ? orig_td : front_td;
+	if (!IsValidTile(tile) || !IsValidTrackdir(td) || (GetTileTrackdirBits(tile, TransportType::Rail, 0) & TrackdirToTrackdirBits(td)) == TRACKDIR_BIT_NONE) return;
+	bool free_tile = tile != moving_tile || !(IsRailStationTile(moving_tile) || IsTileType(moving_tile, TileType::TunnelBridge));
 	StationID station_id = IsRailStationTile(moving_tile) ? GetStationIndex(moving_tile) : StationID::Invalid();
 
 	/* Can't be holding a reservation if we enter a depot. */
@@ -5781,7 +5821,7 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 		 * The consist is the whole physical chain: walk it from the chain head, as
 		 * the primary (the parameter) may sit mid-chain. */
 		for (const Train *u = consist->First(); u != nullptr; u = u->Next()) {
-			if (u->track != TRACK_BIT_DEPOT || u->tile != consist->tile) return;
+			if (u->track != TRACK_BIT_DEPOT || u->tile != moving_tile) return;
 		}
 	}
 	/* Don't free reservation if it's not ours. */
@@ -5808,10 +5848,17 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 		}
 		tile = ft.new_tile;
 		TrackdirBits bits = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(tile));
-		td = RemoveFirstTrackdir(&bits);
-		dbg_assert(bits == TRACKDIR_BIT_NONE);
+		if (bits == TRACKDIR_BIT_NONE || KillFirstBit(bits) != TRACKDIR_BIT_NONE) break;
+		td = FindFirstTrackdir(bits);
 
-		if (!IsValidTrackdir(td)) break;
+		if (IsTileType(tile, TileType::TunnelBridge) && !IsTunnelBridgeWithSignalSimulation(tile) &&
+				IsTrackAcrossTunnelBridge(tile, TrackdirToTrack(td))) {
+			/* Do not clear just the exit when the walk started on the crossing.
+			 * Its reservations are held until the tail leaves. */
+			if (TrackdirEntersTunnelBridge(tile, td) && !ReleaseUnsignalledCrossing(consist, tile, td)) break;
+			free_tile = true;
+			continue;
+		}
 
 		bool update_signal = false;
 
@@ -5859,97 +5906,42 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 static Train *GetValidCoupleClaimant(const Train *carrier);
 static Train *GetClaimedCoupleTarget(const Train *moving);
 
-/**
- * A train waiting to be coupled holds only the reservation of the tiles its
- * body occupies. Everything beyond its moving front (its drive-away
- * direction) is released once, so its partner can reserve a path up to the
- * contact point with the regular reservation machinery, while the body tiles
- * still keep other trains from driving through the consist. Beyond the
- * moving back lies the path of the just decoupled partner part, which is
- * deliberately left alone.
- *
- * The release never crosses a signal, a track choice or a tile occupied by
- * any vehicle (including station/bridge tiles the track follower would skip
- * across), so it can never eat into another train's reservation.
- * @param consist %Train waiting for its coupling partner.
- */
-static void HoldWaitingTrainBody(Train *consist)
+/** Hold the body and release the forward reservation only after proving the entire path. */
+static void HoldWaitingTrainBody(Train *consist, const TrainHoldReservation *before_split = nullptr, const Train *sibling = nullptr)
 {
 	assert(consist->IsPrimaryVehicle());
+	if (consist->flags.Test(VehicleRailFlag::Stuck)) SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+	consist->flags.Reset({VehicleRailFlag::Stuck, VehicleRailFlag::LeavingStation});
+	consist->wait_counter = 0;
+	consist->cur_speed = 0;
+	consist->subspeed = 0;
+	consist->lookahead.reset();
 
-	if (!consist->couple_body_hold) {
-		/* Only release when nobody is homing in on us yet: afterwards the
-		 * approaching partner's own reservation may be adjacent to ours and
-		 * must not be touched. */
-		if (const Train *claimant = GetValidCoupleClaimant(consist); claimant != nullptr && claimant->current_order.IsType(OT_GOTO_COUPLE)) return;
-		consist->couple_body_hold = true;
-
-		consist->lookahead.reset();
-
-		/* Only clear outward from the moving front, i.e. in the drive-away
-		 * direction. Beyond the moving back lies the path of the just
-		 * decoupled partner part (the original consist's forward reservation
-		 * is always ahead of its former front), which must not be touched:
-		 * eating it strands that train in front of the next signal. */
-		Train *end = consist->GetMovingFront();
-		if (end->track != TRACK_BIT_WORMHOLE && end->track != TRACK_BIT_DEPOT) {
-			Trackdir outward = end->GetVehicleTrackdir();
-			CFollowTrackRail ft(consist, consist->GetIndirectCompatibleRailTypes());
-			TileIndex tile = end->tile;
-			Trackdir td = outward;
-			while (ft.Follow(tile, td)) {
-				if (KillFirstBit(ft.new_td_bits) != TRACKDIR_BIT_NONE) break;
-				Trackdir ntd = FindFirstTrackdir(ft.new_td_bits);
-				TileIndex ntile = ft.new_tile;
-				if (!HasReservedTracks(ntile, TrackToTrackBits(TrackdirToTrack(ntd)))) break;
-				bool occupied = false;
-				for (Train *w : VehiclesOnTile<VehicleType::Train>(ntile)) occupied = true;
-				if (occupied) break;
-				/* The follower may have jumped across station/bridge tiles.
-				 * A vehicle standing on a skipped tile must stop the walk:
-				 * clearing onwards would eat the reservation of that train's
-				 * path. */
-				bool skipped_occupied = false;
-				if (ft.tiles_skipped != 0) {
-					TileIndexDiff sdiff = TileOffsByDiagDir(ft.exitdir);
-					for (TileIndex st = ntile - sdiff * ft.tiles_skipped; st != ntile; st += sdiff) {
-						for (Train *w : VehiclesOnTile<VehicleType::Train>(st)) skipped_occupied = true;
-					}
-					if (skipped_occupied) break;
-				}
-				if (IsRailStationTile(ntile)) {
-					/* The follower jumped across the platform: clear the strip
-					 * back towards the entry, then continue from the far end. */
-					TileIndex t = ntile;
-					TileIndexDiff back = TileOffsByDiagDir(ReverseDiagDir(TrackdirToExitdir(ntd)));
-					for (;;) {
-						bool strip_occupied = false;
-						for (Train *w : VehiclesOnTile<VehicleType::Train>(t)) strip_occupied = true;
-						if (strip_occupied) break;
-						if (!HasStationReservation(t)) break;
-						SetRailStationReservation(t, false);
-						TileIndex prev = t + back;
-						if (!IsCompatibleTrainStationTile(prev, ntile)) break;
-						t = prev;
-					}
-				} else {
-					UnreserveRailTrack(ntile, TrackdirToTrack(ntd));
-				}
-				tile = ntile;
-				td = ntd;
-				/* The chain ends at a signal facing our direction. */
-				if (IsTileType(ntile, TileType::Railway) && HasSignalOnTrackdir(ntile, ntd)) break;
-			}
+	if (!consist->couple_body_hold && !consist->flags.Test(VehicleRailFlag::SameDirDecouplePending)) {
+		/* An approaching claimant may have an adjacent reservation. A failed
+		 * proof is not a successful release; retry if the path changes. */
+		const Train *claimant = GetValidCoupleClaimant(consist);
+		if (claimant == nullptr || !claimant->current_order.IsType(OT_GOTO_COUPLE)) {
+			consist->couple_body_hold = TryReleaseTrainReservationForHold(consist, before_split, sibling);
 		}
 	}
 
-	/* Keep every body tile held. */
+	/* Keep every physical body tile held, even if the forward path was ambiguous. */
 	for (Train *u = consist->First(); u != nullptr; u = u->Next()) {
-		if (u->track == TRACK_BIT_WORMHOLE || u->track == TRACK_BIT_DEPOT) continue;
-		if ((GetReservedTrackbits(u->tile) & u->track) != u->track) {
-			bool ok = TryReserveRailTrack(u->tile, TrackdirToTrack(u->GetVehicleTrackdir()), false);
-		}
+		if (u->IsVirtualOrCarried() || !IsValidTile(u->tile) || (u->track & (TRACK_BIT_WORMHOLE | TRACK_BIT_DEPOT)) != TRACK_BIT_NONE) continue;
+		const Trackdir td = u->GetVehicleTrackdir();
+		if (IsValidTrackdir(td) && HasTrackdir(GetTileTrackdirBits(u->tile, TransportType::Rail, 0), td) &&
+				!HasReservedTracks(u->tile, TrackToTrackBits(TrackdirToTrack(td)))) TryReserveRailTrack(u->tile, TrackdirToTrack(td), false);
 	}
+}
+
+/** A newly active in-place wait must stop before further motion or routing. */
+static bool StopForCoupleHold(Train *consist)
+{
+	if (!IsHoldingForCouple(consist)) return false;
+	HoldWaitingTrainBody(consist);
+	UpdateWaitCoupleSlot(consist);
+	return true;
 }
 
 /**
@@ -6039,37 +6031,46 @@ static bool HasWaitingCoupleTrain()
 	return false;
 }
 
-/**
- * If a foreign consist on \a tile is a plausible waiting couple target, return
- * its primary. This is only a cheap pre-check; the couple pathfinder performs
- * the full validation (cargo, speed, arrangement, claim, ...).
- */
-static const Train *GetWaitingCoupleCandidateOnTile(const Train *v, TileIndex tile)
+/** Probe every waiting consist on the first obstructed tile, in stable ID order. */
+static Train *FindBlockingCoupleTarget(const Train *v, TileIndex tile, uint32_t &cost)
 {
-	for (const Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
-		Train *candidate = u->Primary();
-		if (candidate == v->Primary()) continue;
-		if (!candidate->current_order.IsType(OT_WAIT_COUPLE)) continue;
-		if (!IsHoldingForCouple(candidate) || !WaitCoupleSlotReady(candidate)) continue;
-		if (!IsTrainCouplingAllowed(v->owner, candidate->owner)) continue;
-		return candidate;
+	std::vector<VehicleID> candidates;
+	for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+		const Train *candidate = part->Primary();
+		if (candidate == v->Primary() || !IsHoldingForCouple(candidate) || !WaitCoupleSlotReady(candidate) ||
+				!IsTrainCouplingAllowed(v->owner, candidate->owner)) continue;
+		candidates.push_back(candidate->index);
 	}
-	return nullptr;
+	std::sort(candidates.begin(), candidates.end());
+	candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+	Train *best = nullptr;
+	std::tuple<uint64_t, uint32_t, VehicleID, VehicleID> best_key{};
+	for (VehicleID id : candidates) {
+		Train *end = nullptr;
+		uint32_t probe_cost = 0;
+		/* A restricted probe says nothing about other partners. In particular it
+		 * must neither consult nor populate the unrestricted search backoff. */
+		if (YapfTrainCoupleTrack(v, true, &end, &probe_cost, nullptr, Train::Get(id)) == INVALID_TRACK || end == nullptr) continue;
+		const uint64_t penalty = uint64_t(GetCoupleSpeedPreferencePenalty(v, end)) * YAPF_TILE_LENGTH;
+		const auto key = std::make_tuple(uint64_t(probe_cost) + penalty, probe_cost, id, end->index);
+		if (best != nullptr && key >= best_key) continue;
+		best = end;
+		best_key = key;
+		cost = probe_cost;
+	}
+	return best;
 }
 
 /**
  * Find the track to take when going to couple with another train.
  * @param v The train.
- * @param do_track_reservation Whether to reserve the path.
  * @param couple_target Optionally returns the contact-end vehicle of the
  *   waiting train the path leads to.
  * @param couple_cost Optionally returns the path cost of the found route.
- * @param only_target Optional exclusive target. Used when the target is already
- *   known to be the consist blocking a reservation.
  * @return The track to take, or #INVALID_TRACK if no path was found.
  */
-static Track DoTrainCouplePathfind(const Train *v, bool do_track_reservation, Train **couple_target, uint32_t *couple_cost,
-		const Train *only_target = nullptr)
+static Track DoTrainCouplePathfind(const Train *v, Train **couple_target, uint32_t *couple_cost)
 {
 	const VehicleID id = v->Primary()->index;
 	/* Vehicle ticks, not date ticks: _scaled_tick_counter advances once per
@@ -6111,7 +6112,7 @@ static Track DoTrainCouplePathfind(const Train *v, bool do_track_reservation, Tr
 
 	Track ret = INVALID_TRACK;
 	if (HasPotentialCoupleTarget(v)) {
-		ret = YapfTrainCoupleTrack(v, !do_track_reservation, couple_target, couple_cost, nullptr, only_target);
+		ret = YapfTrainCoupleTrack(v, true, couple_target, couple_cost);
 	} else {
 		if (couple_target != nullptr) *couple_target = nullptr;
 		if (couple_cost != nullptr) *couple_cost = 0;
@@ -6132,15 +6133,14 @@ static Track DoTrainCouplePathfind(const Train *v, bool do_track_reservation, Tr
  * @param new_tracks [out] Tracks to choose from when encountering a choice
  * @param enterdir [out] The direction from which the choice tile is to be entered
  * @param temporary_slot_state The temporary slot to use (will be activated/deactivated as necessary if it isn't already)
- * @param blocking_candidate [out] Set to the waiting couple candidate that
- *   blocked the reservation, if any.
+ * @param blocking_tile [out] First occupied platform tile blocking extension, if any.
  * @return INVALID_TILE indicates that the reservation failed.
  */
-static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &origin, TrackBits *new_tracks, DiagDirection *enterdir, TraceRestrictSlotTemporaryState &temporary_slot_state, const Train **blocking_candidate = nullptr)
+static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &origin, TrackBits *new_tracks, DiagDirection *enterdir, TraceRestrictSlotTemporaryState &temporary_slot_state, TileIndex *blocking_tile = nullptr)
 {
 	CFollowTrackRail ft(v);
 
-	if (blocking_candidate != nullptr) *blocking_candidate = nullptr;
+	if (blocking_tile != nullptr) *blocking_tile = INVALID_TILE;
 
 	int extend_steps = 0;
 	TileIndex tile = origin.tile;
@@ -6178,10 +6178,16 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			const TileIndex front_ahead = TileAddByDiagDir(v->GetMovingFront()->tile, ft.exitdir);
 			bool foreign = false;
 			TileIndex foreign_tile = INVALID_TILE;
-			for (int i = 1; i <= ft.tiles_skipped + 1; i++) {
+			/* A tunnel or bridge interior is jumped exactly like a platform, but those
+			 * tiles are not travelled at all: they are virtual for the crossing. A
+			 * station lying under a bridge or above a tunnel keeps its own vehicles on
+			 * precisely those tiles, and they are not in our way. Only the far end of
+			 * the crossing is real track, so start the scan there. */
+			const int scan_start = (ft.is_bridge || ft.is_tunnel) ? ft.tiles_skipped + 1 : 1;
+			for (int i = scan_start; i <= ft.tiles_skipped + 1; i++) {
 				TileIndex t = ft.new_tile - step * (ft.tiles_skipped + 1 - i);
 				if (!IsValidTile(t) || !IsRailStationTile(t)) continue;
-				if (v->current_order.IsType(OT_GOTO_COUPLE) && IsCouplePartnerVehicleTile(v, t)) break;
+				if (v->current_order.IsType(OT_GOTO_COUPLE) && IsCouplePartnerVehicleTile(v, t) && !HasForeignConsistOnTile(v, t)) break;
 				if (t == front_ahead) {
 					/* The just-decoupled partner may straddle the cut onto the
 					 * first tile ahead of us; like on the cut tile itself, that
@@ -6205,7 +6211,7 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 				}
 			}
 			if (foreign) {
-				if (v->current_order.IsType(OT_GOTO_COUPLE) && blocking_candidate != nullptr) *blocking_candidate = GetWaitingCoupleCandidateOnTile(v, foreign_tile);
+				if (blocking_tile != nullptr) *blocking_tile = foreign_tile;
 				break;
 			}
 		}
@@ -6367,6 +6373,7 @@ class VehicleOrderSaver {
 private:
 	Train          *v;
 	Order          old_order;
+	OrderListID    old_list;
 	TileIndex      old_dest_tile;
 	StationID      old_last_station_visited;
 	VehicleOrderID old_index;
@@ -6380,6 +6387,7 @@ public:
 	VehicleOrderSaver(Train *_v) :
 		v(_v),
 		old_order(_v->current_order),
+		old_list(_v->orders == nullptr ? OrderListID::Invalid() : _v->orders->index),
 		old_dest_tile(_v->dest_tile),
 		old_last_station_visited(_v->last_station_visited),
 		old_index(_v->cur_real_order_index),
@@ -6409,6 +6417,11 @@ public:
 	 */
 	void Restore()
 	{
+		if (this->clear_saved_order_ptr) _choose_train_track_saved_current_order = nullptr;
+		this->restored = true;
+		/* These snapshots only make sense for the list they came from. */
+		if ((this->v->orders == nullptr ? OrderListID::Invalid() : this->v->orders->index) != this->old_list) return;
+
 		this->v->current_order = std::move(this->old_order);
 		this->v->dest_tile = this->old_dest_tile;
 		this->v->last_station_visited = this->old_last_station_visited;
@@ -6416,8 +6429,6 @@ public:
 		this->v->cur_implicit_order_index = this->old_impl_index;
 		this->v->cur_timetable_order_index = this->old_tt_index;
 		this->v->gv_flags.Set(GroundVehicleFlag::SuppressImplicitOrders, suppress_implicit_orders);
-		if (this->clear_saved_order_ptr) _choose_train_track_saved_current_order = nullptr;
-		this->restored = true;
 	}
 
 	/**
@@ -6849,6 +6860,7 @@ static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_r
 	 * run in between; they must not extend the old forward reservation. Keep
 	 * existing body/braking protection, including while a moving train brakes
 	 * for reversal. ReverseTrainDirection reserves again after turning. */
+	if (v->flags.Test(VehicleRailFlag::SameDirDecouplePending) || IsHoldingForCouple(v)) return;
 	if (v->cur_speed == 0 && (v->current_order.IsType(OT_LEAVESTATION) || v->flags.Test(VehicleRailFlag::Reversing))) return;
 
 	ClearLookAheadIfInvalid(v);
@@ -6887,6 +6899,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, TileIndex til
 
 static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex tile, const DiagDirection enterdir, TrackBits tracks, ChooseTrainTrackFlags flags, ChooseTrainTrackLookAheadState lookahead_state)
 {
+	if (consist->flags.Any({VehicleRailFlag::SameDirDecouplePending, VehicleRailFlag::CoupleCheckReservationReleased}) || IsHoldingForCouple(consist)) return {FindFirstTrack(tracks), CTTRF_NONE};
 	const Train *front = consist->GetMovingFront();
 	/* The layered reservation holds the physical mouth until the tail clears.
 	 * During handover only the outgoing surface track belongs to native PBS. */
@@ -7004,7 +7017,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 	PBSTileInfo   res_dest(tile, INVALID_TRACKDIR, false);
 	DiagDirection dest_enterdir = enterdir;
 	if (do_track_reservation) {
-		const Train *blocking_candidate = nullptr;
+		TileIndex blocking_tile = INVALID_TILE;
 		/* A train leaving an unreserved tunnel/bridge head cannot follow a
 		 * provisional surface prefix from that head. Let YAPF reserve the
 		 * path in one transaction so it never tries to acquire that prefix twice. */
@@ -7014,7 +7027,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 				IsTileType(origin.tile, TileType::TunnelBridge) && !TrackdirEntersTunnelBridge(origin.tile, origin.trackdir) &&
 				!HasAcrossTunnelBridgeReservation(origin.tile);
 		if (!unreserved_exit) {
-			res_dest = ExtendTrainReservation(consist, origin, &tracks, &dest_enterdir, temporary_slot_state, &blocking_candidate);
+			res_dest = ExtendTrainReservation(consist, origin, &tracks, &dest_enterdir, temporary_slot_state, &blocking_tile);
 		}
 
 		/* A goto-couple train whose first obstacle is its waiting partner cannot
@@ -7024,19 +7037,16 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 		 * leads directly to a waiting train with no signal or choice in between.
 		 * Claim the blocking candidate and retry the extension so the normal
 		 * partner handling can take over. */
-		if (res_dest.tile == INVALID_TILE && blocking_candidate != nullptr &&
+		if (res_dest.tile == INVALID_TILE && blocking_tile != INVALID_TILE &&
 				consist->current_order.IsType(OT_GOTO_COUPLE) &&
 				!(flags & CTTF_NO_LOOKAHEAD_VALIDATE) &&
 				GetClaimedCoupleTarget(consist) == nullptr) {
-			Train *couple_target = nullptr;
 			uint32_t couple_cost = 0;
-			if (DoTrainCouplePathfind(consist, false, &couple_target, &couple_cost, blocking_candidate) != INVALID_TRACK &&
-					couple_target != nullptr) {
+			if (Train *couple_target = FindBlockingCoupleTarget(consist, blocking_tile, couple_cost); couple_target != nullptr) {
 				consist->couple_target = couple_target->index;
 				ClaimCoupleTarget(consist, couple_target->Primary(), couple_cost);
 				if (GetClaimedCoupleTarget(consist) != nullptr) {
-					blocking_candidate = nullptr;
-					res_dest = ExtendTrainReservation(consist, origin, &tracks, &dest_enterdir, temporary_slot_state, &blocking_candidate);
+					res_dest = ExtendTrainReservation(consist, origin, &tracks, &dest_enterdir, temporary_slot_state);
 				} else {
 					/* The claim may have been delegated to another power car. Do
 					 * not leave a target that this consist does not actually own:
@@ -7073,7 +7083,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 					Train *couple_target = GetClaimedCoupleTarget(consist);
 					if (couple_target == nullptr) {
 						uint32_t couple_cost = 0;
-						DoTrainCouplePathfind(consist, false, &couple_target, &couple_cost);
+						DoTrainCouplePathfind(consist, &couple_target, &couple_cost);
 						if (couple_target == nullptr) {
 							if (mark_stuck) MarkTrainAsStuck(consist);
 							FreeTrainTrackReservation(consist);
@@ -7134,7 +7144,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 		 * take the same waiting consist while our first locomotive is en route. */
 		if (couple_target == nullptr) {
 			uint32_t couple_cost = 0;
-			DoTrainCouplePathfind(consist, false, &couple_target, &couple_cost);
+			DoTrainCouplePathfind(consist, &couple_target, &couple_cost);
 			/* Track the concrete contact-end vehicle for approach braking; the
 			 * speed code re-validates it every tick. */
 			consist->couple_target = (couple_target != nullptr) ? couple_target->index : VehicleID::Invalid();
@@ -7421,20 +7431,40 @@ static bool IsPlatformAheadOccupied(const Train *consist)
 	return false;
 }
 
-/** The trailing split part must let its former partner clear the shared platform before turning to follow. */
-static bool IsOtherConsistOnPlatform(const Train *consist)
+/** A split can overhang its platform; inspect the strip from a body vehicle if necessary. */
+static bool IsOtherConsistOnSplitPlatform(const Train *consist)
 {
-	const Train *front = consist->GetMovingFront();
-	if (!IsRailStationTile(front->tile)) return false;
-	for (DiagDirection dir : {TrackdirToExitdir(front->GetVehicleTrackdir()), ReverseDiagDir(TrackdirToExitdir(front->GetVehicleTrackdir()))}) {
-		TileIndexDiff diff = TileOffsByDiagDir(dir);
-		for (TileIndex tile = front->tile; IsCompatibleTrainStationTile(tile, front->tile); tile += diff) {
-			for (const Train *other : VehiclesOnTile<VehicleType::Train>(tile)) {
-				if (other->Primary() != consist->Primary()) return true;
-			}
+	const Train *part = consist->GetMovingFront();
+	while (part != nullptr && !IsRailStationTile(part->tile)) part = part->GetMovingNext();
+	if (part == nullptr) return false;
+
+	const TileIndex platform = part->tile;
+	const DiagDirection dir = TrackdirToExitdir(part->GetVehicleTrackdir());
+	const TileIndexDiff step = TileOffsByDiagDir(dir);
+	TileIndex start = platform;
+	while (IsCompatibleTrainStationTile(start - step, platform)) start -= step;
+	for (TileIndex tile = start; IsCompatibleTrainStationTile(tile, platform); tile += step) {
+		for (const Train *other : VehiclesOnTile<VehicleType::Train>(tile)) {
+			if (other->Primary() != consist) return true;
 		}
 	}
 	return false;
+}
+
+/** A reserved exit blocks departure unless the actual moving front can prove it owns the path. */
+static bool SplitDepartureHasReservedExit(const Train *front, Trackdir td, bool allow_owned_path = false)
+{
+	if (!IsValidTrackdir(td)) return true;
+	TileIndex tile = front->tile;
+	const DiagDirection dir = TrackdirToExitdir(td);
+	const TileIndexDiff step = TileOffsByDiagDir(dir);
+	if (IsRailStationTile(tile)) {
+		while (IsCompatibleTrainStationTile(tile + step, front->tile)) tile += step;
+	}
+	const TileIndex next = IsTileType(tile, TileType::TunnelBridge) && GetTunnelBridgeDirection(tile) == dir
+			? GetOtherTunnelBridgeEnd(tile) : tile + step;
+	return IsValidTile(next) && HasReservedTracks(next, DiagdirReachesTracks(dir)) &&
+			(!allow_owned_path || !HasExclusiveSplitDepartureReservation(front->Primary(), next));
 }
 
 /**
@@ -7448,6 +7478,8 @@ static bool IsOtherConsistOnPlatform(const Train *consist)
 TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mark_as_stuck, bool first_tile_okay)
 {
 	dbg_assert(consist->IsPrimaryVehicle());
+
+	if (consist->flags.Test(VehicleRailFlag::SameDirDecouplePending) || IsHoldingForCouple(consist)) return TPRRF_NONE;
 
 	/* Do not let a PBS retry decide the old direction before station
 	 * departure has resolved its next order, or while a stopped reversal is
@@ -7725,69 +7757,37 @@ static int CouplePairOffset(const Train *a)
 	 * FORWARD rounding (la/2 + (lb+1)/2) regardless of the driving direction
 	 * (verified by the pxp-spacing probe: backwards-driven pairs sit at the
 	 * forward value). The previous IsDrivingBackwards rounding here disagreed
-	 * for asymmetric odd/even pairs (1px), so AdvanceWagonsAfterCouple planted
+	 * for asymmetric odd/even pairs (1px), so the old seam correction planted
 	 * the seam 1px off and the first movement tick snapped it back -- the
 	 * visible wagon interpenetration after a couple. */
 	return CoupleJointOffset(a->gcache.cached_veh_length, a->Next()->gcache.cached_veh_length, false);
 }
 
-/**
- * Move \a v so that its Chebyshev distance to \a target equals \a offset,
- * stepping ONE PIXEL at a time along the track axis that points towards the
- * target (recomputed every step; a stale track bit is repaired from the chain
- * geometry as we go). Single-axis steps follow the track through curves,
- * unlike placing the whole offset in one straight jump, which cuts across
- * curve tiles and lands vehicles off the rail.
- */
-static void RespaceVehicleTo(Train *v, const Train *target, int offset)
+static bool MoveTrainCoupleTrial(Train *v, int x, int y);
+
+/** Adjust pair spacing one pixel at a time, recalculating the rail axis at each step. */
+static bool RespaceVehicleTo(Train *v, const Train *target, int offset, bool trial)
 {
 	for (int guard = 0; guard < 64; guard++) {
 		int dx = target->x_pos - v->x_pos;
 		int dy = target->y_pos - v->y_pos;
 		int dist = std::max(abs(dx), abs(dy));
-		if (dist == offset) return;
+		if (dist == offset) return true;
 		TileIndexDiffC dd = TrackAxisToward(v, target);
 		if (dist < offset) {
 			dd.x = -dd.x;
 			dd.y = -dd.y;
 		}
-		MoveTrainToPosition(v, v->x_pos + dd.x, v->y_pos + dd.y);
-		RepairVehicleTrackBit(v, nullptr);
+		const int x = v->x_pos + dd.x;
+		const int y = v->y_pos + dd.y;
+		if (trial) {
+			if (!MoveTrainCoupleTrial(v, x, y)) return false;
+		} else {
+			MoveTrainToPosition(v, x, y);
+			RepairVehicleTrackBit(v, nullptr);
+		}
 	}
-}
-
-/**
- * Advance the wagons of the consist after coupling, so that they are positioned
- * correctly on the track.
- */
-static void AdvanceWagonsAfterCouple(Train *v)
-{
-	Train *u_first = v->Next();
-	/* Target spacing: rounding applies from whichever vehicle enforces this
-	 * pair after the merge. Using the approach-phase rounding here would
-	 * accept a 1px-off seam that motion never corrects again. */
-	int difference = !v->IsDrivingBackwards()
-		? CoupleJointOffset(v->gcache.cached_veh_length, u_first->gcache.cached_veh_length, false)
-		: CoupleJointOffset(u_first->gcache.cached_veh_length, v->gcache.cached_veh_length, true);
-
-	/* Contact coupling can land a pixel or two inside/outside the partner when
-	 * the approach step jumps over the exact-contact sample. Fix the seam by
-	 * re-spacing the MOVING half (the chain up to and including v) instead of
-	 * the waiting half: the moving consist approached along this very track,
-	 * so adjusting it only ever moves it over ground it already occupied -- it
-	 * cannot be pushed off the rail end. The waiting half often parks flush
-	 * against the platform/rail end, and moving it pushed its far wagon past
-	 * the end of the track onto a rail-less tile.
-	 * TrainController must not be used here: its movement-time side effects
-	 * (line-end checks, station entry, turnarounds) must not run mid-couple,
-	 * and with the freshly merged consist's mixed states they resolve into
-	 * garbage (invalid directions, off-track wagons). */
-	RespaceVehicleTo(v, u_first, difference);
-
-	for (Train *b = v; b->Previous() != nullptr; b = b->Previous()) {
-		Train *a = b->Previous();
-		RespaceVehicleTo(a, b, CouplePairOffset(a));
-	}
+	return false;
 }
 
 /**
@@ -8034,6 +8034,9 @@ struct TrialConsistGuard {
 		Train *primary;
 		uint8_t subtype;
 		Direction direction;
+		TileIndex tile;
+		int32_t x, y, z;
+		TrackBits track;
 		bool driving_backwards;
 		bool flipped;
 	};
@@ -8052,6 +8055,7 @@ struct TrialConsistGuard {
 		for (Train *t : chain) {
 			this->caches.push_back({t, t->grf_cache, t->tcache.user_def_data, t->vcache.cached_veh_flags,
 					t->HasUnitMain() ? t->GetUnitMain() : nullptr, t->Primary(), t->subtype, t->direction,
+					t->tile, t->x_pos, t->y_pos, t->z_pos, t->track,
 					t->vehicle_flags.Test(VehicleFlag::DrivingBackwards), t->flags.Test(VehicleRailFlag::Flipped)});
 		}
 	}
@@ -8067,6 +8071,11 @@ struct TrialConsistGuard {
 				cache.vehicle->SetPrimary(cache.primary);
 				cache.vehicle->subtype = cache.subtype;
 				cache.vehicle->direction = cache.direction;
+				cache.vehicle->tile = cache.tile;
+				cache.vehicle->x_pos = cache.x;
+				cache.vehicle->y_pos = cache.y;
+				cache.vehicle->z_pos = cache.z;
+				cache.vehicle->track = cache.track;
 				cache.vehicle->vehicle_flags.Set(VehicleFlag::DrivingBackwards, cache.driving_backwards);
 			}
 			cache.vehicle->flags.Set(VehicleRailFlag::Flipped, cache.flipped);
@@ -9207,8 +9216,8 @@ static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple)
 	/* Only release once. Repeating this walk after another train reserves the
 	 * newly freed route could otherwise clear that train's reservation. */
 	if (!moving->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased)) {
-		FreeTrainTrackReservation(moving);
-		moving->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased);
+		moving->lookahead.reset();
+		if (TryReleaseTrainReservationForHold(moving)) moving->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased);
 	}
 	return true;
 }
@@ -9288,7 +9297,7 @@ Train *ResolveCoupleTargetStation(const Train *moving, TileIndex tile, Trackdir 
 			seen.push_back(id);
 			Train *target = ValidateCoupleCandidate(moving, t->First(), st_tile, respect_claim, claim_cost, criteria);
 			if (target != nullptr) {
-				const uint penalty = GetCoupleSpeedPreferencePenalty(moving, target);
+				const uint penalty = GetCoupleSpeedPreferencePenalty(moving, target, criteria);
 				const auto key = std::make_tuple(uint64_t(DistanceManhattan(tile, target->tile)) + penalty, penalty, target->index.base());
 				/* The approach walk only ranks candidates, it must never veto them.
 				 * It follows the cheapest tile path, which is not necessarily the
@@ -9317,7 +9326,7 @@ Train *ResolveCoupleTargetStation(const Train *moving, TileIndex tile, Trackdir 
  * would. Positions are untouched; the guard restores directions, driving state
  * and Flipped after the NewGRF check, and RestoreTrainBackup undoes the relink.
  */
-static void TrialReverseChainOrder(Train *head)
+static void ReverseCoupleChainOrder(Train *head, bool commit = false)
 {
 	Train *primary = head->Primary();
 	std::vector<Train *> order;
@@ -9325,7 +9334,7 @@ static void TrialReverseChainOrder(Train *head)
 		order.push_back(t);
 		t->direction = ReverseDir(t->direction);
 		t->vehicle_flags.Reset(VehicleFlag::DrivingBackwards);
-		/* The guard restores the same Flipped changes as the real reversal. */
+		if (commit) SwapTrainFlags(&t->gv_flags, &t->gv_flags);
 		if (t->PreserveFacingOnCoupleReverse()) t->flags.Flip(VehicleRailFlag::Flipped);
 	}
 	std::reverse(order.begin(), order.end());
@@ -9343,41 +9352,38 @@ static void TrialReverseChainOrder(Train *head)
 	ResetChainNonFrontMarkers(new_first);
 }
 
-/**
- * Mirror Couple()'s orientation phase on the trial chains: decide from the
- * same inputs (the moving primary's driving direction and the primaries'
- * directions) which sides a real couple would flip, and flip the trial chain
- * order accordingly, so the arrangement the NewGRF start/stop check evaluates
- * here is the one the actual couple produces.
- */
-static void TrialApplyCoupleOrientation(Train **v_phys, Train **u_phys)
+static bool ShouldFlipMovingForCouple(const Train *contact)
 {
-	Train *v_prim = (*v_phys)->Primary();
-	Train *u_prim = (*u_phys)->Primary();
-
-	/* v's own driving state decides whether it must be turned around. */
-	Direction v_dir = v_prim->direction;
-	if (!v_prim->IsDrivingBackwards()) {
-		TrialReverseChainOrder(*v_phys);
-		*v_phys = (*v_phys)->First();
-		v_dir = v_prim->direction;
-	}
-
-	/* u couples as-is when it faces the (possibly flipped) v within 45 degrees. */
-	DirDiff dir_diff = DirDifference(v_dir, u_prim->direction);
-	if (dir_diff != DirDiff::Same && dir_diff != DirDiff::Right45 && dir_diff != DirDiff::Left45) {
-		TrialReverseChainOrder(*u_phys);
-		*u_phys = (*u_phys)->First();
-	}
+	return contact == contact->First() && (contact != contact->Last() || !contact->IsDrivingBackwards());
 }
 
-bool IsCoupleArrangementValid(Train *v_phys, Train *u_phys)
+static bool ShouldFlipWaitingForCouple(const Train *moving_contact, const Train *waiting_contact, bool flip_moving)
 {
-	/* The pathfinder operates on the Primary, which may be in the middle of
-	 * the physical chain. Back up and arrange complete consists only; otherwise
-	 * RestoreTrainBackup would detach every vehicle preceding the Primary. */
-	v_phys = v_phys->First();
-	u_phys = u_phys->First();
+	if (waiting_contact->First() != waiting_contact->Last()) return waiting_contact == waiting_contact->Last();
+
+	/* Either end of a one-part train is the same vehicle. Match its facing to the joint. */
+	const Direction moving_dir = flip_moving ? ReverseDir(moving_contact->direction) : moving_contact->direction;
+	const DirDiff diff = DirDifference(moving_dir, waiting_contact->direction);
+	return diff != DirDiff::Same && diff != DirDiff::Right45 && diff != DirDiff::Left45;
+}
+
+struct CouplePlacement {
+	Train *part;
+	TileIndex tile;
+	int32_t x, y, z;
+	TrackBits track;
+	Direction direction;
+};
+
+static bool PlanCouplePlacement(Train *moving_contact, Train *waiting_contact, bool flip_waiting, std::vector<CouplePlacement> &positions);
+
+/** Evaluate the arrangement produced by these contact ends, without committing it. */
+static bool IsCoupleArrangementValidAtContact(Train *moving_contact, Train *waiting_contact, std::vector<CouplePlacement> *positions = nullptr)
+{
+	Train *v_phys = moving_contact->First();
+	Train *u_phys = waiting_contact->First();
+	const bool flip_moving = ShouldFlipMovingForCouple(moving_contact);
+	const bool flip_waiting = ShouldFlipWaitingForCouple(moving_contact, waiting_contact, flip_moving);
 
 	TrainList original_src;
 	TrainList original_dst;
@@ -9388,36 +9394,40 @@ bool IsCoupleArrangementValid(Train *v_phys, Train *u_phys)
 	MakeTrainBackup(original_dst, u_phys);
 	trial_guard.SnapshotChain(original_src);
 	trial_guard.SnapshotChain(original_dst);
+	auto restore_chains = scope_guard([&] {
+		RestoreChainFromList(original_src);
+		RestoreChainFromList(original_dst);
+	});
 
-	/* A real couple flips one or both consists before merging (see Couple())
-	 * so the trial must evaluate the flipped arrangement, not the current one. */
-	TrialApplyCoupleOrientation(&v_phys, &u_phys);
+	if (flip_moving) ReverseCoupleChainOrder(v_phys);
+	if (flip_waiting) ReverseCoupleChainOrder(u_phys);
 
-	Train *u_head = u_phys;
-	Train *v = v_phys;
-	Train *v_last = v_phys->Last();
+	Train *u_head = waiting_contact;
+	Train *v = moving_contact->First();
+	if (moving_contact != v->Last() || waiting_contact != waiting_contact->First()) return false;
+	ArrangeTrains(&v, moving_contact, &u_head, waiting_contact, true, false);
+	if (moving_contact->Next() != waiting_contact) return false;
 
-	ArrangeTrains(&v, v_last, &u_head, u_phys, true, false);
-
-	/* The NewGRF caches still hold values of the two pre-couple consists;
-	 * invalidate them so the start/stop check sees the merged consist. */
+	/* Callbacks must see the merged consist. Attachment rejection may leave
+	 * the trial chain detached, so do not use it again on that branch. */
 	v->InvalidateNewGRFCacheOfChain();
 	RefreshTrainUserDefData(v);
+	if (CheckTrainAttachment(v).Failed() || !v->CanConsistChange(CCF_ARRANGE_CHECK)) return false;
+	if (CheckVehicleStartStopCallback(GetStartStopCheckVehicle(v)).Failed()) return false;
 
-	bool ok = !CheckTrainAttachment(v).Failed();
-	ok &= v->CanConsistChange(CCF_ARRANGE_CHECK);
+	return positions == nullptr || PlanCouplePlacement(moving_contact, waiting_contact, flip_waiting, *positions);
+}
 
-	/* Target selection gate: the merged consist's primary must satisfy the
-	 * NewGRF start/stop check, otherwise this couple target is rejected. */
-	Train *merged_prim = GetStartStopCheckVehicle(v);
-	CommandCost cb = CheckVehicleStartStopCallback(merged_prim);
-	ok &= !cb.Failed();
-
-	/* Restore both physical chains and their tail caches after the trial. */
-	RestoreChainFromList(original_src);
-	RestoreChainFromList(original_dst);
-
-	return ok;
+/** Before contact, either physical end of the waiting train may be approached. */
+bool IsCoupleArrangementValid(Train *moving, Train *waiting, Train *waiting_contact)
+{
+	Train *moving_contact = moving->Primary()->GetMovingFront();
+	Train *first = waiting->First();
+	Train *last = waiting->Last();
+	if (waiting_contact != nullptr) {
+		return (waiting_contact == first || waiting_contact == last) && IsCoupleArrangementValidAtContact(moving_contact, waiting_contact);
+	}
+	return IsCoupleArrangementValidAtContact(moving_contact, first) || (last != first && IsCoupleArrangementValidAtContact(moving_contact, last));
 }
 
 /**
@@ -9478,58 +9488,6 @@ static bool ChainOnRail(Train *head)
 }
 
 /**
- * Try to couple the two consists together.
- */
-static bool TryTrainCouple(Train *v, Train *u)
-{
-	TrainList original_src;
-	TrainList original_dst;
-
-	TrialConsistGuard trial_guard;
-
-	MakeTrainBackup(original_src, v);
-	MakeTrainBackup(original_dst, u);
-	trial_guard.SnapshotChain(original_src);
-	trial_guard.SnapshotChain(original_dst);
-
-	Train *u_head = u;
-	Train *v_last = v->Last();
-
-	ArrangeTrains(&v, v_last, &u_head, u, true, false);
-
-	/* The NewGRF caches still hold values of the two pre-couple consists;
-	 * invalidate them so the start/stop check sees the merged consist. */
-	v->InvalidateNewGRFCacheOfChain();
-	RefreshTrainUserDefData(v);
-
-	CommandCost ret = CheckTrainAttachment(v);
-	bool ok = v->CanConsistChange(CCF_ARRANGE_CHECK);
-	/* Geometric safety net: the arranged chain must stand on actual track. */
-	ok &= ChainOnRail(v);
-
-	/* The merged consist's primary must satisfy the NewGRF start/stop check. */
-	Train *merged_prim = GetStartStopCheckVehicle(v);
-	CommandCost cb_merged = CheckVehicleStartStopCallback(merged_prim);
-	ok &= !cb_merged.Failed();
-
-	if (ret.Failed() || !ok) {
-		/* Restore the train we had. */
-		RestoreTrainBackup(original_src);
-		RestoreTrainBackup(original_dst);
-
-		v->ConsistChanged(CCF_ARRANGE_STATION);
-		u->ConsistChanged(CCF_ARRANGE_STATION);
-		return false;
-	}
-
-	/* This caller intentionally keeps the successful merge. */
-	trial_guard.restore_structure = false;
-	/* Coupling removes a train front; invalidate the tick caches or the merged chain will be ticked twice. */
-	InvalidateVehicleTickCaches();
-	return true;
-}
-
-/**
  * Move a train vehicle to the given pixel position, keeping its tile, height and
  * vehicle hash consistent with the new position.
  * @param v vehicle to move.
@@ -9544,6 +9502,78 @@ static Direction DirectionFromDelta(int dx, int dy)
 	if (dx > 0) return dy > 0 ? Direction::S : (dy < 0 ? Direction::W : Direction::SW);
 	if (dx < 0) return dy > 0 ? Direction::E : (dy < 0 ? Direction::N : Direction::NE);
 	return dy > 0 ? Direction::SE : Direction::NW;
+}
+
+/** Move only the trial geometry, without entering tiles or updating the vehicle hash. */
+static bool MoveTrainCoupleTrial(Train *v, int x, int y)
+{
+	if (x < 0 || y < 0 || x >= static_cast<int>(Map::SizeX() * TILE_SIZE) || y >= static_cast<int>(Map::SizeY() * TILE_SIZE)) return false;
+	if ((v->track & (TRACK_BIT_DEPOT | TRACK_BIT_WORMHOLE)) != TRACK_BIT_NONE) return false;
+	const TileIndex tile = TileVirtXY(x, y);
+	if (!IsValidTile(tile)) return false;
+	if (tile != v->tile) {
+		if (IsRailDepotTile(tile) || IsRailTunnelBridgeTile(tile) || IsRailTunnelBridgeTile(v->tile)) return false;
+		const DiagDirection travel = DiagdirBetweenTiles(v->tile, tile);
+		if (!IsValidDiagDirection(travel)) return false;
+		const TrackdirBits reachable = DiagdirReachesTrackdirs(travel) & GetTileTrackdirBits(tile, TransportType::Rail, 0);
+		TrackBits tracks = TrackdirBitsToTrackBits(reachable);
+		if ((tracks & v->track) != TRACK_BIT_NONE) tracks &= v->track;
+		if (!HasExactlyOneBit(tracks)) return false;
+		Direction motion = DirectionFromDelta(x - v->x_pos, y - v->y_pos);
+		const auto forward = TileIndexDiffCByDir(v->GetMovingDirection());
+		if ((x - v->x_pos) * forward.x + (y - v->y_pos) * forward.y < 0) motion = ReverseDir(motion);
+		v->direction = v->IsDrivingBackwards() ? ReverseDir(motion) : motion;
+		v->track = tracks;
+	}
+	v->x_pos = x;
+	v->y_pos = y;
+	v->z_pos = GetSlopePixelZ(x, y, true);
+	v->tile = tile;
+	return IsValidTrackdir(GetTrainReservationAnchor(v));
+}
+
+static bool PlanCouplePlacement(Train *moving_contact, Train *waiting_contact, bool flip_waiting, std::vector<CouplePlacement> &positions)
+{
+	for (const Train *part = moving_contact->First(); part != nullptr; part = part->Next()) {
+		if (!IsValidTrackdir(GetTrainReservationAnchor(part))) return false;
+	}
+
+	/* Keep the waiting end anchored. Correct the seam before laying out the moving half. */
+	if (flip_waiting) {
+		for (Train *part = waiting_contact; part->Next() != nullptr; part = part->Next()) {
+			if (!RespaceVehicleTo(part->Next(), part, CouplePairOffset(part), true)) return false;
+		}
+	}
+	const int offset = moving_contact->IsDrivingBackwards()
+			? CoupleJointOffset(waiting_contact->gcache.cached_veh_length, moving_contact->gcache.cached_veh_length, true)
+			: CouplePairOffset(moving_contact);
+	if (!RespaceVehicleTo(moving_contact, waiting_contact, offset, true)) return false;
+	for (Train *part = moving_contact; part->Previous() != nullptr; part = part->Previous()) {
+		if (!RespaceVehicleTo(part->Previous(), part, CouplePairOffset(part->Previous()), true)) return false;
+	}
+	for (Train *part = moving_contact->First(); part != nullptr; part = part->Next()) {
+		positions.push_back({part, part->tile, part->x_pos, part->y_pos, part->z_pos, part->track, part->direction});
+	}
+	return true;
+}
+
+static void ApplyCouplePlacement(const std::vector<CouplePlacement> &positions)
+{
+	for (const auto &p : positions) {
+		Train *part = p.part;
+		part->x_pos = p.x;
+		part->y_pos = p.y;
+		part->z_pos = p.z;
+		part->tile = p.tile;
+		part->track = p.track;
+		part->direction = p.direction;
+	}
+	for (const auto &p : positions) {
+		p.part->InvalidateImageCache();
+		p.part->UpdateIsDrawn();
+		p.part->UpdatePosition();
+		p.part->UpdateViewport(true, true);
+	}
 }
 
 static void MoveTrainToPosition(Train *v, int x, int y)
@@ -9725,7 +9755,7 @@ static void ReverseTrainForCouple(Train *v, bool joint_at_tail)
 	ChainOnRail(v);
 	RespaceFlippedHalf(v, joint_at_tail);
 	/* Re-spacing can move vehicles across tile boundaries; repair again so
-	 * the seam fix in AdvanceWagonsAfterCouple also sees valid track. */
+	 * later movement also sees valid track. */
 	ChainOnRail(v);
 }
 
@@ -9744,7 +9774,9 @@ static void AdoptCoupleWaitingSchedule(Train *v, Train *u)
 
 	if (v->orders != adopted) {
 		/* Leave our own order list first. */
-		if (v->IsOrderListShared()) {
+		if (v->orders == nullptr) {
+			/* There is no old order list to detach. */
+		} else if (v->IsOrderListShared()) {
 			v->RemoveFromShared();
 		} else if (v->orders->IsPlayerCreated()) {
 			v->orders->RemoveVehicle(v);
@@ -9795,18 +9827,26 @@ static void AdoptCoupleWaitingSchedule(Train *v, Train *u)
 }
 
 /**
- * Couple the train \a u onto the train \a v.
+ * Handle contact with a claimed coupling partner. Return false for contacts
+ * which must still be considered by the normal collision check.
  */
-static void Couple(Train *v, Train *u)
+bool HandleTrainCouplingContact(Train *moving_contact, Train *waiting_contact)
 {
-	/* v may arrive as the physical moving front (Last() when driving backwards,
-	 * which for an articulated train is a non-primary part). All order handling
-	 * (IncrementImplicitOrderIndex / ProcessOrders) and NormaliseTrainHead must
-	 * run on the primary vehicle, so normalise to the chain heads first. */
-	v = v->Primary();
-	u = u->Primary();
-	if (!IsTrainCouplingAllowed(v->owner, u->owner)) return;
+	Train *v = moving_contact->Primary();
+	Train *u = waiting_contact->Primary();
+	if (v == u || !IsTrainCouplingAllowed(v->owner, u->owner)) return false;
+	if (moving_contact != v->GetMovingFront()) return false;
+	if (waiting_contact != u->First() && waiting_contact != u->Last()) return false;
 
+	const int offset = CoupleJointOffset(moving_contact->gcache.cached_veh_length, waiting_contact->gcache.cached_veh_length, moving_contact->IsDrivingBackwards());
+	const int dx = std::abs(moving_contact->x_pos - waiting_contact->x_pos);
+	const int dy = std::abs(moving_contact->y_pos - waiting_contact->y_pos);
+	if (dx > offset || dy > offset || dx * dx + dy * dy > offset * offset || std::abs(moving_contact->z_pos - waiting_contact->z_pos) > 5) return false;
+
+	const bool flip_moving = ShouldFlipMovingForCouple(moving_contact);
+	const bool flip_waiting = ShouldFlipWaitingForCouple(moving_contact, waiting_contact, flip_moving);
+	std::vector<CouplePlacement> positions;
+	if (!IsCoupleArrangementValidAtContact(moving_contact, waiting_contact, &positions)) return false;
 
 	/* Stop the order/speed carrier before processing successor orders. The
 	 * moving endpoint can be a wagon, especially after a previous coupling.
@@ -9833,37 +9873,22 @@ static void Couple(Train *v, Train *u)
 	 * consist's schedule; current_order is still that order here. */
 	const std::string waiting_service_number = u->GetActiveServiceNumber();
 	const bool moving_has_service_number = !v->service_number_suppressed && !v->GetActiveServiceNumber().empty();
-	bool adopt_waiting_schedule = v->current_order.IsType(OT_GOTO_COUPLE) && v->current_order.GetCoupleUseWaitingSchedule();
+	const bool adopt_waiting_schedule = u->orders != nullptr && v->current_order.IsType(OT_GOTO_COUPLE) && v->current_order.GetCoupleUseWaitingSchedule();
 
-	/*
-	 * Orientation phase: v will stay the front of the merged consist
-	 * (ClearFrontWagon/ClearFrontEngine + NormaliseTrainHead below), so both
-	 * trains must face the same way BEFORE the merge. All reversals here are
-	 * full physical flips (direction + position + tile, via
-	 * ReverseTrainForCouple); no direction adjustments happen after this
-	 * point.
-	 */
+	/* Keep the loading attribution of each half before binding a new primary. */
+	PropagateLastLoadingStation(v);
+	PropagateLastLoadingStation(u);
+	TryReleaseTrainReservationForHold(v);
+	CancelTrainCoupleCheckpoint(v);
 
-	/* Which end of v reaches the joint: v is the moving train and u is
-	 * stationary, so v's own driving state decides it. If v is driving
-	 * backwards its tail meets u (no flip needed); otherwise its head meets
-	 * u, so v must be turned around and approach tail-first. */
-	if (!v->IsDrivingBackwards()) {
-		/* Its tail meets the waiting consist after the flip. */
-		ReverseTrainForCouple(v, true);
-		v = v->Primary();
-	}
-
-	/* u must face the (possibly reversed) v within 45 degrees to couple as-is. */
-	DirDiff dir_diff = DirDifference(v->direction, u->direction);
-	if (dir_diff != DirDiff::Same && dir_diff != DirDiff::Right45 && dir_diff != DirDiff::Left45) {
-		/* The waiting consist's head is the end that meets the partner. */
-		ReverseTrainForCouple(u, false);
-		u = u->Primary();
-	} else {
-		u = u->Primary();
-	}
-
+	if (flip_moving) ReverseCoupleChainOrder(v->First(), true);
+	if (flip_waiting) ReverseCoupleChainOrder(u->First(), true);
+	Train *head = moving_contact->First();
+	Train *waiting_head = waiting_contact;
+	ArrangeTrains(&head, moving_contact, &waiting_head, waiting_contact, true, false);
+	assert(moving_contact->Next() == waiting_contact);
+	ApplyCouplePlacement(positions);
+	InvalidateVehicleTickCaches();
 
 	/* The couple happened at the station of the GOTO_COUPLE order; record it
 	 * as the last visited station (the movement-loop coupling path never goes
@@ -9890,46 +9915,6 @@ static void Couple(Train *v, Train *u)
 		TraceRestrictTransferVehicleOccupantInAllSlots(u->index, v->index);
 		u->vehicle_flags.Reset(VehicleFlag::HaveSlot);
 		v->vehicle_flags.Set(VehicleFlag::HaveSlot);
-	}
-
-	/* The couple order is done, so load the one after it. This must not happen
-	 * when the consist takes over the waiting consist's schedule: that schedule
-	 * is about to replace ours wholesale, and running our own next order first
-	 * leaves its effects behind for the replacement not to undo. A slot release
-	 * right after the couple is the visible case, vacating a slot the transfer
-	 * above has just moved to us. The adopted successor is loaded further down
-	 * instead, see the adopt_waiting_schedule block. */
-	if (!adopt_waiting_schedule) {
-		v->IncrementImplicitOrderIndex();
-		ProcessOrders(v);
-	}
-
-	/* TryTrainCouple performs chain surgery (MakeTrainBackup/ArrangeTrains) and
-	 * needs the physical chain head; the primary vehicle is only the identity
-	 * for user-facing messages below. */
-	Train *v_phys = v->First();
-	Train *u_phys = u->First();
-
-	Train *v_last = v_phys->Last();
-
-	/* Preserve each part's last-loading-station attribution across the merge:
-	 * after coupling, VehicleIncreaseStats can keep attributing every wagon's
-	 * links to the station it actually loaded at, even though the two parts
-	 * may have loaded at different stations. */
-	PropagateLastLoadingStation(v);
-	PropagateLastLoadingStation(u);
-
-	if (!TryTrainCouple(v_phys, u_phys)) {
-		if (v->owner == _local_company) {
-			AddVehicleAdviceNewsItem(AdviceType::Order, GetEncodedString(STR_NEWS_ORDER_COUPLE_FAILED, v->index, u->index), v->index);
-		}
-		/* The couple did not happen, so give the waiting consist its slots back. */
-		if (transferred_slots && v->vehicle_flags.Test(VehicleFlag::HaveSlot)) {
-			TraceRestrictTransferVehicleOccupantInAllSlots(v->index, u->index);
-			v->vehicle_flags.Reset(VehicleFlag::HaveSlot);
-			u->vehicle_flags.Set(VehicleFlag::HaveSlot);
-		}
-		return;
 	}
 
 	/* Chain merge succeeded. Release only the acquired waiting membership;
@@ -9975,6 +9960,7 @@ static void Couple(Train *v, Train *u)
 		FollowPassengerSchedule(u->index, v);
 	} else {
 		FollowPassengerSchedule(u->index, nullptr);
+		v->IncrementImplicitOrderIndex();
 	}
 
 	DeleteVehicleOrders(u);
@@ -10009,13 +9995,8 @@ static void Couple(Train *v, Train *u)
 	 * of the flag went out of use with its front engine above. */
 	RefreshConsistBreakdownState(v->Primary());
 
-	/* [FIX-couple] Post-couple flag cleanup. Direction is NOT touched here: it
-	 * is maintained by the standard movement pipeline (AdvanceWagonsAfterCouple
-	 * -> TrainController recomputes per-vehicle direction from the track every
-	 * tick), so any manual override (e.g. forcing u->direction to a quantized
-	 * travel axis) desyncs direction from the vehicle's pixels and produces the
-	 * 45-degree visual skew seen before. Only clear stale flags that would make
-	 * the next tick trigger an unrequested auto-reversal.
+	/* Keep the validated direction and clear flags that could trigger an
+	 * unrequested auto-reversal on the next tick.
 	 *
 	 * Iterate from the physical chain head: the primary may sit mid-chain, so
 	 * starting the walk at it would leave the vehicles ahead of it - which this
@@ -10032,24 +10013,13 @@ static void Couple(Train *v, Train *u)
 	 * drop the stale entry: it can never leave the queue by itself anymore
 	 * and its load_unload_ticks would eventually hit zero and assert. */
 	u->RemoveFromLoadingQueues();
-	AdvanceWagonsAfterCouple(v_last);
 
 	/* Stale look-ahead/reservations from before the flip: rebuild them for
 	 * the combined train's new position and direction, otherwise it drives
 	 * blindly (and may end up in a depot) until it hits a PBS signal. */
 	v->Primary()->lookahead.reset();
 	if (u != nullptr) u->lookahead.reset();
-	if (adopt_waiting_schedule) {
-		/* AdoptCoupleWaitingSchedule took over u's schedule and freed
-		 * current_order, only fixing the order index. Load the successor
-		 * order now so the reservation and reversal checks below operate on
-		 * the adopted destination instead of leaving the merged consist
-		 * orderless. Otherwise a head-couple is oriented by no order at all
-		 * and its first forward reservation fails, reporting the consist as
-		 * lost before it ever departs. This mirrors the adopt-off path, where
-		 * the ProcessOrders in Couple() already loaded the next order. */
-		ProcessOrders(v);
-	}
+	ProcessOrders(v);
 	InvalidateWindowClassesData(WindowClass::TrainList);
 	/* The physical chain order is now correct (orientation is fixed before
 	 * the merge), so give the consist the usual chance to reverse in the
@@ -10063,9 +10033,8 @@ static void Couple(Train *v, Train *u)
 	consist->subspeed = 0;
 	consist->progress = 0;
 	if (IsHoldingForCouple(consist)) {
-		FreeTrainTrackReservation(consist);
 		HoldWaitingTrainBody(consist);
-		return;
+		return true;
 	}
 	if (CheckReverseTrain(consist)) {
 		consist->flags.Set(VehicleRailFlag::Reversing);
@@ -10074,6 +10043,7 @@ static void Couple(Train *v, Train *u)
 		 * consist's reservation now, exactly like a completed turnaround does. */
 		RecheckSignalsAndTryReserve(consist);
 	}
+	return true;
 }
 
 /**
@@ -10103,9 +10073,9 @@ TileIndex Train::GetOrderStationLocation(StationID station)
 {
 	if (station == this->last_station_visited) this->last_station_visited = StationID::Invalid();
 
-	const Station *st = Station::Get(station);
-	if (!st->facilities.Test(StationFacility::Train)) {
-		/* The destination station has no trainstation tiles. */
+	const Station *st = Station::GetIfValid(station);
+	if (st == nullptr || !st->facilities.Test(StationFacility::Train)) {
+		/* The destination no longer exists or has no trainstation tiles. */
 		this->IncrementRealOrderIndex();
 		return {};
 	}
@@ -10226,7 +10196,7 @@ static void TrainEnterStation(Train *consist, StationID station)
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
 		consist->SetDestTile(INVALID_TILE);
-		FreeTrainTrackReservation(consist);
+		StopForCoupleHold(consist);
 		return;
 	}
 
@@ -10347,6 +10317,9 @@ static void TrainEnterStation(Train *consist, StationID station)
 		if (station_service_uses_dispatch) station_service_number = consist->GetActiveServiceNumber();
 		/* A new split order replaces any previous pairing, even if it cannot cut. */
 		for (Train *w = consist->First(); w != nullptr; w = w->Next()) w->ClearSplitPartner();
+		const Train *arrival_front = consist->GetMovingFront();
+		TrainHoldReservation arrival_path;
+		if (!consist->flags.Test(VehicleRailFlag::Stuck)) GetTrainHoldReservation(consist, arrival_path);
 		u = DecoupleTrain(consist, consist_in_rear, decouple_failure_reason);
 		/* All further handling of the rear part (orders, loading, windows)
 		 * must operate on its primary vehicle, not the physical chain head. */
@@ -10379,8 +10352,12 @@ static void TrainEnterStation(Train *consist, StationID station)
 		 * side the train arrived from. */
 		if (!first_same_dir || both_same_dir) consist->flags.Set(VehicleRailFlag::JustDecoupled);
 		if (decoupled && (!second_same_dir || both_same_dir)) u->flags.Set(VehicleRailFlag::JustDecoupled);
-		if (decoupled && trailer == consist && first_same_dir) consist->flags.Set(VehicleRailFlag::SameDirDecouplePending);
-		if (decoupled && trailer == u && second_same_dir) u->flags.Set(VehicleRailFlag::SameDirDecouplePending);
+		if (decoupled && ((trailer == consist && first_same_dir) || (trailer == u && second_same_dir))) {
+			/* The old forward path follows the original moving front, not the
+			 * original primary, which may have ended up in the trailer. */
+			trailer->flags.Set(VehicleRailFlag::SameDirDecouplePending);
+			trailer->lookahead.reset();
+		}
 		if (trailer == consist) {
 			if (decoupled && !both_same_dir) ReverseTrainDirection(consist, true);
 			consist = consist->Primary();
@@ -10412,8 +10389,6 @@ static void TrainEnterStation(Train *consist, StationID station)
 			 * assert in FreeTrainTrackReservation only looks at the flag. */
 			if (!u->IsPrimaryVehicle()) u = u->First();
 		}
-		if (consist->current_order.IsType(OT_WAIT_COUPLE)) FreeTrainTrackReservation(consist);
-		if (u != nullptr && u->current_order.IsType(OT_WAIT_COUPLE)) FreeTrainTrackReservation(u);
 		/* The split moved vehicles -- and the primary that carries the breakdown
 		 * bookkeeping -- between the two parts, so both have to be recomputed for
 		 * each part; see #RefreshConsistBreakdownState. A failed split (u == consist)
@@ -10435,13 +10410,19 @@ static void TrainEnterStation(Train *consist, StationID station)
 		 * part the usual chance to reverse in the station right away; loading
 		 * parts get the same check again when they depart. */
 		if (decoupled) {
-			if (!consist->flags.Test(VehicleRailFlag::JustDecoupled) && !consist->flags.Test(VehicleRailFlag::SameDirDecouplePending) && CheckReverseTrain(consist)) consist->flags.Set(VehicleRailFlag::Reversing);
-			if (!u->flags.Test(VehicleRailFlag::JustDecoupled) && !u->flags.Test(VehicleRailFlag::SameDirDecouplePending) && CheckReverseTrain(u)) u->flags.Set(VehicleRailFlag::Reversing);
-			/* Parts that leave immediately can reserve for their new orders.
-			 * A loading part may turn around at departure. Reserving now can
-			 * strand the exit reservation when the shared platform clears. */
-			if (!(load_trains & DECOUPLE_LOAD_FIRST)) RecheckSignalsAndTryReserve(consist);
-			if (!(load_trains & DECOUPLE_LOAD_SECOND)) RecheckSignalsAndTryReserve(u);
+			for (auto [part, load_bit] : {std::pair{consist, DECOUPLE_LOAD_FIRST}, std::pair{u, DECOUPLE_LOAD_SECOND}}) {
+				/* A loading part has not selected its departure order yet. */
+				if (load_trains & load_bit) continue;
+				if (IsHoldingForCouple(part)) {
+					/* Only the original front can inherit the pre-split proof. A
+					 * newly detached sibling is allowed behind it, never ahead. */
+					const bool arrival_leader = part->GetMovingFront() == arrival_front;
+					HoldWaitingTrainBody(part, arrival_leader ? &arrival_path : nullptr, part == consist ? u : consist);
+					continue;
+				}
+				if (!part->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending}) && CheckReverseTrain(part)) part->flags.Set(VehicleRailFlag::Reversing);
+				RecheckSignalsAndTryReserve(part);
+			}
 		}
 		if (u == consist && consist->owner == _local_company) {
 			AddVehicleAdviceNewsItem(AdviceType::Order, GetEncodedString(STR_NEWS_ORDER_DECOUPLE_FAILED_REASON, consist->index, decouple_failure_reason), consist->index);
@@ -10646,23 +10627,31 @@ static TrainMovedChangeSignalEnum TrainMovedChangeSignal(Train *consist, TileInd
 	return CHANGED_NOTHING;
 }
 
+static TrackBits GetRailReservationTracks(TileIndex tile)
+{
+	if (!IsValidTile(tile)) return TRACK_BIT_NONE;
+	return TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0));
+}
+
+/** Resolve the occupied rail piece without using the wreck's animated facing. */
+static TrackBits GetPhysicalTrainReservationTrack(const Train *part)
+{
+	if (!IsValidTile(part->tile) || part->track == TRACK_BIT_DEPOT) return TRACK_BIT_NONE;
+	TrackBits track = part->track & TRACK_BIT_MASK;
+	if (part->track & TRACK_BIT_WORMHOLE) {
+		if (!IsRailTunnelBridgeTile(part->tile)) return TRACK_BIT_NONE;
+		const TrackBits across = GetAcrossTunnelBridgeTrackBits(part->tile);
+		track = part->track == TRACK_BIT_WORMHOLE ? across : track & across;
+	}
+	return HasExactlyOneBit(track) ? track & GetRailReservationTracks(part->tile) : TRACK_BIT_NONE;
+}
+
 /** Tries to reserve track under whole train consist. */
 void Train::ReserveTrackUnderConsist() const
 {
 	for (const Train *u = this; u != nullptr; u = u->Next()) {
-		if (u->track & TRACK_BIT_WORMHOLE) {
-			if (IsRailCustomBridgeHeadTile(u->tile)) {
-				/* reserve the first available track */
-				TrackBits bits = GetAcrossTunnelBridgeTrackBits(u->tile);
-				Track first_track = RemoveFirstTrack(&bits);
-				dbg_assert(IsValidTrack(first_track));
-				TryReserveRailTrack(u->tile, first_track);
-			} else {
-				TryReserveRailTrack(u->tile, DiagDirToDiagTrack(GetTunnelBridgeDirection(u->tile)));
-			}
-		} else if (u->track != TRACK_BIT_DEPOT) {
-			TryReserveRailTrack(u->tile, TrackBitsToTrack(u->track));
-		}
+		const TrackBits track = GetPhysicalTrainReservationTrack(u);
+		if (track != TRACK_BIT_NONE) TryReserveRailTrack(u->tile, FindFirstTrack(track));
 	}
 }
 
@@ -10675,21 +10664,22 @@ void Train::ReserveTrackUnderConsist() const
 uint Train::Crash(bool flooded)
 {
 	uint victims = 0;
+	TileIndex crossing = INVALID_TILE;
 	Train *consist = this->Primary();
 	if (consist->IsPrimaryVehicle()) {
 		victims += 2; // driver
 
 		/* Remove the reserved path in front of the train if it is not stuck.
-		 * Also clear all reserved tracks the train is currently on. */
+		 * Keep unsignalled crossing reservations while the wreck occupies them. */
 		if (!consist->flags.Test(VehicleRailFlag::Stuck)) FreeTrainTrackReservation(consist);
 		for (const Train *v = this->First(); v != nullptr; v = v->Next()) {
-			ClearPathReservation(v, v->tile, v->GetVehicleTrackdir(), true);
+			const Trackdir td = GetTrainReservationAnchor(v);
+			if (!IsValidTrackdir(td)) continue;
+			ClearPathReservation(v, v->tile, td);
 		}
 
-		/* we may need to update crossing we were approaching,
-		 * but must be updated after the train has been marked crashed */
-		TileIndex crossing = TrainApproachingCrossingTile(this->GetMovingFront());
-		if (crossing != INVALID_TILE) UpdateLevelCrossing(crossing);
+		const Train *front = consist->GetMovingFront();
+		if (IsValidTrackdir(GetTrainReservationAnchor(front))) crossing = TrainApproachingCrossingTile(front);
 
 		/* Remove the loading indicators (if any) */
 		HideFillingPercent(&consist->fill_percent_te_id);
@@ -10698,6 +10688,7 @@ uint Train::Crash(bool flooded)
 	RegisterGameEvents(GEF_TRAIN_CRASH);
 
 	victims += this->GroundVehicleBase::Crash(flooded);
+	if (crossing != INVALID_TILE) UpdateLevelCrossing(crossing);
 
 	this->crash_anim_pos = flooded ? 4000 : 1; // max 4440, disappear pretty fast when flooded
 	return victims;
@@ -10745,141 +10736,82 @@ static uint TrainsCrashed(Train *v, Train *u)
 	return victims;
 }
 
-/**
- * Collision test function.
- * @param v The %Train vehicle we may have collided with.
- * @param moving_front The %Train vehicle being examined.
- * @return Number of victims.
- */
-static uint CheckTrainCollision(Train *v, Train *moving_front)
+struct TrainCollisionContact {
+	Train *part;
+	int distance;
+	bool overlap;
+};
+
+static constexpr int TRAIN_CONTACT_RADIUS = VEHICLE_LENGTH;
+
+static std::optional<TrainCollisionContact> FindTrainCollisionContact(Train *part, const Train *front)
 {
-	/* not in depot */
-	if (v->track == TRACK_BIT_DEPOT) return 0;
+	if (part == front || part->track == TRACK_BIT_DEPOT) return std::nullopt;
+	if (_settings_game.vehicle.no_train_crash_other_company && part->owner != front->owner) return std::nullopt;
+	if (part->Primary() == front->Primary() && (!_settings_game.vehicle.train_self_collision || part == front->Next() || part == front->Previous())) return std::nullopt;
 
-	if (_settings_game.vehicle.no_train_crash_other_company) {
-		/* do not crash into trains of another company. */
-		if (v->owner != moving_front->owner) return 0;
-	}
-
-	/* Self-check: a vehicle unit cannot collide with itself.
-	 * This is the most common case and skipping it early avoids further calculations. */
-	if (v == moving_front) return 0;
-
-	if (v->Primary() == moving_front->Primary()) {
-		/* If self-collision is disabled, skip all wagons of the same train.
-		 * If enabled, only skip immediate neighbors. */
-		if (!_settings_game.vehicle.train_self_collision || v == moving_front->Next() || v == moving_front->Previous()) return 0;
-	}
-
-	int x_diff = v->x_pos - moving_front->x_pos;
-	int y_diff = v->y_pos - moving_front->y_pos;
-
-	/* Do fast calculation to check whether trains are not in close vicinity
-	 * and quickly reject trains distant enough for any collision.
-	 * Differences are shifted by 7, mapping range [-7 .. 8] into [0 .. 15]
-	 * Differences are then ORed and then we check for any higher bits */
-	uint hash = (y_diff + 7) | (x_diff + 7);
-	if (hash & ~15) return 0;
-
-	/* Slower check using multiplication */
-	int min_diff = CoupleJointOffset(moving_front->gcache.cached_veh_length, v->gcache.cached_veh_length, moving_front->IsDrivingBackwards());
-	int dist_sq = x_diff * x_diff + y_diff * y_diff;
-
-	/* Touching counts too: a homing couple train must couple on first contact,
-	 * before the collision point (strictly inside min_diff) is ever reached. */
-	if (dist_sq > min_diff * min_diff) return 0;
-
-	/* Happens when there is a train under bridge next to bridge head */
-	if (abs(v->z_pos - moving_front->z_pos) > 5) return 0;
-
-	/* The surface can be level with a cut-and-cover tunnel. Only its two
-	 * portals connect these layers. A train crossing above cannot couple or collide. */
-	if (v->vehstatus.Test(VehState::Hidden) != moving_front->vehstatus.Test(VehState::Hidden)) {
-		const Train *below = v->vehstatus.Test(VehState::Hidden) ? v : moving_front;
-		const Train *surface = below == v ? moving_front : v;
+	/* A flat cut-and-cover tunnel overlaps terrain in map coordinates. At
+	 * non-portal tiles its vehicles cannot collide with a surface train. */
+	if (part->vehstatus.Test(VehState::Hidden) != front->vehstatus.Test(VehState::Hidden)) {
+		const Train *below = part->vehstatus.Test(VehState::Hidden) ? part : front;
+		const Train *surface = below == part ? front : part;
 		if (below->track == TRACK_BIT_WORMHOLE && IsRailTunnelTile(below->tile) && GetTileSlope(below->tile) == SLOPE_FLAT &&
-				surface->tile != below->tile && surface->tile != GetOtherTunnelEnd(below->tile)) return 0;
+				surface->tile != below->tile && surface->tile != GetOtherTunnelEnd(below->tile)) return std::nullopt;
 	}
 
-	/* A train homing onto its coupling partner touches it: treat the contact
-	 * as a couple instead of a crash. The moving train (OT_GOTO_COUPLE) is the
-	 * survivor, the waiting train (OT_WAIT_COUPLE) is being merged in. Stop
-	 * the moving train afterwards, the same way the caller stops it after a
-	 * regular successful couple.
-	 *
-	 * Only the consist this one has actually claimed ever couples: the claim is
-	 * re-validated against the order's own conditions (路签/cargo/load/...) on
-	 * every tick (see #GetValidCoupleClaimant), so those need no second check
-	 * here. A claim that lapsed is no longer a claim, and hitting that train
-	 * is a plain collision. */
-	Train *carrier = v->First()->Primary();
-	bool waiting_for_us = moving_front->Primary()->current_order.IsType(OT_GOTO_COUPLE)
-			&& IsHoldingForCouple(carrier)
-			&& !carrier->vehstatus.Test(VehState::Crashed)
-			&& GetValidCoupleClaimant(carrier) == moving_front->Primary();
-
-	if (waiting_for_us) {
-		/* The claim is still valid, which means the couple order's conditions
-		 * (路签/cargo/load/...) hold right now, so couple unconditionally.
-		 *
-		 * A partner that stopped qualifying mid-approach (lost its 路签 to
-		 * another consist, filled up, ...) has its claim dropped by
-		 * #GetValidCoupleClaimant above, so it is no longer ours here and falls
-		 * through to the normal crash check below - just like any other train
-		 * that happens to be in the way. */
-		Couple(moving_front, carrier);
-		/* Coupling may change the physical front; motion belongs to the primary. */
-		Train *consist = moving_front->Primary();
-		consist->cur_speed = 0;
-		consist->subspeed = 0;
-		consist->progress = 0;
-		return 0;
-	}
-
-	/* Exactly touching but not a valid couple: bumpers meet, nothing overlaps,
-	 * so this is still not a crash (same semantics as the vanilla check). */
-	if (dist_sq >= min_diff * min_diff) return 0;
-
-	/* Crash both trains. */
-	return TrainsCrashed(moving_front->First(), v->First());
+	const int dx = std::abs(part->x_pos - front->x_pos);
+	const int dy = std::abs(part->y_pos - front->y_pos);
+	if (dx > TRAIN_CONTACT_RADIUS || dy > TRAIN_CONTACT_RADIUS || std::abs(part->z_pos - front->z_pos) > 5) return std::nullopt;
+	const int offset = CoupleJointOffset(front->gcache.cached_veh_length, part->gcache.cached_veh_length, front->IsDrivingBackwards());
+	const int distance = dx * dx + dy * dy;
+	if (distance > offset * offset) return std::nullopt;
+	return TrainCollisionContact{part, distance, distance < offset * offset};
 }
 
-/**
- * Checks whether the specified train has a collision with another vehicle. If
- * so, destroys this vehicle, and the other vehicle if its subtype has TS_Front.
- * Reports the incident in a flashy news item, modifies station ratings and
- * plays a sound.
- * @param moving_front %Train to test.
- * @return \c true iff there has been a collision.
- */
-static bool CheckTrainCollision(Train *moving_front)
+/** Resolve all contacts from the pre-movement snapshot. Return true to stop stepping this tick. */
+bool CheckTrainCollision(Train *moving_front)
 {
-	/* can't collide in depot */
 	if (moving_front->track == TRACK_BIT_DEPOT) return false;
-
 	dbg_assert(moving_front->track & TRACK_BIT_WORMHOLE || TileVirtXY(moving_front->x_pos, moving_front->y_pos) == moving_front->tile);
 
-	uint num_victims = 0;
-
-	/* find colliding vehicles */
-	if (moving_front->track == TRACK_BIT_WORMHOLE) {
-		for (Train *u : VehiclesOnTile<VehicleType::Train>(moving_front->tile)) {
-			num_victims += CheckTrainCollision(u, moving_front);
-		}
-		for (Train *u : VehiclesOnTile<VehicleType::Train>(GetOtherTunnelBridgeEnd(moving_front->tile))) {
-			num_victims += CheckTrainCollision(u, moving_front);
-		}
+	std::vector<TrainCollisionContact> contacts;
+	auto collect = [&](Train *part) {
+		if (auto contact = FindTrainCollisionContact(part, moving_front)) contacts.push_back(*contact);
+	};
+	if (moving_front->track & TRACK_BIT_WORMHOLE) {
+		for (Train *part : VehiclesOnTile<VehicleType::Train>(moving_front->tile)) collect(part);
+		for (Train *part : VehiclesOnTile<VehicleType::Train>(GetOtherTunnelBridgeEnd(moving_front->tile))) collect(part);
 	} else {
-		for (Train *u : VehiclesNearTileXY<VehicleType::Train>(moving_front->x_pos, moving_front->y_pos, 7)) {
-			num_victims += CheckTrainCollision(u, moving_front);
+		for (Train *part : VehiclesNearTileXY<VehicleType::Train>(moving_front->x_pos, moving_front->y_pos, TRAIN_CONTACT_RADIUS)) collect(part);
+	}
+	std::ranges::sort(contacts, {}, [](const auto &contact) { return std::pair{contact.distance, contact.part->index}; });
+
+	Train *approach = moving_front->Primary();
+	const TrainCollisionContact *joint = nullptr;
+	std::vector<Train *> collisions;
+	for (const auto &contact : contacts) {
+		Train *part = contact.part;
+		Train *waiting = part->Primary();
+		const bool claimed = approach != waiting && approach->current_order.IsType(OT_GOTO_COUPLE) &&
+				(part == waiting->First() || part == waiting->Last()) && IsHoldingForCouple(waiting) &&
+				!waiting->vehstatus.Test(VehState::Crashed) && GetValidCoupleClaimant(waiting) == approach;
+		if (claimed) {
+			if (joint == nullptr) joint = &contact;
+		} else if (contact.overlap && std::ranges::find(collisions, part->First()) == collisions.end()) {
+			collisions.push_back(part->First());
 		}
 	}
-
-	/* any dead -> no crash */
+	/* An unrelated overlap cannot be hidden by a successful joint. Touching at
+	 * exactly the joint offset, including a rejected couple, is not a crash. */
+	if (collisions.empty() && joint != nullptr) {
+		if (HandleTrainCouplingContact(moving_front, joint->part)) return true;
+		if (joint->overlap) collisions.push_back(joint->part->First());
+	}
+	uint num_victims = 0;
+	for (Train *part : collisions) num_victims += TrainsCrashed(moving_front->First(), part);
 	if (num_victims == 0) return false;
 
 	AddTileNewsItem(GetEncodedString(STR_NEWS_TRAIN_CRASH, num_victims), NewsType::Accident, moving_front->tile);
-
 	ModifyStationRatingAround(moving_front->tile, moving_front->Primary()->owner, -160, 30);
 	if (_settings_client.sound.disaster) SndPlayVehicleFx(SND_13_TRAIN_COLLISION, moving_front);
 	return true;
@@ -12386,23 +12318,6 @@ reverse_train_direction:
 	return false;
 }
 
-static TrackBits GetTrackbitsFromCrashedVehicle(const Train *t)
-{
-	TrackBits train_tbits = t->track;
-	if (train_tbits & TRACK_BIT_WORMHOLE) {
-		/* Vehicle is inside a wormhole, v->track contains no useful value then. */
-		train_tbits = GetAcrossTunnelBridgeReservationTrackBits(t->tile);
-		if (train_tbits != TRACK_BIT_NONE) return train_tbits;
-		/* Pick the first available tunnel/bridge head track which could be reserved */
-		train_tbits = GetAcrossTunnelBridgeTrackBits(t->tile);
-		return train_tbits ^ KillFirstBit(train_tbits);
-	} else if (train_tbits == TRACK_BIT_DEPOT) {
-		return TRACK_BIT_NONE;
-	} else {
-		return train_tbits;
-	}
-}
-
 static void SetSignalledBridgeTunnelGreenIfClear(TileIndex tile, TileIndex end)
 {
 	if (TunnelBridgeIsFree(tile, end, nullptr, TBIFM_ACROSS_ONLY).Succeeded()) {
@@ -12494,22 +12409,31 @@ static void DeleteLastWagon(Train *v)
 
 	/* 'v' shouldn't be accessed after it has been deleted */
 	const TrackBits orig_trackbits = v->track;
-	TrackBits trackbits = GetTrackbitsFromCrashedVehicle(v);
+	const TrackBits trackbits = GetPhysicalTrainReservationTrack(v);
 	const TileIndex tile = v->tile;
 	const Owner owner = v->owner;
+	const Train *remaining_wreck = first == v ? nullptr : first;
+	const bool across_unsignalled = IsRailTunnelBridgeTile(tile) && !IsTunnelBridgeWithSignalSimulation(tile) &&
+			((orig_trackbits & TRACK_BIT_WORMHOLE) || (trackbits & GetAcrossTunnelBridgeTrackBits(tile)));
 
 	delete v;
 	v = nullptr; // make sure nobody will try to read 'v' anymore
 
-	Track track = TrackBitsToTrack(trackbits);
-	if (HasReservedTracks(tile, trackbits)) {
+	const Track track = trackbits == TRACK_BIT_NONE ? INVALID_TRACK : TrackBitsToTrack(trackbits);
+	if (across_unsignalled) {
+		/* Never unreserve just this end: another part can still be in the
+		 * crossing, indexed at either portal. */
+		if (TryClearUnsignalledRailTunnelBridgeReservationAfterWreck(tile, remaining_wreck)) {
+			UpdateSignalsOnSegment(GetOtherTunnelBridgeEnd(tile), DiagDirection::Invalid, owner);
+		}
+	} else if (HasReservedTracks(tile, trackbits)) {
 		UnreserveRailTrack(tile, track);
 
 		/* If there are still crashed vehicles on the tile, give the track reservation to them */
 		TrackBits remaining_trackbits = TRACK_BIT_NONE;
 		for (const Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
 			if (!u->vehstatus.Test(VehState::Crashed)) continue;
-			remaining_trackbits |= GetTrackbitsFromCrashedVehicle(u);
+			remaining_trackbits |= GetPhysicalTrainReservationTrack(u);
 		}
 
 		/* It is important that these two are the first in the loop, as reservation cannot deal with every trackbit combination */
@@ -12535,7 +12459,7 @@ static void DeleteLastWagon(Train *v)
 	}
 	if ((orig_trackbits & TRACK_BIT_WORMHOLE) || IsRailDepotTile(tile)) {
 		UpdateSignalsOnSegment(tile, DiagDirection::Invalid, owner);
-	} else {
+	} else if (IsValidTrack(track)) {
 		SetSignalsOnBothDir(tile, track, owner);
 	}
 }
@@ -12854,7 +12778,7 @@ static bool ArriveAtStoppedLayeredWaypoint(Train *consist)
 	return true;
 }
 
-static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_tick)
+static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_tick, bool &interrupted)
 {
 	if (consist->wait_couple_acquired_slot != TraceRestrictSlotID::Invalid() &&
 			(consist->current_order.GetWaitCoupleSlot() != consist->wait_couple_acquired_slot || consist->vehstatus.Test(VehState::Crashed))) UpdateWaitCoupleSlot(consist);
@@ -12885,7 +12809,9 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	/* train is broken down? */
 	if (consist->flags.Test(VehicleRailFlag::ConsistBreakdown) && HandlePossibleBreakdowns(consist)) return true;
 
-	if (consist->flags.Test(VehicleRailFlag::Reversing) && consist->cur_speed == 0) {
+	if (consist->flags.Test(VehicleRailFlag::Reversing) && consist->cur_speed == 0 &&
+			!consist->flags.Test(VehicleRailFlag::SameDirDecouplePending) && !IsHoldingForCouple(consist) &&
+			!consist->current_order.IsType(OT_LEAVESTATION) && !consist->current_order.IsType(OT_WAITING)) {
 		ReverseTrainDirection(consist);
 	}
 
@@ -12946,9 +12872,11 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	if (ArriveAtStoppedLayeredWaypoint(consist)) return true;
 	bool valid_order = !consist->current_order.IsType(OT_NOTHING) && consist->current_order.GetType() != OT_CONDITIONAL && !consist->current_order.IsSlotCounterOrder() && !consist->current_order.IsType(OT_LABEL) && !consist->current_order.IsExecuteScheduleOrder();
 	const bool check_direction = ProcessOrders(consist);
+	if (StopForCoupleHold(consist)) return true;
 	UpdateWaitCoupleSlot(consist);
-	const bool checkpoint_direction = ShouldCheckCoupleCheckpointDirection(consist);
-	const bool reverse_for_order = (check_direction || checkpoint_direction) && CheckReverseTrain(consist);
+	const bool split_pending = consist->flags.Test(VehicleRailFlag::SameDirDecouplePending);
+	const bool checkpoint_direction = !split_pending && ShouldCheckCoupleCheckpointDirection(consist);
+	const bool reverse_for_order = !split_pending && (check_direction || checkpoint_direction) && CheckReverseTrain(consist);
 	if (checkpoint_direction) consist->flags.Set(VehicleRailFlag::CoupleDirectionChecked);
 	if (check_direction && consist->cur_speed != 0 && consist->current_order.IsType(OT_GOTO_COUPLE) && GetClaimedCoupleTarget(consist) != nullptr) {
 		/* Persist the completed check with the claim. Repeated moving searches
@@ -12970,7 +12898,8 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			ReverseTrainDirection(consist);
 			return true;
 		}
-	} else if (consist->flags.Test(VehicleRailFlag::LeavingStation)) {
+	} else if (!split_pending && consist->flags.Test(VehicleRailFlag::LeavingStation) &&
+			!consist->current_order.IsAnyLoadingType() && !consist->current_order.IsType(OT_LEAVESTATION) && !consist->current_order.IsType(OT_WAITING)) {
 		/* Try to reserve a path when leaving the station as we
 		 * might not be marked as wanting a reservation, e.g.
 		 * when an overlength train gets turned around in a station. */
@@ -12978,9 +12907,7 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		DiagDirection dir = VehicleExitDir(moving_front->GetMovingDirection(), moving_front->track);
 		if (IsRailDepotTile(moving_front->tile) || IsTileType(moving_front->tile, TileType::TunnelBridge)) dir = DiagDirection::Invalid;
 
-		if (IsHoldingForCouple(consist)) {
-			FreeTrainTrackReservation(consist);
-		} else if (UpdateSignalsOnSegment(moving_front->tile, dir, consist->owner) == SigSegState::Path || _settings_game.pf.reserve_paths) {
+		if (!IsHoldingForCouple(consist) && (UpdateSignalsOnSegment(moving_front->tile, dir, consist->owner) == SigSegState::Path || _settings_game.pf.reserve_paths)) {
 			TryPathReserve(consist, true, true);
 		}
 		consist->flags.Reset(VehicleRailFlag::LeavingStation);
@@ -12988,38 +12915,41 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 
 	consist->HandleLoading(mode);
 
-	if (consist->current_order.IsType(OT_LOADING)) return true;
-	if (consist->flags.Test(VehicleRailFlag::SameDirDecouplePending)) {
-		if (IsOtherConsistOnPlatform(consist)) {
-			consist->cur_speed = 0;
-			consist->subspeed = 0;
-			/* Do not free the path reservation here. After a same-direction
-			 * decouple both parts still share the reservation chain the original
-			 * consist left behind. Clearing it from the trailing part walks
-			 * straight into the leading part's freshly reserved path: doing this
-			 * every tick broke the chain at the first shared tile and left the
-			 * leading part's reservation beyond the break orphaned. No owner
-			 * could ever clear those bits, and IsWaitingPositionFree() then
-			 * rejected the safe waiting position in front of the leading part
-			 * forever, deadlocking both consists. Only drop our own look-ahead;
-			 * RecheckSignalsAndTryReserve() rebuilds the reservation once the
-			 * platform is clear and this flag is reset. */
-			consist->lookahead.reset();
-			/* The former partner still holds the shared platform: wait for it
-			 * to clear in the ordinary stuck state, so the regular retry logic
-			 * re-attempts the reservation as soon as the path is free. */
+	if (consist->current_order.IsType(OT_LOADING) || StopForCoupleHold(consist)) return true;
+	if (split_pending && !consist->current_order.IsType(OT_LEAVESTATION)) {
+		consist->cur_speed = 0;
+		consist->subspeed = 0;
+		consist->lookahead.reset();
+		if (IsOtherConsistOnSplitPlatform(consist)) {
 			MarkTrainAsStuck(consist);
 			return true;
 		}
-		consist->flags.Reset(VehicleRailFlag::SameDirDecouplePending);
-		if (CheckReverseTrain(consist)) {
-			consist->flags.Set(VehicleRailFlag::Reversing);
+		const bool reverse = consist->flags.Test(VehicleRailFlag::Reversing) || CheckReverseTrain(consist);
+		const Train *departure = reverse ? consist->GetMovingBack() : consist->GetMovingFront();
+		const Trackdir td = departure->GetVehicleTrackdir();
+		/* Old saves can already have a path in the actual departure direction.
+		 * Keep proven bits for the normal reservation check; never adopt a
+		 * reserved path from the hypothetical front of a turnaround. */
+		if (SplitDepartureHasReservedExit(departure, reverse ? ReverseTrackdir(td) : td, !reverse)) {
+			MarkTrainAsStuck(consist);
 			return true;
 		}
-		/* Departing straight in the same direction: re-check the signals and
-		 * rebuild the reservation now, like a completed turnaround does. */
+		if (reverse) {
+			/* Turn while release and re-reservation are still deferred. The
+			 * cab flip can change spacing, so fence the actual exit as well. */
+			ReverseTrainDirection(consist);
+			departure = consist->GetMovingFront();
+			if (IsOtherConsistOnSplitPlatform(consist) || SplitDepartureHasReservedExit(departure, departure->GetVehicleTrackdir())) {
+				MarkTrainAsStuck(consist);
+				return true;
+			}
+		}
+		consist->flags.Reset({VehicleRailFlag::SameDirDecouplePending, VehicleRailFlag::LeavingStation});
 		RecheckSignalsAndTryReserve(consist);
+		if (reverse) return true;
 	}
+
+	consist->couple_body_hold = false;
 
 	/* Keep the requested travel direction, but place a driving cab at the leading
 	 * end when full flipping is allowed. This also recovers already-running saves. */
@@ -13071,22 +13001,6 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 
 	if (consist->cur_speed == 0) RepairStoppedTrainSpacing(consist);
 
-	/* The beyond-body release is redone from scratch whenever the train stops
-	 * waiting for a couple. */
-	if (!consist->current_order.IsType(OT_WAIT_COUPLE)) consist->couple_body_hold = false;
-
-	if (IsHoldingForCouple(consist)) {
-		if (consist->cur_speed > 0) {
-			consist->cur_speed = 0;
-			consist->subspeed = 0;
-		}
-		/* Keep only the body tiles reserved, so the partner can reserve a
-		 * path up to the contact point like for any other order. */
-		UpdateWaitCoupleSlot(consist);
-		HoldWaitingTrainBody(consist);
-		return true;
-	}
-
 	const Train *depot_front = consist->GetMovingFront();
 	const bool departing_workshop = depot_front->track == TRACK_BIT_DEPOT && consist->IsChainInDepot() &&
 			(depot_front->GetBuriedDepot() != nullptr || !Depot::IsExternalConnection(depot_front->tile));
@@ -13099,7 +13013,7 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		const bool leave_buried_depot = waypoint_stop && IsUndergroundMaintenanceDepot(waiting_order->GetDestination().ToStationID()) &&
 				_underground_reservations.Claims().contains(consist->index);
 		consist->HandleWaiting(false, true);
-		if (consist->current_order.IsType(OT_WAITING)) return true;
+		if (consist->current_order.IsType(OT_WAITING) || StopForCoupleHold(consist)) return true;
 		if (ArriveAtStoppedLayeredWaypoint(consist)) return true;
 		if (waypoint_stop) consist->flags.Set(VehicleRailFlag::LeavingStation);
 		if (leave_buried_depot) {
@@ -13166,6 +13080,10 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		consist->current_order.Free();
 
 		bool may_reverse = ProcessOrders(consist);
+		if (StopForCoupleHold(consist)) {
+			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+			return true;
+		}
 
 		Train *moving_front = consist->GetMovingFront();
 		bool on_departure_platform = IsRailStationTile(moving_front->tile) && GetStationIndex(moving_front->tile) == station_id;
@@ -13269,10 +13187,15 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			j -= adv_spd;
 			TrainController(moving_front, nullptr);
 			moving_front = moving_front->GetMovingFront();
-				/* Don't continue to move if the train crashed. Coupling is handled
-				 * inside CheckTrainCollision, which fires as soon as the consists
-				 * touch. */
-				if (CheckTrainCollision(moving_front)) break;
+			if (CheckTrainCollision(moving_front)) {
+				j = 0;
+				interrupted = true;
+				break;
+			}
+			if (StopForCoupleHold(consist)) {
+				j = 0;
+				break;
+			}
 			/* Determine distance to next map position */
 			adv_spd = moving_front->GetAdvanceDistance();
 
@@ -13286,6 +13209,10 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 						IsTileType(moving_front->tile, TileType::Station) &&
 						consist->current_order.GetDestination() == GetStationIndex(moving_front->tile)) {
 				ProcessOrders(consist);
+				if (StopForCoupleHold(consist) || consist->cur_speed == 0) {
+					j = 0;
+					break;
+				}
 			}
 		}
 		consist->SetLastSpeed();
@@ -13391,12 +13318,14 @@ bool Train::Tick()
 	}
 
 	bool depot_departure_tick = false;
-	if (!TrainLocoHandler(prim, false, depot_departure_tick)) return false;
+	bool interrupted = false;
+	if (!TrainLocoHandler(prim, false, depot_departure_tick, interrupted)) return false;
+	if (interrupted) return true;
 
 	/* We might change chain order during coupling or reversing */
 	if (this->Primary() != prim || !prim->IsPrimaryVehicle()) return true;
 
-	return TrainLocoHandler(prim, true, depot_departure_tick);
+	return TrainLocoHandler(prim, true, depot_departure_tick, interrupted);
 }
 
 /**
@@ -13475,8 +13404,8 @@ void Train::OnPeriodic()
 
 		/* update destination */
 		if (this->current_order.IsType(OT_GOTO_STATION)) {
-			TileIndex tile = Station::Get(this->current_order.GetDestination().ToStationID())->train_station.tile;
-			if (tile != INVALID_TILE) this->dest_tile = tile;
+			const Station *st = Station::GetIfValid(this->current_order.GetDestination().ToStationID());
+			if (st != nullptr && st->train_station.tile != INVALID_TILE) this->dest_tile = st->train_station.tile;
 		}
 
 		if (this->running_ticks != 0) {

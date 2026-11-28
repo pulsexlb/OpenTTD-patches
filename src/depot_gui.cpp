@@ -356,8 +356,13 @@ struct DepotWindow : Window {
 	void Close([[maybe_unused]] int data = 0) override
 	{
 		CloseWindowById(WindowClass::BuildVehicle, this->window_number);
-		if (this->buried == StationID::Invalid()) CloseWindowById(GetWindowClassForVehicleType(this->type), VehicleListIdentifier(VehicleListType::Depot, this->type, this->owner, this->GetDestinationIndex()).ToWindowNumber(), false);
-		if (this->buried == StationID::Invalid()) OrderBackup::Reset(this->depot_tile);
+		if (this->buried == StationID::Invalid()) {
+			/* An aircraft list belongs to the airport, not to this hangar. */
+			if (this->type != VehicleType::Aircraft) {
+				CloseWindowById(GetWindowClassForVehicleType(this->type), VehicleListIdentifier(VehicleListType::Depot, this->type, this->owner, this->GetDestinationIndex()).ToWindowNumber(), false);
+			}
+			OrderBackup::Reset(this->depot_tile);
+		}
 		this->Window::Close();
 	}
 

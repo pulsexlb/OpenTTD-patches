@@ -97,6 +97,7 @@ uint8_t FreightWagonMult(CargoType cargo);
 void CheckTrainsLengths();
 
 void FreeTrainTrackReservation(Train *consist, TileIndex origin = INVALID_TILE, Trackdir orig_td = INVALID_TRACKDIR);
+bool TryClearUnsignalledRailTunnelBridgeReservation(TileIndex tile, const Train *leaving = nullptr);
 
 /** Result flags for TryPathReserveWithResultFlags */
 enum TryPathReserveResultFlags {
@@ -120,7 +121,8 @@ void GetTrainSpriteSize(EngineID engine, uint &width, uint &height, int &xoffs, 
 bool TrainFitStation(const Train *v);
 StationID GetTrainCouplingStation(const Train *v);
 void TrainMoveToPosition(Train *v, int x, int y);
-bool IsCoupleArrangementValid(Train *v_phys, Train *u_phys);
+bool IsCoupleArrangementValid(Train *moving, Train *waiting, Train *waiting_contact = nullptr);
+bool HandleTrainCouplingContact(Train *moving_contact, Train *waiting_contact);
 bool IsDecoupledPartBehindDeparture(const Train *consist, const Train *part);
 
 /** First rule which rejects a train as a coupling candidate. */

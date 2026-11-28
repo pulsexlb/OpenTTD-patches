@@ -43,6 +43,7 @@
 #include "../rail_cmd.h"
 #include "../signal_func.h"
 #include "../bridge_map.h"
+#include "../tunnel_base.h"
 #include "../depot_base.h"
 #include "../external_city.h"
 #include "../external_city_cmd.h"
@@ -107,6 +108,8 @@ TEST_CASE("Aircraft - state transitions refresh callback caches even when stoppe
 	_vehicle_pool.CleanPool();
 	_engine_pool.CleanPool();
 }
+
+extern bool CheckTrainCollision(Train *moving_front);
 
 class TrainDecoupleFixture {
 protected:
@@ -711,6 +714,63 @@ TEST_CASE("External markets - supply replenishes without creating receipt quotas
 	*CargoSpec::Get(passengers) = CargoSpec{};
 	RefillExternalCityMarkets(); CHECK(a->stock[passengers] == 0); CHECK(b->stock[passengers] == 0);
 	CHECK(random.Check());
+}
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "External markets - loading refreshes the whole train's weight and acceleration")
+{
+	REQUIRE(ExternalCity::GetNumItems() == 0);
+	REQUIRE(Station::GetNumItems() == 0);
+	const CargoType cargo{0};
+	AutoRestoreBackup cargo_spec(*CargoSpec::Get(cargo), CargoSpec{});
+	CargoSpec::Get(cargo)->bitnum = 0;
+	CargoSpec::Get(cargo)->weight = 16;
+	CargoSpec::Get(cargo)->town_production_effect = TownProductionEffect::Passengers;
+
+	Train *head = MakeDepotTrain();
+	Train *tail = MakeDepotTrain();
+	tail->ClearFrontEngine();
+	head->SetNext(tail);
+	BindTrainPrimary(head, head);
+	head->cargo_type = tail->cargo_type = cargo;
+	tail->cargo_cap = 40;
+	head->CargoChanged();
+	head->UpdateAcceleration();
+	head->BroadcastConsistCaches();
+	const auto empty_weight = head->gcache.cached_weight;
+	/* Use an impossible acceleration value so this also covers engines whose
+	 * rounded acceleration happens not to change for the chosen load. */
+	head->acceleration = tail->acceleration = 0;
+
+	auto *city = ExternalCity::Create();
+	city->owner = _current_company;
+	city->exchange_market = true;
+	Station *market = Station::Create(TileXY(20, 10));
+	market->owner = city->owner;
+	market->external_city = city->index.base();
+	city->market_station = market->index;
+	auto cleanup = scope_guard([&] {
+		head->cargo.Truncate();
+		tail->cargo.Truncate();
+		if (market->goods[cargo].data != nullptr) market->goods[cargo].data->cargo.Truncate();
+		_station_pool.CleanPool();
+		_external_city_pool.CleanPool();
+	});
+	head->external_trip_city = city->index;
+	head->external_entry_tile = depot;
+	head->current_order.MakeWaiting();
+	auto *packet = CargoPacket::Create(40, uint16_t{0}, market->index, depot, Money(0));
+	market->goods[cargo].CreateData().cargo.Append(packet, StationID::Invalid());
+
+	ServiceExternalCityVehicle(head, false);
+
+	REQUIRE(tail->cargo.StoredCount() == 40);
+	CHECK(head->gcache.cached_weight > empty_weight);
+	CHECK(tail->gcache.cached_weight == head->gcache.cached_weight);
+	CHECK(tail->gcache.cached_axle_resistance == head->gcache.cached_axle_resistance);
+	CHECK(tail->tcache.cached_centre_mass == head->tcache.cached_centre_mass);
+	CHECK(tail->tcache.cached_uncapped_decel == head->tcache.cached_uncapped_decel);
+	CHECK(head->acceleration > 0);
+	CHECK(tail->acceleration == head->acceleration);
 }
 
 TEST_CASE("External trade cargoes - vehicle transport cargoes are never selected")
@@ -7056,6 +7116,329 @@ protected:
 	}
 };
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - the physical contact determines the joined ends")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_ORIGINAL});
+	auto add_wagon = [&]() {
+		Train *wagon = MakeTrain();
+		wagon->ClearEngine();
+		wagon->SetWagon();
+		wagon->owner = _current_company;
+		wagon->track = TRACK_BIT_X;
+		return wagon;
+	};
+	const bool waiting_tail_first = GENERATE(false, true);
+	Train *moving_end = add_wagon();
+	moving->SetNext(moving_end);
+	Train *waiting_end = add_wagon();
+	Train *waiting_far = add_wagon();
+	Train *waiting_head = waiting_tail_first ? waiting_far : waiting_end;
+	Train *waiting_tail = waiting_tail_first ? waiting_end : waiting_far;
+	waiting_head->SetNext(waiting);
+	waiting->SetNext(waiting_tail);
+	for (Train *part = waiting_head; part != nullptr; part = part->Next()) part->SetPrimary(waiting);
+	for (Train *part = moving; part != nullptr; part = part->Next()) part->vehicle_flags.Set(VehicleFlag::DrivingBackwards);
+
+	auto place = [&](Train *part, int x, Direction direction) {
+		Place(part, x / TILE_SIZE);
+		part->x_pos = x;
+		part->direction = direction;
+	};
+	place(moving, 168, Direction::SW);
+	place(moving_end, 176, Direction::NE);
+	place(waiting_end, 184, waiting_tail_first ? Direction::SW : Direction::NE);
+	place(waiting, 192, Direction::NE);
+	place(waiting_far, 200, waiting_end->direction);
+	REQUIRE(moving_end->Primary() == moving);
+	REQUIRE(moving->GetMovingFront() == moving_end);
+	REQUIRE(waiting_end->Primary() == waiting);
+
+	SECTION("the nearby end is coupled even when the primaries face differently") {
+		station->train_station = TileArea(waiting_end->tile, 2, 1);
+		station->rect.BeforeAddTile(waiting_end->tile, StationRect::ADD_FORCE);
+		MakeRailStation(waiting_end->tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+		moving->couple_target = waiting_end->index;
+		ClaimCoupleTarget(moving, waiting, 0);
+		REQUIRE(GetCoupleClaimant(waiting) == moving);
+		GroupStatistics::CountVehicle(moving, 1);
+		GroupStatistics::CountVehicle(waiting, 1);
+		REQUIRE(CheckTrainCollision(moving_end));
+		CHECK(moving_end->Next() == waiting_end);
+		CHECK(waiting_end->Previous() == moving_end);
+		CHECK(waiting_end->direction == Direction::NE);
+		CHECK(waiting_end->x_pos == 184);
+		CHECK(waiting_end->x_pos - moving_end->x_pos == VEHICLE_LENGTH);
+		CHECK(waiting_far->Primary() == moving);
+		CHECK(moving->Last() == waiting_far);
+	}
+	SECTION("far or middle contact does not move the trains or complete the order") {
+		CHECK_FALSE(HandleTrainCouplingContact(moving_end, waiting_far));
+		place(waiting, 184, Direction::NE);
+		CHECK_FALSE(HandleTrainCouplingContact(moving_end, waiting));
+		CHECK(moving_end->Next() == nullptr);
+		CHECK(waiting_head->Next() == waiting);
+		CHECK(waiting->Next() == waiting_tail);
+		CHECK(moving_end->x_pos == 176);
+		CHECK(waiting_end->x_pos == 184);
+		CHECK(waiting_far->x_pos == 200);
+		CHECK(moving->current_order.IsType(OT_GOTO_COUPLE));
+	}
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple - coupling holds keep the platform but do not reserve an exit")
+{
+	/* A real split allocates another train identity; the test does not load game settings. */
+	AutoRestoreBackup max_trains(_settings_game.vehicle.max_trains, UnitID{8});
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_ORIGINAL});
+	AutoRestoreBackup reserve_paths(_settings_game.pf.reserve_paths, true);
+	AutoRestoreBackup service_at_station(_settings_game.vehicle.train_service_at_station, false);
+	SavedRandomSeeds seeds;
+	SaveRandomSeeds(&seeds);
+	auto restore_random = scope_guard([&]() { RestoreRandomSeeds(seeds); });
+
+	/* Two occupied platform tiles, with a free PBS exit in each direction. */
+	const TileIndex rear_exit = TileXY(10, 10);
+	const TileIndex front_exit = TileXY(13, 10);
+	UnreserveRailTrack(rear_exit, TRACK_X);
+	for (uint x = 13; x <= 16; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (const auto &[tile, td] : {std::pair{TileXY(9, 10), TRACKDIR_X_NE}, std::pair{TileXY(15, 10), TRACKDIR_X_SW}}) {
+		SB(_m[tile].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(tile, SignalAlongTrackdir(td));
+		SetSignalType(tile, TRACK_X, SignalType::Path);
+	}
+	const TileIndex rear_platform = TileXY(11, 10);
+	station->train_station = TileArea(rear_platform, 2, 1);
+	station->rect.BeforeAddTile(rear_platform, StationRect::ADD_FORCE);
+	station->had_vehicle_of_type.Set(StationVehicleType::Train);
+	MakeRailStation(rear_platform, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(rear_platform, TRACK_X));
+
+	Station *away = Station::Create(TileXY(16, 10));
+	away->owner = _current_company;
+	away->facilities = {StationFacility::Train};
+	away->train_station = TileArea(away->xy, 1, 1);
+	away->rect.BeforeAddTile(away->xy, StationRect::ADD_FORCE);
+	MakeRailStation(away->xy, _current_company, away->index, Axis::X, 0, RAILTYPE_RAIL);
+
+	Train *front = moving;
+	Train *rear = waiting;
+	Place(front, 12);
+	Place(rear, 11);
+	front->x_pos -= 4;
+	rear->x_pos += 4;
+	rear->last_station_visited = StationID::Invalid();
+	rear->current_order.Free();
+	front->SetNext(rear);
+	BindTrainPrimary(front, front);
+	front->ConsistChanged(CCF_COUPLE);
+	GroupStatistics::UpdateAfterLoad();
+
+	Order arrival;
+	arrival.MakeGoToStation(station->index);
+	arrival.SetDecouple(ODF_DECOUPLE);
+	arrival.SetWaitTimetabled(true);
+	arrival.SetStopLocation(OrderStopLocation::FarEnd);
+	Order split;
+	split.MakeDecouple();
+	split.SetNumDecouple(1);
+	split.SetDecoupleFirstOrdersType(ODOF_KEEP_ORDERS_NO_LOAD);
+	split.SetDecoupleSecondOrdersType(ODOF_LOAD_AND_WAIT);
+	Order next;
+	bool front_holds = false;
+	SECTION("authored bare wait releases the old path and cannot reserve it again") {
+		next.MakeWaitCouple();
+		front_holds = true;
+		for (uint x = 13; x <= 16; ++x) REQUIRE(TryReserveRailTrack(TileXY(x, 10), TRACK_X));
+		SetSignalStateByTrackdir(TileXY(15, 10), TRACKDIR_X_SW, SignalState::Green);
+	}
+	SECTION("authored wait for another station can reserve the outbound path") {
+		next.MakeWaitCouple();
+		next.SetWaitCoupleStation(away->index);
+	}
+	SECTION("ordinary station order can reserve the outbound path") {
+		next.MakeGoToStation(away->index);
+	}
+
+	OrderList *original = OrderList::Create(std::vector<Order>{arrival, split, next}, front);
+	front->orders = original;
+	front->primary_order = original->index;
+	front->current_order = arrival;
+	front->dest_tile = station->xy;
+	REQUIRE(TrainFitStation(front));
+	REQUIRE(GetDecoupleVehicleForCount(front, split.GetNumDecouple()) == rear);
+	REQUIRE(GetFreeUnitNumber(VehicleType::Train, front->owner) != UINT16_MAX);
+	REQUIRE(front->Tick()); // Synthetic arrival drives the actual split and starts loading.
+	REQUIRE(front->Next() == nullptr);
+	REQUIRE(front->Primary() == front);
+	REQUIRE(rear->Primary() == rear);
+	CHECK(front->decouple_part == 1);
+	CHECK(rear->decouple_part == 2);
+	CHECK(front->orders == original);
+	REQUIRE(rear->orders != original);
+	REQUIRE(front->current_order.GetType() == next.GetType());
+	CHECK(front->current_order.GetDestination() == next.GetDestination());
+	REQUIRE(rear->current_order.IsType(OT_LOADING));
+	REQUIRE(station->loading_vehicles.size() == 1);
+	CHECK(station->loading_vehicles.front() == rear);
+	CHECK_FALSE(HasReservedTracks(rear_exit, TRACK_BIT_X));
+
+	if (front_holds) {
+		for (uint x = 13; x <= 16; ++x) CHECK_FALSE(HasReservedTracks(TileXY(x, 10), TRACK_BIT_X));
+		CHECK(GetSignalStateByTrackdir(TileXY(15, 10), TRACKDIR_X_SW) == SignalState::Red);
+		CHECK(TryPathReserveWithResultFlags(front, true, false) == TPRRF_NONE);
+		CHECK_FALSE(front->flags.Test(VehicleRailFlag::Stuck));
+	} else {
+		CHECK((TryPathReserveWithResultFlags(front, true, false) & TPRRF_RESERVATION_OK) != 0);
+	}
+	CHECK(HasReservedTracks(front_exit, TRACK_BIT_X) == !front_holds);
+
+	REQUIRE(rear->Tick());
+	REQUIRE(rear->current_order.IsType(OT_LOADING));
+	CHECK_FALSE(HasReservedTracks(rear_exit, TRACK_BIT_X));
+	LoadUnloadStation(station, false);
+	REQUIRE(rear->vehicle_flags.Test(VehicleFlag::LoadingFinished));
+	REQUIRE(rear->Tick());
+	REQUIRE(rear->current_order.IsType(OT_WAIT_COUPLE));
+	CHECK_FALSE(rear->current_order.HasWaitCoupleStation());
+	CHECK(rear->cur_implicit_order_index == 2); // The private inserted wait, not part 1's next order.
+	CHECK(station->loading_vehicles.empty());
+	CHECK(TryPathReserveWithResultFlags(rear, true, false) == TPRRF_NONE);
+	CHECK_FALSE(rear->flags.Test(VehicleRailFlag::Stuck));
+	CHECK_FALSE(HasReservedTracks(rear_exit, TRACK_BIT_X));
+	CHECK(HasReservedTracks(front_exit, TRACK_BIT_X) == !front_holds);
+	CHECK(HasStationReservation(station->xy));
+	CHECK(HasStationReservation(rear_platform));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple PBS hold - proves a long platform and retries without changing an ambiguous prefix")
+{
+	const TileIndex signal = TileXY(11, 10);
+	SB(_m[signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(signal, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(signal, TRACK_X, SignalType::Path);
+	SetSignalStateByTrackdir(signal, TRACKDIR_X_SW, SignalState::Green);
+	REQUIRE(TryReserveRailTrack(signal, TRACK_X));
+	station->train_station = TileArea(station->xy, 9, 1);
+	station->rect.BeforeAddTile(TileXY(20, 10), StationRect::ADD_FORCE);
+	for (uint x = 13; x <= 20; ++x) {
+		MakeRailStation(TileXY(x, 10), _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(TileXY(x, 10), TRACK_X));
+	}
+	Order wait;
+	wait.MakeWaitCouple();
+	moving->orders = OrderList::Create(std::vector<Order>{wait}, moving);
+	moving->current_order = wait;
+	SECTION("foreign train on a skipped tile") { Place(waiting, 17); }
+	SECTION("foreign anchor behind the train") {
+		REQUIRE(TryReserveRailTrack(TileXY(9, 10), TRACK_X));
+		Place(waiting, 9);
+	}
+
+	REQUIRE(moving->Tick());
+	CHECK_FALSE(moving->couple_body_hold);
+	CHECK(GetSignalStateByTrackdir(signal, TRACKDIR_X_SW) == SignalState::Green);
+	for (uint x = 10; x <= 20; ++x) CHECK(HasReservedTracks(TileXY(x, 10), TRACK_BIT_X));
+
+	Place(waiting, 25);
+	REQUIRE(moving->Tick());
+	CHECK(moving->couple_body_hold);
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+	CHECK(GetSignalStateByTrackdir(signal, TRACKDIR_X_SW) == SignalState::Red);
+	for (uint x = 11; x <= 20; ++x) CHECK_FALSE(HasReservedTracks(TileXY(x, 10), TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple PBS hold - unrelated parallel rail on the same tile is not occupancy")
+{
+	const TileIndex curves = TileXY(11, 10);
+	const Trackdir routed = TrackEnterdirToTrackdir(TRACK_UPPER, DiagDirection::SW);
+	REQUIRE(IsValidTrackdir(routed));
+	const TileIndex end = TileAddByDiagDir(curves, TrackdirToExitdir(routed));
+	MakeRailNormal(curves, _current_company, TRACK_BIT_HORZ, RAILTYPE_RAIL);
+	MakeRailNormal(end, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(curves, TRACK_LOWER));
+	REQUIRE(TryReserveRailTrack(curves, TRACK_UPPER));
+	REQUIRE(TryReserveRailTrack(end, TRACK_Y));
+	Place(waiting, 11);
+	waiting->track = TRACK_BIT_LOWER;
+	CHECK(TryReleaseTrainReservationForHold(moving));
+	CHECK(GetReservedTrackbits(curves) == TRACK_BIT_LOWER);
+	CHECK_FALSE(HasReservedTracks(end, TRACK_BIT_Y));
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple PBS hold - proves both bridge ramps and preserves occupied spans")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12, 10), exit = TileXY(17, 10), beyond = TileXY(18, 10);
+	Place(waiting, 25);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 17; ++x) SetBridgeMiddle(TileXY(x, 10), Axis::X);
+	MakeRailNormal(beyond, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	const bool simulated = GENERATE(false, true);
+	if (simulated) {
+		SetTunnelBridgeSignalSimulationEntrance(entrance);
+		SetTunnelBridgeSignalSimulationExit(exit);
+		SetTunnelBridgePBS(exit, true);
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+		SetTunnelBridgeExitSignalState(exit, SignalState::Green);
+	}
+	for (TileIndex tile : {TileXY(11, 10), entrance, exit, beyond}) REQUIRE(TryReserveRailTrack(tile, TRACK_X));
+
+	SECTION("the reservation is free of foreign trains") {
+		CHECK(TryReleaseTrainReservationForHold(moving));
+		for (TileIndex tile : {TileXY(11, 10), entrance, exit, beyond}) CHECK_FALSE(HasReservedTracks(tile, TRACK_BIT_X));
+		if (simulated) {
+			CHECK(GetTunnelBridgeEntranceSignalState(entrance) == SignalState::Green);
+			CHECK(GetTunnelBridgeExitSignalState(exit) == SignalState::Red);
+		}
+	}
+	SECTION("a train indexed at the entrance occupies the middle of the span") {
+		Place(waiting, 12);
+		waiting->track = TRACK_BIT_WORMHOLE;
+		waiting->x_pos = 15 * TILE_SIZE + 8;
+		CHECK_FALSE(TryReleaseTrainReservationForHold(moving));
+		for (TileIndex tile : {TileXY(11, 10), entrance, exit, beyond}) CHECK(HasReservedTracks(tile, TRACK_BIT_X));
+		if (simulated) CHECK(GetTunnelBridgeExitSignalState(exit) == SignalState::Green);
+	}
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple PBS hold - a waypoint successor holds before moving or reserving")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_ORIGINAL});
+	AutoRestoreBackup reserve_paths(_settings_game.pf.reserve_paths, true);
+	Place(waiting, 25);
+	SetRailStationReservation(station->xy, false);
+	Waypoint *waypoint = Waypoint::Create(moving->tile);
+	waypoint->owner = _current_company;
+	waypoint->facilities = {StationFacility::Train};
+	waypoint->train_station = TileArea(waypoint->xy, 1, 1);
+	waypoint->rect.BeforeAddTile(waypoint->xy, StationRect::ADD_FORCE);
+	MakeRailWaypoint(waypoint->xy, _current_company, waypoint->index, Axis::X, 0, RAILTYPE_RAIL);
+	const TileIndex exit = TileXY(11, 10);
+	REQUIRE(TryReserveRailTrack(moving->tile, TRACK_X));
+	REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+	Order arrival;
+	arrival.MakeGoToWaypoint(waypoint->index);
+	const bool stopping = GENERATE(false, true);
+	if (stopping) arrival.SetWaypointFlags({OrderWaypointFlag::Stop});
+	Order wait;
+	wait.MakeWaitCouple();
+	moving->orders = OrderList::Create(std::vector<Order>{arrival, wait}, moving);
+	moving->current_order = arrival;
+	if (stopping) moving->current_order.MakeWaiting();
+	moving->dest_tile = waypoint->xy;
+	const int original_x = moving->x_pos;
+	REQUIRE(moving->Tick());
+	CHECK(moving->current_order.IsType(OT_WAIT_COUPLE));
+	CHECK(moving->x_pos == original_x);
+	CHECK(moving->cur_speed == 0);
+	CHECK_FALSE(moving->flags.Test(VehicleRailFlag::LeavingStation));
+	CHECK_FALSE(HasReservedTracks(exit, TRACK_BIT_X));
+	CHECK(HasReservedTracks(waypoint->xy, TRACK_BIT_X));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - goto couple claims a waiting partner blocking the line")
 {
 	GameRandomSeedChecker random_checker;
@@ -7068,6 +7451,304 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - goto couple claims a wa
 	CHECK(GetRailReservationTrackBits(TileXY(11, 10)) != TRACK_BIT_NONE);
 	CHECK(random_checker.Check());
 	for (Train *train : {moving, waiting}) CHECK(ValidateVehicleTileHash(train));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a restricted blocker miss does not delay a live match")
+{
+	ClearCoupleSearchLastFail();
+	auto clear_failures = scope_guard([]() { ClearCoupleSearchLastFail(); });
+	moving->current_order.SetCoupleRejectSlower(true);
+	waiting->vcache.cached_max_speed = 160;
+	CHECK_FALSE(TryPathReserve(moving));
+	CHECK(moving->couple_target == VehicleID::Invalid());
+
+	/* Still the same tick, but the blocked-tile search now has a valid partner. */
+	waiting->vcache.cached_max_speed = 120;
+	REQUIRE(TryPathReserve(moving));
+	CHECK(GetCoupleClaimant(waiting) == moving);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a failing first blocker does not hide another waiting consist")
+{
+	ClearCoupleSearchLastFail();
+	Train *second = MakeTrain();
+	second->SetFrontEngine();
+	second->owner = waiting->owner;
+	second->track = waiting->track;
+	second->direction = waiting->direction;
+	second->railtypes = waiting->railtypes;
+	second->compatible_railtypes = waiting->compatible_railtypes;
+	second->gcache.cached_total_length = VEHICLE_LENGTH;
+	second->current_order.AssignOrder(waiting->current_order);
+	second->last_station_visited = station->index;
+	Place(second, 12);
+
+	/* Make whichever blocker appears first in the tile hash unsuitable. */
+	Train *first_on_tile = nullptr;
+	for (Train *part : VehiclesOnTile<VehicleType::Train>(waiting->tile)) {
+		first_on_tile = part;
+		break;
+	}
+	REQUIRE((first_on_tile == waiting || first_on_tile == second));
+	Train *target = first_on_tile == waiting ? second : waiting;
+	waiting->vcache.cached_max_speed = 120;
+	second->vcache.cached_max_speed = 120;
+	SECTION("ineligible first blocker") {
+		moving->current_order.SetCoupleRejectSlower(true);
+		first_on_tile->vcache.cached_max_speed = 160;
+	}
+	SECTION("equal candidates are ranked by stable vehicle ID") {
+		target = waiting->index < second->index ? waiting : second;
+	}
+	Train *other = target == waiting ? second : waiting;
+	const TileIndex approach = TileXY(11, 10);
+	REQUIRE_FALSE(HasReservedTracks(approach, TRACK_BIT_X));
+	/* Equal positions make neither train strictly ahead of the selected
+	 * contact end. A reservation up to the tile before the platform is valid. */
+	REQUIRE(TryPathReserve(moving));
+	CHECK(moving->couple_target == target->index);
+	CHECK(GetCoupleClaimant(target) == moving);
+	CHECK(GetCoupleClaimant(other) == nullptr);
+	CHECK(GetRailReservationTrackBits(approach) == TRACK_BIT_X);
+	CHECK(HasStationReservation(station->xy));
+
+	/* Put the other body between the mover and its partner, without changing
+	 * the tile hash or the reservation bits. The occupied platform is no
+	 * longer a free waiting position even though the partner is still claimed. */
+	REQUIRE(IsWaitingPositionFree(moving, station->xy, TRACKDIR_X_SW));
+	other->x_pos -= 4;
+	CHECK_FALSE(IsWaitingPositionFree(moving, station->xy, TRACKDIR_X_SW));
+	CHECK(GetCoupleClaimant(target) == moving);
+	CHECK(HasStationReservation(station->xy));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail YAPF - stale destinations fail without reserving a fallback")
+{
+	const TileIndex next = TileXY(11, 10);
+	const StationID missing{123};
+	REQUIRE_FALSE(BaseStation::IsValidID(missing));
+	moving->dest_tile = station->xy;
+	SECTION("removed station") { moving->current_order.MakeGoToStation(missing); }
+	SECTION("station with no rail facilities") {
+		moving->current_order.MakeGoToStation(station->index);
+		station->train_station = {};
+	}
+	SECTION("removed waypoint") { moving->current_order.MakeGoToWaypoint(missing); }
+	SECTION("a cached depot tile now contains a station") { moving->current_order.MakeGoToDepot(DepotID{123}, {}); }
+	SECTION("fixed depot has no tile") {
+		moving->current_order.MakeGoToDepot(DepotID{123}, {});
+		moving->dest_tile = INVALID_TILE;
+	}
+
+	bool found = true;
+	PBSTileInfo target(next, TRACKDIR_X_SW, true);
+	TileIndex dest = next;
+	/* The caller may get a first-track fallback, but no found path or target. */
+	YapfTrainChooseTrack(moving, next, DiagDirection::SW, TRACK_BIT_X, found, true, &target, &dest);
+	CHECK_FALSE(found);
+	CHECK(target.tile == INVALID_TILE);
+	CHECK_FALSE(target.okay);
+	CHECK(dest == INVALID_TILE);
+	CHECK_FALSE(HasReservedTracks(next, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail YAPF - station probes reject missing rail destinations before searching")
+{
+	const StationID missing{123};
+	REQUIRE_FALSE(Station::IsValidID(missing));
+	CHECK_FALSE(YapfTrainCanReachStation(moving, moving->tile, TRACKDIR_X_SW, missing));
+	station->train_station = {};
+	uint nodes = 17;
+	CHECK_FALSE(YapfTrainCanReachStationBounded(moving, moving->tile, TRACKDIR_X_SW, station->index, 64, nodes));
+	CHECK(nodes == 0);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple - a pending trailer cannot adopt or release a shared reservation")
+{
+	moving->flags.Set(VehicleRailFlag::SameDirDecouplePending);
+	REQUIRE(TryReserveRailTrack(TileXY(11, 10), TRACK_X));
+	CHECK_FALSE(TryPathReserve(moving));
+	FreeTrainTrackReservation(moving);
+	CHECK(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+	CHECK(HasStationReservation(station->xy));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple - older reserved exits need a unique occupied anchor")
+{
+	for (uint x = 13; x <= 16; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	Place(moving, 12);
+	UnreserveRailTrack(TileXY(10, 10), TRACK_X);
+	const TileIndex exit = TileXY(13, 10);
+	const TileIndex end = TileXY(15, 10);
+	Place(waiting, 16);
+	moving->flags.Set(VehicleRailFlag::SameDirDecouplePending);
+	for (uint x = 13; x <= 15; ++x) REQUIRE(TryReserveRailTrack(TileXY(x, 10), TRACK_X));
+
+	bool exclusively_ours = true;
+	SECTION("the path is continuous and the other train is beyond it") {}
+	SECTION("the first-direction lookup misses a foreign train on the other end") {
+		Place(waiting, 15);
+		waiting->direction = Direction::NE;
+		REQUIRE(GetTrainForReservation(exit, TRACK_X) == moving);
+		exclusively_ours = false;
+	}
+	SECTION("a reservation disconnected from our platform is not ours") {
+		SetRailStationReservation(station->xy, false);
+		exclusively_ours = false;
+	}
+
+	CHECK(HasExclusiveSplitDepartureReservation(moving, exit) == exclusively_ours);
+	CHECK(HasReservedTracks(exit, TRACK_BIT_X));
+	CHECK(HasReservedTracks(end, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail bridge release uses real occupancy and keeps both ends together")
+{
+	const TileIndex entrance = TileXY(11, 10), exit = TileXY(14, 10);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	SetBridgeMiddle(TileXY(12, 10), Axis::X);
+	SetBridgeMiddle(TileXY(13, 10), Axis::X);
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+	/* The waiting train below the bridge is not in the way. A wormhole
+	 * vehicle at the same map coordinates, indexed at the ramp, is. */
+	Train *crossing = MakeTrain();
+	crossing->track = TRACK_BIT_WORMHOLE;
+	Place(crossing, 11);
+	crossing->x_pos += TILE_SIZE;
+	CHECK_FALSE(TryClearUnsignalledRailTunnelBridgeReservation(entrance));
+	CHECK(HasReservedTracks(entrance, TRACK_BIT_X));
+	CHECK(HasReservedTracks(exit, TRACK_BIT_X));
+	SECTION("release when the last vehicle leaves") {
+		CHECK(TryClearUnsignalledRailTunnelBridgeReservation(exit, crossing));
+	}
+	SECTION("forward release ignores surface traffic under the bridge") {
+		UpdateVehicleTileHash(crossing, true);
+		FreeTrainTrackReservation(moving);
+	}
+	CHECK_FALSE(HasReservedTracks(entrance, TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(exit, TRACK_BIT_X));
+	CHECK(HasStationReservation(station->xy));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail wrecks do not release a path from an invalid moving track")
+{
+	UnreserveRailTrack(moving->tile, TRACK_X);
+	moving->track = TRACK_BIT_Y;
+	moving->direction = Direction::SE;
+	const TileIndex other = TileXY(10, 11);
+	MakeRailNormal(other, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(other, TRACK_Y));
+	CHECK(moving->Crash() >= 2);
+	CHECK(HasReservedTracks(other, TRACK_BIT_Y));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail wrecks ignore a vehicle track missing from the map")
+{
+	const TileIndex junction = TileXY(11, 10);
+	MakeRailNormal(junction, _current_company, TRACK_BIT_X | TRACK_BIT_LOWER | TRACK_BIT_RIGHT, RAILTYPE_RAIL);
+	Train *stale = MakeTrain();
+	stale->owner = moving->owner;
+	stale->track = TRACK_BIT_Y;
+	stale->direction = Direction::SE;
+	moving->SetNext(stale);
+	Place(stale, 11);
+
+	TrackBits retained = TRACK_BIT_LOWER;
+	bool valid_tail = false;
+	SECTION("an unrelated reservation is left alone") {
+		REQUIRE(TryReserveRailTrack(junction, TRACK_LOWER));
+	}
+	SECTION("removing a valid wagon does not re-reserve a stale neighbour's track") {
+		Train *tail = MakeTrain();
+		tail->owner = moving->owner;
+		tail->track = TRACK_BIT_X;
+		tail->direction = Direction::SW;
+		stale->SetNext(tail);
+		Place(tail, 11);
+		REQUIRE(TryReserveRailTrack(junction, TRACK_X));
+		retained = TRACK_BIT_NONE;
+		valid_tail = true;
+	}
+
+	CHECK(moving->Crash() >= 2);
+	REQUIRE(stale->vehstatus.Test(VehState::Crashed));
+	CHECK(GetReservedTrackbits(junction) == retained);
+	CHECK_FALSE(HasReservedTracks(moving->tile, TRACK_BIT_X));
+
+	moving->ReserveTrackUnderConsist();
+	CHECK(GetReservedTrackbits(junction) == (valid_tail ? TRACK_BIT_X : retained));
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+
+	moving->crash_anim_pos = 4439;
+	moving->tick_counter = 0;
+	if (valid_tail) {
+		REQUIRE(moving->Tick());
+		CHECK(stale->Next() == nullptr);
+		CHECK(GetReservedTrackbits(junction) == retained);
+	}
+	REQUIRE(moving->Tick());
+	CHECK(moving->Next() == nullptr);
+	CHECK(GetReservedTrackbits(junction) == retained);
+
+	const TileIndex front_tile = moving->tile;
+	CHECK_FALSE(moving->Tick());
+	CHECK_FALSE(HasReservedTracks(front_tile, TRACK_BIT_X));
+	CHECK(GetReservedTrackbits(junction) == retained);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail wrecks release unsignalled tunnel and bridge ends together")
+{
+	const bool tunnel = GENERATE(false, true);
+	const TileIndex entrance = TileXY(11, 10), exit = TileXY(14, 10);
+	auto clear_tunnels = scope_guard([&]() { if (tunnel) _tunnel_pool.CleanPool(); });
+	if (tunnel) {
+		const Tunnel *span = Tunnel::Create(entrance, exit, 0, false);
+		MakeRailTunnel(entrance, _current_company, span->index, DiagDirection::SW, RAILTYPE_RAIL);
+		MakeRailTunnel(exit, _current_company, span->index, DiagDirection::NE, RAILTYPE_RAIL);
+	} else {
+		MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+		MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+		SetBridgeMiddle(TileXY(12, 10), Axis::X);
+		SetBridgeMiddle(TileXY(13, 10), Axis::X);
+	}
+	/* The initial fixture train stands immediately outside the entrance;
+	 * remove its reservation so this crossing has no attached approach. */
+	UnreserveRailTrack(moving->tile, TRACK_X);
+	Train *wreck = MakeTrain();
+	wreck->owner = _current_company;
+	wreck->track = TRACK_BIT_WORMHOLE;
+	wreck->vehstatus.Set(VehState::Crashed);
+	wreck->crash_anim_pos = 4439;
+	wreck->tick_counter = 0;
+	Place(wreck, 11);
+	wreck->x_pos += TILE_SIZE;
+
+	bool keep = false;
+	bool near_reserved = true;
+	SECTION("both ends are clear even with a train on the projected surface tile") {}
+	SECTION("a legacy reservation remains only at the opposite end") { near_reserved = false; }
+	SECTION("another train still occupies the opposite end of the crossing") {
+		Place(waiting, 14);
+		waiting->track = TRACK_BIT_WORMHOLE;
+		waiting->x_pos -= TILE_SIZE;
+		keep = true;
+	}
+	SECTION("an attached foreign approach still reserves the crossing") {
+		MakeRailNormal(TileXY(15, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		Place(waiting, 15);
+		waiting->direction = Direction::NE;
+		REQUIRE(TryReserveRailTrack(waiting->tile, TRACK_X));
+		keep = true;
+	}
+	if (near_reserved) REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+
+	CHECK_FALSE(wreck->Tick());
+	CHECK(HasReservedTracks(entrance, TRACK_BIT_X) == (keep && near_reserved));
+	CHECK(HasReservedTracks(exit, TRACK_BIT_X) == keep);
+	CHECK(HasStationReservation(station->xy));
 }
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserved approach recognises a claimed rear vehicle")

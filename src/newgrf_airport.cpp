@@ -77,6 +77,16 @@ AirportSpec AirportSpec::specs[NUM_AIRPORTS]; ///< Airport specifications.
 	return as;
 }
 
+/** Resolve a loaded NewGRF airport by exact identity, never by substitute or override. */
+/* static */ const AirportSpec *AirportSpec::GetByGrf(GrfID grfid, uint16_t local_id)
+{
+	if (grfid.Empty() || local_id >= NUM_AIRPORTS_PER_GRF) return nullptr;
+	const uint16_t index = _airport_mngr.GetID(local_id, grfid);
+	if (index < NEW_AIRPORT_OFFSET || index >= NUM_AIRPORTS) return nullptr;
+	const AirportSpec *spec = GetWithoutOverride(index);
+	return spec->enabled && spec->grf_prop.HasGrfFile() && spec->grf_prop.grfid == grfid && spec->grf_prop.local_id == local_id ? spec : nullptr;
+}
+
 /**
  * Retrieve airport spec for the given airport. Even if an override is
  *  available the base spec is returned.
@@ -215,6 +225,9 @@ void AirportOverrideManager::SetEntitySpec(AirportSpec &&as)
 {
 	switch (variable) {
 		case 0x40: return this->layout;
+		case 0xF1:
+			if (!this->allow_psa && this->spec != nullptr) return this->spec->ttd_airport_type;
+			break;
 	}
 
 	if (this->st == nullptr) {
@@ -224,7 +237,7 @@ void AirportOverrideManager::SetEntitySpec(AirportSpec &&as)
 
 	switch (variable) {
 		/* Get a variable from the persistent storage */
-		case 0x7C: return (this->st->airport.psa != nullptr) ? this->st->airport.psa->GetValue(parameter) : 0;
+		case 0x7C: return (this->allow_psa && this->st->airport.psa != nullptr) ? this->st->airport.psa->GetValue(parameter) : 0;
 
 		case 0xF0: return this->st->facilities.base();
 		case 0xFA: return ClampTo<uint16_t>(this->st->build_date - CalTime::DAYS_TILL_ORIGINAL_BASE_YEAR);
@@ -255,7 +268,7 @@ uint32_t AirportResolverObject::GetDebugID() const
  */
 /* virtual */ void AirportScopeResolver::StorePSA(uint pos, int32_t value)
 {
-	if (this->st == nullptr) return;
+	if (this->st == nullptr || !this->allow_psa) return;
 
 	if (this->st->airport.psa == nullptr) {
 		/* There is no need to create a storage if the value is zero. */
@@ -317,7 +330,7 @@ SpriteID GetCustomAirportSprite(const AirportSpec *as, uint8_t layout)
 
 uint16_t GetAirportCallback(CallbackID callback, uint32_t param1, uint32_t param2, Station *st, TileIndex tile)
 {
-	AirportResolverObject object(tile, st, AirportSpec::Get(st->airport.type), st->airport.layout, callback, param1, param2);
+	AirportResolverObject object(tile, st, st->airport.GetSpec(), st->airport.layout, callback, param1, param2);
 	return object.ResolveCallback();
 }
 

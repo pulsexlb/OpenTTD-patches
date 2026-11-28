@@ -15,6 +15,7 @@
 
 #include "string_type.h"
 
+#include "airport.h"
 #include "bridge.h"
 #include "direction_type.h"
 #include "map_type.h"
@@ -238,10 +239,13 @@ struct BlueprintBuoy {
 struct BlueprintAirportTile {
 	TileIndexDiffC offset; ///< Tile offset relative to the blueprint origin.
 	uint8_t m4;            ///< Raw m4 of the airport tile (airtype gfx id).
-	uint8_t m5;            ///< Raw m5 of the airport tile (gfx + airport tile type).
+	uint8_t m5;            ///< Raw m5 of the airport tile (ground state + airport tile type).
 	uint8_t m6;            ///< Raw m6 of the airport tile (airtype gfx flag + ground counter).
-	uint16_t m8;           ///< Raw m8 of the airport tile, with reservation bits cleared.
+	uint16_t m8;           ///< Raw m8 (tracks/directions or infrastructure fallback), without reservations.
+	std::optional<AirportTileGraphics> graphics{}; ///< Stable, independent material; m4 holds the built-in fallback.
 };
+
+void NormalizeLegacyBlueprintAirportTile(BlueprintAirportTile &tile);
 
 /** An airport (anchored at its northern tile). */
 struct BlueprintAirport {
@@ -254,6 +258,7 @@ struct BlueprintAirport {
 	uint16_t h;            ///< Size of the airport along the Y axis.
 	StationID station;     ///< Original station; parts of one station are joined again when pasting.
 	std::vector<BlueprintAirportTile> tiles; ///< Per-tile state; only filled for custom airports.
+	BlueprintSpecRef spec{}; ///< Exact identity for NewGRF airports; a zero GRFID denotes a stock airport or legacy unknown identity.
 };
 
 /** Contents of one blueprint: infrastructure copied from a rectangular map area. */
@@ -434,6 +439,7 @@ Direction TransformBlueprintDirection(Direction dir, uint8_t rotation, bool refl
 Axis TransformBlueprintAxis(Axis axis, uint8_t rotation);
 RoadBits TransformBlueprintRoadBits(RoadBits bits, uint8_t rotation, bool reflected);
 bool IsBlueprintAirportLayoutValid(const BlueprintAirport &airport);
+std::optional<uint8_t> ResolveBlueprintAirportType(const BlueprintAirport &airport);
 void ClearBlueprintAirportReservations(BlueprintAirportTile &apt);
 void TransformBlueprintAirportTile(BlueprintAirportTile &apt, uint8_t rotation, bool reflected);
 Blueprint TransformBlueprint(const Blueprint &blueprint, uint8_t rotation, bool reflected);
