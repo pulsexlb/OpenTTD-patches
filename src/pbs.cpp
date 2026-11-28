@@ -8,9 +8,13 @@
 /** @file pbs.cpp PBS support routines. */
 
 #include "stdafx.h"
+#include "waypoint_func.h"
+#include "waypoint_base.h"
 #include <deque>
 #include <queue>
 #include "debug.h"
+#include "underground_rail.h"
+#include "underground_reservation.h"
 #include "viewport_func.h"
 #include "vehicle_func.h"
 #include "newgrf_station.h"
@@ -441,6 +445,15 @@ static uint16_t GetTrainSpeedLimitForRailtype(const Train *consist, RailType rt,
 	return speed;
 }
 
+uint16_t GetSignalLookAheadFlags(uint8_t style)
+{
+	uint16_t flags = uint16_t(style) << 8;
+	AssignBit(flags, TRSLAI_NO_ASPECT_INC, HasBit(_signal_style_masks.non_aspect_inc, style));
+	AssignBit(flags, TRSLAI_NEXT_ONLY, HasBit(_signal_style_masks.next_only, style));
+	AssignBit(flags, TRSLAI_COMBINED, HasBit(_signal_style_masks.combined_normal_shunt, style));
+	return flags;
+}
+
 static void AddSignalToLookAhead(TrainReservationLookAhead *lookahead, uint16_t signal_speed, uint16_t signal_flags, TileIndex signal_tile, uint16_t signal_track, int offset, int16_t z_pos)
 {
 	lookahead->AddSignal(signal_speed, offset, z_pos, signal_flags);
@@ -448,6 +461,45 @@ static void AddSignalToLookAhead(TrainReservationLookAhead *lookahead, uint16_t 
 		lookahead->AddSpeedAdaptation(signal_tile, signal_track, offset, z_pos);
 	}
 }
+
+/** Add platform intervals in deck order among the simulated signals. */
+class BridgePlatformLookAhead {
+	TileIndex ramp;
+	TileIndexDiff step;
+	int first_offset;
+	int length;
+	int next = 0;
+
+public:
+	BridgePlatformLookAhead(TileIndex ramp, int first_offset, int length) :
+			ramp(ramp), step(IsBridgeTile(ramp) ? TileOffsByDiagDir(GetTunnelBridgeDirection(ramp)) : 0),
+			first_offset(first_offset), length(step != 0 && (GetBridgePlatformByRamp(ramp) != nullptr || GetBridgeWaypointByRamp(ramp) != nullptr) ? length : 0)
+	{
+	}
+
+	void AddBefore(TrainReservationLookAhead &ahead, int offset)
+	{
+		while (this->next < this->length && this->first_offset + this->next * int(TILE_SIZE) <= offset) {
+			const TileIndex tile = this->ramp + (this->next + 1) * this->step;
+			const auto *station = GetBridgePlatform(tile);
+			const auto *waypoint = GetBridgeWaypoint(tile);
+			if (station == nullptr && waypoint == nullptr) {
+				++this->next;
+				continue;
+			}
+			const auto area = waypoint != nullptr ? waypoint->train_station : GetBridgePlatformArea(tile, station);
+			if (area.IsEmpty()) {
+				++this->next;
+				continue;
+			}
+			const int tiles = area.w + area.h - 1;
+			const int start = ahead.RealEndPosition() + this->first_offset + this->next * int(TILE_SIZE);
+			ahead.items.push_back({start, start + tiles * int(TILE_SIZE), static_cast<int16_t>(GetBridgePixelHeight(this->ramp)),
+					(waypoint != nullptr ? waypoint->index : station->index).base(), LOOKAHEAD_BRIDGE_PLATFORM, TRLIT_STATION});
+			this->next += tiles;
+		}
+	}
+};
 
 /**
  * Follow a reservation starting from a specific tile to the end.
@@ -467,7 +519,9 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 	/* Start track not reserved? This can happen if two trains
 	 * are on the same tile. The reservation on the next tile
 	 * is not ours in this case, so exit. */
-	if (!(flags & FRF_TB_EXIT_FREE) && !HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(trackdir)))) return PBSTileInfo(tile, trackdir, false);
+	const bool buried_origin = v != nullptr && v->lookahead && v->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
+			_unfinished_portals.contains(tile) && v->lookahead->reservation_end_tile == tile && v->lookahead->reservation_end_trackdir == trackdir;
+	if (!buried_origin && !(flags & FRF_TB_EXIT_FREE) && !HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(trackdir)))) return PBSTileInfo(tile, trackdir, false);
 
 	RailType rt = INVALID_RAILTYPE;
 	Direction dir = Direction::Invalid;
@@ -494,7 +548,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 	};
 
 	if (lookahead != nullptr) {
-		rt = GetRailTypeByTrack(tile, TrackdirToTrack(trackdir));
+		rt = buried_origin ? v->GetMovingFront()->GetUndergroundRunningRailType() : GetRailTypeByTrack(tile, TrackdirToTrack(trackdir));
 		dir = TrackdirToDirection(trackdir);
 		update_z(tile, trackdir, true);
 	}
@@ -561,7 +615,10 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		}
 		return true;
 	};
-	while (check_tunnel_bridge() && ft.Follow(tile, trackdir)) {
+	uint buried_length = 0;
+	while (check_tunnel_bridge() && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length))) {
+		if (lookahead != nullptr) lookahead->reservation_end_position += buried_length * TILE_SIZE;
+		buried_length = 0;
 		flags &= ~FRF_TB_EXIT_FREE;
 		TrackdirBits reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(ft.new_tile));
 
@@ -626,6 +683,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 				const Tunnel *tunnel = IsTunnel(tile) ? Tunnel::GetByTile(tile) : nullptr;
 				const TileIndex end = IsTunnel(tile) ? tunnel->GetOtherEnd(tile) : GetOtherBridgeEnd(tile);
 				const int length = GetTunnelBridgeLength(tile, end);
+				BridgePlatformLookAhead platforms(tile, start_offset, length);
 				if (IsTunnelBridgeSignalSimulationEntrance(tile)) {
 					const int spacing = GetTunnelBridgeSignalSimulationSpacing(tile);
 					const int signals = length / spacing;
@@ -653,12 +711,14 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 					int offset = start_offset - TILE_SIZE;
 					for (int i = 0; i < signals; i++) {
 						offset += TILE_SIZE * spacing;
+						platforms.AddBefore(*lookahead, offset);
 						const int signal_z = chunnel ? LookaheadTileHeightForChunnel(length, i * spacing) : z;
 						AddSignalToLookAhead(lookahead, signal_speed, entrance_signal_flags, tile, 0x100 + i, offset, signal_z);
 					}
 
 					/* Exit signal */
 					const int end_offset = start_offset + (TILE_SIZE * length);
+					platforms.AddBefore(*lookahead, end_offset);
 					const uint8_t exit_signal_style = ((tunnel != nullptr) ? tunnel->GetSignalStyle(end) : GetBridgeSignalStyle(end));
 					uint16_t exit_signal_flags = exit_signal_style << 8;
 
@@ -678,6 +738,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 
 					lookahead->SetNextExtendPositionIfUnset();
 				} else {
+					platforms.AddBefore(*lookahead, start_offset + TILE_SIZE * length);
 					update_z(tile, trackdir, false);
 					if (length > 1) {
 						check_direction(DiagDirToDir(GetTunnelBridgeDirection(tile)), start_offset, tile);
@@ -718,15 +779,8 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 					uint16_t signal_speed = GetRailTypeInfo(rt)->max_speed;
 					if (signal_speed == 0 || (speed_restriction != 0 && speed_restriction < signal_speed)) signal_speed = speed_restriction;
 					uint8_t signal_style = GetSignalStyle(tile, TrackdirToTrack(trackdir));
-					uint16_t signal_flags = signal_style << 8;
-					if (HasBit(_signal_style_masks.non_aspect_inc, signal_style)) {
-						SetBit(signal_flags, TRSLAI_NO_ASPECT_INC);
-					}
-					if (HasBit(_signal_style_masks.next_only, signal_style)) {
-						SetBit(signal_flags, TRSLAI_NEXT_ONLY);
-					}
-					if (HasBit(_signal_style_masks.combined_normal_shunt, signal_style)) {
-						SetBit(signal_flags, TRSLAI_COMBINED);
+					uint16_t signal_flags = GetSignalLookAheadFlags(signal_style);
+					if (HasBit(signal_flags, TRSLAI_COMBINED)) {
 						UpdateLookaheadCombinedNormalShuntSignalDeferred(tile, trackdir, lookahead->RealEndPosition());
 					}
 					AddSignalToLookAhead(lookahead, signal_speed, signal_flags, tile, TrackdirToTrack(trackdir), 0, z);
@@ -810,7 +864,7 @@ static void FollowReservationEnumerate(Owner o, RailTypes rts, TileIndex tile, T
 		}
 		return true;
 	};
-	while (check_tunnel_bridge() && ft.Follow(tile, trackdir)) {
+	while (check_tunnel_bridge() && ft.FollowReservationStep(tile, trackdir, nullptr)) {
 		flags &= ~FRF_TB_EXIT_FREE;
 		TrackdirBits reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(ft.new_tile));
 
@@ -1005,8 +1059,15 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 	return ftoti.res;
 }
 
+/** Ordinary track geometry can distinguish disjoint paths on the same tile. */
+static bool OccupiesRequestedTrack(const Train *part, TileIndex tile, Track track)
+{
+	return track == INVALID_TRACK || !IsPlainRailTile(tile) || part->track == TRACK_BIT_NONE ||
+			(part->track & TRACK_BIT_MASK) != part->track || TrackOverlapsTracks(part->track, track);
+}
+
 /**
- * Find a foreign consist physically standing on any tile of the reservation
+ * Find a foreign consist physically occupying the track of the reservation
  * chain that starts at the given train's moving front.
  * @param v The train whose reserved path is inspected.
  * @return a vehicle of the first foreign consist found on the chain, or nullptr.
@@ -1025,6 +1086,7 @@ Train *FindForeignTrainOnReservation(const Train *v)
 					 * and must continue to block the reservation. */
 					if (u->track == TRACK_BIT_DEPOT) continue;
 					if (IsDecoupledPartBehindDeparture(v, u)) continue;
+					if (!OccupiesRequestedTrack(u, tile, TrackdirToTrack(td))) continue;
 					/* The geometric split-part check above is authoritative: even on
 					 * the cut tile, a real vehicle ahead must block the reservation. */
 					result = u;
@@ -1159,10 +1221,11 @@ static void TryCreateLookAheadForTrainInTunnelBridge(Train *consist, Train *movi
 		lookahead.zpos_refresh_remaining = consist->GetZPosCacheUpdateInterval();
 		if (IsTunnel(tile) && Tunnel::GetByTile(tile)->is_chunnel) lookahead.flags.Set(TrainReservationLookAheadFlag::Chunnel);
 
+		const TileIndex end = GetOtherTunnelBridgeEnd(tile);
+		const int length = GetTunnelBridgeLength(tile, end);
+		BridgePlatformLookAhead platforms(tile, 0, length);
 		if (IsTunnelBridgeSignalSimulationEntrance(tile)) {
 			const uint16_t bridge_speed = IsBridge(tile) ? GetBridgeSpec(GetBridgeType(tile))->speed : 0;
-			const TileIndex end = GetOtherTunnelBridgeEnd(tile);
-			const int length = GetTunnelBridgeLength(tile, end);
 			const int spacing = GetTunnelBridgeSignalSimulationSpacing(tile);
 			const int signals = length / spacing;
 
@@ -1179,12 +1242,14 @@ static void TryCreateLookAheadForTrainInTunnelBridge(Train *consist, Train *movi
 			int offset = -(int)TILE_SIZE;
 			for (int i = 0; i < signals; i++) {
 				offset += TILE_SIZE * spacing;
+				platforms.AddBefore(lookahead, offset);
 				const int signal_z = lookahead.flags.Test(TrainReservationLookAheadFlag::Chunnel) ? LookaheadTileHeightForChunnel(length, i * spacing) : z;
 				AddSignalToLookAhead(&lookahead, signal_speed, signal_flags, tile, 0x100 + i, offset, signal_z);
 			}
 
 			/* Exit signal */
 			const int end_offset = TILE_SIZE * length;
+			platforms.AddBefore(lookahead, end_offset);
 
 			uint16_t exit_speed_restriction = ApplyTunnelBridgeLookaheadSignalSpeedRestriction(end, INVALID_TRACKDIR, consist, consist->speed_restriction, &lookahead, end_offset, z);
 			if (exit_speed_restriction != consist->speed_restriction) {
@@ -1196,10 +1261,11 @@ static void TryCreateLookAheadForTrainInTunnelBridge(Train *consist, Train *movi
 			AddSignalToLookAhead(&lookahead, signal_speed, signal_flags, end, FindFirstTrack(GetAcrossTunnelBridgeTrackBits(end)), end_offset, z);
 
 			lookahead.SetNextExtendPositionIfUnset();
+		} else {
+			platforms.AddBefore(lookahead, TILE_SIZE * length);
 		}
 
 		FillLookAheadCurveDataFromTrainPosition(moving_front, lookahead);
-		TileIndex end = GetOtherTunnelBridgeEnd(tile);
 		int raw_free_tiles = GetAvailableFreeTilesInSignalledTunnelBridgeWithStartOffset(tile, end, lookahead.tunnel_bridge_reserved_tiles + 1);
 		ApplyAvailableFreeTunnelBridgeTiles(&lookahead, raw_free_tiles, tile, end);
 		ScanTrainPositionForLookAheadStation(moving_front, TileVirtXY(moving_front->x_pos, moving_front->y_pos));
@@ -1208,25 +1274,30 @@ static void TryCreateLookAheadForTrainInTunnelBridge(Train *consist, Train *movi
 
 int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_position)
 {
+	return AdvanceTrainReservationLookaheadEnd(*v->lookahead, lookahead_end_position, v->IsInDepot());
+}
+
+int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot)
+{
 	if (_settings_game.vehicle.realistic_braking_aspect_limited != TRBALM_ON || _extra_aspects == 0) {
-		return v->lookahead->reservation_end_position + 1;
+		return ahead.reservation_end_position + 1;
 	}
 
-	if (lookahead_end_position > v->lookahead->reservation_end_position) return lookahead_end_position;
+	if (lookahead_end_position > ahead.reservation_end_position) return lookahead_end_position;
 
-	int32_t threshold = v->lookahead->current_position + 24;
+	int32_t threshold = ahead.current_position + 24;
 	uint8_t known_signals_ahead = 1;
 	bool allow_skip_no_aspect_inc = false;
-	if (v->IsInDepot()) {
+	if (in_depot) {
 		if (_default_signal_style_lookahead_extra_aspects == 0xFF) {
 			/* Default signal style (depot) has unlimited lookahead */
-			return v->lookahead->reservation_end_position + 1;
+			return ahead.reservation_end_position + 1;
 		}
 		known_signals_ahead = _default_signal_style_lookahead_extra_aspects + 1;
 		allow_skip_no_aspect_inc = true;
 	}
-	for (const TrainReservationLookAheadItem &item : v->lookahead->items) {
-		if (item.end >= v->lookahead->reservation_end_position) break;
+	for (const TrainReservationLookAheadItem &item : ahead.items) {
+		if (item.end >= ahead.reservation_end_position) break;
 		if (item.type == TRLIT_SIGNAL) {
 			if (HasBit(item.data_aux, TRSLAI_COMBINED_SHUNT)) {
 				/* Combined normal/shunt in shunt mode */
@@ -1246,7 +1317,7 @@ int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_positi
 				uint8_t max_aspect = (style == 0) ? _default_signal_style_lookahead_extra_aspects : _new_signal_styles[style - 1].lookahead_extra_aspects;
 				if (max_aspect == 0xFF) {
 					/* This signal has unlimited lookahead */
-					return v->lookahead->reservation_end_position + 1;
+					return ahead.reservation_end_position + 1;
 				}
 				if (!HasBit(item.data_aux, TRSLAI_NEXT_ONLY)) allow_skip_no_aspect_inc = true;
 				max_aspect += ((HasBit(item.data_aux, TRSLAI_NO_ASPECT_INC) && allow_skip_no_aspect_inc) ? 1 : 2);
@@ -1263,8 +1334,8 @@ int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_positi
 	}
 
 	/* Didn't need to stop at a signal along the reservation */
-	if (v->lookahead->reservation_end_position >= lookahead_end_position) {
-		lookahead_end_position = v->lookahead->reservation_end_position;
+	if (ahead.reservation_end_position >= lookahead_end_position) {
+		lookahead_end_position = ahead.reservation_end_position;
 		if (known_signals_ahead > 1) lookahead_end_position++;
 	}
 	return lookahead_end_position;
@@ -1439,6 +1510,20 @@ Train *GetTrainForReservation(TileIndex tile, Track track)
 
 	CheckTrainsOnTrack(ftoti, ftoti.res.tile);
 	if (ftoti.best != nullptr) return ftoti.best;
+
+		/* At a layered mouth the physical train can still be underground. The
+		 * committed outward approach owns the connected surface reservation. */
+		if (!_underground_reservations.Claims().empty()) {
+			const auto mouth = GetUndergroundApproach(ftoti.res.tile, ftoti.res.trackdir);
+			if (mouth != INVALID_TILE) {
+				for (const auto &[id, path] : _underground_reservations.Claims()) {
+					if (path.end != path.route.size() || path.route.back().tile != mouth ||
+							path.route.back().direction != ReverseTrackdir(ftoti.res.trackdir)) continue;
+					Train *owner = Train::GetIfValid(id);
+					if (owner && owner->lookahead && owner->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) return owner;
+				}
+			}
+		}
 
 		/* Special case for stations: check the whole platform for a vehicle. */
 		if (IsRailStationTile(ftoti.res.tile)) {
@@ -1648,8 +1733,7 @@ bool HasForeignConsistOnTile(const Train *v, TileIndex tile, Track requested_tra
 	for (const Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
 		const Train *up = u->Primary();
 		if (up == mover || up == partner) continue;
-		if (requested_track != INVALID_TRACK && IsPlainRailTile(tile) && u->track != TRACK_BIT_NONE &&
-				(u->track & TRACK_BIT_MASK) == u->track && !TrackOverlapsTracks(u->track, requested_track)) continue;
+		if (!OccupiesRequestedTrack(u, tile, requested_track)) continue;
 		return true;
 	}
 	return false;
@@ -1955,6 +2039,19 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 
 	/* End of track? */
 	if (!ft.Follow(tile, trackdir)) {
+		if (v->current_order.IsType(OT_GOTO_STATION) || v->current_order.IsType(OT_GOTO_WAYPOINT)) {
+			const auto mouth = GetUndergroundApproach(tile, trackdir);
+			if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth)) {
+				const auto claim = _underground_reservations.Claims().find(v->Primary()->index);
+				/* A committed underground route can end at this portal or continue
+				 * to another independent entrance. In both cases the surface
+				 * approach is the current reservation boundary. Keep the booked
+				 * prefix while the rear clears, then extend it normally. */
+				if (claim != _underground_reservations.Claims().end()) return include_line_end;
+				const auto network = FindUndergroundConnections(mouth);
+				if (network.has_junction && !network.exits.empty()) return false;
+			}
+		}
 		/* Last tile of a terminus station is a safe position. */
 		if (include_line_end) return true;
 	}

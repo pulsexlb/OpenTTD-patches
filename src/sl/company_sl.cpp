@@ -16,6 +16,7 @@
 #include "../tunnelbridge_map.h"
 #include "../tunnelbridge.h"
 #include "../station_base.h"
+#include "../underground_rail.h"
 #include "../settings_func.h"
 #include "../strings_func.h"
 #include "../network/network.h"
@@ -37,8 +38,17 @@ void AfterLoadCompanyStats()
 	/* Reset infrastructure statistics to zero. */
 	for (Company *c : Company::Iterate()) c->infrastructure = {};
 
+	for (const auto &[key, track] : _buried_tracks) {
+		if (track.facility != UINT16_MAX) {
+			if (auto *owner = Company::GetIfValid(CompanyID{track.owner})) owner->infrastructure.station++;
+		}
+	}
+
 	/* Collect airport count. */
 	for (const Station *st : Station::Iterate()) {
+		if (st->platform_bridge != INVALID_TILE && Company::IsValidID(st->owner)) {
+			Company::Get(st->owner)->infrastructure.station += st->bridge_platform_tiles.size();
+		}
 		if (st->facilities.Test(StationFacility::Airport) && Company::IsValidID(st->owner)) {
 			Company::Get(st->owner)->infrastructure.airport++;
 		}

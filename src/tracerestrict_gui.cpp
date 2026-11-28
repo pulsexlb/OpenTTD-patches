@@ -12,6 +12,7 @@
 
 #include "stdafx.h"
 #include "tracerestrict.h"
+#include "underground_rail.h"
 #include "tracerestrict_overtaking.h"
 #include "tracerestrict_backup.h"
 #include "tracerestrict_cmd.h"
@@ -2337,6 +2338,7 @@ EncodedString TraceRestrictPrepareSlotCounterSelectTooltip(StringID base_str, Ve
 /** Main GUI window class */
 class TraceRestrictWindow : public Window {
 	const TileIndex tile;                                                       ///< tile this window is for
+	const int level;
 	const Track track;                                                          ///< track this window is for
 	int selected_instruction = -1;                                              ///< selected instruction index, this is offset by one due to the display of the "start" item
 	Scrollbar *vscroll = nullptr;                                               ///< scrollbar widget
@@ -2377,6 +2379,10 @@ class TraceRestrictWindow : public Window {
 
 	void PostInstructionCommandAtOffset(uint32_t offset, TraceRestrictDoCommandType type, uint32_t value, StringID error_msg, std::string text = {})
 	{
+		if (this->level != INT16_MIN) {
+			Command<Commands::ProgramBuriedSignal>::Post(error_msg, this->tile, this->level, this->track, type, offset, value, std::move(text));
+			return;
+		}
 		Command<Commands::ProgramTracerestrictSignal>::Post(error_msg, this->tile, this->track, type, offset, value, std::move(text));
 	}
 
@@ -2386,8 +2392,8 @@ class TraceRestrictWindow : public Window {
 	}
 
 public:
-	TraceRestrictWindow(WindowDesc &desc, TileIndex tile, Track track)
-			: Window(desc), tile(tile), track(track)
+	TraceRestrictWindow(WindowDesc &desc, TileIndex tile, Track track, int level)
+			: Window(desc), tile(tile), level(level), track(track)
 	{
 		this->invalidation_policy = WindowInvalidationPolicy::QueueSingle;
 		this->CreateNestedTree();
@@ -2397,7 +2403,7 @@ public:
 		this->GetWidget<NWidgetStacked>(TR_WIDGET_SEL_TOP_LEFT_AUX)->SetDisplayedPlane(SZSP_NONE);
 		this->GetWidget<NWidgetStacked>(TR_WIDGET_EXTRA_PANEL_SEL)->SetDisplayedPlane(SZSP_HORIZONTAL);
 		this->current_left_aux_plane = SZSP_NONE;
-		this->FinishInitNested(MakeTraceRestrictRefId(tile, track));
+		this->FinishInitNested(level == INT16_MIN ? MakeTraceRestrictRefId(tile, track) : UINT32_MAX);
 
 		this->ReloadProgramme();
 	}
@@ -2991,7 +2997,10 @@ public:
 						data.max_occupancy = *try_value;
 					}
 
-					data.follow_up_cmd = { GetTraceRestrictCommandContainer(this->tile, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base()) };
+					if (this->level != INT16_MIN) {
+						using Payload = CmdPayload<Commands::ProgramBuriedSignal>;
+						data.follow_up_cmd = {BaseCommandContainer<Commands::ProgramBuriedSignal>(StringID{0}, this->tile, Payload::Make(this->level, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base(), {}))};
+					} else data.follow_up_cmd = { GetTraceRestrictCommandContainer(this->tile, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base()) };
 					DoCommandP<Commands::CreateTracerestrictSlot>(data, STR_TRACE_RESTRICT_ERROR_SLOT_CAN_T_CREATE, CommandCallback::CreateTraceRestrictSlot);
 				}
 				return;
@@ -3000,7 +3009,10 @@ public:
 				if (type == TRVT_COUNTER_INDEX_INT) {
 					TraceRestrictCreateCounterCmdData data;
 					data.name = std::move(*str);
-					data.follow_up_cmd = { GetTraceRestrictCommandContainer(this->tile, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base()) };
+					if (this->level != INT16_MIN) {
+						using Payload = CmdPayload<Commands::ProgramBuriedSignal>;
+						data.follow_up_cmd = {BaseCommandContainer<Commands::ProgramBuriedSignal>(StringID{0}, this->tile, Payload::Make(this->level, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base(), {}))};
+					} else data.follow_up_cmd = { GetTraceRestrictCommandContainer(this->tile, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base()) };
 					DoCommandP<Commands::CreateTracerestrictCounter>(data, STR_TRACE_RESTRICT_ERROR_COUNTER_CAN_T_CREATE, CommandCallback::CreateTraceRestrictCounter);
 				}
 				return;
@@ -3084,7 +3096,7 @@ public:
 				this->PostInstructionCommand(TRDCT_MODIFY_DUAL_ITEM, config & 0xFFFF0000u, STR_TRACE_RESTRICT_ERROR_CAN_T_MODIFY_ITEM);
 			} else if (index == 1) {
 				uint speed = config & 0xFFFF;
-				if (speed == 0) speed = GetRailTypeInfo(GetRailTypeByTrack(this->tile, this->track))->max_speed;
+				if (speed == 0 && this->level == INT16_MIN) speed = GetRailTypeInfo(GetRailTypeByTrack(this->tile, this->track))->max_speed;
 				if (speed == 0) speed = 160;
 				this->TraceRestrictShowQueryString(std::to_string(ConvertIntegerValue(TRVT_SPEED, speed, true)), STR_TRACE_RESTRICT_AUTO_SPEED_CAP_CAPTION, 7, CS_NUMERAL, {}, QSM_AUTO_YIELD_SPEED_CAP);
 			}
@@ -3700,6 +3712,7 @@ public:
 
 	bool IsNewGRFInspectable() const override
 	{
+		if (this->level != INT16_MIN) return false;
 		return true;
 	}
 
@@ -3738,6 +3751,10 @@ private:
 	 */
 	const TraceRestrictProgram *GetProgram() const
 	{
+		if (this->level != INT16_MIN) {
+			const auto rail = _buried_tracks.find({this->level, this->tile});
+			return rail == _buried_tracks.end() ? nullptr : GetBuriedSignalProgram(rail->second, this->track);
+		}
 		return GetTraceRestrictProgram(MakeTraceRestrictRefId(this->tile, this->track), false);
 	}
 
@@ -3792,6 +3809,10 @@ private:
 	 */
 	Owner GetOwner() const
 	{
+		if (this->level != INT16_MIN) {
+			const auto rail = _buried_tracks.find({this->level, this->tile});
+			return rail == _buried_tracks.end() ? OWNER_NONE : static_cast<Owner>(rail->second.owner);
+		}
 		return GetTileOwner(this->tile);
 	}
 
@@ -4032,6 +4053,10 @@ private:
 
 		this->GetWidget<NWidgetCore>(TR_WIDGET_COPY_APPEND)->SetToolTip((this->base_copy_plane == DPC_DUPLICATE) ? STR_TRACE_RESTRICT_DUPLICATE_TOOLTIP : STR_TRACE_RESTRICT_COPY_TOOLTIP);
 		this->UpdatePlaceObjectPlanes();
+		if (this->level != INT16_MIN) {
+			for (WidgetID w : {TR_WIDGET_COPY, TR_WIDGET_SHARE, TR_WIDGET_SHARE_ONTO, TR_WIDGET_UNSHARE, TR_WIDGET_RESET, TR_WIDGET_EXTRA_PANEL_TOGGLE}) this->DisableWidget(w);
+			this->DisableWidget(TR_WIDGET_COPY_APPEND);
+		}
 
 		/* Haven't selected instruction */
 		if (this->selected_instruction < 1) {
@@ -4689,13 +4714,18 @@ static WindowDesc _program_desc(__FILE__, __LINE__,
 /**
  * Show or create program window for given @p tile and @p track
  */
-void ShowTraceRestrictProgramWindow(TileIndex tile, Track track)
+void ShowTraceRestrictProgramWindow(TileIndex tile, Track track, int level)
 {
+	if (level != INT16_MIN) {
+		CloseWindowById(WindowClass::TraceRestrict, -1);
+		new TraceRestrictWindow(_program_desc, tile, track, level);
+		return;
+	}
 	if (BringWindowToFrontById(WindowClass::TraceRestrict, MakeTraceRestrictRefId(tile, track)) != nullptr) {
 		return;
 	}
 
-	new TraceRestrictWindow(_program_desc, tile, track);
+	new TraceRestrictWindow(_program_desc, tile, track, level);
 }
 
 /** Slot GUI widget IDs */

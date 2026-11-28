@@ -246,6 +246,8 @@ enum SlXvFeatureIndex {
 	XSLFI_EXTERNAL_CONNECTIONS,                   ///< Timed external journeys and order action.
 	XSLFI_AIRCRAFT_LANDING_BRAKE,                 ///< Aircraft landing rolls follow a quadratic braking profile.
 	XSLFI_PASSENGER_DESTINATIONS,
+	XSLFI_BRIDGE_PLATFORMS,
+	XSLFI_UNDERGROUND_RAIL,
 	XSLFI_SIZE,                                   ///< Total count of features, including null feature
 };
 

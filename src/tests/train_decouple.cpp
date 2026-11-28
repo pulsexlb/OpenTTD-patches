@@ -1089,6 +1089,53 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - a train beyond a signal on the 
 	CHECK(HasForeignConsistOnTile(mover, tile, TRACK_RIGHT));
 }
 
+TEST_CASE_METHOD(TrainDecoupleFixture, "PBS reservation - a track conflicts only with the occupied geometry")
+{
+	AllocateMap(64, 64);
+	const TileIndex tile = TileXY(20, 20);
+	Train *mover = MakeTrain();
+	mover->SetFrontEngine();
+	mover->tile = tile;
+	mover->owner = OWNER_NONE;
+	Train *foreign = MakeTrain();
+	foreign->SetFrontEngine();
+	foreign->tile = tile;
+	UpdateVehicleTileHash(foreign, false);
+	auto cleanup = scope_guard([&] {
+		UpdateVehicleTileHash(foreign, true);
+		DeallocateMap();
+	});
+
+	for (Track requested = TRACK_BEGIN; requested < TRACK_END; requested++) {
+		mover->track = TrackToTrackBits(requested);
+		const Trackdir forward = TrackToTrackdir(requested);
+		for (Trackdir direction : {forward, ReverseTrackdir(forward)}) {
+			mover->direction = TrackdirToDirection(direction);
+			REQUIRE(mover->GetVehicleTrackdir() == direction);
+			for (Track occupied = TRACK_BEGIN; occupied < TRACK_END; occupied++) {
+				const TrackBits occupied_bits = TrackToTrackBits(occupied);
+				const TrackBits layout = mover->track | occupied_bits;
+				MakeRailNormal(tile, OWNER_NONE, layout, RAILTYPE_RAIL);
+				REQUIRE(TryReserveRailTrack(tile, requested));
+				foreign->track = occupied_bits;
+				const bool conflict = layout != TRACK_BIT_HORZ && layout != TRACK_BIT_VERT;
+				CAPTURE(requested, direction, occupied);
+				CHECK(FindForeignTrainOnReservation(mover) == (conflict ? foreign : nullptr));
+				CHECK(HasForeignConsistOnTile(mover, tile, requested) == conflict);
+			}
+		}
+	}
+
+	MakeRailNormal(tile, OWNER_NONE, TRACK_BIT_X, RAILTYPE_RAIL);
+	mover->track = TRACK_BIT_X;
+	mover->direction = TrackdirToDirection(TRACKDIR_X_SW);
+	REQUIRE(TryReserveRailTrack(tile, TRACK_X));
+	for (TrackBits unknown : {TRACK_BIT_NONE, TRACK_BIT_WORMHOLE, TRACK_BIT_DEPOT}) {
+		foreign->track = unknown;
+		CHECK(FindForeignTrainOnReservation(mover) == (unknown == TRACK_BIT_DEPOT ? nullptr : foreign));
+	}
+}
+
 TEST_CASE_METHOD(TrainDecoupleFixture, "Decouple - a pending partner is excluded only when its whole body is behind the departing front")
 {
 	const Direction moving = GENERATE(Direction::NE, Direction::SE, Direction::SW, Direction::NW);
@@ -1233,6 +1280,21 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Transport - batch fill preserves per-par
 	a->transported_weight = tonnes; b->transported_weight = 1;
 	c->transported_host_part = tail->index; c->transported_weight = 3;
 	unrelated->transported_host_part = other->index; unrelated->transported_weight = 1000;
+	SECTION("carried weight follows live load, transfer and unload within the same vehicle tick") {
+		RVTransportSetVehicleTick(true);
+		CHECK(RVTransportGetCarriedWeightTonnes(head) == tonnes + 4u);
+		a->transported_weight++;
+		CHECK(RVTransportGetCarriedWeightTonnes(tail) == tonnes + 5u);
+		b->transported_host_part = other->index;
+		CHECK(RVTransportGetCarriedWeightTonnes(head) == tonnes + 4u);
+		c->rv_transport_flags = 0;
+		CHECK(RVTransportGetCarriedWeightTonnes(head) == tonnes + 1u);
+		RVTransportSetVehicleTick(false);
+		a->transported_weight--;
+		b->transported_host_part = head->index;
+		c->rv_transport_flags = RVTF_TRANSPORTED;
+		CHECK(RVTransportGetCarriedWeightTonnes(head) == tonnes + 4u);
+	}
 	const uint32_t expected_head = std::min<uint32_t>(3 + (tonnes + 1) / 2, 10);
 	GameRandomSeedChecker random_checker;
 	CHECK(RVTransportGetConsistCargoAmount(nullptr) == 0);

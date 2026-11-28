@@ -156,6 +156,17 @@ public:
 		this->CYapfDestinationRailBase::SetDestination(v);
 	}
 
+	bool ReachedBuriedFacility(const Node &n)
+	{
+		if (n.underground_entrance == INVALID_TILE) {
+			const Train *train = Yapf().GetVehicle();
+			return train->current_order.IsBaseStationOrder() && train->current_order.GetDestination().ToStationID() == this->dest_station_id &&
+					!UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty();
+		}
+		const auto *st = BaseStation::GetIfValid(this->dest_station_id);
+		return st != nullptr && st->buried_level != INT16_MIN && UndergroundRouteVisits(n.underground_entrance, n.underground_exit, st->index.base(), Yapf().GetVehicle());
+	}
+
 	/** Set the destination to a specific rail station (used by the vehicle-transport platform probe). */
 	void SetDestinationStation(const Train *v, StationID station, TileIndex near_tile, StationType station_type = StationType::Rail)
 	{
@@ -235,6 +246,7 @@ public:
 	inline bool PfDetectDestination(Node &n)
 	{
 		if (!Yapf().RailRouteRequiredPointSatisfied(n)) return false;
+		if (this->ReachedBuriedFacility(n)) return true;
 		if (this->couple_dest) {
 			/* Plain-track couple partner: it stands mid-block, so the
 			 * destination must be detected on any tile of the segment. */
@@ -256,6 +268,16 @@ public:
 	inline bool PfDetectDestination(TileIndex tile, Trackdir td)
 	{
 		if (this->dest_station_id != StationID::Invalid()) {
+			if (IsTileType(tile, TileType::TunnelBridge) && !this->couple_station_dest) {
+				const auto *wp = Waypoint::GetIfValid(this->dest_station_id);
+				if (wp != nullptr && wp->bridge_ramp != INVALID_TILE && IsRailBridgeHeadTile(tile) &&
+						wp->bridge_ramp == std::min(tile, GetOtherBridgeEnd(tile))) return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile);
+				const Station *st = Station::GetIfValid(this->dest_station_id);
+				if (st != nullptr && st->platform_bridge != INVALID_TILE && IsBridge(tile) &&
+						!GetBridgePlatformArea(tile, st).IsEmpty()) {
+					return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile);
+				}
+			}
 			if (!HasStationTileRail(tile) || GetStationIndex(tile) != this->dest_station_id) return false;
 			if (GetRailStationTrack(tile) != TrackdirToTrack(td)) return false;
 			/* For a goto-couple order only the partner's own continuous
@@ -275,6 +297,10 @@ public:
 	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
 	inline bool PfCalcEstimate(Node &n)
 	{
+		if (const auto *st = BaseStation::GetIfValid(this->dest_station_id); st != nullptr && st->buried_level != INT16_MIN) {
+			n.estimate = n.cost;
+			return true;
+		}
 		/* The cheap tile-based check only: the segment-scanning couple
 		 * detection runs when the node is evaluated as the best node. */
 		if (this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir())) {
@@ -282,6 +308,16 @@ public:
 			return true;
 		}
 
+		if (const auto *wp = Waypoint::GetIfValid(this->dest_station_id); wp != nullptr && wp->bridge_ramp != INVALID_TILE) {
+			n.estimate = n.cost;
+			return true;
+		}
+		/* A deck station has two possible destination ramps. Distance to a tile
+		 * beneath the span could overestimate the cost of reaching either ramp. */
+		if (const Station *st = Station::GetIfValid(this->dest_station_id); st != nullptr && st->platform_bridge != INVALID_TILE) {
+			n.estimate = n.cost;
+			return true;
+		}
 		n.estimate = n.cost + OctileDistanceCost(n.GetLastTile(), n.GetLastTrackdir(), this->dest_tile);
 		assert(n.estimate >= n.parent->estimate);
 		return true;

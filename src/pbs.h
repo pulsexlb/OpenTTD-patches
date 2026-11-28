@@ -61,7 +61,11 @@ enum TrainReservationSignalLookAheadItemFlags {
 	TRSLAI_NEXT_ONLY       = 1,           ///< This signal only permits lookahead up to the next physical signal, even if that has TRSLAI_NO_ASPECT_INC (e.g. shunt)
 	TRSLAI_COMBINED        = 2,           ///< This signal is a combined normal/shunt signal, special handling
 	TRSLAI_COMBINED_SHUNT  = 3,           ///< This signal is a combined normal/shunt signal, in shunt mode
+	TRSLAI_BURIED          = 4,           ///< Directed underground signal in a joined exit reservation.
 };
+
+/** A station interval on an elevated deck, stored in the station item's auxiliary field. */
+static constexpr uint16_t LOOKAHEAD_BRIDGE_PLATFORM = 1;
 
 struct TrainReservationLookAheadItem {
 	int32_t start;
@@ -84,6 +88,7 @@ enum class TrainReservationLookAheadFlag : uint8_t {
 	DepotEnd                        = 1,  ///< Reservation ends at a depot
 	ApplyAdvisory                   = 2,  ///< Apply advisory speed limit on next iteration
 	Chunnel                         = 3,  ///< Reservation ends at a signalled chunnel entrance
+	BuriedExitApproach              = 5,  ///< Surface PBS acquired from the last block of a manually laid tunnel.
 	TunnelBridgeCombinedDefer       = 4,  ///< Deferred combined normal/shunt tunnel/bridge exit
 };
 using TrainReservationLookAheadFlags = EnumBitSet<TrainReservationLookAheadFlag, uint16_t>;
@@ -174,6 +179,8 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res = null
 Train *FindForeignTrainOnReservation(const Train *v);
 void ApplyAvailableFreeTunnelBridgeTiles(TrainReservationLookAhead *lookahead, int free_tiles, TileIndex tile, TileIndex end);
 int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_position);
+int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);
+uint16_t GetSignalLookAheadFlags(uint8_t style);
 void SetTrainReservationLookaheadEnd(Train *v);
 void FillTrainReservationLookAhead(Train *v);
 bool TrainReservationPassesThroughTile(const Train *v, TileIndex search_tile, Track search_track = INVALID_TRACK);

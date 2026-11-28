@@ -13,6 +13,8 @@
 #include "textbuf_gui.h"
 #include "vehiclelist.h"
 #include "vehicle_gui.h"
+#include "train.h"
+#include "underground_reservation.h"
 #include "viewport_func.h"
 #include "strings_func.h"
 #include "command_func.h"
@@ -21,6 +23,8 @@
 #include "window_func.h"
 #include "station_base.h"
 #include "waypoint_base.h"
+#include "waypoint_func.h"
+
 #include "waypoint_cmd.h"
 #include "departures_gui.h"
 #include "newgrf_debug.h"
@@ -312,11 +316,101 @@ static WindowDesc _waypoint_view_desc(__FILE__, __LINE__,
 	_nested_waypoint_view_widgets
 );
 
+/** An underground service bay has a facility identity even when another depot
+ * occupies the same map coordinates at a different height. */
+struct BuriedDepotWindow : Window {
+	explicit BuriedDepotWindow(WindowDesc &desc, WindowNumber number) : Window(desc)
+	{
+		this->InitNested(number);
+		this->owner = Waypoint::Get(number)->owner;
+	}
+
+	const Train *GetOccupant() const
+	{
+		const Waypoint *wp = Waypoint::Get(this->window_number);
+		for (const Train *train : VehiclesOnTile<VehicleType::Train>(wp->xy)) {
+			const auto *depot = train->GetBuriedDepot();
+			if (depot != nullptr && depot->facility == wp->index.base() && train->IsMovingFront()) return train->Primary();
+		}
+		if (_underground_reservations.GetReservedTracks(wp->xy, wp->buried_level) == TRACK_BIT_NONE) return nullptr;
+		for (const auto &entry : _underground_reservations.Claims()) {
+			const Train *train = Train::GetIfValid(entry.first);
+			if (train == nullptr) continue;
+			const Train *front = train->GetMovingFront();
+			if (front->vehstatus.Test(VehState::Hidden) && TileVirtXY(front->x_pos, front->y_pos) == wp->xy &&
+					front->z_pos == wp->buried_level * int(TILE_HEIGHT)) return train;
+		}
+		return nullptr;
+	}
+
+	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
+	{
+		if (widget == WID_W_CAPTION) return GetString(STR_WAYPOINT_VIEW_CAPTION, this->window_number);
+		return Window::GetWidgetString(widget, stringid);
+	}
+
+	void DrawWidget(const Rect &r, WidgetID widget) const override
+	{
+		if (widget != WID_W_VIEWPORT) return;
+		const Train *train = this->GetOccupant();
+		if (train == nullptr) return;
+		DrawString(r.left + WidgetDimensions::scaled.framerect.left, r.right, r.top, GetString(STR_VEHICLE_NAME, train->index));
+		Rect image = r;
+		image.top += GetCharacterHeight(FontSize::Normal);
+		DrawVehicleImage(train, image, VehicleID::Invalid(), EngineImageType::InDetails, 0);
+	}
+
+	void OnGameTick() override
+	{
+		const Train *train = this->GetOccupant();
+		const VehicleID next = train == nullptr ? VehicleID::Invalid() : train->index;
+		if (next != this->occupant) {
+			this->occupant = next;
+			this->SetWidgetDirty(WID_W_VIEWPORT);
+		}
+	}
+
+	void OnClick(Point, WidgetID widget, int) override
+	{
+		if (widget == WID_W_RENAME) {
+			ShowBuriedDepotStockWindow(Waypoint::Get(this->window_number)->index);
+		} else if (widget == WID_W_VIEWPORT) {
+			if (const Train *train = this->GetOccupant()) ShowVehicleViewWindow(train);
+		} else if (widget == WID_W_SHOW_VEHICLES) {
+			ShowVehicleListWindow(this->owner, VehicleType::Train, StationID{static_cast<uint16_t>(this->window_number)});
+		}
+	}
+private:
+	VehicleID occupant = VehicleID::Invalid();
+};
+
+static constexpr std::initializer_list<NWidgetPart> _buried_depot_widgets = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::Grey),
+		NWidget(WWT_CAPTION, Colours::Grey, WID_W_CAPTION),
+		NWidget(WWT_SHADEBOX, Colours::Grey),
+		NWidget(WWT_STICKYBOX, Colours::Grey),
+	EndContainer(),
+	NWidget(WWT_PANEL, Colours::Grey, WID_W_VIEWPORT), SetMinimalSize(280, 52), SetResize(1, 0), SetFill(1, 0), EndContainer(),
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_W_RENAME), SetFill(1, 0), SetResize(1, 0), SetStringTip(STR_DEPOT_TRAIN_NEW_VEHICLES_BUTTON),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_W_SHOW_VEHICLES), SetFill(1, 0), SetResize(1, 0), SetStringTip(STR_TRAIN, STR_STATION_VIEW_SCHEDULED_TRAINS_TOOLTIP),
+		NWidget(WWT_RESIZEBOX, Colours::Grey),
+	EndContainer(),
+};
+
+static WindowDesc _buried_depot_desc(__FILE__, __LINE__, WindowPosition::Automatic, "view_buried_depot", 280, 80,
+	WindowClass::WaypointView, WindowClass::None, {}, _buried_depot_widgets);
+
 /**
  * Show the window for the given waypoint.
  * @param wp The waypoint to show the window for.
  */
 void ShowWaypointWindow(const Waypoint *wp)
 {
-	AllocateWindowDescFront<WaypointWindow>(_waypoint_view_desc, wp->index);
+	if (IsUndergroundMaintenanceDepot(wp->index)) {
+		AllocateWindowDescFront<BuriedDepotWindow>(_buried_depot_desc, wp->index);
+	} else {
+		AllocateWindowDescFront<WaypointWindow>(_waypoint_view_desc, wp->index);
+	}
 }

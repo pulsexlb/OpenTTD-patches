@@ -27,6 +27,7 @@
 #include "company_gui.h"
 #include "cheat_type.h"
 #include "object.h"
+#include "underground_rail.h"
 #include "object_cmd.h"
 #include "cargopacket.h"
 #include "core/random_func.hpp"
@@ -574,6 +575,10 @@ Foundation GetFoundation_Object(TileIndex tile, Slope tileh);
 /** @copydoc DrawTileProc */
 static void DrawTile_Object(TileInfo *ti, DrawTileProcParams params)
 {
+	if (!_unfinished_portals.empty()) {
+		auto it = _unfinished_portals.find(ti->tile);
+		if (it != _unfinished_portals.end()) { DrawUnfinishedPortal(ti, it->second); return; }
+	}
 	const Object *obj = Object::GetByTile(ti->tile);
 	ObjectType type = obj->type;
 	const ObjectSpec *spec = ObjectSpec::Get(type);
@@ -697,6 +702,7 @@ Foundation GetFoundation_Object(TileIndex tile, Slope tileh)
  */
 static void ReallyClearObjectTile(Object *o)
 {
+	_unfinished_portals.erase(o->location.tile);
 	Object::DecTypeCount(o->type);
 	for (TileIndex tile_cur : o->location) {
 		DeleteNewGRFInspectWindow(GrfSpecFeature::Objects, tile_cur.base());
@@ -704,6 +710,12 @@ static void ReallyClearObjectTile(Object *o)
 		MakeWaterKeepingClass(tile_cur, GetTileOwner(tile_cur));
 	}
 	delete o;
+}
+
+void RemoveUnfinishedPortal(TileIndex tile)
+{
+	assert(_unfinished_portals.contains(tile) && IsObjectType(tile, OBJECT_OWNED_LAND));
+	ReallyClearObjectTile(Object::GetByTile(tile));
 }
 
 std::vector<ClearedObjectArea> _cleared_object_areas;
@@ -751,7 +763,8 @@ static CommandCost ClearTile_Object(TileIndex tile, DoCommandFlags flags)
 	const ObjectSpec *spec = ObjectSpec::Get(type);
 
 	CommandCost cost(ExpensesType::Construction, spec->GetClearCost() * ta.w * ta.h / 5);
-	if (spec->flags.Test(ObjectFlag::ClearIncome)) cost.MultiplyCost(-1); // They get an income!
+	if (_unfinished_portals.contains(tile)) cost = CommandCost(ExpensesType::Construction, _price[Price::ClearRail]);
+	else if (spec->flags.Test(ObjectFlag::ClearIncome)) cost.MultiplyCost(-1); // They get an income!
 
 	/* Towns can't remove any objects. */
 	if (_current_company == OWNER_TOWN) return CMD_ERROR;
@@ -871,6 +884,21 @@ static void GetTileDesc_Object(TileIndex tile, TileDesc &td)
 {
 	const ObjectSpec *spec = ObjectSpec::GetByTile(tile);
 	td.str = spec->name;
+	if (_unfinished_portals.contains(tile)) {
+		const auto routes = FindUndergroundConnections(tile);
+		td.str = STR_RAIL_UNDERGROUND;
+		if (routes.exits.empty()) {
+			if (HasIncomingUndergroundConnection(tile)) {
+				td.str = STR_UNDERGROUND_EXIT_ONLY;
+			} else if (routes.has_junction) {
+				td.str = STR_UNDERGROUND_BRANCH_NO_EXIT;
+			}
+		} else if (routes.has_junction) {
+			td.str = STR_UNDERGROUND_BRANCH_EXITS;
+			td.dparam[0] = routes.exits.size();
+			td.dparam[1] = std::ranges::min_element(routes.exits, {}, [](const auto &entry) { return entry.second; })->second;
+		}
+	}
 	td.owner[0] = GetTileOwner(tile);
 	td.build_date = Object::GetByTile(tile)->build_date;
 
@@ -1307,6 +1335,7 @@ static int GetObjectEffectiveZ(TileIndex tile, const ObjectSpec *spec, int z, Sl
 /** @copydoc TerraformTileProc */
 static CommandCost TerraformTile_Object(TileIndex tile, DoCommandFlags flags, int z_new, Slope tileh_new)
 {
+	if (_unfinished_portals.contains(tile)) return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
 	ObjectType type = GetObjectType(tile);
 
 	auto update_water_class = [&]() {

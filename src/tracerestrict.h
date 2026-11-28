@@ -877,6 +877,7 @@ enum class TraceRestrictProgramInputFlag : uint8_t {
 	PassedStop,             ///< Train has passed stop
 	InvertDrivingDirection, ///< Invert whether train is considered to be driving backwards
 	NativeRouteChoice,      ///< Authoritative native rail route selection; not a reachability query.
+	StationDepartureDirection, ///< Read-only direction choice before requesting a departure path.
 };
 using TraceRestrictProgramInputFlags = EnumBitSet<TraceRestrictProgramInputFlag, uint8_t>;
 
@@ -936,6 +937,7 @@ public:
 struct TraceRestrictProgramInput {
 	typedef TileIndex PreviousSignalProc(const Train *v, const void *ptr, TraceRestrictPBSEntrySignalAuxField mode);
 
+	Owner buried_signal_owner = INVALID_OWNER; ///< Owner of the facing underground signal, when applicable.
 	TileIndex tile;                               ///< Tile of restrict signal, for direction testing
 	Trackdir trackdir;                            ///< Track direction on tile of restrict signal, for direction testing
 	TraceRestrictProgramInputFlags input_flags;   ///< Input flags
@@ -1006,7 +1008,7 @@ public:
 		this->references.push_back(ref_id);
 	}
 
-	void DecrementRefCount(TraceRestrictRefId ref_id);
+	void DecrementRefCount(TraceRestrictRefId ref_id, Owner backup_owner = INVALID_OWNER);
 
 	static CommandCost Validate(const std::span<const TraceRestrictProgramItem> items, TraceRestrictProgramActionsUsedFlags &actions_used_flags);
 
@@ -1412,6 +1414,9 @@ bool TraceRestrictRemoveProgramMapping(TraceRestrictRefId ref);
 
 TraceRestrictProgram *GetTraceRestrictProgram(TraceRestrictRefId ref, bool create_new);
 
+struct BuriedTrack;
+TraceRestrictProgram *GetBuriedSignalProgram(const BuriedTrack &rail, Track track);
+void RemoveBuriedSignalProgram(BuriedTrack &rail, Track track);
 void TraceRestrictNotifySignalRemoval(TileIndex tile, Track track);
 
 inline bool IsRestrictedSignalTile(TileIndex t)
@@ -1443,7 +1448,7 @@ CommandCost TraceRestrictProgramMoveItemAt(std::vector<TraceRestrictProgramItem>
 CommandCost TraceRestrictProgramDuplicateItemAt(std::vector<TraceRestrictProgramItem> &items, uint32_t offset);
 bool TraceRestrictProgramDuplicateItemAtDryRun(const std::vector<TraceRestrictProgramItem> &items, uint32_t offset);
 
-void ShowTraceRestrictProgramWindow(TileIndex tile, Track track);
+void ShowTraceRestrictProgramWindow(TileIndex tile, Track track, int level = INT16_MIN);
 
 int GetTraceRestrictTimeDateValue(TraceRestrictTimeDateValueField type);
 int GetTraceRestrictTimeDateValueFromStateTicks(TraceRestrictTimeDateValueField type, StateTicks state_ticks);

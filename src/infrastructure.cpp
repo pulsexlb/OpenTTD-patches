@@ -26,6 +26,7 @@
 #include "order_dest_func.h"
 #include "strings_func.h"
 #include "scope.h"
+#include "underground_rail.h"
 
 #include "table/strings.h"
 
@@ -60,14 +61,25 @@ void PayStationSharingFee(Vehicle *v, const Station *st)
 	PaySharingFee(v, st->owner, (cost << 8) / DAY_TICKS);
 }
 
+/** Underground vehicles can have a storage tile unrelated to the physical rail. */
+static Owner GetTrainInfrastructureOwner(const Train *train)
+{
+	if (const auto *depot = train->GetBuriedDepot(); depot != nullptr) return Owner{depot->owner};
+	if (IsTrainOnBuriedRail(train)) {
+		const auto rail = FindBuriedTile(GetUndergroundDisplayLevel(train->z_pos), TileVirtXY(train->x_pos, train->y_pos));
+		if (rail != _buried_tracks.end()) return Owner{rail->second.owner};
+	}
+	return GetTileOwner(train->tile);
+}
+
 /**
  * Pay the daily fee for trains on foreign tracks.
  * @param v The vehicle to pay the fee for.
  */
 void PayDailyTrackSharingFee(Train *v)
 {
-	Owner owner = GetTileOwner(v->tile);
-	if (owner == v->owner) return;
+	const Owner owner = GetTrainInfrastructureOwner(v);
+	if (owner == v->owner || !Company::IsValidID(owner)) return;
 	Money cost = _settings_game.economy.sharing_fee[to_underlying(VehicleType::Train)] << 8;
 	/* Cost is calculated per 1000 tonnes */
 	cost = (cost * v->gcache.cached_weight) / 1000;
@@ -89,7 +101,13 @@ static bool VehiclePositionIsAllowed(const Vehicle *v, Owner owner = INVALID_OWN
 			if (Train::From(v)->IsVirtualOrCarried()) return true;
 			for (const Vehicle *u = v; u != nullptr; u = u->Next()) {
 				if (!IsValidTile(u->tile)) continue;
-				if (!IsInfraTileUsageAllowed(VehicleType::Train, v->owner, u->tile) || GetTileOwner(u->tile) == owner) return false;
+				const auto *part = Train::From(u);
+				if (IsTrainOnBuriedRail(part) || part->GetBuriedDepot() != nullptr) {
+					const Owner rail_owner = GetTrainInfrastructureOwner(part);
+					if (rail_owner == owner || !IsInfraUsageAllowed(VehicleType::Train, v->owner, rail_owner)) return false;
+				} else if (!IsInfraTileUsageAllowed(VehicleType::Train, v->owner, u->tile) || GetTileOwner(u->tile) == owner) {
+					return false;
+				}
 			}
 			return true;
 		case VehicleType::Road:

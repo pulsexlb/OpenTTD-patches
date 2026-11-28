@@ -8,9 +8,14 @@
 /** @file station.cpp Implementation of the station base class. */
 
 #include "stdafx.h"
+#include "waypoint_func.h"
+#include "waypoint_base.h"
+#include "underground_rail.h"
 #include "company_func.h"
 #include "company_base.h"
 #include "roadveh.h"
+#include "train.h"
+#include "station_func.h"
 #include "viewport_func.h"
 #include "viewport_kdtree.h"
 #include "date_func.h"
@@ -37,6 +42,7 @@
 
 #include "table/strings.h"
 
+#include "bridge_map.h"
 #include "safeguards.h"
 
 /** The pool of stations. */
@@ -88,6 +94,145 @@ Station::Station(StationID index, TileIndex tile) :
 	/* this->random_bits is set in Station::AddFacility() */
 }
 
+/** The track on a bridge is addressed by its ramps, its platform graphics by deck tile. */
+static std::map<TileIndex, std::map<TileIndex, Station *>> _bridge_platform_ramps;
+static std::map<TileIndex, Station *> _bridge_platform_tiles;
+
+Station *GetBridgePlatform(TileIndex tile)
+{
+	auto it = _bridge_platform_tiles.find(tile);
+	return it == _bridge_platform_tiles.end() ? nullptr : it->second;
+}
+
+Station *GetBridgePlatformByRamp(TileIndex ramp)
+{
+	auto it = _bridge_platform_ramps.find(ramp);
+	if (it == _bridge_platform_ramps.end()) return nullptr;
+	const auto &platforms = it->second;
+	return ramp < platforms.begin()->first ? platforms.begin()->second : platforms.rbegin()->second;
+}
+
+static std::map<TileIndex, TileArea> _bridge_platform_areas;
+
+TileArea GetBridgePlatformArea(TileIndex tile, const Station *st)
+{
+	auto ramps = _bridge_platform_ramps.find(tile);
+	if (ramps != _bridge_platform_ramps.end()) {
+		const auto &spans = ramps->second;
+		if (tile < spans.begin()->first) {
+			for (const auto &[first, station] : spans) if (station == st) return _bridge_platform_areas.at(first);
+		} else {
+			for (auto it = spans.rbegin(); it != spans.rend(); ++it) if (it->second == st) return _bridge_platform_areas.at(it->first);
+		}
+	} else if (GetBridgePlatform(tile) == st) {
+		auto it = _bridge_platform_areas.find(tile);
+		if (it != _bridge_platform_areas.end()) return it->second;
+	}
+	return TileArea(INVALID_TILE, 0, 0);
+}
+
+static std::map<TileIndex, Waypoint *> _bridge_waypoint_tiles;
+static std::map<TileIndex, std::map<TileIndex, Waypoint *>> _bridge_waypoint_ramps;
+
+Waypoint *GetBridgeWaypoint(TileIndex tile)
+{
+	const auto it = _bridge_waypoint_tiles.find(tile);
+	return it == _bridge_waypoint_tiles.end() ? nullptr : it->second;
+}
+
+Waypoint *GetBridgeWaypointByRamp(TileIndex ramp)
+{
+	const auto it = _bridge_waypoint_ramps.find(ramp);
+	if (it == _bridge_waypoint_ramps.end()) return nullptr;
+	const auto &waypoints = it->second;
+	return ramp < waypoints.begin()->first ? waypoints.begin()->second : waypoints.rbegin()->second;
+}
+
+const Waypoint *GetTrainBridgeWaypoint(const Train *part)
+{
+	if (part->track != TRACK_BIT_WORMHOLE || !IsRailBridgeHeadTile(part->tile)) return nullptr;
+	const auto *wp = GetBridgeWaypoint(TileVirtXY(part->x_pos, part->y_pos));
+	if (wp == nullptr || wp->bridge_ramp != std::min(part->tile, GetOtherBridgeEnd(part->tile))) return nullptr;
+	return wp;
+}
+
+void Waypoint::IndexBridgeWaypoint(bool add)
+{
+	for (TileIndex tile : this->train_station) {
+		if (add) _bridge_waypoint_tiles.emplace(tile, this);
+		else _bridge_waypoint_tiles.erase(tile);
+	}
+	if (CleaningPool()) {
+		_bridge_waypoint_ramps.clear();
+		return;
+	}
+	for (TileIndex ramp : {this->bridge_ramp, GetOtherBridgeEnd(this->bridge_ramp)}) {
+		if (add) {
+			_bridge_waypoint_ramps[ramp].emplace(this->train_station.tile, this);
+		} else {
+			auto it = _bridge_waypoint_ramps.find(ramp);
+			it->second.erase(this->train_station.tile);
+			if (it->second.empty()) _bridge_waypoint_ramps.erase(it);
+		}
+	}
+}
+
+/** Resolve the platform at the vehicle position, or the upcoming platform on its current bridge. */
+TileArea GetLayeredRailPlatformArea(const Train *part, const BaseStation *station, bool approaching)
+{
+	const TileIndex tile = TileVirtXY(part->x_pos, part->y_pos);
+	if (station->buried_level != INT16_MIN && part->vehstatus.Test(VehState::Hidden) &&
+			part->z_pos % int(TILE_HEIGHT) == 0) {
+		return GetBuriedPlatformExtent(part->z_pos / int(TILE_HEIGHT), tile, station->index.base());
+	}
+	if (Waypoint::IsExpected(station) && part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
+		const auto *wp = Waypoint::From(station);
+		const TileIndex north = std::min(part->tile, GetOtherBridgeEnd(part->tile));
+		if (wp->bridge_ramp == north && (approaching || wp->train_station.Contains(tile))) return wp->train_station;
+	}
+	if (Station::IsExpected(station) && part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
+		const auto *st = Station::From(station);
+		if (st->platform_bridge != INVALID_TILE) {
+			auto area = GetBridgePlatformArea(tile, st);
+			if (area.IsEmpty() && approaching) area = GetBridgePlatformArea(part->tile, st);
+			return area;
+		}
+	}
+	return {};
+}
+
+void Station::IndexBridgePlatform(bool add)
+{
+	for (TileIndex tile : this->bridge_platform_tiles) {
+		const TileIndex north = GetNorthernBridgeEnd(tile);
+		const TileIndexDiff step = TileOffsByAxis(DiagDirToAxis(GetTunnelBridgeDirection(north)));
+		if (std::binary_search(this->bridge_platform_tiles.begin(), this->bridge_platform_tiles.end(), tile - step) &&
+				GetNorthernBridgeEnd(tile - step) == north) continue;
+		TileIndex last = tile;
+		while (std::binary_search(this->bridge_platform_tiles.begin(), this->bridge_platform_tiles.end(), last + step) &&
+				GetNorthernBridgeEnd(last + step) == north) last += step;
+		const TileArea area(tile, last);
+		for (TileIndex ramp : {north, GetOtherBridgeEnd(north)}) {
+			if (add) _bridge_platform_ramps[ramp].emplace(tile, this);
+			else {
+				auto it = _bridge_platform_ramps.find(ramp);
+				assert(it != _bridge_platform_ramps.end());
+				it->second.erase(tile);
+				if (it->second.empty()) _bridge_platform_ramps.erase(it);
+			}
+		}
+		for (TileIndex part : area) {
+			if (add) {
+				_bridge_platform_tiles.emplace(part, this);
+				_bridge_platform_areas.emplace(part, area);
+			} else {
+				_bridge_platform_tiles.erase(part);
+				_bridge_platform_areas.erase(part);
+			}
+		}
+	}
+}
+
 /**
  * Clean up a station by clearing vehicle orders, invalidating windows and
  * removing link stats.
@@ -97,6 +242,13 @@ Station::Station(StationID index, TileIndex tile) :
  */
 Station::~Station()
 {
+	if (this->platform_bridge != INVALID_TILE) {
+		if (CleaningPool()) {
+			_bridge_platform_tiles.clear();
+			_bridge_platform_areas.clear();
+			_bridge_platform_ramps.clear();
+		} else this->IndexBridgePlatform(false);
+	}
 	if (CleaningPool()) {
 		for (GoodsEntry &ge : this->goods) {
 			if (ge.data != nullptr) ge.data->cargo.OnCleanPool();
@@ -587,6 +739,20 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 		this->catchment_tiles.SetTiles(ta2);
 	}
 
+	if (this->platform_bridge != INVALID_TILE) {
+		this->station_tiles += this->bridge_platform_tiles.size();
+		for (TileIndex tile : this->bridge_platform_tiles) this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(this->GetCatchmentRadius()));
+	}
+
+	for (auto level : this->buried_levels) {
+		for (TileIndex tile : this->train_station) {
+			auto rail = _buried_tracks.find({level, tile});
+			if (rail == _buried_tracks.end() || rail->second.facility != this->index.base()) continue;
+			++this->station_tiles;
+			this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(this->GetCatchmentRadius()));
+		}
+	}
+
 	/* Search catchment tiles for towns and industries */
 	BitmapTileIterator it(this->catchment_tiles);
 	for (TileIndex tile = it; tile != INVALID_TILE; tile = ++it) {
@@ -710,7 +876,13 @@ CommandCost StationRect::BeforeAddRect(TileIndex tile, int w, int h, StationRect
 /* static */ bool StationRect::ScanForStationTiles(StationID st_id, int left_a, int top_a, int right_a, int bottom_a)
 {
 	TileArea ta(TileXY(left_a, top_a), TileXY(right_a, bottom_a));
+	const auto *st = BaseStation::Get(st_id);
 	for (TileIndex tile : ta) {
+		for (auto level : st->buried_levels) {
+			auto it = _buried_tracks.find({level, tile});
+			if (it != _buried_tracks.end() && it->second.facility == st_id.base()) return true;
+		}
+		if (const Station *deck = GetBridgePlatform(tile); deck != nullptr && deck->index == st_id) return true;
 		if (IsTileType(tile, TileType::Station) && GetStationIndex(tile) == st_id) return true;
 	}
 

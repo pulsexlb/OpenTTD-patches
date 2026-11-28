@@ -90,6 +90,8 @@ class PassengerServices {
 		uint section; ///< Order offset in this train's forecast.
 		OrderListID schedule; ///< Plan this departure was sold against.
 		const Order *number_change; ///< Last explicit number change up to this particular departure.
+		int64_t exclusive_slot_tick; ///< Absolute dispatch time, or -1 for unrestricted departures.
+		int64_t slot_ready; ///< Expected readiness at the dispatch order, before waiting for the slot.
 	};
 	struct Service {
 		VehicleID train;
@@ -174,7 +176,9 @@ public:
 	PassengerJourney Choose(StationID from, StationID to, std::string *service_number = nullptr, bool interchange_only = false, PassengerRouteHint *hint = nullptr, bool held = false) const;
 	class ReplayCache {
 		RouteDistances distances;
+		std::map<std::pair<VehicleID, VehicleOrderID>, bool> shared_departures;
 		std::map<VehicleID, Service> services;
+		bool CanSellSharedDeparture(const Vehicle &vehicle, const Call &board);
 		const Service &GetService(const Vehicle &v, bool refresh = false);
 	public:
 		std::string_view BookedNumber(const PassengerTicket &ticket, StationID station);

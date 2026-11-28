@@ -21,7 +21,11 @@ enum WaypointFlags : uint8_t {
 };
 
 /** Representation of a waypoint. */
+bool IsUndergroundMaintenanceDepot(StationID id);
+
 struct Waypoint final : SpecializedStation<Waypoint, true> {
+	TileIndex bridge_ramp = INVALID_TILE; ///< Northern ramp of this independent deck waypoint.
+	void IndexBridgeWaypoint(bool add);
 	uint16_t town_cn = 0;          ///< The N-1th waypoint for this town (consecutive number)
 	uint16_t waypoint_flags{};     ///< Waypoint flags, see WaypointFlags
 	TileArea road_waypoint_area{}; ///< Tile area the road waypoint part covers
@@ -77,5 +81,7 @@ struct Waypoint final : SpecializedStation<Waypoint, true> {
 		return this->string_id == wp->string_id;
 	}
 };
+
+Waypoint *FindDeletedWaypointCloseTo(TileIndex tile, StringID str, CompanyID cid, bool is_road);
 
 #endif /* WAYPOINT_BASE_H */

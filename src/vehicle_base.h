@@ -241,6 +241,7 @@ struct ClosestDepot {
 	DestinationID destination{}; ///< The DestinationID as used for orders.
 	bool reverse = false;
 	bool found = false;
+	bool buried = false;
 
 	ClosestDepot() = default;
 

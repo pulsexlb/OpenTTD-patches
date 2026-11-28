@@ -11,6 +11,7 @@
 #define YAPF_H
 
 #include "../../direction_type.h"
+#include "../../waypoint_func.h"
 #include "../../track_type.h"
 #include "../../vehicle_type.h"
 #include "../../ship.h"
@@ -103,6 +104,7 @@ FindDepotData YapfRoadVehicleFindNearestDepot(const RoadVehicle *v, int max_pena
  *                     was reached and no depot was seen)
  * @return             the data about the depot
  */
+FindDepotData YapfTrainFindDepotFrom(const Train *v, TileIndex tile, Trackdir td, int max_cost);
 FindDepotData YapfTrainFindNearestDepot(const Train *v, int max_distance);
 
 /**
@@ -110,7 +112,7 @@ FindDepotData YapfTrainFindNearestDepot(const Train *v, int max_distance);
  * @param v the train leaving the station
  * @return true if reversing is better
  */
-bool YapfTrainCheckReverse(const Train *v);
+bool YapfTrainCheckReverse(const Train *v, bool station_departure = false);
 
 bool YapfTrainCheckDepotReverse(const Train *v, TileIndex forward_depot, TileIndex reverse_depot);
 

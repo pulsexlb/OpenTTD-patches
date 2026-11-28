@@ -8,6 +8,7 @@
 /** @file tracerestrict_sl.cpp Code handling saving and loading of trace restrict programs */
 
 #include "../stdafx.h"
+#include "../underground_rail.h"
 #include "../tracerestrict.h"
 #include "../tracerestrict_overtaking.h"
 #include "../tracerestrict_backup.h"
@@ -341,6 +342,15 @@ void AfterLoadTraceRestrict()
 {
 	for (const auto &it : _tracerestrictprogram_mapping) {
 		TraceRestrictProgram::Get(it.second.program_id)->IncrementRefCount(it.first);
+	}
+
+	for (const auto &[key, rail] : _buried_tracks) {
+		for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
+			if (rail.signal_programs[track] == 0) continue;
+			auto *prog = GetBuriedSignalProgram(rail, track);
+			if (prog == nullptr || prog->GetReferenceCount() != 0 || !HasBit(rail.signals | (rail.signals >> 8), track)) SlErrorCorrupt("Invalid underground signal program");
+			prog->IncrementRefCount(MakeTraceRestrictRefId(rail.tile, track));
+		}
 	}
 
 	for (const TraceRestrictCompanyBackups &backups : _tracerestrict_backups) {

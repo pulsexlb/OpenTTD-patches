@@ -21,6 +21,7 @@
 #include "pbs.h"
 
 struct Train;
+bool IsTrainOnBuriedRail(const Train *part);
 enum class ClientID : uint32_t;
 
 /** Rail vehicle flags. */
@@ -298,6 +299,15 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	void GetImage(Direction direction, EngineImageType image_type, VehicleSpriteSeq *result) const override;
 	int GetDisplaySpeed() const override { return this->gcache.last_speed; }
 	int GetDisplayMaxSpeed() const override { return this->vcache.cached_max_speed; }
+	RailType GetRunningRailType() const
+	{
+		if (this->track == TRACK_BIT_DEPOT || (this->vehstatus.Test(VehState::Hidden) && IsTrainOnBuriedRail(this))) return this->GetUndergroundRunningRailType();
+		return GetRailTypeByTrackBit(this->tile, this->track);
+	}
+	const struct BuriedTrack *GetBuriedDepot() const;
+	DiagDirection GetDepotFacing() const;
+	RailType GetUndergroundRunningRailType() const;
+
 	uint16_t GetDisplayPower() const { return this->GetPower() + this->GetPoweredPartPower(); }
 	Money GetRunningCost() const override;
 	int GetCursorImageOffset() const;
@@ -572,7 +582,7 @@ protected: // These functions should not be called outside acceleration code.
 	inline uint16_t GetPower() const
 	{
 		/* Power is not added for articulated parts */
-		if (!this->IsArticulatedPart() && (this->IsVirtual() || HasPowerOnRail(this->railtypes, GetRailTypeByTrackBit(this->tile, this->track)))) {
+		if (!this->IsArticulatedPart() && (this->IsVirtual() || HasPowerOnRail(this->railtypes, this->GetRunningRailType()))) {
 			uint16_t power = GetVehicleProperty(this, PROP_TRAIN_POWER, RailVehInfo(this->engine_type)->power);
 			/* Halve power for multiheaded parts */
 			if (this->IsMultiheaded()) power /= 2;
@@ -589,7 +599,7 @@ protected: // These functions should not be called outside acceleration code.
 	inline uint16_t GetPoweredPartPower() const
 	{
 		/* For powered wagons the engine defines the type of engine (i.e. railtype) */
-		if (this->flags.Test(VehicleRailFlag::PoweredWagon) && (this->IsVirtual() || HasPowerOnRail(this->railtypes, GetRailTypeByTrackBit(this->tile, this->track)))) {
+		if (this->flags.Test(VehicleRailFlag::PoweredWagon) && (this->IsVirtual() || HasPowerOnRail(this->railtypes, this->GetRunningRailType()))) {
 			return RailVehInfo(this->gcache.first_engine)->pow_wag_power;
 		}
 
@@ -675,7 +685,7 @@ protected: // These functions should not be called outside acceleration code.
 	 */
 	inline uint16_t GetMaxTrackSpeed() const
 	{
-		return GetRailTypeInfo(GetRailTypeByTrackBit(this->tile, this->track))->max_speed;
+		return GetRailTypeInfo(this->GetRunningRailType())->max_speed;
 	}
 
 	/**
@@ -833,5 +843,7 @@ int GetTrainRealisticAccelerationAtSpeed(const int speed, const int mass, const 
 int GetTrainEstimatedMaxAchievableSpeed(const Train *train, int mass, const int speed_cap);
 int64_t GetTrainPowerToWeightRatio(const Train *train, int mass);
 int64_t GetTrainMaxTractiveEffortToWeightRatio(const Train *train, int mass);
+
+bool HandleRailWaypointEntry(Train *consist, StationID station, uint clearance = 0);
 
 #endif /* TRAIN_H */

@@ -8,6 +8,7 @@
 /** @file signal.cpp Functions related to rail signals updating. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
 #include "debug.h"
 #include "station_map.h"
 #include "tunnelbridge_map.h"
@@ -1106,6 +1107,9 @@ static SigSegState UpdateSignalsInBuffer(Owner owner)
 				[[fallthrough]];
 
 			default:
+				/* A structure-centre update has no adjacent side. The structure
+				 * may have been removed or replaced before the buffer is drained. */
+				if (dir == DiagDirection::Invalid) continue;
 				/* jump to next tile */
 				tile = tile + TileOffsByDiagDir(dir);
 				dir = ReverseDiagDir(dir);
@@ -1857,6 +1861,9 @@ static bool RemapNewSignalStyles(const std::array<NewSignalStyleMapping, MAX_NEW
 
 	auto populate_usage_table = [&]() {
 		usage_table_populated = true;
+		for (const auto &[key, rail] : _buried_tracks) {
+			for (auto style : rail.signal_styles) if (style != 0) usage_table[style - 1] = true;
+		}
 
 		const uint32_t map_size = Map::Size();
 		for (TileIndex t(0); t < map_size; t++) {
@@ -1916,6 +1923,12 @@ static bool RemapNewSignalStyles(const std::array<NewSignalStyleMapping, MAX_NEW
 
 	bool signal_remapped = false;
 	if (do_remap) {
+		for (auto &[key, rail] : _buried_tracks) {
+			for (auto &style : rail.signal_styles) {
+				signal_remapped |= style != remap_table[style];
+				style = remap_table[style];
+			}
+		}
 		const uint32_t map_size = Map::Size();
 		for (TileIndex t(0); t < map_size; t++) {
 			if (IsTileType(t, TileType::Railway) && HasSignals(t)) {

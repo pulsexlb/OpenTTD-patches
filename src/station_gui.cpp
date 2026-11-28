@@ -8,6 +8,7 @@
 /** @file station_gui.cpp The GUI for stations. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
 #include "debug.h"
 #include "gui.h"
 #include "querystring_gui.h"
@@ -142,6 +143,15 @@ void FindStationsAroundSelection()
 	/* Tile area for TileHighlightData */
 	TileArea location(TileVirtXY(_thd.pos.x, _thd.pos.y), _thd.size.x / TILE_SIZE - 1, _thd.size.y / TILE_SIZE - 1);
 
+	if constexpr (std::is_same_v<T, StationTypeFilter>) {
+		if (_underground_rail_view && GetTileMaxZ(location.tile) > _rail_slice_level) {
+			TileArea footprint(location.tile, std::max(1, _thd.size.x / int(TILE_SIZE)), std::max(1, _thd.size.y / int(TILE_SIZE)));
+			Station *adjacent = nullptr;
+			auto result = FindAdjacentUndergroundStation(footprint, _rail_slice_level, _local_company, adjacent);
+			SetViewportCatchmentSpecializedStation<Station>(result.Succeeded() ? adjacent : nullptr, true);
+			return;
+		}
+	}
 	/* If the current tile is already a station, then it must be the nearest station. */
 	if (IsTileType(location.tile, TileType::Station) && GetTileOwner(location.tile) == _local_company) {
 		typename T::StationType *st = T::StationType::GetByTile(location.tile);
@@ -1480,11 +1490,19 @@ struct StationViewWindow : public Window {
 		auto operator<=>(const ServiceKey &) const = default;
 	};
 	using ServicePath = std::vector<ServiceKey>;
+
+	/** Depth below the optional public service number, starting with the train row. */
+	static size_t BookedTrainDepth(const ServicePath &path)
+	{
+		return path.size() - (!path.empty() && !path.front().number.empty() ? 1 : 0);
+	}
 	struct ServiceNode {
 		uint count = 0;
 		bool expanded = false;
 		bool has_children = false;
 		bool untimed = false;
+		std::string number; ///< Public number of an individual trip.
+		bool show_empty = false; ///< Keep a booked service, train, or trip visible with zero current passengers.
 		std::map<ServiceKey, ServiceNode> children;
 		ServiceNode &Add(ServiceKey key, uint count)
 		{
@@ -1541,9 +1559,9 @@ struct StationViewWindow : public Window {
 				if (const Vehicle *train = Vehicle::GetIfValid(key.train); train != nullptr) {
 					/* A custom vehicle name replaces its fleet number in the standard formatter. */
 					if (train->name.empty()) {
-						result += GetString(key.visit == 0 ? STR_PASSENGER_DEPARTURE_NEXT : STR_PASSENGER_DEPARTURE_FOLLOWING, train->index);
+						result += GetString(STR_PASSENGER_DEPARTURE_NEXT, train->index);
 					} else {
-						result += GetString(key.visit == 0 ? STR_PASSENGER_DEPARTURE_NAMED : STR_PASSENGER_DEPARTURE_NAMED_FOLLOWING, train->index, train->unitnumber);
+						result += GetString(STR_PASSENGER_DEPARTURE_NAMED, train->index, train->unitnumber);
 					}
 				} else {
 					result += GetString(STR_PASSENGER_SERVICE_SCHEDULE, id);
@@ -1564,16 +1582,23 @@ struct StationViewWindow : public Window {
 	void AppendServiceRows(CargoType cargo, TicketSection section, const ServiceNode &parent, ServicePath &path)
 	{
 		using Entry = decltype(parent.children)::value_type;
+		const bool booked = section == TicketSection::Booked;
+		const bool trains = booked && BookedTrainDepth(path) == 0;
+		const bool departures = booked && BookedTrainDepth(path) == 1;
 		std::vector<const Entry *> siblings;
 		for (const auto &entry : parent.children) {
-			if (entry.second.count != 0) siblings.push_back(&entry);
+			if (entry.second.count != 0 || entry.second.show_empty) siblings.push_back(&entry);
 		}
 		auto rank = [&](const Entry *left, const Entry *right) {
+			if (departures) {
+				if (left->first.visit != right->first.visit) return left->first.visit < right->first.visit;
+				return left->first.call < right->first.call;
+			}
 			if (this->sortings[1] == CargoSortType::Count && left->second.count != right->second.count) return left->second.count < right->second.count;
 			if (path.empty()) {
 				const int cmp = StrNaturalCompare(left->first.number, right->first.number);
 				if (cmp != 0) return cmp < 0;
-			} else {
+			} else if (!trains) {
 				const Station *a = Station::GetIfValid(StationID{static_cast<uint16_t>(left->first.id)});
 				const Station *b = Station::GetIfValid(StationID{static_cast<uint16_t>(right->first.id)});
 				if (a != nullptr && b != nullptr) {
@@ -1585,16 +1610,28 @@ struct StationViewWindow : public Window {
 			}
 			return left->first < right->first;
 		};
-		std::sort(siblings.begin(), siblings.end(), [&](const Entry *a, const Entry *b) { return this->sort_orders[1] == SO_ASCENDING ? rank(a, b) : rank(b, a); });
+		std::sort(siblings.begin(), siblings.end(), [&](const Entry *a, const Entry *b) { return departures || this->sort_orders[1] == SO_ASCENDING ? rank(a, b) : rank(b, a); });
 		for (const Entry *entry : siblings) {
 			const auto &[key, node] = *entry;
 			path.push_back(key);
 			size_t depth = path.size();
 			if (section != TicketSection::Booked && depth > 1) ++depth; // Unbooked passengers have no boarding or alighting call.
-			const bool expandable = node.has_children || (depth == 1 && key.id != -3);
-			auto label = this->ServiceLabel(cargo, depth, key, node.count);
-			if (section == TicketSection::Booked && depth == 3 && path[1].id != key.id) {
-				const auto *change = Station::GetIfValid(StationID{static_cast<uint16_t>(path[1].id)});
+			if (booked) {
+				const size_t train_depth = BookedTrainDepth(path);
+				depth = train_depth <= 2 ? 1 : train_depth - 1;
+			}
+			const bool expandable = node.has_children || (!booked && depth == 1 && key.id != -3);
+			std::string label;
+			if (departures) {
+				label = GetString(key.visit == 0 ? STR_PASSENGER_TRIP_CURRENT : STR_PASSENGER_TRIP_NEXT);
+				if (!node.number.empty() && node.number != path.front().number) label += " · " + node.number;
+			} else if (booked && path.size() == 1 && !key.number.empty()) {
+				label = key.number;
+			} else {
+				label = this->ServiceLabel(cargo, depth, key, node.count);
+			}
+			if (booked && depth == 3 && path[path.size() - 2].id != key.id) {
+				const auto *change = Station::GetIfValid(StationID{static_cast<uint16_t>(path[path.size() - 2].id)});
 				/* A mixed-mode interchange can continue by bus, ship or air without a rail ticket. */
 				if (change && !change->facilities.Any({StationFacility::BusStop, StationFacility::Dock, StationFacility::Airport})) {
 					label += GetString(STR_PASSENGER_LIST_CONNECTION_AT, change->index);
@@ -1610,6 +1647,27 @@ struct StationViewWindow : public Window {
 	{
 		std::array<ServiceNode, 4> sections;
 		PassengerServices::ReplayCache boarding_numbers;
+		struct BookedCall {
+			std::vector<const CargoPacket *> packets;
+			const PassengerTicket *number_source = nullptr;
+			uint current_count = 0;
+		};
+		std::map<ServiceKey, BookedCall> booked_calls;
+		auto add_destinations = [](ServiceNode &service, const CargoPacket &packet, bool booked) {
+			if (packet.passenger_destination == StationID::Invalid()) return;
+			service.has_children = true;
+			if (!service.expanded) return;
+			const uint count = packet.Count();
+			auto &destinations = booked ? service.Add({packet.ticket.alight.base(), {}}, count) : service;
+			destinations.has_children = true;
+			if (!destinations.expanded) return;
+			ServiceKey destination{packet.passenger_destination.base(), {}};
+			destination.through_fare = packet.through_fare;
+			destination.through_distance = packet.through_distance;
+			auto &dest = destinations.Add(std::move(destination), count);
+			dest.has_children = true;
+			if (dest.expanded) dest.Add({packet.GetFirstStation().base(), {}}, count);
+		};
 		/* Look up expanded paths once per repaint. Hidden descendants only
 		 * need a count and a plus sign until the player expands that row. */
 		for (TicketSection section : this->open_ticket_sections) {
@@ -1631,10 +1689,15 @@ struct StationViewWindow : public Window {
 				const uint count = packet->Count();
 				parent.count += count;
 				if (!this->open_ticket_sections.contains(section)) continue;
-				ServiceKey key{-1, {}};
 				if (booked) {
-					key = {ticket.schedule.base(), std::string(boarding_numbers.BookedNumber(ticket, StationID{static_cast<uint16_t>(this->window_number)})), ticket.train, ticket.call, ticket.visit};
-				} else if (ticket.rebooking == PassengerRebooking::Bus && awaiting_connection) {
+					auto &call = booked_calls[{ticket.schedule.base(), {}, ticket.train, ticket.call}];
+					call.packets.push_back(packet);
+					if (call.number_source == nullptr || (ticket.visit == 0 && call.number_source->visit != 0)) call.number_source = &ticket;
+					if (ticket.visit == 0) call.current_count += count;
+					continue;
+				}
+				ServiceKey key{-1, {}};
+				if (ticket.rebooking == PassengerRebooking::Bus && awaiting_connection) {
 					key = {-9, ticket.number};
 					key.bus_stop = ticket.alight;
 				} else if (ticket.rebooking == PassengerRebooking::Connection && awaiting_connection) {
@@ -1644,19 +1707,37 @@ struct StationViewWindow : public Window {
 				} else if (_settings_game.linkgraph.passenger_ticketing && ticket.rebooking != PassengerRebooking::None) {
 					key = {-3 - static_cast<int>(ticket.rebooking), ticket.number};
 				}
-				ServiceNode &service = parent.Add(std::move(key), count);
-				service.untimed |= booked && ticket.untimed;
-				if (!service.expanded || packet->passenger_destination == StationID::Invalid()) continue;
-				auto &destinations = booked ? service.Add({ticket.alight.base(), {}}, count) : service;
-				service.has_children = true;
-				destinations.has_children = true;
-				if (!destinations.expanded) continue;
-				ServiceKey destination{packet->passenger_destination.base(), {}};
-				destination.through_fare = packet->through_fare;
-				destination.through_distance = packet->through_distance;
-				auto &dest = destinations.Add(std::move(destination), count);
-				dest.has_children = true;
-				if (dest.expanded) dest.Add({packet->GetFirstStation().base(), {}}, count);
+				add_destinations(parent.Add(std::move(key), count), *packet, false);
+			}
+		}
+		const StationID station{static_cast<uint16_t>(this->window_number)};
+		auto &booked = sections[to_underlying(TicketSection::Booked)];
+		for (const auto &[call_key, call] : booked_calls) {
+			/* Use this trip's number when available. Keep the next trip under
+			 * the same train even when it has a different public number. */
+			const ServiceKey service_key{call_key.id, std::string(boarding_numbers.BookedNumber(*call.number_source, station))};
+			ServiceNode *trains = &booked;
+			if (!service_key.number.empty()) {
+				trains = &booked.Add(service_key, call.current_count);
+				trains->show_empty = trains->has_children = true;
+				if (!trains->expanded) continue;
+			}
+			const ServiceKey train_key{call_key.id, {}, call_key.train};
+			auto &train = trains->Add(train_key, call.current_count);
+			train.show_empty = train.has_children = true;
+			if (!train.expanded) continue;
+			for (uint8_t visit : {0, 1}) {
+				ServiceKey trip = call_key;
+				trip.visit = visit;
+				train.children[std::move(trip)].show_empty = true;
+			}
+			for (const CargoPacket *packet : call.packets) {
+				ServiceKey trip = call_key;
+				trip.visit = packet->ticket.visit;
+				auto &entry = train.Add(std::move(trip), packet->Count());
+				if (entry.count == packet->Count()) entry.number = boarding_numbers.BookedNumber(packet->ticket, station);
+				entry.untimed |= packet->ticket.untimed;
+				add_destinations(entry, *packet, true);
 			}
 		}
 		sections[to_underlying(TicketSection::Reserved)].count = packets.ReservedCount();
@@ -1794,8 +1875,8 @@ struct StationViewWindow : public Window {
 			const int row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, widget, WidgetDimensions::scaled.framerect.top) - this->vscroll->GetPosition();
 			if (auto item = this->visible_services.find(row); item != this->visible_services.end()) {
 				const ServiceRow &service = this->service_rows[item->second];
-				if (service.section != TicketSection::Booked || service.path.size() != 2) return false;
-				const ServiceKey &booking = service.path.front();
+				if (service.section != TicketSection::Booked || BookedTrainDepth(service.path) != 3) return false;
+				const ServiceKey &booking = service.path[service.path.size() - 2];
 				const auto *train = Train::GetIfValid(booking.train);
 				const auto *stop = Station::GetIfValid(StationID{static_cast<uint16_t>(service.path.back().id)});
 				const Station *from = Station::Get(this->window_number);
@@ -2335,15 +2416,17 @@ struct StationViewWindow : public Window {
 					const Rect line = r.Indent(row.path.size() * WidgetDimensions::scaled.hsep_indent, rtl).Indent(this->expand_shrink_width, !rtl);
 					const int y = r.top - pos * this->line_height;
 					const bool header = row.path.empty();
-					const bool departure = row.section == TicketSection::Booked && row.path.size() == 1;
-					if (header || departure) {
+					const bool booked = row.section == TicketSection::Booked;
+					const size_t train_depth = booked ? BookedTrainDepth(row.path) : 0;
+					const bool departure = booked && train_depth == 2;
+					if (header || (booked && train_depth <= 2)) {
 						const std::string total = GetString(STR_PASSENGER_SERVICE_COUNT, cargo, row.count);
 						const int width = std::min<int>(line.Width(), GetStringBoundingBox(total).width);
 						const Rect amount = line.WithWidth(width, !rtl);
 						const Rect name = line.Indent(width + WidgetDimensions::scaled.hsep_normal, !rtl);
 						std::string label = row.label;
-						if (departure) {
-							const auto &key = row.path.front();
+						if (departure && row.count != 0) {
+							const auto &key = row.path.back();
 							auto delay = row.untimed ? std::nullopt : PassengerServices::DepartureDelay(Train::GetIfValid(key.train), StationID{static_cast<uint16_t>(this->window_number)}, key.call, key.visit);
 							label += delay ? GetString(STR_PASSENGER_LIST_DEPARTURE, STR_JUST_TT_TIME, _state_ticks + *delay) : GetString(STR_PASSENGER_SERVICE_TIME_PENDING);
 						}
@@ -2465,13 +2548,15 @@ struct StationViewWindow : public Window {
 			const Rect area = this->GetWidget<NWidgetBase>(WID_SV_WAITING)->GetCurrentRect().Shrink(WidgetDimensions::scaled.framerect);
 			const bool rtl = _current_text_dir == TD_RTL;
 			const Rect marker = area.WithWidth(this->expand_shrink_width, !rtl);
+			const bool booked = service.section == TicketSection::Booked;
+			const size_t train_depth = booked ? BookedTrainDepth(service.path) : 0;
 			if (service.path.empty()) {
 				if (service.expandable && this->open_ticket_sections.erase(service.section) == 0) this->open_ticket_sections.insert(service.section);
-			} else if (service.section == TicketSection::Booked && service.path.size() == 1 && (click_x < marker.left || click_x > marker.right)) {
-				const auto &key = service.path.front();
+			} else if (booked && train_depth == 1 && (click_x < marker.left || click_x > marker.right)) {
+				const auto &key = service.path.back();
 				const Vehicle *v = Vehicle::GetIfValid(key.train);
 				if (v != nullptr && v->type == VehicleType::Train && v->orders != nullptr && v->orders->index.base() == key.id) ShowVehicleViewWindow(v);
-			} else if (_ctrl_pressed && service.path.size() > 1 && service.path.back().id >= 0) {
+			} else if (_ctrl_pressed && (booked ? train_depth > 2 : service.path.size() > 1) && service.path.back().id >= 0) {
 				StationID id{static_cast<uint16_t>(service.path.back().id)};
 				if (Station::IsValidID(id)) ScrollMainWindowToTile(Station::Get(id)->xy);
 			} else if (service.expandable) {
@@ -2834,6 +2919,18 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
 		}
 	}
 
+	if constexpr (std::is_same_v<T, StationTypeFilter>) {
+		for (int z = int(GetTileZ(tile)) - 1; z <= int(GetTileZ(tile)); ++z) {
+			auto it = _buried_tracks.find({z, tile});
+			if (it == _buried_tracks.end() || it->second.facility == UINT16_MAX) continue;
+			auto *below = Station::GetIfValid(StationID{it->second.facility});
+			if (below != nullptr && below->owner == _local_company && std::ranges::find(_stations_nearby_list, below->index) == _stations_nearby_list.end() &&
+					below->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(below->index);
+		}
+		Station *deck = GetBridgePlatform(tile);
+		if (deck != nullptr && deck->owner == _local_company && std::ranges::find(_stations_nearby_list, deck->index) == _stations_nearby_list.end() &&
+				deck->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(deck->index);
+	}
 	/* Check if own station and if we stay within station spread */
 	if (!IsTileType(tile, TileType::Station)) return;
 
@@ -2860,13 +2957,22 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
  * @tparam T the station filter type, for stations to look for
  */
 template <class T>
-static void FindStationsNearby(TileArea ta, bool distant_join)
+static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level)
 {
 	TileArea ctx = ta;
 
 	_stations_nearby_list.clear();
 	_stations_nearby_list.push_back(NEW_STATION);
 	_deleted_stations_nearby.clear();
+
+	if (level != INT16_MIN) {
+		for (auto *st : BaseStation::Iterate()) {
+			if (!T::IsValidBaseStation(st) || IsUndergroundMaintenanceDepot(st->index)) continue;
+			if (st->owner != _local_company || !st->IsInUse()) continue;
+			if (st->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(st->index);
+		}
+		return;
+	}
 
 	/* Look for deleted stations */
 	for (const BaseStation *st : BaseStation::Iterate()) {
@@ -2921,12 +3027,13 @@ static constexpr std::initializer_list<NWidgetPart> _nested_select_station_widge
  */
 template <class T>
 struct SelectStationWindow : Window {
+	int16_t level;
 	StationPickerCmdProc select_station_proc{};
 	TileArea area{}; ///< Location of new station
 	Scrollbar *vscroll = nullptr;
 
-	SelectStationWindow(WindowDesc &desc, TileArea ta, StationPickerCmdProc&& proc) :
-		Window(desc),
+	SelectStationWindow(WindowDesc &desc, TileArea ta, StationPickerCmdProc&& proc, int16_t level) :
+		Window(desc), level(level),
 		select_station_proc(std::move(proc)),
 		area(ta)
 	{
@@ -3023,7 +3130,7 @@ struct SelectStationWindow : Window {
 	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
 	{
 		if (!gui_scope) return;
-		FindStationsNearby<T>(this->area, true);
+		FindStationsNearby<T>(this->area, true, this->level);
 		this->vscroll->SetCount(_stations_nearby_list.size());
 		this->SetDirty();
 	}
@@ -3083,12 +3190,12 @@ static bool StationJoinerNeeded(const StationPickerCmdProc &proc)
  * @tparam T the class to find stations for
  */
 template <class T>
-void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc)
+void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN)
 {
 	if (StationJoinerNeeded(proc)) {
 		if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
-		FindStationsNearby<T>(ta, false);
-		new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc));
+		FindStationsNearby<T>(ta, false, level);
+		new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc), level);
 	} else {
 		proc(false, StationID::Invalid());
 	}
@@ -3099,9 +3206,9 @@ void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc)
  * @param ta Area to build the station in
  * @param proc Function called to execute the build command.
  */
-void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc)
+void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level)
 {
-	ShowSelectBaseStationIfNeeded<StationTypeFilter>(ta, std::move(proc));
+	ShowSelectBaseStationIfNeeded<StationTypeFilter>(ta, std::move(proc), level);
 }
 
 /**
@@ -3109,9 +3216,9 @@ void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc)
  * @param ta Area to build the waypoint in
  * @param proc Function called to execute the build command.
  */
-void ShowSelectRailWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc)
+void ShowSelectRailWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level)
 {
-	ShowSelectBaseStationIfNeeded<RailWaypointTypeFilter>(ta, std::move(proc));
+	ShowSelectBaseStationIfNeeded<RailWaypointTypeFilter>(ta, std::move(proc), level);
 }
 
 /**

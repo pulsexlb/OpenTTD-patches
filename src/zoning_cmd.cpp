@@ -8,6 +8,7 @@
 /** @file zoning_cmd.cpp */
 
 #include "stdafx.h"
+#include "underground_rail.h"
 #include "openttd.h"
 #include "station_type.h"
 #include "station_base.h"
@@ -462,8 +463,23 @@ void DrawTileZoning(const TileInfo *ti)
 		return;
 	}
 
+	auto evaluate = [&](ZoningEvaluationMode mode, bool inner) -> SpriteID {
+		if (_underground_rail_view && GetTileMaxZ(ti->tile) > _rail_slice_level) {
+			switch (mode) {
+				case ZEM_CAN_BUILD: {
+					const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, ti->tile).second, ti->tile);
+					return rail != _buried_tracks.end() && rail->second.owner != _local_company.base() ? SPR_ZONING_INNER_HIGHLIGHT_RED : ZONING_INVALID_SPRITE_ID;
+				}
+				case ZEM_BUL_UNSER: case ZEM_IND_UNSER: case ZEM_TRACERESTRICT: case ZEM_ONE_WAY_ROAD:
+				case ZEM_DBG_WATER_FLOOD: case ZEM_DBG_WATER_REGION:
+					return ZONING_INVALID_SPRITE_ID;
+				default: break; // Town authority, road grid and station catchment are geographic overlays.
+			}
+		}
+		return TileZoningSpriteEvaluationCached(ti->tile, _local_company, mode, inner);
+	};
 	if (_zoning.outer != ZEM_NOTHING) {
-		const SpriteID colour = TileZoningSpriteEvaluationCached(ti->tile, _local_company, _zoning.outer, false);
+		const SpriteID colour = evaluate(_zoning.outer, false);
 
 		if (colour != ZONING_INVALID_SPRITE_ID) {
 			DrawTileSelectionRect(ti, colour);
@@ -471,7 +487,7 @@ void DrawTileZoning(const TileInfo *ti)
 	}
 
 	if (_zoning.inner != ZEM_NOTHING) {
-		const SpriteID colour = TileZoningSpriteEvaluationCached(ti->tile, _local_company, _zoning.inner, true);
+		const SpriteID colour = evaluate(_zoning.inner, true);
 
 		if (colour != ZONING_INVALID_SPRITE_ID) {
 			SpriteID sprite = SPR_ZONING_INNER_HIGHLIGHT_BASE;

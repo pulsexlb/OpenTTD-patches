@@ -8,6 +8,8 @@
 /** @file economy.cpp Handling of the economy. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
+#include "viewport_func.h"
 #include "external_city.h"
 #include "company_cmd.h"
 #include "company_func.h"
@@ -40,6 +42,7 @@
 #include "subsidy_base.h"
 #include "subsidy_func.h"
 #include "station_base.h"
+#include "station_func.h"
 #include "roadveh_transport.h"
 #include "waypoint_base.h"
 #include "economy_base.h"
@@ -360,6 +363,18 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 	 * the client. This is needed as it needs to know whether "you" really
 	 * are the current local company. */
 	AutoRestoreBackup cur_company(_current_company, old_owner);
+	for (auto it = _buried_tracks.begin(); it != _buried_tracks.end();) {
+		if (it->second.owner == old_owner.base()) {
+			if (new_owner == INVALID_OWNER) {
+				for (Track tr = TRACK_BEGIN; tr < TRACK_END; ++tr) RemoveBuriedSignalProgram(it->second, tr);
+				it = _buried_tracks.erase(it);
+				continue;
+			}
+			it->second.owner = new_owner.base();
+		}
+		++it;
+	}
+	if (!_buried_tracks.empty() || new_owner == INVALID_OWNER) MarkAllViewportMapLandscapesDirty();
 	/* In all cases, make spectators of clients connected to that company */
 	if (_networking) NetworkClientsToSpectators(old_owner);
 	if (old_owner == _local_company) {
@@ -2095,10 +2110,16 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 			}
 		}
 	}
+	const TileArea layered_platform = front->type == VehicleType::Train ? GetLayeredRailPlatformArea(Train::From(station_vehicle), st) : TileArea{};
+	const bool on_layered_platform = !layered_platform.IsEmpty();
+	if (on_layered_platform) pull_through_mode = false;
 	int platform_length_left = 0;
-	if (pull_through_mode) {
+	if (on_layered_platform) {
+		const Axis axis = DiagDirToAxis(DirToDiagDir(station_vehicle->GetMovingDirection()));
+		platform_length_left = (axis == Axis::X ? layered_platform.w : layered_platform.h) * TILE_SIZE - front->GetGroundVehicleCache()->cached_total_length;
+	} else if (pull_through_mode) {
 		platform_length_left = st->GetPlatformLength(station_tile, ReverseDiagDir(DirToDiagDir(station_vehicle->GetMovingDirection()))) * TILE_SIZE - GetTileMarginInFrontOfTrain(Train::From(station_vehicle));
-	} else if (front->type == VehicleType::Train) {
+	} else if (front->type == VehicleType::Train && IsRailStationTile(station_tile)) {
 		platform_length_left = st->GetPlatformLength(station_tile) * TILE_SIZE - front->GetGroundVehicleCache()->cached_total_length;
 	}
 
@@ -2151,7 +2172,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 		}
 	}
 
-	if (front->type == VehicleType::Train && (!IsTileType(station_tile, TileType::Station) || GetStationIndex(station_tile) != st->index)) {
+	if (front->type == VehicleType::Train && !on_layered_platform && (!IsTileType(station_tile, TileType::Station) || GetStationIndex(station_tile) != st->index)) {
 		/* The train reversed in the station. Take the "easy" way
 		 * out and let the train just leave as it always did. */
 		front->vehicle_flags.Set(VehicleFlag::LoadingFinished);
@@ -2420,7 +2441,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 	}
 
 	if (anything_loaded || anything_unloaded) {
-		if (front->type == VehicleType::Train) {
+		if (front->type == VehicleType::Train && !on_layered_platform) {
 			TriggerStationRandomisation(st, station_tile, StationRandomTrigger::VehicleLoads);
 			TriggerStationAnimation(st, station_tile, StationAnimationTrigger::VehicleLoads);
 		} else if (front->type == VehicleType::Road) {

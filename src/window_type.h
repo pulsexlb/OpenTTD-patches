@@ -949,6 +949,7 @@ enum class WindowClass : uint16_t {
 	ExternalCityEconomy, ///< Read-only industry and cargo planning profile of an external city.
 	PassengerTicketQuery,
 
+	UndergroundView,  ///< Cut plane and elevation controls.
 	End,              ///< End sentinel.
 	Invalid = 0xFFFF, ///< Invalid window.
 };

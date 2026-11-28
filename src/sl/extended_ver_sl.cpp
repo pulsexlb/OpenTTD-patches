@@ -42,6 +42,7 @@
 #include "extended_ver_sl.h"
 #include "../timetable.h"
 #include "../map_func.h"
+#include "../underground_reservation.h"
 #include "../rev.h"
 #include "../strings_func.h"
 #include "../company_func.h"
@@ -287,6 +288,8 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_AIRCRAFT_ROLLING_RESERVATION,     XSCF_NULL,                9,   9, "aircraft_rolling_reservation",     nullptr, nullptr, nullptr          },
 	{ XSLFI_EXTERNAL_CONNECTIONS, XSCF_NULL, 19, 19, "external_connections", nullptr, nullptr, "EXCT,EXBR" },
 	{ XSLFI_AIRCRAFT_LANDING_BRAKE, XSCF_NULL, 1, 1, "aircraft_landing_brake", nullptr, nullptr, nullptr },
+	{ XSLFI_UNDERGROUND_RAIL, XSCF_NULL, 12, 13, "underground_rail", nullptr, nullptr, nullptr },
+	{ XSLFI_BRIDGE_PLATFORMS, XSCF_NULL, 6, 6, "bridge_platforms", nullptr, nullptr, nullptr },
 	{ XSLFI_PASSENGER_DESTINATIONS, XSCF_NULL, 14, 14, "passenger_destinations", nullptr, nullptr, nullptr },
 };
 
@@ -369,6 +372,20 @@ void SlXvSetCurrentState()
 
 	for (const SlxiSubChunkInfo &info : _sl_xv_sub_chunk_infos) {
 		_sl_xv_feature_versions[info.index] = info.save_version;
+	}
+	if (std::ranges::none_of(_buried_tracks, [](const auto &item) { return std::ranges::any_of(item.second.signal_programs, [](uint32_t id) { return id != 0; }); })) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 11;
+	if (_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] == 11 && std::ranges::none_of(_buried_tracks, [](const auto &item) { return item.second.portal_mouth || item.second.facility != UINT16_MAX || std::ranges::any_of(item.second.signal_styles, [](uint8_t style) { return style != 0; }); })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 6;
+	}
+	if (_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] == 6 && std::none_of(_buried_tracks.begin(), _buried_tracks.end(), [](const auto &rail) { return rail.second.signals != 0; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = _underground_reservations.Claims().empty() ? 4 : 5;
+	}
+	for (const auto &[owner, claim] : _underground_reservations.Claims()) {
+		const auto gap = std::adjacent_find(claim.route.begin(), claim.route.end(), [](const auto &a, const auto &b) { return !b.Continues(a); });
+		if (gap != claim.route.end()) {
+			_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 13;
+			break;
+		}
 	}
 	if (Map::SizeX() > 8192 || Map::SizeY() > 8192) {
 		_sl_xv_feature_versions[XSLFI_EXTRA_LARGE_MAP] = 1;

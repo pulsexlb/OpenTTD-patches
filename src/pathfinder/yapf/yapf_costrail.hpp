@@ -14,6 +14,7 @@
 #include <functional>
 
 #include "../../pbs.h"
+#include "../../underground_rail.h"
 #include "../../tracerestrict.h"
 #include "../../tracerestrict_early_route.h"
 #include "../follow_track.hpp"
@@ -62,6 +63,8 @@ protected:
 
 public:
 	bool stopped_on_first_two_way_signal = false;
+
+	bool AllowsRailRouteStep(TileIndex tile, Trackdir td) const { return !this->rail_route_filter || this->rail_route_filter(tile, td); }
 
 	/** Directed route constraints are instance-local and never cached globally. */
 	void SetRailRouteFilter(const std::function<bool(TileIndex, Trackdir)> &filter)
@@ -232,6 +235,9 @@ public:
 	 */
 	inline int ReservationCost(Node &n, TileIndex tile, Trackdir trackdir, int skipped)
 	{
+		/* Choosing which end leads out of a station must not turn a temporary
+		 * queue ahead into a detour via a depot. PBS still controls departure. */
+		if (this->tracerestrict_flags.Test(TraceRestrictProgramInputFlag::StationDepartureDirection)) return 0;
 		if (n.num_signals_passed >= this->sig_look_ahead_costs.size() / 2) return 0;
 		if (!IsPbsSignal(n.last_signal_type)) return 0;
 
@@ -676,6 +682,9 @@ public:
 			dbg_assert(!is_cached_segment);
 			/* Skip the first transition cost calculation. */
 			goto no_entry_cost;
+		} else if (n.underground_entrance != INVALID_TILE) {
+			segment_entry_cost = n.underground_distance * YAPF_TILE_LENGTH;
+			goto no_entry_cost;
 		} else if (n.flags_u.flags_s.teleport) {
 			goto no_entry_cost;
 		}
@@ -763,6 +772,8 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			segment_cost += Yapf().ReservationCost(n, cur.tile, cur.td, follower->tiles_skipped);
 
 			end_segment_reason = segment.end_segment_reason;
+			if (cur.tile_type == TileType::TunnelBridge && (GetBridgePlatformByRamp(cur.tile) != nullptr || GetBridgeWaypointByRamp(cur.tile) != nullptr) &&
+					TrackdirToExitdir(cur.td) == GetTunnelBridgeDirection(cur.tile)) end_segment_reason.Set(EndSegmentReason::Waypoint);
 			if (cur.tile == this->rail_route_target && (this->rail_route_target_td == INVALID_TRACKDIR || cur.td == this->rail_route_target_td)) {
 				/* Reuse a non-station endpoint reason; no additional penalty is
 				 * applied, and normal destination station costs remain intact. */
@@ -870,6 +881,14 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 
 			if (!follower_local.Follow(cur.tile, cur.td)) {
 				dbg_assert(follower_local.err != TrackFollower::ErrorCode::None);
+				/* A branching underground passage is expanded into separate surface
+				 * successors by the normal station pathfinder. */
+				if constexpr (requires { Yapf().CanExpandUnderground(); }) {
+					if (Yapf().CanExpandUnderground() && GetUndergroundApproach(cur.tile, cur.td) != INVALID_TILE) {
+						end_segment_reason.Set(EndSegmentReason::ChoiceFollows);
+						break;
+					}
+				}
 				/* Can't move to the next tile (EOL?). */
 				if (!end_segment_reason.Any({EndSegmentReason::RailType, EndSegmentReason::DeadEnd})) end_segment_reason.Set(EndSegmentReason::DeadEndEol);
 				if (follower_local.err == TrackFollower::ErrorCode::RailRoadType) {
@@ -962,6 +981,7 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 		if (end_segment_reason.Test(EndSegmentReason::PathTooLong)) return false;
 
 		bool target_seen = false;
+		if constexpr (requires { Yapf().ReachedBuriedFacility(n); }) target_seen = Yapf().ReachedBuriedFacility(n);
 		if (end_segment_reason.Any(ESRF_POSSIBLE_TARGET)) {
 			/* Depot, station or waypoint. */
 			if (Yapf().PfDetectDestination(cur.tile, cur.td)) {
@@ -1032,7 +1052,8 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 		return !this->disable_cache && !this->rail_route_filter && this->rail_route_target == INVALID_TILE && this->rail_route_required_point == INVALID_TILE
 			&& (n.parent != nullptr)
 			&& (n.parent->num_signals_passed >= this->sig_look_ahead_costs.size())
-			&& !n.flags_u.flags_s.reverse_pending;
+			&& !n.flags_u.flags_s.reverse_pending && n.underground_entrance == INVALID_TILE
+			&& (_unfinished_portals.empty() || GetUndergroundApproach(n.GetTile(), n.GetTrackdir()) == INVALID_TILE);
 	}
 
 	inline void ConnectNodeToCachedData(Node &n, CachedData &ci)

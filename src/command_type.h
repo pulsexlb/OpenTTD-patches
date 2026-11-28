@@ -802,6 +802,21 @@ enum class Commands : uint16_t {
 	EditFareSeat,                           ///< Edit the comfort levels offered by an order list.
 	CompanyFareTemplate,                    ///< Manage a company's named fare templates.
 	SelectTrainFareTemplate,                ///< Select the fare template used for future ticket sales.
+	BridgePlatform,                         ///< Build or remove a platform on an existing railway bridge.
+	UndergroundRail,                        ///< Build a railway underneath the surface.
+	BuriedTrack,                            ///< Lay or remove track on a selected underground level.
+	UndergroundGrade,                       ///< Shape a tile between two neighbouring underground levels.
+	UndergroundPortal,                      ///< Build one entrance on a surface slope.
+	LevelUnderground,                       ///< Terraform corners on a cut plane.
+	BuriedSignal,                           ///< Build or remove signals on hand-laid underground track.
+	BuriedFacility,                         ///< Place a station or waypoint on underground railway.
+	RemoveBuriedFacility,                   ///< Remove the selected underground railway facility.
+	BuriedRailDepot,                        ///< Build a through-track underground maintenance depot.
+	ConvertBuriedRail,                      ///< Convert tracks in a selected underground layer.
+	ClearBuriedArea,                        ///< Clear railway facilities on one selected underground layer.
+	ProgramBuriedSignal,                    ///< Edit one restriction program on a specific underground layer.
+	BuildBuriedRailVehicle,                 ///< Buy rail stock in a depot on a specified underground level.
+	CloneBuriedRailVehicle,                 ///< Clone a train into a depot on a specified underground level.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 

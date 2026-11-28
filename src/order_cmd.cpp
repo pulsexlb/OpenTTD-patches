@@ -8,6 +8,8 @@
 /** @file order_cmd.cpp Handling of orders. */
 
 #include "stdafx.h"
+#include "waypoint_func.h"
+#include "underground_rail.h"
 #include "company_gui.h"
 #include "passenger_journey.h"
 #include "external_city.h"
@@ -250,10 +252,29 @@ void Order::MakeGoToDepot(DestinationID destination, OrderDepotTypeFlags order, 
  * Makes this order a Go To Waypoint order.
  * @param destination the waypoint to go to.
  */
+void Order::RouteToBuriedDepot(StationID facility)
+{
+	assert(this->IsType(OT_GOTO_DEPOT));
+	this->SetXDataHigh(this->flags);
+	this->MakeGoToWaypoint(facility);
+	this->SetWaypointFlags({OrderWaypointFlag::Stop, OrderWaypointFlag::DepotVisit});
+}
+
+void Order::RestoreDepotVisit()
+{
+	assert(this->IsBuriedDepotVisit());
+	const auto depot_flags = this->GetXDataHigh();
+	this->type = OT_GOTO_DEPOT;
+	this->flags = depot_flags;
+	this->SetXDataHigh(0);
+	this->dest = DepotID::Invalid();
+}
+
 void Order::MakeGoToWaypoint(StationID destination)
 {
 	this->type = OT_GOTO_WAYPOINT;
 	this->flags = 0;
+	if (IsUndergroundMaintenanceDepot(destination)) this->SetWaypointFlags(OrderWaypointFlag::Stop);
 	this->dest = destination;
 }
 
@@ -3940,6 +3961,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			break;
 
 		case MOF_WAYPOINT_FLAGS:
+			if (IsUndergroundMaintenanceDepot(order->GetDestination().ToStationID()) && data != OrderWaypointFlags{OrderWaypointFlag::Stop}.base()) return CMD_ERROR;
 			if (data != (data & OrderWaypointFlags{OrderWaypointFlag::Reverse, OrderWaypointFlag::Stop}.base())) return CMD_ERROR;
 			if (data == OrderWaypointFlags{OrderWaypointFlag::Reverse, OrderWaypointFlag::Stop}.base()) return CMD_ERROR;
 			break;
@@ -6494,7 +6516,8 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
 					if (pbs_look_ahead && closest_depot.reverse) return false;
 
 					/* Set the order's destination first: SetDestTile derives the target airport from it. */
-					v->current_order.SetDestination(closest_depot.destination);
+					if (closest_depot.buried) v->current_order.RouteToBuriedDepot(closest_depot.destination.ToStationID());
+					else v->current_order.SetDestination(closest_depot.destination);
 					v->SetDestTile(closest_depot.location);
 
 					/* If there is no depot in front, reverse automatically (trains only) */
@@ -6709,6 +6732,10 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
  */
 bool ProcessOrders(Vehicle *v)
 {
+	if (v->current_order.IsBuriedDepotVisit()) {
+		if (IsUndergroundMaintenanceDepot(v->current_order.GetDestination().ToStationID())) return false;
+		v->current_order.MakeDummy();
+	}
 	switch (v->current_order.GetType()) {
 		case OT_GOTO_DEPOT:
 			/* Let a depot order in the orderlist interrupt. */
@@ -6755,8 +6782,19 @@ bool ProcessOrders(Vehicle *v)
 	/* Check if we've reached a 'via' destination. */
 	if (((v->current_order.IsType(OT_GOTO_STATION) && (v->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)) ||
 			(v->current_order.IsType(OT_GOTO_WAYPOINT) && ((!v->current_order.IsWaitTimetabled() && !v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Stop)) || v->type != VehicleType::Train))) &&
-			IsTileType(moving_front->tile, TileType::Station) &&
-			v->current_order.GetDestination() == GetStationIndex(moving_front->tile)) {
+			([&]() {
+				const auto id = v->current_order.GetDestination().ToStationID();
+				if (IsTileType(moving_front->tile, TileType::Station) && GetStationIndex(moving_front->tile) == id) return true;
+				if (v->type == VehicleType::Train) {
+					const auto *wp = GetTrainBridgeWaypoint(Train::From(moving_front));
+					if (wp != nullptr && wp->index == id) return true;
+				}
+				const auto *st = BaseStation::GetIfValid(id);
+				if (v->type != VehicleType::Train || !moving_front->vehstatus.Test(VehState::Hidden) || st == nullptr || st->buried_level == INT16_MIN ||
+						moving_front->z_pos % int(TILE_HEIGHT) != 0) return false;
+				const auto it = _buried_tracks.find({moving_front->z_pos / int(TILE_HEIGHT), TileVirtXY(moving_front->x_pos, moving_front->y_pos)});
+				return it != _buried_tracks.end() && it->second.facility == id.base();
+			})()) {
 		v->DeleteUnreachedImplicitOrders();
 		/* We set the last visited station here because we do not want
 		 * the train to stop at this 'via' station if the next order

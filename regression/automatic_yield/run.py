@@ -19,7 +19,10 @@ def main():
     parser.add_argument("--debug-yapf", action="store_true", help="Capture native debug output for stream scenarios")
     parser.add_argument("--overtaking-source", type=Path, help="Compile a saved production implementation for before/after reproduction")
     parser.add_argument("--newgrf-config", type=Path, help="Optional installed real NewGRF catalogue for exact-speed grf-* scenarios")
+    parser.add_argument("--portal", action="store_true", help="Place a layered tunnel between the merge and its clearance signal")
     args = parser.parse_args()
+    if args.portal and (not args.modes or not set(args.modes.split(",")) <= {"basic", "two"}):
+        parser.error("--portal requires --modes basic, two, or basic,two")
     here = Path(__file__).resolve().parent
     repo = here.parents[1]
     build = args.build_dir.resolve()
@@ -84,6 +87,8 @@ def main():
         config += "\n" + "\n".join(grf_lines) + "\n"
     (output / "regression.cfg").write_text(config.replace("[vehicle]", "[vehicle]\ntrain_braking_model = " + str(args.braking)), encoding="utf-8")
     environment = {k: v for k, v in os.environ.items() if not k.startswith("PXP_")}
+    if args.portal:
+        environment["PXP_YIELD_PORTAL"] = "1"
     results = []
     modes = args.modes.split(",") if args.modes else ["basic", "red", "unknown", "front", "tail", "two", "delete", "cancel", "different", "reroute", "crossing", "crossing-foreign", "turnover-far", "turnover-near", "stream", "stream-serial", "stream-reroute", "station-same", "station-merge", "station-merge-split", "station-different", "station-priority", "far-basic", "far-two", "far-empty-first", "normal-free-first", "layout-add", "layout-switch", "layout-legal-old", "stock-full-fastest", "stock-full-closest", "stock-full-near", "stock-full-long-block", "stock-full-long-train"]
     if not args.modes:

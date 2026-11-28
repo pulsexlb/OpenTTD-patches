@@ -17,4 +17,6 @@
 DEF_CMD_TUPLE(Commands::TerraformLand, CmdTerraformLand,               CMD_ALL_TILES | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<Slope, bool>)
 DEF_CMD_TUPLE(Commands::LevelLand,     CmdLevelLand,     CMD_ALL_TILES | CMD_NO_TEST | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, bool, LevelMode>) // test run might clear tiles multiple times, in execution that only happens once
 
+DEF_CMD_TUPLE(Commands::LevelUnderground, CmdLevelUnderground, CMD_AUTO | CMD_DEITY, CommandType::LandscapeConstruction, CmdDataT<TileIndex, bool, LevelMode, int16_t>)
+
 #endif /* TERRAFORM_CMD_H */

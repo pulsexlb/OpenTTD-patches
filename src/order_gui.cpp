@@ -8,6 +8,7 @@
 /** @file order_gui.cpp GUI related to orders. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
 #include "command_func.h"
 #include "viewport_func.h"
 #include "depot_map.h"
@@ -24,12 +25,14 @@
 #include "tilehighlight_func.h"
 #include "network/network.h"
 #include "station_base.h"
+#include "bridge_map.h"
 #include "depot_base.h"
 #include "external_city.h"
 #include "depot_map.h"
 #include "roadveh_transport.h"
 #include "industry.h"
 #include "waypoint_base.h"
+#include "waypoint_func.h"
 #include "core/geometry_func.hpp"
 #include "infrastructure_func.h"
 #include "hotkeys.h"
@@ -3780,10 +3783,57 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
  * @param tile Tile being queried.
  * @return The order associated to vehicle v in given tile (or empty order if vehicle can do nothing in the tile).
  */
-static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile)
+static const BaseStation *GetBridgeOrderTarget(TileIndex tile, bool select_deck)
+{
+	if (!select_deck && IsTileType(tile, TileType::Station)) return nullptr;
+	if (select_deck) {
+		if (const auto *wp = GetBridgeWaypoint(tile)) return wp;
+	}
+	if (const Station *st = GetBridgePlatform(tile)) return st;
+	if (const auto *st = GetBridgePlatformByRamp(tile)) return st;
+	return GetBridgeWaypointByRamp(tile);
+}
+
+static Order MakeRailWaypointOrder(StationID id)
+{
+	Order order;
+	order.MakeGoToWaypoint(id);
+	if (_settings_client.gui.new_nonstop != _ctrl_pressed || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+	return order;
+}
+
+
+static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_deck = false)
 {
 	/* Override the index as it is not coming from a pool, so would not be initialised correctly. */
 	Order order;
+	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+		if (v->type != VehicleType::Train) return order;
+		auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+		if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
+			const StationID id{it->second.facility};
+			if (!IsInfraUsageAllowed(v->type, v->owner, BaseStation::Get(id)->owner)) return order;
+			if (Waypoint::IsValidID(id) && !it->second.IsMaintenanceDepot()) return MakeRailWaypointOrder(id);
+			if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
+			else {
+				order.MakeGoToStation(id);
+				if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+			}
+			if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+			return order;
+		}
+		return order; // Surface stations at this coordinate are above the cut.
+	}
+
+	/* Clicking either bridge end also selects the elevated station when a
+	 * ground station shares its coordinates. */
+	if (const BaseStation *deck = GetBridgeOrderTarget(tile, select_deck); deck != nullptr && v->type == VehicleType::Train && IsInfraUsageAllowed(v->type, v->owner, deck->owner)) {
+		if (Waypoint::IsExpected(deck)) return MakeRailWaypointOrder(deck->index);
+		order.MakeGoToStation(deck->index);
+		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		return order;
+	}
 
 	/* check depot first */
 	if (IsDepotTypeTile(tile, (TransportType)(uint)v->type) && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {
@@ -3810,9 +3860,7 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile)
 	if (IsRailWaypointTile(tile) &&
 			v->type == VehicleType::Train &&
 			IsInfraTileUsageAllowed(VehicleType::Train, v->owner, tile)) {
-		order.MakeGoToWaypoint(GetStationIndex(tile));
-		if (_settings_client.gui.new_nonstop != _ctrl_pressed || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
-		return order;
+		return MakeRailWaypointOrder(GetStationIndex(tile));
 	}
 
 	/* check road waypoint */
@@ -3869,9 +3917,33 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile)
  * Unlike the vehicle version there is no transport type, so every destination
  * type is accepted and infrastructure permission checks are skipped.
  */
-static Order GetOrderCmdFromTileStandalone(TileIndex tile)
+static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = false)
 {
 	Order order;
+	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+		auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+		if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
+			const StationID id{it->second.facility};
+			if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
+			else {
+				order.MakeGoToStation(id);
+				if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+			}
+			if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+			return order;
+		}
+		return order; // Surface stations at this coordinate are above the cut.
+	}
+
+	/* Clicking either bridge end also selects the elevated station when a
+	 * ground station shares its coordinates. */
+	if (const BaseStation *deck = GetBridgeOrderTarget(tile, select_deck); deck != nullptr) {
+		if (Waypoint::IsExpected(deck)) return MakeRailWaypointOrder(deck->index);
+		order.MakeGoToStation(deck->index);
+		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		return order;
+	}
 
 	/* check depot first */
 	if (IsRailDepotTile(tile) || IsRoadDepotTile(tile) || IsShipDepotTile(tile) || IsHangarTile(tile)) {
@@ -4075,6 +4147,7 @@ private:
 	int selected_order = -1;
 	VehicleOrderID order_over = INVALID_VEH_ORDER_ID; ///< Order over which another order is dragged, \c INVALID_VEH_ORDER_ID if none.
 	OrderPlaceObjectState goto_type = OPOS_NONE;
+	TileIndex stacked_order_tile = INVALID_TILE;
 	Scrollbar *vscroll = nullptr;
 	Scrollbar *decouple_scroll = nullptr;
 	int current_decouple_plane = SZSP_NONE;
@@ -7513,6 +7586,16 @@ public:
 				break;
 
 			case WID_O_GOTO:
+				if (index <= -2) {
+					if (this->goto_type != OPOS_GOTO || this->stacked_order_tile == INVALID_TILE) break;
+					const TileIndex tile = std::exchange(this->stacked_order_tile, INVALID_TILE);
+					const Station *deck = GetBridgePlatform(tile);
+					const StationID selected{static_cast<uint16_t>(-index - 2)};
+					const bool upper = deck != nullptr && deck->index == selected;
+					const Order order = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, tile, upper) : GetOrderCmdFromTileStandalone(tile, upper);
+					if (order.IsType(OT_GOTO_STATION) && order.GetDestination() == selected && this->InsertNewOrder(order) && !_settings_client.gui.quick_goto) ResetObjectToPlace();
+					break;
+				}
 				switch (index) {
 					case ODDI_EXTERNAL_FLIGHT: {
 						Order order; order.MakeExternalFlight();
@@ -7953,6 +8036,36 @@ public:
 			return;
 		}
 		if (this->goto_type == OPOS_GOTO) {
+			const TileIndex hit = GetRailBridgeDeckBelowCursor();
+			if (hit != INVALID_TILE && GetBridgeWaypoint(hit) != nullptr) {
+				const Order order = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, hit, true) : GetOrderCmdFromTileStandalone(hit, true);
+				if (order.IsType(OT_GOTO_WAYPOINT) && this->InsertNewOrder(order) && !_settings_client.gui.quick_goto) ResetObjectToPlace();
+				return;
+			}
+			/* The bridge ends select their nearest station. A middle station can
+			 * be completely hidden by another station at ground level. */
+			if ((!this->HasVehicle() || this->vehicle->type == VehicleType::Train) && IsRailStationTile(tile)) {
+				const Station *deck = GetBridgePlatform(tile);
+				if (deck != nullptr && GetBridgePlatformByRamp(GetNorthernBridgeEnd(tile)) != deck &&
+						GetBridgePlatformByRamp(GetSouthernBridgeEnd(tile)) != deck) {
+					const Order upper = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, tile, true) : GetOrderCmdFromTileStandalone(tile, true);
+					const Order lower = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, tile) : GetOrderCmdFromTileStandalone(tile);
+					if (upper.IsType(OT_GOTO_STATION) && upper.GetDestination() == deck->index) {
+						if (lower.IsType(OT_GOTO_STATION)) {
+							DropDownList choices;
+							for (const Order *choice : {&upper, &lower}) {
+								const StationID id = choice->GetDestination().ToStationID();
+								choices.push_back(MakeDropDownListStringItem(GetString(STR_STATION_NAME, id), -2 - static_cast<int>(id.base())));
+							}
+							this->stacked_order_tile = tile;
+							ShowDropDownList(this, std::move(choices), -1, WID_O_GOTO);
+						} else if (this->InsertNewOrder(upper) && !_settings_client.gui.quick_goto) {
+							ResetObjectToPlace();
+						}
+						return;
+					}
+				}
+			}
 			const Order cmd = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, tile) : GetOrderCmdFromTileStandalone(tile);
 			if (cmd.IsType(OT_NOTHING)) return;
 

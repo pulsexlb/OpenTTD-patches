@@ -13,6 +13,7 @@
 #include "station_map.h"
 #include "station_base.h"
 #include "pbs.h"
+#include "underground_reservation.h"
 #include "signal_func.h"
 #include "pathfinder/follow_track.hpp"
 #include "pathfinder/yapf/yapf.h"
@@ -385,6 +386,42 @@ std::optional<uint> RouteToRole(const Area &area, const Train *v, TileIndex star
 		 * mandatory target: the next order may reverse or take another exit. */
 		if (target == AutoYieldRole::Main && IsSplitPredictionTarget(v, current.tile)) continue;
 		{
+			/* A layered entrance has no surface track bits. Follow its actual
+			 * directed rails when looking for the area's clearance marker. */
+			const TileIndex mouth = GetUndergroundApproach(current.tile, current.td);
+			if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth)) {
+				const auto network = FindUndergroundConnections(mouth, INVALID_TILE, nullptr, v);
+				for (const auto &[exit, distance] : network.exits) {
+					if (distance + 1 > probe_budget_remaining) continue;
+					probe_budget_remaining -= distance + 1;
+					if (free_path || signals_only) {
+						std::vector<UndergroundRouteStep> path;
+						FindUndergroundConnections(mouth, exit, &path, v);
+						if (path.empty()) continue;
+						path.insert(path.begin(), {mouth, current.td, path.front().entry_level, path.front().entry_level});
+						const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
+						path.push_back({exit, DiagDirToDiagTrackdir(outward), path.back().exit_level, path.back().exit_level});
+						/* A protected underground block cannot prove a free alternative
+						 * without executing its program. Keep this probe read-only. */
+						if (std::ranges::any_of(path, [](const auto &step) {
+							const auto rail = _buried_tracks.find({std::min(step.entry_level, step.exit_level), step.tile});
+							return rail != _buried_tracks.end() && (rail->second.facility != UINT16_MAX ||
+									(HasBit(rail->second.signals, step.direction) && rail->second.signal_programs[TrackdirToTrack(step.direction)] != 0));
+						})) continue;
+						if (free_path && std::ranges::any_of(_underground_reservations.Claims(), [&](const auto &entry) {
+							if (entry.first == v->Primary()->index) return false;
+							const auto &claim = entry.second;
+							return std::any_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end, [&](const auto &held) {
+								return std::ranges::any_of(path, [&](const auto &piece) { return held.ConflictsWith(piece); });
+							});
+						})) continue;
+					}
+					AutoYieldTrack onward(v);
+					if (!onward.FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) continue;
+					for (const Trackdir td : SetTrackdirBitIterator(onward.new_td_bits)) queue.push({onward.new_tile, td, current.distance + distance + 2});
+				}
+				continue;
+			}
 			AutoYieldTrack follower(v);
 			if (!follower.Follow(current.tile, current.td)) {
 				Debug(yapf, 7, "AutoYield area={} train={} route-end={} direction={} reason={}", area.id, v->index, current.tile, uint(current.td), uint(follower.err));
@@ -471,6 +508,16 @@ std::optional<uint> SidingParkingLength(const Area &area, const Train *v, const 
 				(!IsPlainRailTile(backward.new_tile) && !HasStationTileRail(backward.new_tile) && !IsRailTunnelBridgeTile(backward.new_tile)) || backward.new_td_bits == TRACKDIR_BIT_NONE) return std::nullopt;
 		if (size_t(backward.tiles_skipped) > probe_budget_remaining) return std::nullopt;
 		probe_budget_remaining -= backward.tiles_skipped;
+		if (stations != nullptr && backward.is_bridge) {
+			const TileIndexDiff step = TileOffsByDiagDir(backward.exitdir);
+			for (int i = backward.tiles_skipped; i > 0; --i) {
+				const Station *station = GetBridgePlatform(backward.new_tile - step * i);
+				if (station != nullptr && !GetBridgePlatformArea(backward.old_tile, station).IsEmpty() &&
+						std::ranges::find(*stations, station->index) == stations->end()) {
+					stations->push_back(station->index);
+				}
+			}
+		}
 		length += backward.tiles_skipped * TILE_SIZE;
 		if (KillFirstBit(backward.new_td_bits) != TRACKDIR_BIT_NONE) {
 			/* The complete boundary is excluded. A Main on one of the possible
@@ -729,7 +776,7 @@ Trackdir PredictSplitTargetBranch(const Train *v, TileIndex tile, TrackdirBits c
 			return finish(Reach::Unknown);
 		}
 		AutoYieldTrack follow(v);
-		if (!follow.Follow(here, td)) return finish(Reach::No);
+		if (!follow.Follow(here, td)) return finish(GetUndergroundApproach(here, td) == INVALID_TILE ? Reach::No : Reach::Unknown);
 		if (follow.is_station && follow.tiles_skipped > 0) {
 			const TileIndexDiff step = TileOffsByDiagDir(follow.exitdir);
 			for (int skipped = follow.tiles_skipped; skipped > 0; skipped--) {
@@ -885,7 +932,7 @@ const SplitRouteProof *GetSplitRouteProof(const Area &area, const Train *v, Tile
 		if (!follow.Follow(tile, td)) {
 			/* A confirmed end of the current legal forward corridor is distinct
 			 * from an unresolved signal, fork, structure or exhausted search. */
-			proof.complete = follow.err != AutoYieldTrack::ErrorCode::None;
+			proof.complete = follow.err != AutoYieldTrack::ErrorCode::None && GetUndergroundApproach(tile, td) == INVALID_TILE;
 			return &proof;
 		}
 		if (follow.is_tunnel || follow.is_bridge || follow.new_td_bits == TRACKDIR_BIT_NONE) return &proof;
@@ -1610,6 +1657,28 @@ OutletProof ComputeOutlet(const Area &area, const Train *v, TileIndex start = IN
 		} else if (IsSplitPredictionTarget(v, tile) || IsRailDepotTile(tile)) {
 			unknown = true;
 		} else {
+			const TileIndex mouth = GetUndergroundApproach(tile, td);
+			if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth)) {
+				const auto network = FindUndergroundConnections(mouth, INVALID_TILE, nullptr, v);
+				if (network.exits.empty()) unknown = true;
+				for (const auto &[exit, length] : network.exits) {
+					if (length + 1 > probe_budget_remaining) { unknown = true; break; }
+					probe_budget_remaining -= length + 1;
+					std::vector<UndergroundRouteStep> pieces;
+					FindUndergroundConnections(mouth, exit, &pieces, v);
+					for (const auto &piece : pieces) {
+						const auto rail = _buried_tracks.find({std::min(piece.entry_level, piece.exit_level), piece.tile});
+						if (rail == _buried_tracks.end() || rail->second.facility != UINT16_MAX ||
+								rail->second.signal_programs[TrackdirToTrack(piece.direction)] != 0) { unknown = true; break; }
+					}
+					if (unknown) break;
+					AutoYieldTrack onward(v);
+					if (!onward.FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) { unknown = true; break; }
+					for (Trackdir next : SetTrackdirBitIterator(onward.new_td_bits)) self(self, onward.new_tile, next, distance + length + 2);
+				}
+				visited[key] = 2;
+				return;
+			}
 			AutoYieldTrack follow(v);
 			if (follow.Follow(tile, td)) {
 				if (size_t(follow.tiles_skipped) > probe_budget_remaining) { unknown = true; return; }
@@ -1628,7 +1697,26 @@ OutletProof ComputeOutlet(const Area &area, const Train *v, TileIndex start = IN
 		visited[key] = 2;
 	};
 	const Train *front = v->GetMovingFront();
-	visit(visit, start == INVALID_TILE ? front->tile : start, start == INVALID_TILE ? front->GetVehicleTrackdir() : start_td, 0);
+	if (start == INVALID_TILE && IsTrainOnBuriedRail(front)) {
+		/* The vehicle's stored tile is an anchor, not the rail under its
+		 * nose. Follow the committed exit, or leave the outlet unresolved. */
+		const auto &claims = _underground_reservations.Claims();
+		const auto claim = claims.find(v->index);
+		if (claim == claims.end()) return {};
+		const auto end = claim->second.route.begin() + claim->second.end;
+		const auto head_tile = TileVirtXY(front->x_pos, front->y_pos);
+		const auto head = std::find_if(claim->second.route.begin() + claim->second.first, end, [head_tile](const auto &step) { return step.tile == head_tile; });
+		const auto exit = std::find_if(head, end, IsBuriedPortalExit);
+		if (exit == end) return {};
+		const auto distance = static_cast<uint>(exit - head + 1);
+		if (distance > probe_budget_remaining) return {};
+		probe_budget_remaining -= distance;
+		AutoYieldTrack onward(v);
+		if (!onward.FollowFromUndergroundExit(exit->tile, TrackdirToExitdir(exit->direction))) return {};
+		for (Trackdir td : SetTrackdirBitIterator(onward.new_td_bits)) visit(visit, onward.new_tile, td, distance);
+	} else {
+		visit(visit, start == INVALID_TILE ? front->tile : start, start == INVALID_TILE ? front->GetVehicleTrackdir() : start_td, 0);
+	}
 	proof.complete = !unknown;
 	return proof;
 }

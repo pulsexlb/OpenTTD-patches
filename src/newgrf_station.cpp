@@ -8,9 +8,12 @@
 /** @file newgrf_station.cpp Functions for dealing with station classes and custom stations. */
 
 #include "stdafx.h"
+#include "underground_reservation.h"
 #include "command_type.h"
 #include "debug.h"
 #include "station_base.h"
+#include "tile_cmd.h"
+#include "bridge_map.h"
 #include "waypoint_base.h"
 #include "roadstop_base.h"
 #include "newgrf_badge.h"
@@ -204,7 +207,7 @@ static uint32_t GetPlatformInfoHelper(TileIndex tile, bool check_type, bool chec
 }
 
 
-static uint32_t GetRailContinuationInfo(TileIndex tile)
+static uint32_t GetRailContinuationInfo(TileIndex tile, Axis axis = Axis::Invalid, const BaseStation *layer = nullptr, int16_t level = INT16_MIN)
 {
 	/* Tile offsets and exit dirs for X axis */
 	static const Direction x_dir[8] = { Direction::SW, Direction::NE, Direction::SE, Direction::NW, Direction::S, Direction::E, Direction::W, Direction::N };
@@ -214,7 +217,7 @@ static uint32_t GetRailContinuationInfo(TileIndex tile)
 	static const Direction y_dir[8] = { Direction::SE, Direction::NW, Direction::SW, Direction::NE, Direction::S, Direction::W, Direction::E, Direction::N };
 	static const DiagDirection y_exits[8] = { DiagDirection::SE, DiagDirection::NW, DiagDirection::SW, DiagDirection::NE, DiagDirection::SE, DiagDirection::NW, DiagDirection::SE, DiagDirection::NW };
 
-	Axis axis = GetRailStationAxis(tile);
+	if (axis == Axis::Invalid) axis = GetRailStationAxis(tile);
 
 	/* Choose appropriate lookup table to use */
 	const Direction *dir = axis == Axis::X ? x_dir : y_dir;
@@ -225,14 +228,28 @@ static uint32_t GetRailContinuationInfo(TileIndex tile)
 
 	for (i = 0; i < lengthof(x_dir); i++, dir++, diagdir++) {
 		TileIndex neighbour_tile = tile + TileOffsByDir(*dir);
-		TrackBits trackbits = TrackdirBitsToTrackBits(GetTileTrackdirBits(neighbour_tile, TransportType::Rail, 0));
+		TrackBits trackbits = TRACK_BIT_NONE;
+		bool surface = layer == nullptr;
+		if (layer != nullptr && level != INT16_MIN) {
+			auto it = FindBuriedTile(level, neighbour_tile);
+			if (it != _buried_tracks.end()) trackbits = static_cast<TrackBits>(it->second.bits);
+		} else if (layer != nullptr) {
+			const auto ramp = GetNorthernBridgeEnd(tile);
+			if (IsBridgeAbove(neighbour_tile)) {
+				const auto other = GetNorthernBridgeEnd(neighbour_tile);
+				if (GetBridgeHeight(other) == GetBridgeHeight(ramp) && GetTunnelBridgeTransportType(other) == TransportType::Rail) trackbits = TrackToTrackBits(AxisToTrack(GetBridgeAxis(neighbour_tile)));
+			}
+			if (neighbour_tile == ramp || neighbour_tile == GetOtherBridgeEnd(ramp)) trackbits = TrackToTrackBits(AxisToTrack(axis));
+		} else {
+			trackbits = TrackdirBitsToTrackBits(GetTileTrackdirBits(neighbour_tile, TransportType::Rail, 0));
+		}
 		if (trackbits != TRACK_BIT_NONE) {
 			/* If there is any track on the tile, set the bit in the second byte */
 			SetBit(res, i + 8);
 
 			/* With tunnels and bridges the tile has tracks, but they are not necessarily connected
 			 * with the next tile because the ramp is not going in the right direction. */
-			if (IsTileType(neighbour_tile, TileType::TunnelBridge) && GetTunnelBridgeDirection(neighbour_tile) == ReverseDiagDir(*diagdir)) {
+			if (surface && IsTileType(neighbour_tile, TileType::TunnelBridge) && GetTunnelBridgeDirection(neighbour_tile) == ReverseDiagDir(*diagdir)) {
 				continue;
 			}
 
@@ -248,7 +265,7 @@ static uint32_t GetRailContinuationInfo(TileIndex tile)
 /* Station Resolver Functions */
 /* virtual */ uint32_t StationScopeResolver::GetRandomBits() const
 {
-	return (this->st == nullptr ? 0 : this->st->random_bits) | (this->tile == INVALID_TILE ? 0 : GetStationTileRandomBits(this->tile) << 16);
+	return (this->st == nullptr ? 0 : this->st->random_bits) | (this->tile == INVALID_TILE || this->deck_layout.has_value() ? 0 : GetStationTileRandomBits(this->tile) << 16);
 }
 
 
@@ -349,6 +366,114 @@ uint32_t StationScopeResolver::GetNearbyStationInfo(uint32_t parameter, StationS
 		return UINT_MAX;
 	}
 
+	if (this->deck_layout.has_value()) {
+		switch (variable) {
+			case 0x40: case 0x41: case 0x46: case 0x47: case 0x49: {
+				if (this->platform_level != INT16_MIN) {
+					const auto level = this->platform_level;
+					const auto &origin = _buried_tracks.at({level, this->tile});
+					const bool same_type = variable == 0x41 || variable == 0x47;
+					auto extent = [&](TileIndexDiff step) {
+						int count = 0;
+						for (TileIndex t = this->tile + step;; t += step) {
+							auto it = _buried_tracks.find({level, t});
+							if (it == _buried_tracks.end() || it->second.facility != origin.facility || it->second.bits != origin.bits) break;
+							if (same_type) {
+								const uint index = it->second.style >> 8;
+								if (index == 0 || this->st->speclist[index].spec != this->statspec) break;
+							}
+							++count;
+						}
+						return count;
+					};
+					const auto along = TileOffsByAxis(this->axis), across = TileOffsByAxis(OtherAxis(this->axis));
+					const int pos = extent(-along), row = extent(-across);
+					return GetPlatformInfo(*this->deck_layout, row + 1 + extent(across), pos + 1 + extent(along), row, pos, variable == 0x46 || variable == 0x47);
+				}
+				const Station *station = Station::From(this->st);
+				const int height = GetBridgeHeight(GetNorthernBridgeEnd(this->tile));
+				const bool same_type = variable == 0x41 || variable == 0x47;
+				auto extent = [&](TileIndexDiff step) {
+					int count = 0;
+					for (TileIndex t = this->tile + step; GetBridgePlatform(t) == station; t += step) {
+						if (GetBridgeAxis(t) != this->axis || GetBridgeHeight(GetNorthernBridgeEnd(t)) != height) break;
+						if (same_type) {
+							auto it = std::lower_bound(station->bridge_platform_tiles.begin(), station->bridge_platform_tiles.end(), t);
+							const uint index = station->bridge_platform_styles[it - station->bridge_platform_tiles.begin()] >> 8;
+							if (index == 0 || station->speclist[index].spec != this->statspec) break;
+						}
+						++count;
+					}
+					return count;
+				};
+				const auto along = TileOffsByAxis(this->axis), across = TileOffsByAxis(OtherAxis(this->axis));
+				const int pos = extent(-along), row = extent(-across);
+				return GetPlatformInfo(*this->deck_layout, 1 + row + extent(across), 1 + pos + extent(along),
+						row, pos, variable == 0x46 || variable == 0x47);
+			}
+			case 0x42: return GetTerrainType(this->tile) | (GetReverseRailTypeTranslation(this->rt, this->statspec->grf_prop.grffile) << 8);
+			case 0x44:
+				if (this->platform_level != INT16_MIN) {
+					const auto td = TrackToTrackdir(AxisToTrack(this->axis));
+					return (_underground_reservations.IsDirectionReserved(this->tile, this->platform_level, td) ||
+							_underground_reservations.IsDirectionReserved(this->tile, this->platform_level, ReverseTrackdir(td))) ? 7 : 4;
+				}
+				return HasAcrossBridgeReservation(GetNorthernBridgeEnd(this->tile)) ? 7 : 4;
+			case 0x45: return GetRailContinuationInfo(this->tile, this->axis, this->st, this->platform_level);
+			case 0x4A: return 0;
+			case 0x66: case 0x68: case 0x6A: case 0x6B: case A2VRI_STATION_INFO_NEARBY_TILES_V2: {
+				const TileIndex nearby = GetNearbyTile(parameter, this->tile, true, this->axis);
+				const BaseStation *other;
+				uint16_t style;
+				Axis axis;
+				if (this->platform_level != INT16_MIN) {
+					const auto rail = _buried_tracks.find({this->platform_level, nearby});
+					if (rail == _buried_tracks.end() || rail->second.facility == UINT16_MAX) return UINT_MAX;
+					other = BaseStation::Get(StationID{rail->second.facility});
+					style = rail->second.style;
+					axis = rail->second.bits == TRACK_BIT_X ? Axis::X : Axis::Y;
+				} else {
+					const auto *platform = GetBridgePlatform(nearby);
+					if (platform == nullptr || GetBridgeHeight(GetNorthernBridgeEnd(nearby)) != GetBridgeHeight(GetNorthernBridgeEnd(this->tile))) return UINT_MAX;
+					other = platform;
+					const auto it = std::lower_bound(platform->bridge_platform_tiles.begin(), platform->bridge_platform_tiles.end(), nearby);
+					style = platform->bridge_platform_styles[it - platform->bridge_platform_tiles.begin()];
+					axis = GetBridgeAxis(nearby);
+				}
+				const uint index = style >> 8;
+				const auto *spec = index == 0 ? nullptr : &other->speclist[index];
+				const bool same_grf = spec != nullptr && spec->grfid == this->statspec->grf_prop.grfid;
+				if (variable == 0x66) return other == this->st ? 0 : UINT_MAX;
+				if (variable == 0x6A) return spec == nullptr ? 0 : FlattenNewGRFLabel(spec->grfid);
+				if (variable == 0x6B) return same_grf ? spec->localidx : 0xFFFE;
+				uint32_t info = GB(style, 1, 2) << 12 | (axis != this->axis) << 11 | (other == this->st) << 10;
+				if (spec != nullptr) info |= 1 << (same_grf ? 8 : 9);
+				const uint16_t local = spec == nullptr ? 0 : spec->localidx;
+				return variable == 0x68 ? info | ClampTo<uint8_t>(local) : (info << 8) | local;
+			}
+			case 0x67: {
+				const auto tile = GetNearbyTile(parameter, this->tile, true, this->axis);
+				const int level = this->platform_level;
+				TileType type = TileType::Clear;
+				int height;
+				Slope slope = SLOPE_FLAT;
+				if (level != INT16_MIN) {
+					const auto terrain = GetUndergroundGround(level, tile);
+					slope = terrain.first;
+					height = terrain.second;
+					auto it = FindBuriedTile(level, tile);
+					if (it != _buried_tracks.end()) type = it->second.facility == UINT16_MAX ? TileType::Railway : TileType::Station;
+				} else {
+					const auto ramp = GetNorthernBridgeEnd(this->tile);
+					height = GetBridgeHeight(ramp);
+					if (!IsBridgeAbove(tile) || GetBridgeHeight(GetNorthernBridgeEnd(tile)) != height) return GetNearbyTileInformation(tile, this->ro.grffile->grf_version >= 8, extra.mask);
+					type = GetBridgePlatform(tile) == nullptr ? TileType::TunnelBridge : TileType::Station;
+				}
+				if (this->axis == Axis::Y && HasBit(slope, to_underlying(Corner::W)) != HasBit(slope, to_underlying(Corner::E))) slope = static_cast<Slope>(slope ^ SLOPE_EW);
+				return (uint32_t(to_underlying(type)) << 24) | (uint32_t(ClampTo<uint8_t>(height * (this->ro.grffile->grf_version >= 8 ? 1 : int(TILE_HEIGHT)))) << 16) | (GetTerrainType(tile) << 10) | slope;
+			}
+		}
+	}
 	switch (variable) {
 		/* Calculated station variables */
 		case 0x40:
@@ -574,7 +699,7 @@ uint32_t Waypoint::GetNewGRFVariable(const ResolverObject &object, uint16_t vari
 	}
 
 	if (this->station_scope.statspec->flags.Test(StationSpecFlag::DivByStationArea)) {
-		uint area = 0;
+		uint area = st->bridge_platform_tiles.size();
 		for (const TileIndex &tile : st->train_station) {
 			if (st->TileBelongsToRailStation(tile)) ++area;
 		}
@@ -787,6 +912,18 @@ void DeallocateSpecFromStation(BaseStation *st, uint8_t specindex)
 	/* specindex of 0 (default) is never freeable */
 	if (specindex == 0) return;
 
+	for (auto level : st->buried_levels) {
+		for (TileIndex tile : st->train_station) {
+			auto rail = _buried_tracks.find({level, tile});
+			if (rail != _buried_tracks.end() && rail->second.facility == st->index.base() && (rail->second.style >> 8) == specindex) return;
+		}
+	}
+	if (Station::IsExpected(st)) {
+		for (uint16_t style : Station::From(st)->bridge_platform_styles) {
+			if ((style >> 8) == specindex) return;
+		}
+	}
+
 	/* Check all tiles over the station to check if the specindex is still in use */
 	for (TileIndex tile : GetRailTileArea(st, INVALID_TILE, TA_WHOLE)) {
 		if (st->TileBelongsToRailStation(tile) && GetCustomStationSpecIndex(tile) == specindex) {
@@ -829,18 +966,34 @@ void DeallocateSpecFromStation(BaseStation *st, uint8_t specindex)
  * @param station Station ID with the class.
  * @return True if the tile was drawn (allows for fallback to default graphic)
  */
-bool DrawStationTile(int x, int y, RailType railtype, Axis axis, StationClassID sclass, uint station)
+static bool DrawStationStyle(int x, int y, RailType railtype, Axis axis, const StationSpec *statspec, uint tile,
+		PaletteID palette, const TileInfo *deck, BaseStation *station)
 {
 	const DrawTileSprites *sprites = nullptr;
 	const RailTypeInfo *rti = GetRailTypeInfo(railtype);
-	PaletteID palette = GetCompanyPalette(_local_company);
-	uint tile = 2;
-
-	const StationSpec *statspec = StationClass::Get(sclass)->GetSpec(station);
 	if (statspec == nullptr) return false;
-
+	const TileIndex map_tile = deck == nullptr ? INVALID_TILE : deck->tile;
+	const uint8_t initial_gfx = (tile & ~1u) + to_underlying(axis);
+	auto set_scope = [&](StationResolverObject &object) {
+		if (deck != nullptr) {
+			object.station_scope.axis = axis;
+			object.station_scope.deck_layout = initial_gfx;
+			if (station != nullptr && station->buried_levels.contains(deck->z / int(TILE_HEIGHT))) {
+				const auto rail = _buried_tracks.find({deck->z / int(TILE_HEIGHT), deck->tile});
+				if (rail != _buried_tracks.end() && rail->second.facility == station->index.base()) object.station_scope.platform_level = rail->second.level;
+			}
+		}
+	};
+	auto relocate = [&](uint8_t var10) -> SpriteID {
+		StationResolverObject object(statspec, station, map_tile, railtype, CBID_NO_CALLBACK, var10);
+		set_scope(object);
+		const auto *group = object.Resolve<ResultSpriteGroup>();
+		return group == nullptr ? 0 : group->sprite - SPR_RAIL_PLATFORM_Y_FRONT;
+	};
 	if (statspec->callback_mask.Test(StationCallbackMask::DrawTileLayout)) {
-		uint16_t callback = GetStationCallback(CBID_STATION_DRAW_TILE_LAYOUT, 0, 0, statspec, nullptr, INVALID_TILE, railtype);
+		StationResolverObject object(statspec, station, map_tile, railtype, CBID_STATION_DRAW_TILE_LAYOUT);
+		set_scope(object);
+		uint16_t callback = object.ResolveCallback();
 		if (callback != CALLBACK_FAILED) tile = callback & ~1;
 	}
 
@@ -854,7 +1007,10 @@ bool DrawStationTile(int x, int y, RailType railtype, Axis axis, StationClassID 
 	if (statspec->renderdata.empty()) {
 		sprites = GetStationTileLayout(StationType::Rail, tile + to_underlying(axis));
 	} else {
-		layout = &statspec->renderdata[(tile < statspec->renderdata.size()) ? tile + to_underlying(axis) : to_underlying(axis)];
+		size_t index = (tile & ~1u) + to_underlying(axis);
+		if (index >= statspec->renderdata.size()) index = to_underlying(axis);
+		if (index >= statspec->renderdata.size()) return false;
+		layout = &statspec->renderdata[index];
 		if (!layout->NeedsPreprocessing()) {
 			sprites = layout;
 			layout = nullptr;
@@ -866,7 +1022,7 @@ bool DrawStationTile(int x, int y, RailType railtype, Axis axis, StationClassID 
 		bool separate_ground = statspec->flags.Test(StationSpecFlag::SeparateGround);
 		processor = SpriteLayoutProcessor(*layout, total_offset, rti->fallback_railtype, 0, 0, separate_ground);
 		for (uint8_t var10 : processor.Var10Values()) {
-			uint32_t var10_relocation = GetCustomStationRelocation(statspec, nullptr, INVALID_TILE, railtype, var10);
+			uint32_t var10_relocation = relocate(var10);
 			processor.ProcessRegisters(var10, var10_relocation);
 		}
 		tmp_rail_layout = processor.GetLayout();
@@ -874,15 +1030,27 @@ bool DrawStationTile(int x, int y, RailType railtype, Axis axis, StationClassID 
 		total_offset = 0;
 	} else {
 		/* Simple sprite layout */
-		ground_relocation = relocation = GetCustomStationRelocation(statspec, nullptr, INVALID_TILE, railtype, 0);
+		ground_relocation = relocation = relocate(0);
 		if (HasBit(sprites->ground.sprite, SPRITE_MODIFIER_CUSTOM_SPRITE)) {
-			ground_relocation = GetCustomStationRelocation(statspec, nullptr, INVALID_TILE, railtype, 1);
+			ground_relocation = relocate(1);
 		}
 		ground_relocation += rti->fallback_railtype;
 	}
 
 	SpriteID image = sprites->ground.sprite;
 	PaletteID pal = sprites->ground.pal;
+	if (deck != nullptr) {
+		/* The bridge already supplies the track surface. Only a station-specific
+		 * ground sprite replaces it. The other sprites sort alongside the train. */
+		if (HasBit(image, SPRITE_MODIFIER_CUSTOM_SPRITE) || (statspec->renderdata.size() && total_offset == 0 && image >= SPR_NEWGRFS_BASE)) {
+			image += HasBit(image, SPRITE_MODIFIER_CUSTOM_SPRITE) ? ground_relocation : total_offset;
+			if (HasBit(pal, SPRITE_MODIFIER_CUSTOM_SPRITE)) pal += ground_relocation;
+			AddSortableSpriteToDraw(image, GroundSpritePaletteTransform(image, pal, palette), deck->x, deck->y, deck->z,
+					{{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Buildings));
+		}
+		DrawRailTileSeq(deck, sprites, TransparencyOption::Buildings, total_offset, relocation, palette);
+		return true;
+	}
 	RailTrackOffset overlay_offset;
 	if (rti->UsesOverlay() && SplitGroundSpriteForOverlay(nullptr, &image, &overlay_offset)) {
 		SpriteID ground = GetCustomRailSprite(rti, INVALID_TILE, RailSpriteType::Ground);
@@ -899,6 +1067,46 @@ bool DrawStationTile(int x, int y, RailType railtype, Axis axis, StationClassID 
 	return true;
 }
 
+
+bool DrawStationTile(int x, int y, RailType railtype, Axis axis, StationClassID sclass, uint station)
+{
+	return DrawStationStyle(x, y, railtype, axis, StationClass::Get(sclass)->GetSpec(station), 2, GetCompanyPalette(_local_company), nullptr, nullptr);
+}
+
+void DrawBuriedPlatform(const TileInfo &ti, RailType rt, Axis axis, BaseStation &st, uint16_t style)
+{
+	const uint index = style >> 8;
+	if (index != 0 && index < st.speclist.size() && DrawStationStyle(0, 0, rt, axis, st.speclist[index].spec, style & 0xFF, GetCompanyPalette(st.owner), &ti, &st)) return;
+	const bool wp = Waypoint::IsExpected(&st);
+	if (!wp) {
+		DrawRailTileSeq(&ti, GetStationTileLayout(StationType::Rail, (style & 0xFE) + to_underlying(axis)), TransparencyOption::Buildings, GetRailTypeInfo(rt)->GetRailtypeSpriteOffset(), 0, GetCompanyPalette(st.owner));
+		return;
+	}
+	const bool x = axis == Axis::X;
+	const SpriteID rear = wp ? (x ? SPR_WAYPOINT_X_1 : SPR_WAYPOINT_Y_1) : (x ? SPR_RAIL_PLATFORM_X_REAR : SPR_RAIL_PLATFORM_Y_REAR);
+	const SpriteID front = wp ? (x ? SPR_WAYPOINT_X_2 : SPR_WAYPOINT_Y_2) : (x ? SPR_RAIL_PLATFORM_X_FRONT : SPR_RAIL_PLATFORM_Y_FRONT);
+	const auto palette = GetCompanyPalette(st.owner);
+	if (x) {
+		AddSortableSpriteToDraw(rear, palette, ti.x, ti.y, ti.z, {{}, {16, 5, 2}, {}});
+		AddSortableSpriteToDraw(front, palette, ti.x, ti.y + 11, ti.z, {{}, {16, 5, 2}, {}});
+	} else {
+		AddSortableSpriteToDraw(rear, palette, ti.x, ti.y, ti.z, {{}, {5, 16, 2}, {}});
+		AddSortableSpriteToDraw(front, palette, ti.x + 11, ti.y, ti.z, {{}, {5, 16, 2}, {}});
+	}
+}
+
+bool DrawBridgePlatformStyle(const TileInfo &deck, RailType railtype, Axis axis, const Station &station)
+{
+	const auto it = std::lower_bound(station.bridge_platform_tiles.begin(), station.bridge_platform_tiles.end(), deck.tile);
+	assert(it != station.bridge_platform_tiles.end() && *it == deck.tile);
+	const uint16_t style = station.bridge_platform_styles[it - station.bridge_platform_tiles.begin()];
+	const uint index = style >> 8;
+	if (index == 0 || index >= station.speclist.size() || station.speclist[index].spec == nullptr) {
+		DrawRailTileSeq(&deck, GetStationTileLayout(StationType::Rail, (style & 0xFE) + to_underlying(axis)), TransparencyOption::Buildings, GetRailTypeInfo(railtype)->GetRailtypeSpriteOffset(), 0, GetCompanyPalette(station.owner));
+		return true;
+	}
+	return DrawStationStyle(0, 0, railtype, axis, station.speclist[index].spec, style & 0xFF, GetCompanyPalette(station.owner), &deck, Station::Get(station.index));
+}
 
 const StationSpec *GetStationSpec(TileIndex t)
 {

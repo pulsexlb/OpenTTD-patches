@@ -39,6 +39,14 @@ void StationServiceDrivingTick()
 {
  if (HasModalProgress() || _generating_world) return;
  const std::string mode = std::getenv("PXP_SERVICE_MODE");
+ if (mode == "facility-driving") { bridge_layers::FacilityDrivingTick(); return; }
+ if (mode == "underground-junction-driving") { bridge_layers::JunctionDrivingTick(); return; }
+ if (mode == "underground-orders" || mode == "underground-laid") { bridge_layers::UndergroundTick(true, true); return; }
+ if (mode == "underground-rail" || mode == "underground-return") { bridge_layers::UndergroundTick(mode == "underground-return"); return; }
+ if (mode == "multi-platform" || mode == "multi-platform-bidi") { bridge_layers::MultiStationTick(mode == "multi-platform-bidi"); return; }
+ if (mode == "joined-platform") { bridge_layers::PlatformTick(true, true); return; }
+ if (mode == "stacked-platform") { bridge_layers::PlatformTick(true); return; }
+ if (mode == "bridge-platform") { bridge_layers::PlatformTick(); return; }
  if (mode == "bridge-layers") { bridge_layers::Tick(); return; }
  const bool split = mode != "station";
  const bool reload = std::getenv("PXP_SERVICE_RELOAD") != nullptr;

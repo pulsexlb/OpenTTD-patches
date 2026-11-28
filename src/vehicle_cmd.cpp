@@ -8,6 +8,7 @@
 /** @file vehicle_cmd.cpp Commands for vehicles. */
 
 #include "stdafx.h"
+#include "depot_func.h"
 #include "roadveh.h"
 #include "roadveh_transport.h"
 #include "news_func.h"
@@ -36,6 +37,8 @@
 #include "core/random_func.hpp"
 #include "vehicle_cmd.h"
 #include "train_cmd.h"
+#include "underground_rail.h"
+#include "waypoint_base.h"
 #include "tbtr_template_vehicle.h"
 #include "tbtr_template_vehicle_cmd.h"
 #include "tbtr_template_vehicle_func.h"
@@ -102,7 +105,7 @@ VehicleTypeIndexArray<const StringID> _send_to_depot_msg_table = {
 /** @} */
 
 
-CommandCost CmdBuildRailVehicle(TileIndex tile, DoCommandFlags flags, const Engine *e, Vehicle **v);
+CommandCost CmdBuildRailVehicle(TileIndex tile, DoCommandFlags flags, const Engine *e, Vehicle **v, const BuriedTrack *depot);
 CommandCost CmdBuildRoadVehicle(TileIndex tile, DoCommandFlags flags, const Engine *e, Vehicle **v);
 CommandCost CmdBuildShip       (TileIndex tile, DoCommandFlags flags, const Engine *e, Vehicle **v);
 CommandCost CmdBuildAircraft   (TileIndex tile, DoCommandFlags flags, const Engine *e, Vehicle **v);
@@ -118,13 +121,13 @@ static CommandCost GetRefitCost(const Vehicle *v, EngineID engine_type, CargoTyp
  * @param client_id User
  * @return the cost of this operation or an error
  */
-CommandCost CmdBuildVehicle(DoCommandFlags flags, TileIndex tile, EngineID eid, bool use_free_vehicles, CargoType cargo, ClientID client_id)
+static CommandCost BuildVehicleAtDepot(DoCommandFlags flags, TileIndex tile, EngineID eid, bool use_free_vehicles, CargoType cargo, ClientID client_id, const BuriedTrack *buried)
 {
 	/* Elementary check for valid location. */
-	if (!IsDepotTile(tile)) return CMD_ERROR;
+	if (buried == nullptr && !IsDepotTile(tile)) return CMD_ERROR;
 
-	VehicleType type = GetDepotVehicleType(tile);
-	if (!IsTileOwner(tile, _current_company)) {
+	VehicleType type = buried == nullptr ? GetDepotVehicleType(tile) : VehicleType::Train;
+	if ((buried == nullptr ? GetTileOwner(tile) : static_cast<Owner>(buried->owner)) != _current_company) {
 		if (!IsInfrastructureSharingEnabled(type)) return CommandCost(STR_ERROR_CANT_PURCHASE_OTHER_COMPANY_DEPOT);
 	}
 
@@ -175,7 +178,7 @@ CommandCost CmdBuildVehicle(DoCommandFlags flags, TileIndex tile, EngineID eid, 
 
 	Vehicle *v = nullptr;
 	switch (type) {
-		case VehicleType::Train:    value.AddCost(CmdBuildRailVehicle(tile, subflags, e, &v)); break;
+		case VehicleType::Train:    value.AddCost(CmdBuildRailVehicle(tile, subflags, e, &v, buried)); break;
 		case VehicleType::Road:     value.AddCost(CmdBuildRoadVehicle(tile, subflags, e, &v)); break;
 		case VehicleType::Ship:     value.AddCost(CmdBuildShip       (tile, subflags, e, &v)); break;
 		case VehicleType::Aircraft: value.AddCost(CmdBuildAircraft   (tile, subflags, e, &v)); break;
@@ -214,7 +217,7 @@ CommandCost CmdBuildVehicle(DoCommandFlags flags, TileIndex tile, EngineID eid, 
 				NormalizeTrainVehInDepot(Train::From(v));
 			}
 
-			InvalidateWindowData(WindowClass::VehicleDepot, v->tile.base());
+			InvalidateVehicleDepotWindow(v);
 			InvalidateVehicleListWindows(type);
 			SetWindowDirty(WindowClass::Company, _current_company);
 			if (IsLocalCompany()) {
@@ -245,6 +248,18 @@ CommandCost CmdBuildVehicle(DoCommandFlags flags, TileIndex tile, EngineID eid, 
 	if (flags != subflags) RestoreRandomSeeds(saved_seeds);
 
 	return value;
+}
+
+CommandCost CmdBuildVehicle(DoCommandFlags flags, TileIndex tile, EngineID eid, bool use_free_vehicles, CargoType cargo, ClientID client_id)
+{
+	return BuildVehicleAtDepot(flags, tile, eid, use_free_vehicles, cargo, client_id, nullptr);
+}
+
+CommandCost CmdBuildBuriedRailVehicle(DoCommandFlags flags, TileIndex tile, int16_t level, EngineID eid, bool use_free_vehicles, CargoType cargo, ClientID client_id)
+{
+	const auto rail = _buried_tracks.find({level, tile});
+	if (rail == _buried_tracks.end() || !IsUndergroundMaintenanceDepot(StationID{rail->second.facility})) return CMD_ERROR;
+	return BuildVehicleAtDepot(flags, tile, eid, use_free_vehicles, cargo, client_id, &rail->second);
 }
 
 CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, bool backup_order, ClientID user);
@@ -1569,7 +1584,7 @@ CommandCost CmdDeleteTemplateReplacement(DoCommandFlags flags, GroupID group_id)
  */
 /** Clone purchases once, then map their callback members into source physical
  * order. Source identity resources are only ever read, never transferred. */
-static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *clicked, bool share_orders)
+static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *clicked, bool share_orders, std::optional<int16_t> buried_level = std::nullopt)
 {
 	Train *source = clicked->First();
 	Train *source_primary = source->Primary();
@@ -1600,7 +1615,9 @@ static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *click
 		/* Clone construction must not absorb existing free wagons. The clone's
 		 * one number is allocated locally after assembling its final identity. */
 		build_flags.Set(DoCommandFlag::AutoReplace);
-		CommandCost cost = Command<Commands::BuildVehicle>::Do(build_flags, tile, src->engine_type, false, INVALID_CARGO, ClientID::Invalid);
+		CommandCost cost = buried_level.has_value() ?
+				Command<Commands::BuildBuriedRailVehicle>::Do(build_flags, tile, *buried_level, src->engine_type, false, INVALID_CARGO, ClientID::Invalid) :
+				Command<Commands::BuildVehicle>::Do(build_flags, tile, src->engine_type, false, INVALID_CARGO, ClientID::Invalid);
 		if (cost.Failed()) { DeleteNewTrainUnits(built, flags, false); return cost; }
 		total_cost.AddCost(cost.GetCost());
 		if (!flags.Test(DoCommandFlag::Execute)) {
@@ -1697,8 +1714,17 @@ static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *click
 		if (ret.Failed()) { DeleteNewTrainUnits(built, flags, false); return ret; }
 	}
 	if (!source_primary->name.empty()) CloneVehicleName(source_primary, mapped_primary);
+	InvalidateVehicleDepotWindow(mapped_primary);
 	total_cost.SetResultData(mapped_primary->index);
 	return total_cost;
+}
+
+CommandCost CmdCloneBuriedRailVehicle(DoCommandFlags flags, TileIndex tile, int16_t level, VehicleID veh_id, bool share_orders)
+{
+	Train *source = Train::GetIfValid(veh_id);
+	const auto depot = FindBuriedTile(level, tile);
+	if (source == nullptr || depot == _buried_tracks.end() || !IsUndergroundMaintenanceDepot(StationID{depot->second.facility})) return CMD_ERROR;
+	return CloneTrain(flags, tile, source, share_orders, level);
 }
 
 CommandCost CmdCloneVehicle(DoCommandFlags flags, TileIndex tile, VehicleID veh_id, bool share_orders)

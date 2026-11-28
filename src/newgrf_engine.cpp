@@ -765,7 +765,7 @@ static uint32_t VehicleGetVariable(Vehicle *v, const VehicleScopeResolver *objec
 						}
 						return result;
 					}
-					RailType rt = GetTileRailTypeByTrackBit(v->tile, Train::From(v)->track);
+					RailType rt = Train::From(v)->GetRunningRailType();
 					const RailTypeInfo *rti = GetRailTypeInfo(rt);
 					return (rti->flags.Test(RailTypeFlag::Catenary) ? 0x200 : 0) |
 						(HasPowerOnRail(Train::From(v)->railtypes, rt) ? 0x100 : 0) |
@@ -904,7 +904,7 @@ static uint32_t VehicleGetVariable(Vehicle *v, const VehicleScopeResolver *objec
 								(GetRailTypeInfo(param_type)->compatible_railtypes.Any(rts) ? 0x02 : 0x00) |
 								0x01;
 					}
-					RailType tile_type = GetTileRailTypeByTrackBit(v->tile, Train::From(v)->track);
+					RailType tile_type = Train::From(v)->GetRunningRailType();
 					if (tile_type == param_type) return 0x0F;
 					return (HasPowerOnRail(param_type, tile_type) ? 0x04 : 0x00) |
 							(IsCompatibleRail(param_type, tile_type) ? 0x02 : 0x00) |
@@ -941,7 +941,7 @@ static uint32_t VehicleGetVariable(Vehicle *v, const VehicleScopeResolver *objec
 
 		case 0x65:
 			if (v->type == VehicleType::Train) {
-				RailType rt = GetRailTypeByTrackBit(v->tile, Train::From(v)->track);
+				RailType rt = Train::From(v)->GetRunningRailType();
 				return GetBadgeVariableResult(*object->ro.grffile, GetRailTypeInfo(rt)->badges, parameter);
 			}
 			if (v->type == VehicleType::Road) {
@@ -965,7 +965,7 @@ static uint32_t VehicleGetVariable(Vehicle *v, const VehicleScopeResolver *objec
 				if (u->IsVirtual()) {
 					has_power = true;
 				} else {
-					RailType railtype = GetRailTypeByTrackBit(v->tile, t->track);
+					RailType railtype = t->GetRunningRailType();
 					has_power = HasPowerOnRail(u->railtypes, railtype);
 				}
 

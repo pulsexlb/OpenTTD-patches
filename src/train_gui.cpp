@@ -37,10 +37,13 @@ void CcBuildWagon(const CommandCost &result, TileIndex tile)
 	auto veh_id = result.GetResultData<VehicleID>();
 	if (!veh_id.has_value()) return;
 
+	const Train *wagon = Train::GetIfValid(*veh_id);
+	if (wagon == nullptr) return;
+
 	/* find a locomotive in the depot. */
 	const Vehicle *found = nullptr;
 	for (const Train *t = Train::From(GetFirstVehicleOnTile(tile, VehicleType::Train)); t != nullptr; t = t->HashTileNext()) {
-		if (t->IsPrimaryVehicle() && t->IsStoppedInDepot()) {
+		if (t->owner == wagon->owner && t->z_pos == wagon->z_pos && t->IsPrimaryVehicle() && t->IsStoppedInDepot()) {
 			if (found != nullptr) return; // must be exactly one.
 			found = t;
 		}

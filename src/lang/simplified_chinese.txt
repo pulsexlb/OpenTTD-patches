@@ -2913,6 +2913,15 @@ STR_STATION_BUILD_NUMBER_OF_TRACKS                              :{BLACK}轨道�
 STR_STATION_BUILD_NUMBER_OF_TRACKS_TOOLTIP                      :{BLACK}选择车站站台的数量
 STR_STATION_BUILD_PLATFORM_LENGTH                               :{BLACK}站台长度
 STR_STATION_BUILD_PLATFORM_LENGTH_TOOLTIP                       :{BLACK}选择车站站台的长度
+STR_UNDERGROUND_BRANCH_EXITS                                    :地下分岔（通向 {NUM} 个出口，沿轨道至最近出口 {NUM} 格）
+STR_UNDERGROUND_BRANCH_NO_EXIT                                  :地下分岔（当前方向无可达出口）
+STR_UNDERGROUND_EXIT_ONLY                                       :地下铁路洞口（单向出口）
+STR_RAIL_UNDERGROUND                                            :地下铁路洞口
+STR_RAIL_UNDERGROUND_TIP                                        :{BLACK}在地面斜坡上放置一个洞口。手铺轨道接通另一洞口后即可通车。
+STR_ERROR_BURIED_PATH_SIGNAL                                    :请为地下轨道选择路径信号或单向路径信号
+STR_ERROR_UNDERGROUND_PORTAL_SIGNAL                             :请在弯线隧道两端的进路上设置信号机
+STR_BUILD_BRIDGE_PLATFORM                                       :{BLACK}桥面站台
+STR_BUILD_BRIDGE_PLATFORM_TIP                                   :{BLACK}拖选站台范围，可一次覆盖多座并排、同高的铁路桥。邻近站台自动并站；按住 Ctrl 建造可选择并入车站或单独建站。拆除时单击一格，或沿同一站台拖选连续多格。
 STR_STATION_BUILD_DRAG_DROP                                     :{BLACK}拖动模式
 STR_STATION_BUILD_DRAG_DROP_TOOLTIP                             :{BLACK}使用拖动模式建设车站
 
@@ -3997,9 +4006,9 @@ STR_PASSENGER_SERVICE_TRANSFER_WAIT                             :{YELLOW}{CARGO_
 STR_PASSENGER_SERVICE_COUNT                                     :{YELLOW}{CARGO_SHORT}
 STR_PASSENGER_SERVICE_SCHEDULE                                  :{LTBLUE}调度 #{NUM}
 STR_PASSENGER_DEPARTURE_NEXT                                    :{LTBLUE}{VEHICLE}
-STR_PASSENGER_DEPARTURE_FOLLOWING                               :{LTBLUE}{VEHICLE}（下一趟）
+STR_PASSENGER_TRIP_CURRENT                                      :{LTBLUE}本趟
 STR_PASSENGER_DEPARTURE_NAMED                                   :{LTBLUE}{VEHICLE}（#{NUM}）
-STR_PASSENGER_DEPARTURE_NAMED_FOLLOWING                         :{LTBLUE}{VEHICLE}（#{NUM}，下一趟）
+STR_PASSENGER_TRIP_NEXT                                         :{LTBLUE}下一趟
 STR_PASSENGER_SERVICE_TIME_PENDING                              :{BLACK} · 发车时间待定
 STR_PASSENGER_LIST_BOOKED                                       :{WHITE}已购票
 STR_PASSENGER_LIST_PENDING                                      :{YELLOW}待购票
@@ -6294,6 +6303,7 @@ STR_FORMAT_BUOY_NAME                                            :{TOWN} 浮标
 STR_FORMAT_BUOY_NAME_SERIAL                                     :{TOWN} 浮标 #{COMMA}
 
 ###length 2
+STR_BURIED_MAINTENANCE_DEPOT                                    :地下检修车库 #{NUM}
 STR_FORMAT_WAYPOINT_NAME                                        :{TOWN} 路点
 STR_FORMAT_WAYPOINT_NAME_SERIAL                                 :{TOWN} 路点 #{COMMA}
 
@@ -6745,3 +6755,32 @@ STR_CONFIG_SETTING_PASSENGER_TICKETING :启用铁路客票系统
 STR_CONFIG_SETTING_PASSENGER_TICKETING_HELP :旅客按班次购买到下车站的区间座位。适用于自动旅客分配。关闭后释放已订座位，已经锁定的全程票价继续有效。
 STR_PASSENGER_LIST_WALKUP :自由乘车
 STR_PASSENGER_DESTINATION_KNOWN :{YELLOW}{CARGO_SHORT} · 已确定目的站
+
+STR_RAIL_SLICE_SURFACE                                          :地面
+STR_RAIL_SLICE_ELEVATION :{BLACK}{NUM} 米
+STR_RAIL_SLICE_HELP :{BLACK}用箭头每次升降 50 米，点击高度可直接输入。关闭地下工具栏即可返回地面。
+
+
+STR_ERROR_UNDERGROUND_PORTALS :请在可用的地面斜坡上设置洞口。
+
+STR_ERROR_UNDERGROUND_COVER :线路将在此处露出地面，请调整线路或另设隧道口
+
+STR_RAIL_SLICE_INPUT :输入高度
+
+STR_RAIL_SLICE_PROMPT :输入轨面海拔（米，每级 50 米）
+
+STR_RAIL_SLICE_INVALID :请输入范围内的高度，须为 50 米的整数倍
+STR_UNDERGROUND_GRADE_ERROR :请点击直轨要升高或降低的一端，两层都需有覆土和可用空间。
+STR_UNDERGROUND_CLEAR_MIXED :请分别框选露出的地面和地下铁路
+STR_UNDERGROUND_MIXED_TRACK :露天与地下轨道请分段铺设，在过渡处设置洞口。
+STR_UNDERGROUND_BRIDGE_HEIGHT :请把两端桥头放在当前层或更低处露出的地面上。
+STR_UNDERGROUND_GRADE_PREVIEW :{BLACK}地下坡道：{NUM} 米 → {NUM} 米
+
+STR_UNDERGROUND_MODE :地下模式
+STR_UNDERGROUND_TRACK_TYPE :轨道类型
+
+STR_UNDERGROUND_REVERSE_STRADDLING_PORTAL :请等整列车通过洞口后再换向
+STR_ERROR_UNDERGROUND_TRACK_RESERVED :所选地下轨道有列车占用或已被列车预留
+STR_ERROR_UNDERGROUND_PLANNED_ROUTE :这项改动会改变列车在预留区间之后的既定路线
+STR_ERROR_UNDERGROUND_TUNNEL_RESERVED :整段隧道已被列车预留，请等待预留解除
+STR_UNDERGROUND_ROUTE_INCOMPLETE :两个洞口之间需要连续、无分岔且轨道类型一致的线路

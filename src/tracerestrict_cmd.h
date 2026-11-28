@@ -135,6 +135,7 @@ struct TraceRestrictRestoreSignalData final : public AutoFmtTupleCmdData<TraceRe
 
 BaseCommandContainer<Commands::ProgramTracerestrictSignal> GetTraceRestrictCommandContainer(TileIndex tile, Track track, TraceRestrictDoCommandType type, uint32_t offset, uint32_t value);
 
+DEF_CMD_TUPLE(Commands::ProgramBuriedSignal, CmdProgramBuriedSignal, {}, CommandType::OtherManagement, CmdDataT<int16_t, Track, TraceRestrictDoCommandType, uint32_t, uint32_t, std::string>)
 DEF_CMD_TUPLE    (Commands::ProgramTracerestrictSignal,      CmdProgramSignalTraceRestrict,     {}, CommandType::OtherManagement, TraceRestrictProgramSignalData)
 DEF_CMD_TUPLE    (Commands::ManageTracerestrictSignal,       CmdProgramSignalTraceRestrictMgmt, {}, CommandType::OtherManagement, TraceRestrictManageSignalData)
 DEF_CMD_TUPLE    (Commands::RestoreTracerestrictSignal,      CmdRestoreSignalTraceRestrict,     {}, CommandType::OtherManagement, TraceRestrictRestoreSignalData)
