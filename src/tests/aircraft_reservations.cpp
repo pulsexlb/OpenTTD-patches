@@ -8,7 +8,6 @@
 #include "../aircraft.h"
 #include "../aircraft_cmd.h"
 #include "../air_map.h"
-#include "../engine_base.h"
 #include "../airport.h"
 #include "../airport_cmd.h"
 #include "../company_base.h"
@@ -144,7 +143,7 @@ TEST_CASE("Aircraft stand claims cannot strand virtual routes beyond the stand")
 	extern bool HandleAircraftMovement(Aircraft *v);
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport(TRACK_BIT_X);
 	const TileIndex approach = TileXY(10, 11);
 	const TileIndex stand = TileXY(13, 11);
@@ -231,7 +230,7 @@ TEST_CASE("Aircraft blocked behind another releases an empty remote stand")
 	AutoRestoreBackup feature(_sl_xv_feature_versions[XSLFI_AIRCRAFT_ROLLING_RESERVATION], version);
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport(TRACK_BIT_X);
 	const TileIndex origin = TileXY(10, 11);
 	const TileIndex ahead = TileXY(11, 11);
@@ -342,7 +341,7 @@ TEST_CASE("Aircraft reserves consecutive junctions before entering the first")
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport(TRACK_BIT_X);
 	const TileIndex first = TileXY(11, 11);
 	const auto build_junction = [](uint x) {
@@ -418,7 +417,7 @@ TEST_CASE("Aircraft taxi phasing never bypasses a real owner")
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport();
 	Aircraft *a = MakeReservationAircraft(TileXY(10, 10));
 	Aircraft *b = MakeReservationAircraft(TileXY(11, 10));
@@ -439,7 +438,7 @@ TEST_CASE("Aircraft stale grants expire without losing physical protection or pe
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport();
 	Aircraft *a = MakeReservationAircraft(TileXY(10, 10));
 	const TileIndex ahead = TileXY(11, 10);
@@ -467,7 +466,7 @@ TEST_CASE("Aircraft yields a mutual junction lock only when real occupancy permi
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport(TRACK_BIT_X);
 	Aircraft *a = MakeReservationAircraft(TileXY(10, 11));
 	Aircraft *b = MakeReservationAircraft(TileXY(16, 11));
@@ -510,7 +509,7 @@ TEST_CASE("Aircraft runway-head admission uses the runway axis without a built t
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport();
 	const TileIndex head = TileXY(12, 11);
 	const TileIndex end = TileXY(13, 11);
@@ -560,7 +559,7 @@ TEST_CASE("Aircraft replanning drops old FIFO priority even when traffic blocks 
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport(TRACK_BIT_X);
 	const TileIndex origin = TileXY(10, 10);
 	const TileIndex ahead = TileXY(11, 10);
@@ -668,7 +667,7 @@ TEST_CASE("Aircraft without a destination repairs an invalid holding anchor and 
 	extern void HandleAircraftFlying(Aircraft *v);
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	Aircraft *v = MakeReservationAircraft(INVALID_TILE);
 	v->x_pos = 160;
 	v->y_pos = -24;
@@ -700,7 +699,7 @@ TEST_CASE("External aircraft keeps its holding waypoint on a failed retry")
 	extern void HandleAircraftFlying(Aircraft *v);
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	Aircraft *v = MakeReservationAircraft(INVALID_TILE);
 	v->state = AS_FLYING;
 	v->external_landing = true;
@@ -1016,7 +1015,7 @@ TEST_CASE("Aircraft runway-end reachability is static and requires a connected e
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	Station *st = MakeReservationAirport();
 	for (TileIndex tile : st->airport) SetAirportTileTracks(tile, TRACK_BIT_X);
 	const TileIndex start = TileXY(10, 10);
@@ -1115,7 +1114,7 @@ TEST_CASE("Aircraft landing exit rollback keeps the runway, real occupancy and q
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport();
 	const TileIndex start = TileXY(10, 10);
 	const TileIndex end = TileXY(11, 10);
@@ -1148,7 +1147,7 @@ TEST_CASE("Erasing a ghost aircraft reservation does not erase another owner")
 {
 	AllocateMap(64, 64);
 	ClearAircraftReservationIndexes();
-	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
 	MakeReservationAirport();
 	const TileIndex tile = TileXY(11, 10);
 	Aircraft *owner = MakeReservationAircraft(tile);
