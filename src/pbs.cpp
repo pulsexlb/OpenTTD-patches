@@ -1076,6 +1076,11 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 		trackdir = moving_front->GetVehicleTrackdir();
 	}
 
+	/* A layered train can be between surface reservation anchors. Its
+	 * underground claim is still tracked separately, but a native follower
+	 * cannot walk a missing surface tile or direction. */
+	if (!IsValidTile(tile) || !IsValidTrackdir(trackdir)) return PBSTileInfo(tile, trackdir, false);
+
 	if (IsRailDepotTile(tile) && !GetDepotReservationTrackBits(tile)) return PBSTileInfo(tile, trackdir, false);
 
 	FindTrainOnTrackInfo ftoti;
