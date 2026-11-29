@@ -251,6 +251,64 @@ static void TrainDetailsCargoTab(const CargoSummaryItem *item, int left, int rig
 }
 
 /**
+ * Resolve the purchased unit a details row shows: the complete contiguous run
+ * of unit members around \a v, in chain order.
+ *
+ * Membership follows unit_main when the pointers are consistent. When a
+ * member's pointer was dropped or is stale, the contiguous articulated run
+ * around \a v keeps the unit together -- in either chain layout, including
+ * the reversed (part-first) layout a flipped couple produces, where the base
+ * sits behind its parts and a plain articulated-flag walk would split the
+ * unit into several rows or skip the base. Parts which name another unit's
+ * base are never swallowed, so a neighbouring reversed unit keeps its own row.
+ * @param v     The row's vehicle (any member of the unit).
+ * @param first First chain member of the unit.
+ * @param last  Last chain member of the unit.
+ */
+static void GetDetailsUnitRun(const Train *v, const Train *&first, const Train *&last)
+{
+	const Train *main = Train::From(v->GetUnitMain());
+	if (main->IsMultiheaded()) {
+		/* Dual-headed halves are separate detail rows; their content lines
+		 * cover only the front half (vanilla semantics). */
+		first = main;
+		last = main;
+		return;
+	}
+	first = v;
+	last = v;
+
+	/* Extend towards the chain head over members of the same unit. */
+	while (first->Previous() != nullptr) {
+		const Train *p = Train::From(first->Previous());
+		if (p->GetUnitMain() == main) { first = p; continue; }
+		/* A part with a dropped pointer stays in the part run around a part. */
+		if (p->IsArticulatedPart() && !p->HasUnitMain()) { first = p; continue; }
+		break;
+	}
+
+	/* Extend towards the chain tail over members of the same unit. An
+	 * unresolved part (dropped pointer) still trails the run; a part which
+	 * names another base never does. */
+	for (const Train *u = v->Next(); u != nullptr; u = u->Next()) {
+		if (u->GetUnitMain() == main) { last = u; continue; }
+		if (u->IsArticulatedPart() && !u->HasUnitMain()) { last = u; continue; }
+		break;
+	}
+}
+
+/**
+ * The unit whose info a details row shows: the row vehicle itself for a
+ * dual-headed half, the unit's base otherwise. A reversed (part-first) unit's
+ * row starts at an articulated part, but name, value, speed and line count
+ * come from the base, exactly like an un-reversed consist.
+ */
+static const Train *GetDetailsRowUnit(const Train *v)
+{
+	return v->IsMultiheaded() ? v : Train::From(v->GetUnitMain());
+}
+
+/**
  * Draw the details info tab for the given vehicle at the given position
  *
  * @param v     current vehicle
@@ -260,31 +318,37 @@ static void TrainDetailsCargoTab(const CargoSummaryItem *item, int left, int rig
  */
 static void TrainDetailsInfoTab(const Train *v, int left, int right, int y, uint8_t line_number)
 {
-	const RailVehicleInfo *rvi = RailVehInfo(v->engine_type);
+	/* The row's info belongs to the unit's base: a reversed unit's row starts
+	 * at one of its articulated parts, which carries neither the value nor the
+	 * identity of the purchased vehicle. */
+	const Train *main = GetDetailsRowUnit(v);
+	const RailVehicleInfo *rvi = RailVehInfo(main->engine_type);
 
 	auto get_speed = [&]() -> uint16_t {
-		const bool show_speed = !UsesWagonOverride(v) && (_settings_game.vehicle.wagon_speed_limits || rvi->railveh_type != RailVehicleType::Wagon);
-		return show_speed ? GetVehicleProperty(v, PROP_TRAIN_SPEED, rvi->max_speed) : 0;
+		const bool show_speed = !UsesWagonOverride(main) && (_settings_game.vehicle.wagon_speed_limits || rvi->railveh_type != RailVehicleType::Wagon);
+		return show_speed ? GetVehicleProperty(main, PROP_TRAIN_SPEED, rvi->max_speed) : 0;
 	};
 
 	/* Weight of the whole articulated vehicle: the weight of every part of the group. */
 	auto get_group_weight = [&]() -> uint32_t {
 		uint32_t weight = 0;
-		const Train *main = Train::From(v->GetUnitMain());
-		for (const Train *u = main->First(); u != nullptr; u = u->Next()) {
-			if (u->GetUnitMain() != main) continue;
-		if (main->IsMultiheaded() && u != main) continue;
+		const Train *unit_first;
+		const Train *unit_last;
+		GetDetailsUnitRun(main, unit_first, unit_last);
+		for (const Train *u = unit_first; u != nullptr; u = u->Next()) {
 			weight += u->GetSelfWeight();
+			if (u == unit_last) break;
 		}
 		return weight;
 	};
 	auto get_group_max_weight = [&]() -> uint32_t {
 		uint32_t weight = 0;
-		const Train *main = Train::From(v->GetUnitMain());
-		for (const Train *u = main->First(); u != nullptr; u = u->Next()) {
-			if (u->GetUnitMain() != main) continue;
-		if (main->IsMultiheaded() && u != main) continue;
+		const Train *unit_first;
+		const Train *unit_last;
+		GetDetailsUnitRun(main, unit_first, unit_last);
+		for (const Train *u = unit_first; u != nullptr; u = u->Next()) {
 			weight += u->GetSelfMaxWeight();
+			if (u == unit_last) break;
 		}
 		return weight;
 	};
@@ -299,30 +363,30 @@ static void TrainDetailsInfoTab(const Train *v, int left, int right, int y, uint
 	};
 
 	if (rvi->railveh_type == RailVehicleType::Wagon) {
-		auto name_param = PackEngineNameDParam(v->engine_type, EngineNameContext::VehicleDetails);
+		auto name_param = PackEngineNameDParam(main->engine_type, EngineNameContext::VehicleDetails);
 		uint16_t speed = get_speed();
 		if (speed > 0) {
-			append(STR_VEHICLE_DETAILS_TRAIN_WAGON_VALUE_AND_SPEED, name_param, v->value, speed);
+			append(STR_VEHICLE_DETAILS_TRAIN_WAGON_VALUE_AND_SPEED, name_param, main->value, speed);
 		} else {
-			append(STR_VEHICLE_DETAILS_TRAIN_WAGON_VALUE, name_param, v->value);
+			append(STR_VEHICLE_DETAILS_TRAIN_WAGON_VALUE, name_param, main->value);
 		}
 		draw(STR_VEHICLE_DETAILS_TRAIN_SELF_WEIGHT, get_group_weight(), get_group_max_weight());
 	} else {
 		switch (line_number) {
 			case 0: {
-				auto name_param = PackEngineNameDParam(v->engine_type, EngineNameContext::VehicleDetails);
+				auto name_param = PackEngineNameDParam(main->engine_type, EngineNameContext::VehicleDetails);
 				uint16_t speed = get_speed();
 				if (speed > 0) {
-					append(STR_VEHICLE_DETAILS_TRAIN_ENGINE_BUILT_AND_VALUE_AND_SPEED, name_param, v->build_year, v->value, speed);
+					append(STR_VEHICLE_DETAILS_TRAIN_ENGINE_BUILT_AND_VALUE_AND_SPEED, name_param, main->build_year, main->value, speed);
 				} else {
-					append(STR_VEHICLE_DETAILS_TRAIN_ENGINE_BUILT_AND_VALUE, name_param, v->build_year, v->value);
+					append(STR_VEHICLE_DETAILS_TRAIN_ENGINE_BUILT_AND_VALUE, name_param, main->build_year, main->value);
 				}
 				draw(STR_VEHICLE_DETAILS_TRAIN_SELF_WEIGHT, get_group_weight(), get_group_max_weight());
 				break;
 			}
 
 			case 1:
-				draw(STR_VEHICLE_INFO_RELIABILITY_BREAKDOWNS, ToPercent16(v->reliability), ToPercent16(v->GetEngine()->reliability), v->breakdowns_since_last_service);
+				draw(STR_VEHICLE_INFO_RELIABILITY_BREAKDOWNS, ToPercent16(main->reliability), ToPercent16(main->GetEngine()->reliability), main->breakdowns_since_last_service);
 				break;
 
 			case 2: {
@@ -330,22 +394,22 @@ static void TrainDetailsInfoTab(const Train *v, int left, int right, int y, uint
 				StringParameter p1{};
 				StringParameter p2{};
 
-				if (v->breakdown_ctr == 1) {
+				if (main->breakdown_ctr == 1) {
 					if (_settings_game.vehicle.improved_breakdowns) {
 						breakdown_status = STR_VEHICLE_STATUS_BROKEN_DOWN_VEL_SHORT;
-						p1 = STR_BREAKDOWN_TYPE_CRITICAL + v->breakdown_type;
-						if (v->breakdown_type == BREAKDOWN_LOW_SPEED) {
-							p2 = std::min<int>(v->Primary()->GetCurrentMaxSpeed(), v->breakdown_severity);
-						} else if (v->breakdown_type == BREAKDOWN_LOW_POWER) {
-							p2 = v->breakdown_severity * 100 / 256;
+						p1 = STR_BREAKDOWN_TYPE_CRITICAL + main->breakdown_type;
+						if (main->breakdown_type == BREAKDOWN_LOW_SPEED) {
+							p2 = std::min<int>(main->Primary()->GetCurrentMaxSpeed(), main->breakdown_severity);
+						} else if (main->breakdown_type == BREAKDOWN_LOW_POWER) {
+							p2 = main->breakdown_severity * 100 / 256;
 						}
 					} else {
 						breakdown_status = STR_VEHICLE_STATUS_BROKEN_DOWN;
 					}
 				} else {
-					if (v->flags.Test(VehicleRailFlag::NeedRepair)) {
+					if (main->flags.Test(VehicleRailFlag::NeedRepair)) {
 						breakdown_status = STR_NEED_REPAIR;
-						p1 = GetTrainVehicleMaxSpeed(v, v->GetEngine()->VehInfo<RailVehicleInfo>(), v->Primary());
+						p1 = GetTrainVehicleMaxSpeed(main, main->GetEngine()->VehInfo<RailVehicleInfo>(), main->Primary());
 					} else {
 						breakdown_status = STR_RUNNING;
 					}
@@ -390,10 +454,10 @@ static void TrainDetailsCapacityTab(const CargoSummaryItem *item, int left, int 
 static void GetCargoSummaryOfArticulatedVehicle(const Train *v, CargoSummary &summary)
 {
 	summary.clear();
-	const Train *main = Train::From(v->GetUnitMain());
-	for (const Train *u = main->First(); u != nullptr; u = u->Next()) {
-		if (u->GetUnitMain() != main) continue;
-		if (main->IsMultiheaded() && u != main) continue;
+	const Train *unit_first;
+	const Train *unit_last;
+	GetDetailsUnitRun(v, unit_first, unit_last);
+	for (const Train *u = unit_first; u != nullptr; u = u->Next()) {
 		if (!u->GetEngine()->CanCarryCargo()) continue;
 
 		CargoSummaryItem new_item;
@@ -414,6 +478,7 @@ static void GetCargoSummaryOfArticulatedVehicle(const Train *v, CargoSummary &su
 		item->capacity += u->cargo_cap;
 		item->amount += RVTransportGetPartCargoAmount(u);
 		if (item->source == StationID::Invalid()) item->source = u->cargo.GetFirstStation();
+		if (u == unit_last) break;
 	}
 }
 
@@ -425,11 +490,12 @@ static void GetCargoSummaryOfArticulatedVehicle(const Train *v, CargoSummary &su
 static uint GetLengthOfArticulatedVehicle(const Train *v)
 {
 	uint length = 0;
-	const Train *main = Train::From(v->GetUnitMain());
-	for (const Train *u = main->First(); u != nullptr; u = u->Next()) {
-		if (u->GetUnitMain() != main) continue;
-		if (main->IsMultiheaded() && u != main) continue;
+	const Train *unit_first;
+	const Train *unit_last;
+	GetDetailsUnitRun(v, unit_first, unit_last);
+	for (const Train *u = unit_first; u != nullptr; u = u->Next()) {
 		length += u->GetDisplayImageWidth();
+		if (u == unit_last) break;
 	}
 	return length;
 }
@@ -445,7 +511,15 @@ static const Train *GetTrainDetailsNext(const Train *v)
 	/* Details are shown per physical vehicle: dual-headed halves are separate
 	 * rows, and wrapped wagons between them must not be skipped. */
 	if (v->IsMultiheaded()) return v->Next() != nullptr ? Train::From(v->Next()) : nullptr;
-	return v->GetNextVehicle() != nullptr ? Train::From(v->GetNextVehicle()) : nullptr;
+	/* Advance past the complete unit run around v. GetNextVehicle() cannot be
+	 * used here: its unit_main walk stops at a member with a dropped pointer
+	 * and its articulated-flag fallback mishandles the reversed (part-first)
+	 * layout a flipped couple produces, both of which split one purchased
+	 * unit into several detail rows. */
+	const Train *unit_first;
+	const Train *unit_last;
+	GetDetailsUnitRun(v, unit_first, unit_last);
+	return unit_last->Next() != nullptr ? Train::From(unit_last->Next()) : nullptr;
 }
 
 int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab)
@@ -621,10 +695,10 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 			/* Draw sprites */
 			uint dx = 0;
 			int px = x;
-			const Train *unit_main = Train::From(v->GetUnitMain());
-			for (const Train *u = unit_main->First(); u != nullptr; u = u->Next()) {
-				if (u->GetUnitMain() != unit_main) continue;
-				if (unit_main->IsMultiheaded() && u != unit_main) continue;
+			const Train *unit_first;
+			const Train *unit_last;
+			GetDetailsUnitRun(v, unit_first, unit_last);
+			for (const Train *u = unit_first; u != nullptr; u = u->Next()) {
 				Point offset;
 				int width = u->GetDisplayImageWidth(&offset);
 				if (vscroll_pos <= 0 && vscroll_pos > -vscroll_cap && line_number == 0) {
@@ -640,6 +714,7 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 				}
 				px += rtl ? -width : width;
 				dx += width;
+				if (u == unit_last) break;
 			}
 
 			bool separate_sprite_row = (dx > (uint)ScaleSpriteTrad(TRAIN_DETAILS_MAX_INDENT));
@@ -681,7 +756,7 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 						default: NOT_REACHED();
 					}
 				}
-				if (det_tab != 1 || line_number >= (Train::From(v)->IsWagon() ? 0 : 2)) {
+				if (det_tab != 1 || line_number >= (GetDetailsRowUnit(Train::From(v))->IsWagon() ? 0 : 2)) {
 					line_number = 0;
 					i++;
 				} else {
