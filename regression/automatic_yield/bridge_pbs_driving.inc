@@ -271,6 +271,14 @@ static void Observe()
             if (!span.Booked() || !span.Empty() || GetTrainForReservation(ramp, Straight()) != train ||
                 front == At(20) || front == At(113)) continue;
             Save(i == 0 ? "approach-first" : "approach-last");
+            if (mode == "alternating") {
+                auto *owner = Train::Get(trains[i]);
+                FreeTrainTrackReservation(owner);
+                Check(!HasAcrossBridgeReservation(span.first) && !HasAcrossBridgeReservation(span.last),
+                    "alternate withdrawal cleared both ends");
+                Check(TryPathReserve(owner, true) && span.Booked(), "alternate retry reserved both ends");
+                fprintf(stderr, "RETRY alternating tick=%u direction=%s\n", tick, i == 0 ? "forward" : "reverse");
+            }
             attached[i] = true;
             break;
         }
