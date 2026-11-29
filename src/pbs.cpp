@@ -1608,8 +1608,24 @@ Train *GetTrainForReservation(TileIndex tile, Track track)
 					ftoti.best = GetTrainClosestToTunnelBridgeEnd(ftoti.res.tile, GetOtherTunnelBridgeEnd(ftoti.res.tile));
 				}
 			} else {
-				/* Special case for bridges/tunnels: check the other end as well. */
-				CheckTrainsOnTrack(ftoti, GetOtherTunnelBridgeEnd(ftoti.res.tile));
+				const TileIndex other = GetOtherTunnelBridgeEnd(ftoti.res.tile);
+				if (IsCustomBridgeHeadTile(ftoti.res.tile) || IsCustomBridgeHeadTile(other)) {
+					/* A curved head may use a different track from the opposite
+					 * ramp. Match the actual reserved crossing track there, so
+					 * a train's last vehicle remains visible on the exit ramp. */
+					const Trackdir into = TrackdirEntersTunnelBridge(ftoti.res.tile, ftoti.res.trackdir) ?
+						ftoti.res.trackdir : ReverseTrackdir(ftoti.res.trackdir);
+					CFollowTrackRail crossing(GetTileOwner(ftoti.res.tile), rts);
+					if (crossing.Follow(ftoti.res.tile, into) && crossing.is_bridge && crossing.new_tile == other) {
+						const auto tracks = crossing.new_td_bits & TrackBitsToTrackdirBits(GetAcrossBridgeReservationTrackBits(other));
+						if (HasExactlyOneBit(tracks)) {
+							ftoti.res = PBSTileInfo(other, FindFirstTrackdir(tracks), false);
+							CheckTrainsOnTrack(ftoti, other);
+						}
+					}
+				} else {
+					CheckTrainsOnTrack(ftoti, other);
+				}
 			}
 			if (ftoti.best != nullptr) return ftoti.best;
 		}

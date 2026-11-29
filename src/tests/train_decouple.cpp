@@ -7632,6 +7632,49 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail bridge release uses real oc
 	CHECK(HasStationReservation(station->xy));
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail reservation ownership checks the actual track at a curved bridge exit")
+{
+	const TileIndex entrance = TileXY(11, 10), exit = TileXY(14, 10);
+	const auto curve = FindFirstTrack(DiagdirReachesTracks(DiagDirection::SW) & ~TRACK_BIT_X);
+	const auto curve_td = TrackEnterdirToTrackdir(curve, DiagDirection::SW);
+	const auto out = TrackdirToExitdir(curve_td);
+	const auto road = TileAddByDiagDir(exit, out);
+	const auto further = TileAddByDiagDir(road, out);
+	const auto road_track = DiagDirToDiagTrack(out);
+	const auto curve_bits = TrackToTrackBits(curve);
+	const auto other_bits = (curve_bits & TRACK_BIT_HORZ) ? TRACK_BIT_HORZ : TRACK_BIT_VERT;
+	const auto bypass_bits = other_bits & ~curve_bits;
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup track_edit(_settings_game.vehicle.track_edit_ignores_realistic_braking, false);
+	UnreserveRailTrack(moving->tile, TRACK_X);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	SetCustomBridgeHeadTrackBits(exit, curve_bits | bypass_bits);
+	SetBridgeMiddle(TileXY(12, 10), Axis::X);
+	SetBridgeMiddle(TileXY(13, 10), Axis::X);
+	MakeRailNormal(road, _current_company, TrackToTrackBits(road_track), RAILTYPE_RAIL);
+	MakeRailNormal(further, _current_company, TrackToTrackBits(road_track), RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	REQUIRE(TryReserveRailTrack(exit, curve));
+	REQUIRE(TryReserveRailTrack(road, road_track));
+	REQUIRE(TryReserveRailTrack(further, road_track));
+
+	Place(waiting, 14);
+	waiting->track = bypass_bits;
+	CHECK(GetTrainForReservation(road, road_track) == nullptr);
+
+	Place(moving, 14);
+	moving->track = curve_bits;
+	moving->direction = TrackdirToDirection(curve_td);
+	moving->cur_speed = 30;
+	moving->tcache.cached_tflags |= TCF_RL_BRAKING;
+	CHECK(GetTrainForReservation(road, road_track) == moving);
+	CHECK(GetTrainForReservation(further, road_track) == moving);
+	CHECK(CmdRemoveSingleRail({}, road, road_track).Failed());
+	CHECK(HasReservedTracks(road, TrackToTrackBits(road_track)));
+	CHECK(HasReservedTracks(further, TrackToTrackBits(road_track)));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail wrecks do not release a path from an invalid moving track")
 {
 	UnreserveRailTrack(moving->tile, TRACK_X);

@@ -17,6 +17,7 @@ static VehicleID lower_train = VehicleID::Invalid();
 static bool rotated;
 static uint length;
 static std::string_view mode;
+static bool audit_suffix;
 static const auto EXEC = DoCommandFlag::Execute;
 
 static void Check(bool condition, const char *message)
@@ -157,11 +158,13 @@ static void Build()
     Check(!IsTunnelBridgeWithSignalSimulation(span.first) && !IsTunnelBridgeWithSignalSimulation(span.last), "unsignalled bridge");
     Check(span.Empty() && !HasAcrossBridgeReservation(span.first) && !HasAcrossBridgeReservation(span.last), "initial bridge empty");
     Save("idle");
-    for (TileIndex ramp : {span.first, span.last}) {
-        Check(TryReserveRailTrack(ramp, Straight()), "inject lone PBS bit");
-        Check(span.Empty() && GetTrainForReservation(ramp, Straight()) == nullptr && !TryReserveRailTrack(ramp, Straight()), "lone bit has no owner and blocks native reservation");
-        Save(ramp == span.first ? "orphan-first" : "orphan-last");
-        UnreserveRailTrack(ramp, Straight());
+    if (!audit_suffix) {
+        for (TileIndex ramp : {span.first, span.last}) {
+            Check(TryReserveRailTrack(ramp, Straight()), "inject lone PBS bit");
+            Check(span.Empty() && GetTrainForReservation(ramp, Straight()) == nullptr && !TryReserveRailTrack(ramp, Straight()), "lone bit has no owner and blocks native reservation");
+            Save(ramp == span.first ? "orphan-first" : "orphan-last");
+            UnreserveRailTrack(ramp, Straight());
+        }
     }
     if (mode == "alternating") {
         Dispatch(rotated ? 1 : 0);
@@ -181,6 +184,73 @@ static bool Occupies(const Train *train, const Span &span)
     return false;
 }
 
+static std::vector<std::tuple<TileIndex, Track, const Train *>> SurfaceReservations()
+{
+    std::vector<std::tuple<TileIndex, Track, const Train *>> result;
+    for (uint x = 21; x < 113; ++x) {
+        const auto tile = At(x);
+        if (!IsPlainRailTile(tile)) continue;
+        for (Track track : SetTrackBitIterator(GetReservedTrackbits(tile))) {
+            result.emplace_back(tile, track, GetTrainForReservation(tile, track));
+        }
+    }
+    return result;
+}
+
+/* Observe stable simulation states. A missing owner must persist across
+ * several samples before treating it as a disconnected reservation. */
+static bool AuditSuffix(uint tick, bool finished)
+{
+    static std::map<std::pair<TileIndex, Track>, uint> unattributed;
+    if (tick % 8 != 0 && !finished) return true;
+    const auto reservations = SurfaceReservations();
+    auto previous = std::move(unattributed);
+    unattributed.clear();
+    for (const auto &[tile, track, train] : reservations) {
+        if (train != nullptr) continue;
+        const auto key = std::pair{tile, track};
+        const uint count = previous.contains(key) ? previous.at(key) + 1 : 1;
+        if (count >= 5 || finished) {
+            fprintf(stderr, "ORPHAN tick=%u tile=%u,%u track=%u reserved=%u finished=%u\n",
+                tick, TileX(tile), TileY(tile), uint(track), uint(GetReservedTrackbits(tile)), finished);
+            return false;
+        }
+        unattributed.emplace(key, count);
+    }
+    return !finished || reservations.empty();
+}
+
+static void AuditWithdrawal(Train *owner, const Span &span, bool forward, uint stage, uint tick)
+{
+    const auto before = SurfaceReservations();
+    const auto exit = forward ? span.last : span.first;
+    const auto direction = forward ? Forward() : ReverseDiagDir(Forward());
+    const auto delta = TileOffsByDiagDir(direction);
+    const auto inspect = (stage == 2 ? owner->GetMovingFront()->tile : exit) + delta;
+    uint ahead = 0, foreign = 0;
+    const auto beyond = [&](TileIndex tile) { return forward ? Along(tile) >= Along(inspect) : Along(tile) <= Along(inspect); };
+    for (const auto &[tile, track, train] : before) {
+        if (train == owner && beyond(tile)) ++ahead;
+        if (train != nullptr && train != owner) ++foreign;
+    }
+    Check(ahead != 0, "withdrawing train has an actual reservation on the far side");
+    Save(stage == 0 ? "audit-approach" : stage == 1 ? "audit-live" : "audit-tail");
+    FreeTrainTrackReservation(owner);
+    for (const auto &[tile, track, train] : before) {
+        if (train == owner && beyond(tile)) {
+            Check(!HasReservedTracks(tile, TrackToTrackBits(track)), "withdrawal left a future ordinary exit track reserved");
+        } else if (train != nullptr && train != owner) {
+            Check(HasReservedTracks(tile, TrackToTrackBits(track)) &&
+                GetTrainForReservation(tile, track) == train, "foreign reservation changed on withdrawal");
+        }
+    }
+    Check(!HasReservedTracks(inspect, TrackToTrackBits(Straight())), "withdrawal left a future ordinary exit track reserved");
+    if (stage != 0) Check(span.Booked(), "withdrawal lost the occupied bridge");
+    const bool retried = TryPathReserve(owner, true);
+    fprintf(stderr, "AUDIT WITHDRAW tick=%u stage=%u owner=%u exit=%u,%u released_tracks=%u foreign_tracks=%u retry=%u\n",
+        tick, stage, owner->index.base(), TileX(exit), TileY(exit), ahead, foreign, retried);
+}
+
 static void Observe()
 {
     static uint tick = 0;
@@ -193,6 +263,8 @@ static void Observe()
     static bool waited_for_occupied_exit = false;
     static std::vector<bool> first_span_directions;
     static std::array<bool, 6> crossed_tunnel{};
+    static uint audit_stage = 0;
+    const uint audit_train = rotated ? 1 : 0;
     ++tick;
     uint finished = 0;
     for (size_t i = 0; i < trains.size(); ++i) {
@@ -240,7 +312,13 @@ static void Observe()
                 fprintf(stderr, "ENTER tick=%u span=%zu train=%zu direction=%s\n", tick, b, i, i % 2 == 0 ? "forward" : "reverse");
             }
             held_while_tail |= front_clear;
-            if (!saved && b == 0) {
+            if (audit_suffix && b == 0 && i == audit_train && audit_stage != 0 && audit_stage < 3) {
+                if ((audit_stage == 1 && (front->track & TRACK_BIT_WORMHOLE)) ||
+                        (audit_stage == 2 && front_clear && IsPlainRailTile(front->tile))) {
+                    AuditWithdrawal(Train::Get(trains[i]), span, i == 0, audit_stage++, tick);
+                }
+            }
+            if (!audit_suffix && !saved && b == 0) {
                 Save("live");
                 const auto removed = i % 2 == 0 ? span.last : span.first;
                 UnreserveRailTrack(removed, Straight());
@@ -261,7 +339,15 @@ static void Observe()
         Check(!lower->vehstatus.Test(VehState::Crashed), "train below the bridge collided");
         lower_crossed |= lower->tile == At(50, 64);
     }
-    if (!attached[0] || !attached[1]) {
+    if (audit_suffix && audit_stage == 0) {
+        const auto &span = spans.front();
+        auto *owner = Train::Get(trains[audit_train]);
+        if (span.Booked() && span.Empty() && !owner->IsInDepot() &&
+                GetTrainForReservation(rotated ? span.last : span.first, Straight()) == owner) {
+            AuditWithdrawal(owner, span, !rotated, audit_stage++, tick);
+        }
+    }
+    if (!audit_suffix && (!attached[0] || !attached[1])) {
         const auto &span = spans.front();
         for (uint i : {0u, 1u}) {
             if (attached[i]) continue;
@@ -283,12 +369,13 @@ static void Observe()
             break;
         }
     }
+    if (audit_suffix) Check(AuditSuffix(tick, finished == trains.size()), "unattributed ordinary track reservation");
     if (finished == trains.size()) {
         for (size_t b = 0; b < spans.size(); ++b) {
             Check(std::ranges::all_of(traversed[b], [](bool crossed) { return crossed; }), "all trains crossed in their original direction");
             Check(spans[b].Empty() && !spans[b].Booked(), "clean and clear bridge after all tails");
         }
-        Check(held_while_tail && saved && attached[0] && attached[1], "tail, occupied save and both approach saves observed");
+        Check(held_while_tail && (audit_suffix ? audit_stage == 3 : (saved && attached[0] && attached[1])), "all protection and withdrawal stages observed");
         if (mode == "contended" || mode == "chain") {
             Check(contested && waited_for_occupied_exit, "opposing request waited for the occupied ramp and tail");
         }
@@ -390,6 +477,30 @@ static bool WatchRetry()
     return false;
 }
 
+static bool WatchNaturalReload(std::string_view state)
+{
+    static uint tick = 0;
+    const Span span{At(46), At(46 + length)};
+    if (tick == 0) {
+        Check(span.Booked(), "normal reload recovered the complete bridge reservation");
+        Check(span.Empty() == (state == "audit-approach"), "normal reload recovered actual vehicle occupancy");
+        fprintf(stderr, "AUDIT RELOAD %.*s occupied=%u\n", int(state.size()), state.data(), !span.Empty());
+        _pause_mode = {};
+    }
+    bool stopped = true;
+    for (const auto *train : Train::IterateFrontOnly()) {
+        Check(!train->vehstatus.Test(VehState::Crashed), "reloaded train collided");
+        stopped &= train->IsStoppedInDepot();
+    }
+    Check(AuditSuffix(tick++, stopped), "reloaded ordinary track reservation retained without an owner");
+    if (stopped) {
+        Check(span.Empty() && !HasAcrossBridgeReservation(span.first) && !HasAcrossBridgeReservation(span.last), "reloaded trains released both ends");
+        fprintf(stderr, "PASS reload and released ordinary exit tracks ticks=%u\n", tick);
+    }
+    Check(tick < 23000, "natural reload did not finish");
+    return stopped;
+}
+
 } // namespace bridge_pbs_test
 
 void BridgePBSTestTick()
@@ -405,6 +516,7 @@ void BridgePBSTestTick()
         rotated = std::string_view(std::getenv("PXP_BRIDGE_AXIS")) == "y";
         length = ParseInteger<uint>(std::getenv("PXP_BRIDGE_LENGTH")).value();
         mode = test;
+        audit_suffix = std::getenv("PXP_BRIDGE_AUDIT") != nullptr;
         return true;
     }();
     if (!initialized) return;
@@ -413,7 +525,7 @@ void BridgePBSTestTick()
     if (retry_train != VehicleID::Invalid()) {
         _exit_game = WatchRetry();
     } else if (const char *state = std::getenv("PXP_BRIDGE_RELOAD")) {
-        _exit_game = Reload(state);
+        _exit_game = audit_suffix ? WatchNaturalReload(state) : Reload(state);
     } else if (!trains.empty()) {
         Observe();
     }
