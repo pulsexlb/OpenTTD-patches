@@ -7932,6 +7932,65 @@ Train *GetDecoupleVehicleForCount(Train *v, uint num_decouple)
 	return ret;
 }
 
+/** Locate the return-to-couple order for the default locomotive-only shunt.
+ * Read the same cut as DecoupleTrain; never trial a split or claim a partner. */
+VehicleOrderID GetPassengerSplitReturnOrder(const Train &train, VehicleOrderID split, CargoType cargo, bool already_split, const char **reason)
+{
+	auto reject = [reason](const char *why) {
+		if (reason != nullptr) *reason = why;
+		return INVALID_VEH_ORDER_ID;
+	};
+	const uint count = train.GetNumOrders();
+	if (cargo == INVALID_CARGO || split == 0 || split >= count || train.IsExecutingSchedule()) return reject("invalid-or-temporary-plan");
+	const Order &stop = *train.GetOrder(split - 1);
+	const Order &marker = *train.GetOrder(split);
+	if (!stop.IsType(OT_GOTO_STATION) || stop.GetDecouple() != ODF_DECOUPLE || stop.IsRefit() ||
+			(stop.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION) != 0 || !marker.IsType(OT_DECOUPLE) ||
+			marker.GetNumDecouple() != 0 || marker.GetDecoupleFirstOrdersType() != ODOF_KEEP_ORDERS_NO_LOAD ||
+			marker.GetDecoupleSecondOrdersType() != ODOF_LOAD_AND_WAIT) return reject("not-default-auto-split");
+
+	if (!train.IsEngine()) return reject("primary-is-not-engine");
+	const Train *cut = already_split ? nullptr : GetDecoupleVehicleForCount(const_cast<Train *>(&train), 0);
+	if (!already_split && cut == nullptr) return reject("no-automatic-cut");
+	/* DecoupleTrain leaves the primary's physical half on the moving plan.
+	 * It can be behind the cut after coupling at the other end. */
+	bool primary_in_rear = false;
+	for (const Train *unit = cut; unit != nullptr; unit = unit->Next()) {
+		if (unit == &train) { primary_in_rear = true; break; }
+	}
+	bool coach_side = false;
+	bool after_cut = false;
+	for (const Train *unit = train.First(); unit != nullptr; unit = unit->Next()) {
+		if (unit == cut) after_cut = true;
+		const bool waiting_side = after_cut != primary_in_rear;
+		if (waiting_side && unit->IsEngine()) return reject("engine-on-waiting-side");
+		if (unit->cargo_type != cargo || unit->cargo_cap == 0) continue;
+		if (!waiting_side) return reject("passenger-capacity-on-moving-side");
+		coach_side = true;
+	}
+	if (!already_split && !coach_side) return reject("passenger-consist-does-not-match-cut");
+
+	for (uint i = 1; i < count; ++i) {
+		const VehicleOrderID index = (split + i) % count;
+		const Order &order = *train.GetOrder(index);
+		if (order.IsType(OT_GOTO_COUPLE)) {
+			if (order.GetCoupleUseWaitingSchedule()) return reject("couple-adopts-other-plan");
+			if (order.HasCoupleStation() && order.GetCoupleStation() != stop.GetDestination().ToStationID()) return reject("couple-targets-other-station");
+			/* An unspecified target can still return to the coaches this split
+			 * creates. The forecast is untimed; live checks and actual handoff
+			 * still require the same partner. */
+			if (reason != nullptr) *reason = order.HasCoupleStation() ? "explicit-return" : "implicit-return";
+			return index;
+		}
+		if (order.IsType(OT_GOTO_STATION) && order.GetDecouple() != ODF_DECOUPLE && !order.IsRefit()) continue;
+		if (order.IsType(OT_GOTO_WAYPOINT) || order.IsType(OT_IMPLICIT) || order.IsType(OT_DUMMY) || order.IsType(OT_LABEL) || order.IsSlotCounterOrder()) continue;
+		if (order.IsType(OT_GOTO_DEPOT) && !order.IsRefit() && !order.GetDepotOrderType().Test(OrderDepotTypeFlag::Service) &&
+				(order.GetDepotActionType() & (ODATFB_HALT | ODATFB_SELL | ODATFB_UNBUNCH)) == 0) continue;
+		return reject(GetOrderTypeName(order.GetType()));
+	}
+	return reject("no-return-order");
+}
+
 /** Enumerate representable cuts using exactly the execution order's counting rules. */
 std::vector<DecoupleCut> GetDecoupleCuts(Train *v)
 {
@@ -8979,6 +9038,16 @@ static CoupleCandidateResult GetCoupleVolatileConditionResult(const Train *movin
 	return CoupleCandidateResult::Valid;
 }
 
+/** Check passenger forecast partners without running a trial arrangement or claiming a train. */
+bool CanProjectPassengerCouple(const Train &moving, const Order &order, const Train &waiting)
+{
+	if (const Train *claimant = GetCoupleClaimant(&waiting); claimant != nullptr && claimant != &moving) return false;
+	if (const Train *target = Train::GetIfValid(moving.couple_target); target != nullptr && target->Primary() != &waiting) return false;
+	Train *first = waiting.First();
+	return GetCoupleVolatileConditionResult(&moving, order, first, first->tile) == CoupleCandidateResult::Valid ||
+			GetCoupleVolatileConditionResult(&moving, order, first, waiting.Last()->tile) == CoupleCandidateResult::Valid;
+}
+
 /** Necessary conditions only; a negative result proves that no route can couple. */
 bool HasPotentialCoupleTarget(const Train *moving)
 {
@@ -9841,6 +9910,9 @@ static void AdoptCoupleWaitingSchedule(Train *v, Train *u)
 	v->last_station_visited = u->last_station_visited;
 }
 
+void FollowPassengerScheduleAfterRejoin(VehicleID previous, const Train *successor);
+void FollowPassengerScheduleAfterSplit(const Train &moving, const Train &waiting, VehicleOrderID split);
+
 /**
  * Handle contact with a claimed coupling partner. Return false for contacts
  * which must still be considered by the normal collision check.
@@ -9889,6 +9961,7 @@ bool HandleTrainCouplingContact(Train *moving_contact, Train *waiting_contact)
 	const std::string waiting_service_number = u->GetActiveServiceNumber();
 	const bool moving_has_service_number = !v->service_number_suppressed && !v->GetActiveServiceNumber().empty();
 	const bool adopt_waiting_schedule = u->orders != nullptr && v->current_order.IsType(OT_GOTO_COUPLE) && v->current_order.GetCoupleUseWaitingSchedule();
+	const bool rejoining_split = IsOtherPartOfSplit(u, v);
 
 	/* Keep the loading attribution of each half before binding a new primary. */
 	PropagateLastLoadingStation(v);
@@ -9974,7 +10047,11 @@ bool HandleTrainCouplingContact(Train *moving_contact, Train *waiting_contact)
 		AdoptCoupleWaitingSchedule(v, u);
 		FollowPassengerSchedule(u->index, v);
 	} else {
-		FollowPassengerSchedule(u->index, nullptr);
+		if (rejoining_split) {
+			FollowPassengerScheduleAfterRejoin(u->index, v);
+		} else {
+			FollowPassengerSchedule(u->index, nullptr);
+		}
 		v->IncrementImplicitOrderIndex();
 	}
 
@@ -10236,6 +10313,7 @@ static void TrainEnterStation(Train *consist, StationID station)
 	uint8_t load_trains = DECOUPLE_NO_LOAD;
 	uint8_t reset_lateness = 0;
 	const OrderListID arrival_order_list = consist->orders != nullptr ? consist->orders->index : OrderListID::Invalid();
+	const VehicleOrderID arrival_order = consist->cur_real_order_index;
 	bool arrival_booked = false;
 	bool first_keeps_arrival = false;
 	bool second_keeps_arrival = false;
@@ -10388,7 +10466,11 @@ static void TrainEnterStation(Train *consist, StationID station)
 		}
 		reset_lateness = SplitOrders(consist, u, load_trains, wait_orders, decouple_inbound_time);
 		if (decoupled && second_keeps_arrival && !first_keeps_arrival && consist->orders != u->orders) {
-			FollowPassengerSchedule(consist->index, u);
+			if (consist->orders != nullptr && consist->orders->index == arrival_order_list) {
+				FollowPassengerScheduleAfterSplit(*consist, *u, arrival_order + 1);
+			} else {
+				FollowPassengerSchedule(consist->index, u);
+			}
 		}
 		/* The split can leave either part's carrier pointer on a vehicle that is
 		 * no longer that part's primary, and both the FreeTrainTrackReservation()

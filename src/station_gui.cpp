@@ -56,6 +56,7 @@
 
 #include "dropdown_common_type.h"
 
+#include <cstdio>
 #include <set>
 #include <vector>
 
@@ -3674,6 +3675,11 @@ struct TicketQueryWindow : Window {
 			lines.push_back({i, 0});
 			if (o.open) for (size_t j = 0; j < o.detail.size(); ++j) lines.push_back({i, j + 1});
 		}
+		if (searched) {
+			const auto available = std::ranges::count_if(offers, [](const Offer &o) { return o.available; });
+			std::fprintf(stderr, "[pax-query] display from=%u to=%u offers=%zu available=%zu visible=%zu filter=%d only_available=%d\n",
+					uint(from.base()), uint(to.base()), offers.size(), static_cast<size_t>(available), visible_offers, filter, only_available);
+		}
 		scroll->SetCount(lines.size());
 		SetDirty();
 	}
@@ -3711,6 +3717,9 @@ struct TicketQueryWindow : Window {
 		const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
 		const bool selling = pax != INVALID_CARGO && _settings_game.linkgraph.passenger_ticketing &&
 				_settings_game.linkgraph.GetDistributionType(pax) != DistributionType::Manual;
+		std::fprintf(stderr, "[pax-query] search from=%u (%s) to=%u (%s) after_minutes=%d filter=%d only_available=%d ticketing=%d selling=%d\n",
+				uint(from.base()), origin_name.c_str(), uint(to.base()), destination_name.c_str(), after, filter, only_available,
+				_settings_game.linkgraph.passenger_ticketing, selling);
 		const auto routes = PassengerServices::QueryRoutes(from, to, after * ticks_per_minute);
 		int64_t fastest_direct = INT64_MAX;
 		for (const auto &route : routes) {

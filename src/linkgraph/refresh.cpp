@@ -12,11 +12,14 @@
 #include "../core/bitmath_func.hpp"
 #include "../station_func.h"
 #include "../engine_base.h"
+#include "../train.h"
 #include "../vehicle_func.h"
 #include "refresh.h"
 #include "linkgraph.h"
 
 #include "../safeguards.h"
+
+VehicleOrderID GetPassengerSplitReturnOrder(const Train &train, VehicleOrderID split, CargoType cargo, bool already_split, const char **reason = nullptr);
 
 /**
  * Make an identifier of the order lists of a hop's endpoints, so that hops
@@ -86,12 +89,25 @@ static std::vector<const Order *> GetReachableCargoPolicies(const Vehicle *v)
 
 	const CargoTypes have_cargo_mask = v->GetLastLoadingStationValidCargoMask();
 	const auto policies = GetReachableCargoPolicies(v);
+	CargoTypes split_passengers;
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	if (v->type == VehicleType::Train && pax != INVALID_CARGO && cargo_mask.Test(pax)) {
+		for (const Order *order : v->Orders()) {
+			if (order->IsType(OT_DECOUPLE) && GetPassengerSplitReturnOrder(*Train::From(v), v->orders->GetIndexOfOrder(order), pax, false) != INVALID_VEH_ORDER_ID) {
+				split_passengers.Set(pax);
+				break;
+			}
+		}
+	}
 
 	/* Repeatedly extract the equivalence class of the first remaining cargo. */
 	while (cargo_mask.Any()) {
 		const CargoType first_cargo = cargo_mask.FindFirstBit();
 		const bool has_cargo = have_cargo_mask.Test(first_cargo);
 		CargoTypes iter_cargo_mask = cargo_mask & (has_cargo ? have_cargo_mask : ~have_cargo_mask);
+		/* Only passengers take the projected coach path. Do not change the
+		 * links of other cargoes that shared the same load/unload policy. */
+		if (split_passengers.Any()) iter_cargo_mask &= split_passengers.Test(first_cargo) ? split_passengers : ~split_passengers;
 		for (const Order *order : policies) {
 			if (order->GetUnloadType() == OrderUnloadType::CargoTypeUnload) {
 				CargoMaskValueFilter<OrderUnloadType>(iter_cargo_mask, [&](CargoType cargo) { return order->GetCargoUnloadType(cargo); });
@@ -392,6 +408,22 @@ std::pair<const Order *, LinkRefresher::TimetableTravelTime> LinkRefresher::Pred
 			}
 		}
 		if (following->IsType(OT_DECOUPLE)) {
+			CargoTypes passengers;
+			const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+			if (pax != INVALID_CARGO) passengers.Set(pax);
+			if (this->vehicle->type == VehicleType::Train && this->walk_orders == this->vehicle->orders && this->cargo_mask == passengers) {
+				const auto split = this->walk_orders->GetIndexOfOrder(following);
+				const auto couple = GetPassengerSplitReturnOrder(*Train::From(this->vehicle), split, pax, false);
+				if (couple != INVALID_VEH_ORDER_ID) {
+					/* The coaches remain at the split station while only the
+					 * locomotive traverses these orders. */
+					following = this->walk_orders->GetNext(this->walk_orders->GetOrderAt(couple));
+					next = this->walk_orders->GetNextDecisionNode(following, num_hops++, this_cargo_mask, true);
+					assert(this_cargo_mask == this->cargo_mask);
+					travel.flags.Set(TimetableTravelTimeFlag::Invalid);
+					continue;
+				}
+			}
 			/* The consist splits here: each part may adopt a player-created
 			 * schedule afterwards. Refresh cargo links into both referenced
 			 * schedules while the whole consist is still standing at this
