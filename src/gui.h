@@ -62,7 +62,7 @@ void ShowSubsidiesList();
 void ShowStoryBook(CompanyID company, StoryPageID page_id = StoryPageID::Invalid(), bool centered = false);
 
 /* viewport_gui.cpp */
-void ShowExtraViewportWindow(TileIndex tile = INVALID_TILE);
+void ShowExtraViewportWindow(TileIndex tile = INVALID_TILE, int z = -1);
 void ShowExtraViewportWindowForTileUnderCursor();
 
 void ShowModifierKeyToggleWindow();

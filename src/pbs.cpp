@@ -536,7 +536,7 @@ public:
 				++this->next;
 				continue;
 			}
-			const auto area = waypoint != nullptr ? waypoint->train_station : GetBridgePlatformArea(tile, station);
+			const auto area = waypoint != nullptr ? GetBridgeWaypointArea(tile, waypoint) : GetBridgePlatformArea(tile, station);
 			if (area.IsEmpty()) {
 				++this->next;
 				continue;

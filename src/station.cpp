@@ -156,9 +156,23 @@ const Waypoint *GetTrainBridgeWaypoint(const Train *part)
 	return wp;
 }
 
+/** Return the continuous strip containing a waypoint tile. */
+TileArea GetBridgeWaypointArea(TileIndex tile, const Waypoint *wp)
+{
+	const auto &tiles = wp->bridge_waypoint_tiles;
+	auto part = std::ranges::lower_bound(tiles, tile);
+	if (part == tiles.end() || *part != tile) return {};
+	const auto step = TileOffsByAxis(DiagDirToAxis(GetTunnelBridgeDirection(wp->bridge_ramp)));
+	auto first = part, last = part;
+	while (first != tiles.begin() && *std::prev(first) + step == *first) --first;
+	while (std::next(last) != tiles.end() && *last + step == *std::next(last)) ++last;
+	return TileArea(*first, *last);
+}
+
 void Waypoint::IndexBridgeWaypoint(bool add)
 {
-	for (TileIndex tile : this->train_station) {
+	if (this->bridge_waypoint_tiles.empty()) return;
+	for (TileIndex tile : this->bridge_waypoint_tiles) {
 		if (add) _bridge_waypoint_tiles.emplace(tile, this);
 		else _bridge_waypoint_tiles.erase(tile);
 	}
@@ -188,7 +202,17 @@ TileArea GetLayeredRailPlatformArea(const Train *part, const BaseStation *statio
 	if (Waypoint::IsExpected(station) && part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
 		const auto *wp = Waypoint::From(station);
 		const TileIndex north = std::min(part->tile, GetOtherBridgeEnd(part->tile));
-		if (wp->bridge_ramp == north && (approaching || wp->train_station.Contains(tile))) return wp->train_station;
+		if (wp->bridge_ramp == north) {
+			auto area = GetBridgeWaypointArea(tile, wp);
+			if (!area.IsEmpty() || !approaching) return area;
+
+			const auto &tiles = wp->bridge_waypoint_tiles;
+			auto next = std::ranges::lower_bound(tiles, tile);
+			if (DirToDiagDir(part->GetMovingDirection()) != GetTunnelBridgeDirection(north)) {
+				return next == tiles.begin() ? TileArea{} : GetBridgeWaypointArea(*std::prev(next), wp);
+			}
+			if (next != tiles.end()) return GetBridgeWaypointArea(*next, wp);
+		}
 	}
 	if (Station::IsExpected(station) && part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
 		const auto *st = Station::From(station);

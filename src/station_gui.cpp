@@ -2957,7 +2957,7 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
  * @tparam T the station filter type, for stations to look for
  */
 template <class T>
-static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level)
+static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, TileIndex bridge_ramp)
 {
 	TileArea ctx = ta;
 
@@ -2965,9 +2965,19 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level)
 	_stations_nearby_list.push_back(NEW_STATION);
 	_deleted_stations_nearby.clear();
 
+	if (bridge_ramp != INVALID_TILE) {
+		for (auto *wp : Waypoint::Iterate()) {
+			if (wp->bridge_ramp != bridge_ramp || wp->owner != _local_company) continue;
+			if (DistanceMax(ta.tile, wp->xy) >= _settings_game.station.station_spread) continue;
+			if (wp->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(wp->index);
+		}
+		return;
+	}
+
 	if (level != INT16_MIN) {
 		for (auto *st : BaseStation::Iterate()) {
 			if (!T::IsValidBaseStation(st) || IsUndergroundMaintenanceDepot(st->index)) continue;
+			if (Waypoint::IsExpected(st) && Waypoint::From(st)->bridge_ramp != INVALID_TILE) continue;
 			if (st->owner != _local_company || !st->IsInUse()) continue;
 			if (st->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(st->index);
 		}
@@ -2977,6 +2987,7 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level)
 	/* Look for deleted stations */
 	for (const BaseStation *st : BaseStation::Iterate()) {
 		if (T::IsValidBaseStation(st) && !st->IsInUse() && st->owner == _local_company) {
+			if (Waypoint::IsExpected(st) && Waypoint::From(st)->bridge_ramp != INVALID_TILE) continue;
 			/* Include only within station spread (yes, it is strictly less than) */
 			if (std::max(DistanceMax(ta.tile, st->xy), DistanceMax(TileAddXY(ta.tile, ta.w - 1, ta.h - 1), st->xy)) < _settings_game.station.station_spread) {
 				_deleted_stations_nearby.emplace_back(st->xy, st->index);
@@ -3028,12 +3039,13 @@ static constexpr std::initializer_list<NWidgetPart> _nested_select_station_widge
 template <class T>
 struct SelectStationWindow : Window {
 	int16_t level;
+	TileIndex bridge_ramp;
 	StationPickerCmdProc select_station_proc{};
 	TileArea area{}; ///< Location of new station
 	Scrollbar *vscroll = nullptr;
 
-	SelectStationWindow(WindowDesc &desc, TileArea ta, StationPickerCmdProc&& proc, int16_t level) :
-		Window(desc), level(level),
+	SelectStationWindow(WindowDesc &desc, TileArea ta, StationPickerCmdProc&& proc, int16_t level, TileIndex bridge_ramp) :
+		Window(desc), level(level), bridge_ramp(bridge_ramp),
 		select_station_proc(std::move(proc)),
 		area(ta)
 	{
@@ -3130,7 +3142,7 @@ struct SelectStationWindow : Window {
 	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
 	{
 		if (!gui_scope) return;
-		FindStationsNearby<T>(this->area, true, this->level);
+		FindStationsNearby<T>(this->area, true, this->level, this->bridge_ramp);
 		this->vscroll->SetCount(_stations_nearby_list.size());
 		this->SetDirty();
 	}
@@ -3190,12 +3202,12 @@ static bool StationJoinerNeeded(const StationPickerCmdProc &proc)
  * @tparam T the class to find stations for
  */
 template <class T>
-void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN)
+void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE)
 {
 	if (StationJoinerNeeded(proc)) {
 		if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
-		FindStationsNearby<T>(ta, false, level);
-		new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc), level);
+		FindStationsNearby<T>(ta, false, level, bridge_ramp);
+		new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc), level, bridge_ramp);
 	} else {
 		proc(false, StationID::Invalid());
 	}
@@ -3216,9 +3228,9 @@ void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t l
  * @param ta Area to build the waypoint in
  * @param proc Function called to execute the build command.
  */
-void ShowSelectRailWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level)
+void ShowSelectRailWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level, TileIndex bridge_ramp)
 {
-	ShowSelectBaseStationIfNeeded<RailWaypointTypeFilter>(ta, std::move(proc), level);
+	ShowSelectBaseStationIfNeeded<RailWaypointTypeFilter>(ta, std::move(proc), level, bridge_ramp);
 }
 
 /**

@@ -80,6 +80,7 @@
 #include "roadveh_transport.h"
 #include "station_base.h"
 #include "waypoint_base.h"
+#include "waypoint_func.h"
 #include "town.h"
 #include "signs_base.h"
 #include "signs_func.h"
@@ -1762,6 +1763,14 @@ const Station *_viewport_highlight_station;        ///< Currently selected stati
 const Station *_viewport_highlight_station_rect;   ///< Currently selected station for rectangle highlight
 const Waypoint *_viewport_highlight_waypoint;      ///< Currently selected waypoint for coverage area highlight
 const Waypoint *_viewport_highlight_waypoint_rect; ///< Currently selected waypoint for rectangle highlight
+
+void DrawBridgeWaypointSelection(const TileInfo &deck, const Waypoint *wp)
+{
+	const bool selected = wp == _viewport_highlight_waypoint;
+	if (!selected && wp != _viewport_highlight_waypoint_rect) return;
+	AddSortableSpriteToDraw(SPR_SELECT_TILE, selected ? SPR_ZONING_INNER_HIGHLIGHT_LIGHT_BLUE : PAL_NONE,
+			deck.x, deck.y, deck.z + 1, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
+}
 const Town *_viewport_highlight_town;              ///< Currently selected town for coverage area highlight
 const TraceRestrictProgram *_viewport_highlight_tracerestrict_program; ///< Currently selected tracerestrict program for highlight
 
@@ -1799,7 +1808,7 @@ static TileHighlightType GetTileHighlightType(TileIndex t)
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_waypoint->index) return TileHighlightType::LightBlue;
 	}
 
-	if (_viewport_highlight_waypoint_rect != nullptr) {
+	if (_viewport_highlight_waypoint_rect != nullptr && _viewport_highlight_waypoint_rect->bridge_waypoint_tiles.empty()) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_waypoint_rect->index) return TileHighlightType::White;
 		const StationRect *r = &_viewport_highlight_waypoint_rect->rect;
 		if (r->PtInExtendedRect(TileX(t), TileY(t))) return TileHighlightType::Blue;
@@ -1911,7 +1920,12 @@ static void DrawTileSelection(const TileInfo *ti)
 					/* The blueprint ghost decides for itself which tiles it marks, and says
 					 * so for the ones it leaves alone. */
 					if (DrawBlueprintPastePreview(ti)) break;
-					DrawTileSelectionRect(ti, _thd.square_palette);
+					if (_thd.bridge_selection == INVALID_TILE) {
+						DrawTileSelectionRect(ti, _thd.square_palette);
+					} else if (IsBridgeAbove(ti->tile) && GetNorthernBridgeEnd(ti->tile) == _thd.bridge_selection) {
+						AddSortableSpriteToDraw(SPR_SELECT_TILE, _thd.square_palette, ti->x, ti->y,
+								GetBridgePixelHeight(_thd.bridge_selection) + 1, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
+					}
 				} else if (_thd.outersize.x > 0 && (tht == TileHighlightType::None || tht == TileHighlightType::Red) &&
 						/* Check if it's inside the outer area? */
 						IsInsideBS(ti->x, _thd.pos.x + _thd.offs.x, _thd.size.x + _thd.outersize.x) &&
@@ -5437,6 +5451,12 @@ void ChangeFixedViewportRoutePath(VehicleID from, VehicleID to)
  */
 static void SetSelectionTilesDirty()
 {
+	if (_thd.bridge_selection != INVALID_TILE && IsRailBridgeHeadTile(_thd.bridge_selection)) {
+		const int height = GetBridgeHeight(_thd.bridge_selection);
+		const TileArea selection(TileVirtXY(_thd.pos.x, _thd.pos.y), _thd.size.x / TILE_SIZE, _thd.size.y / TILE_SIZE);
+		for (TileIndex tile : selection) MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, height - TileHeight(tile));
+		return;
+	}
 	int x_size = _thd.size.x;
 	int y_size = _thd.size.y;
 
@@ -5787,6 +5807,13 @@ void RebuildViewportKdtree()
 
 static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 {
+	const TileIndex deck = GetRailBridgeDeckBelowCursor();
+	if (deck != INVALID_TILE) {
+		if (const auto *wp = GetBridgeWaypoint(deck); wp != nullptr) {
+			ShowWaypointWindow(wp);
+			return true;
+		}
+	}
 	Point pt = TranslateXYToTileCoord(vp, x, y);
 
 	_tile_fract_coords.x = pt.x & TILE_UNIT_MASK;
@@ -6030,6 +6057,7 @@ void TileHighlightData::Reset()
 	this->pos.y = 0;
 	this->new_pos.x = 0;
 	this->new_pos.y = 0;
+	this->bridge_selection = this->bridge_drag = INVALID_TILE;
 }
 
 /**
@@ -6100,10 +6128,12 @@ void UpdateTileSelection()
 
 	HighLightStyle new_drawstyle = HT_NONE;
 	bool new_diagonal = false;
+	TileIndex new_bridge = INVALID_TILE;
 
 	if ((_thd.place_mode & HT_DRAG_MASK) == HT_SPECIAL) {
 		x1 = _thd.selend.x;
 		y1 = _thd.selend.y;
+		new_bridge = _thd.bridge_drag;
 		if (x1 != -1) {
 			int x2 = _thd.selstart.x & ~TILE_UNIT_MASK;
 			int y2 = _thd.selstart.y & ~TILE_UNIT_MASK;
@@ -6128,6 +6158,13 @@ void UpdateTileSelection()
 		}
 	} else if ((_thd.place_mode & HT_DRAG_MASK) != HT_NONE) {
 		Point pt = GetTileBelowCursor();
+		if (_thd.prefer_bridge_deck && (_thd.place_mode & HT_DRAG_MASK) == HT_RECT) {
+			const TileIndex tile = GetRailBridgeDeckBelowCursor();
+			if (tile != INVALID_TILE) {
+				new_bridge = GetNorthernBridgeEnd(tile);
+				pt = {int(TileX(tile) * TILE_SIZE), int(TileY(tile) * TILE_SIZE)};
+			}
+		}
 		x1 = pt.x;
 		y1 = pt.y;
 		if (x1 != -1) {
@@ -6221,7 +6258,7 @@ void UpdateTileSelection()
 	if (new_drawstyle & HT_LINE) CalcNewPolylineOutersize();
 
 	/* redraw selection */
-	if (_thd.drawstyle != new_drawstyle ||
+	if (_thd.drawstyle != new_drawstyle || _thd.bridge_selection != new_bridge ||
 			_thd.pos.x != _thd.new_pos.x || _thd.pos.y != _thd.new_pos.y ||
 			_thd.size.x != _thd.new_size.x || _thd.size.y != _thd.new_size.y ||
 			_thd.offs.x != _thd.new_offs.x || _thd.offs.y != _thd.new_offs.y ||
@@ -6232,6 +6269,7 @@ void UpdateTileSelection()
 		if ((_thd.drawstyle & HT_DRAG_MASK) != HT_NONE) SetSelectionTilesDirty();
 
 		_thd.drawstyle = new_drawstyle;
+		_thd.bridge_selection = new_bridge;
 		_thd.pos = _thd.new_pos;
 		_thd.size = _thd.new_size;
 		_thd.offs = _thd.new_offs;
@@ -6266,8 +6304,9 @@ static void HideMeasurementTooltips()
  * @param method The method/limits for what area can be selected.
  * @param process Unique identifier of the thing to do after the dragging is done.
  */
-void VpStartPlaceSizing(TileIndex tile, ViewportPlaceMethod method, ViewportDragDropSelectionProcess process)
+void VpStartPlaceSizing(TileIndex tile, ViewportPlaceMethod method, ViewportDragDropSelectionProcess process, TileIndex bridge_ramp)
 {
+	_thd.bridge_drag = bridge_ramp;
 	_thd.select_method = method;
 	_thd.select_proc   = process;
 	_thd.selend.x = TileX(tile) * TILE_SIZE;
@@ -7302,6 +7341,8 @@ void SetObjectToPlace(CursorID icon, PaletteID pal, HighLightStyle mode, WindowC
 
 	SetTileSelectSize(1, 1);
 
+	_thd.prefer_bridge_deck = false;
+	_thd.bridge_drag = INVALID_TILE;
 	_thd.square_palette = PAL_NONE;
 
 	if (mode == HT_DRAG) { // HT_DRAG is for dragdropping trains in the depot window

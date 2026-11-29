@@ -24,6 +24,8 @@ CommandCost RemoveBuoy(TileIndex tile, DoCommandFlags flags);
 Axis GetAxisForNewWaypoint(TileIndex tile);
 Waypoint *GetBridgeWaypoint(TileIndex tile);
 Waypoint *GetBridgeWaypointByRamp(TileIndex ramp);
+struct OrthogonalTileArea;
+OrthogonalTileArea GetBridgeWaypointArea(TileIndex tile, const Waypoint *wp);
 const Waypoint *GetTrainBridgeWaypoint(const Train *part);
 Axis GetAxisForNewRoadWaypoint(TileIndex tile);
 void ShowBuriedDepotStockWindow(StationID id);

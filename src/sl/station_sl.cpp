@@ -137,14 +137,26 @@ void AfterLoadStations()
 	}
 	for (Waypoint *wp : Waypoint::Iterate()) {
 		if (wp->bridge_ramp == INVALID_TILE) continue;
+		if (!wp->IsInUse() && wp->bridge_waypoint_tiles.empty() && wp->bridge_waypoint_styles.empty()) continue;
 		const auto &area = wp->train_station;
 		if (!IsValidTile(wp->bridge_ramp) || !IsRailBridgeHeadTile(wp->bridge_ramp) || wp->bridge_ramp >= GetOtherBridgeEnd(wp->bridge_ramp) ||
 				!IsValidTile(area.tile) || area.w == 0 || area.h == 0 || TileAddWrap(area.tile, area.w - 1, area.h - 1) == INVALID_TILE ||
 				!wp->facilities.Test(StationFacility::Train)) SlErrorCorrupt("invalid bridge waypoint");
 		const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(wp->bridge_ramp));
 		if ((axis == Axis::X ? area.h : area.w) != 1) SlErrorCorrupt("invalid bridge waypoint axis");
-		for (TileIndex part : area) {
-			if (!IsBridgeAbove(part) || GetNorthernBridgeEnd(part) != wp->bridge_ramp || GetBridgeWaypoint(part) != nullptr) SlErrorCorrupt("invalid bridge waypoint tile");
+		auto &tiles = wp->bridge_waypoint_tiles;
+		if (SlXvIsFeatureMissing(XSLFI_BRIDGE_PLATFORMS, 7)) {
+			for (TileIndex part : area) tiles.push_back(part);
+			wp->bridge_waypoint_styles.resize(tiles.size());
+		}
+		if (tiles.empty() || tiles.size() != wp->bridge_waypoint_styles.size() ||
+				tiles.front() != area.tile || tiles.back() != TileAddXY(area.tile, area.w - 1, area.h - 1) ||
+				!std::ranges::is_sorted(tiles) || std::ranges::adjacent_find(tiles) != tiles.end()) SlErrorCorrupt("invalid bridge waypoint extent");
+		for (size_t i = 0; i < tiles.size(); ++i) {
+			const TileIndex part = tiles[i];
+			const uint spec = wp->bridge_waypoint_styles[i] >> 8;
+			if (!area.Contains(part) || !IsBridgeAbove(part) || GetNorthernBridgeEnd(part) != wp->bridge_ramp ||
+					GetBridgeWaypoint(part) != nullptr || (spec != 0 && spec >= wp->speclist.size())) SlErrorCorrupt("invalid bridge waypoint tile");
 		}
 		wp->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
 		wp->IndexBridgeWaypoint(true);
@@ -978,6 +990,8 @@ static const NamedSaveLoad _waypoint_desc[] = {
 	NSLT_STRUCT<BaseStationStructHandler>("base"),
 
 	NSL("bridge_ramp", SLE_CONDVAR_X(Waypoint, bridge_ramp, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 6))),
+	NSL("bridge_waypoint_tiles", SLE_CONDVARVEC_X(Waypoint, bridge_waypoint_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 7))),
+	NSL("bridge_waypoint_styles", SLE_CONDVARVEC_X(Waypoint, bridge_waypoint_styles, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 7))),
 	NSL("town_cn",                                SLE_VAR(Waypoint, town_cn,                      SLE_UINT16)),
 
 	NSL("train_station.tile",                 SLE_CONDVAR(Waypoint, train_station.tile,           SLE_UINT32,                  SLV_124,               SL_MAX_VERSION)),

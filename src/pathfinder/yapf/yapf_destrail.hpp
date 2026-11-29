@@ -262,7 +262,7 @@ public:
 		if (this->dest_station_id != StationID::Invalid()) {
 			if (IsTileType(tile, TileType::TunnelBridge) && !this->couple_station_dest) {
 				const auto *wp = Waypoint::GetIfValid(this->dest_station_id);
-				if (wp != nullptr && wp->bridge_ramp != INVALID_TILE && IsRailBridgeHeadTile(tile) &&
+				if (wp != nullptr && wp->IsInUse() && wp->bridge_ramp != INVALID_TILE && IsRailBridgeHeadTile(tile) &&
 						wp->bridge_ramp == std::min(tile, GetOtherBridgeEnd(tile))) return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile);
 				const Station *st = Station::GetIfValid(this->dest_station_id);
 				if (st != nullptr && st->platform_bridge != INVALID_TILE && IsBridge(tile) &&

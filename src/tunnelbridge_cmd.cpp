@@ -2337,7 +2337,7 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 			deck = GetBridgePlatformByRamp(tile);
 		}
 		while (auto *wp = GetBridgeWaypointByRamp(tile)) {
-			if (Company *company = Company::GetIfValid(wp->owner)) company->infrastructure.station -= wp->train_station.w * wp->train_station.h;
+			if (Company *company = Company::GetIfValid(wp->owner)) company->infrastructure.station -= static_cast<uint>(wp->bridge_waypoint_tiles.size());
 			delete wp;
 		}
 		/* read this value before actual removal of bridge */
@@ -3622,7 +3622,8 @@ void DrawBridgeMiddle(const TileInfo *ti)
 				TileInfo deck = *ti;
 				deck.z = bridge_z;
 				deck.tileh = SLOPE_FLAT;
-				DrawBuriedPlatform(deck, GetRailType(rampsouth), axis, *wp, 0);
+				DrawBuriedPlatform(deck, GetRailType(rampsouth), axis, *wp, wp->GetBridgeWaypointStyle(ti->tile));
+				DrawBridgeWaypointSelection(deck, wp);
 			} else if (const Station *platform = GetBridgePlatform(ti->tile); platform != nullptr) {
 				const bool transparent = IsTransparencySet(TransparencyOption::Buildings) || IsTransparencySet(TransparencyOption::Bridges);
 				PaletteID palette = GetCompanyPalette(platform->owner);
@@ -4163,11 +4164,11 @@ static void ChangeTileOwner_TunnelBridge(TileIndex tile, Owner old_owner, Owner 
 	if (tt == TransportType::Rail && tile < other_end) {
 		/* Only execute this for one of the two ends */
 		if (new_owner != INVALID_OWNER) {
-			if (GetBridgePlatformByRamp(tile) != nullptr) {
+			if (GetBridgePlatformByRamp(tile) != nullptr || GetBridgeWaypointByRamp(tile) != nullptr) {
 				uint count = 0;
 				const TileIndexDiff delta = TileOffsByDiagDir(GetTunnelBridgeDirection(tile));
 				for (TileIndex part = tile + delta; part != other_end; part += delta) {
-					if (GetBridgePlatform(part) != nullptr) ++count;
+					if (GetBridgePlatform(part) != nullptr || GetBridgeWaypoint(part) != nullptr) ++count;
 				}
 				old->infrastructure.station -= count;
 				Company::Get(new_owner)->infrastructure.station += count;

@@ -1242,6 +1242,11 @@ public:
 					Command<Commands::MoveStationName>::Post(STR_ERROR_CAN_T_MOVE_STATION_NAME, CommandCallback::MoveStationName, this->parent->window_number, tile);
 				} else {
 					/* this is a waypoint */
+					const auto *wp = Waypoint::Get(this->parent->window_number);
+					if (!wp->bridge_waypoint_tiles.empty()) {
+						const TileIndex deck = GetRailBridgeDeckBelowCursor();
+						if (deck != INVALID_TILE && GetNorthernBridgeEnd(deck) == wp->bridge_ramp) tile = deck;
+					}
 					Command<Commands::MoveWaypointName>::Post(STR_ERROR_CAN_T_MOVE_WAYPOINT_NAME, CommandCallback::MoveWaypointName, this->parent->window_number, tile);
 				}
 				break;

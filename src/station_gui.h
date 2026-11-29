@@ -35,7 +35,7 @@ void CheckRedrawRoadWaypointCoverage(Window *w);
 using StationPickerCmdProc = std::function<bool(bool test, StationID to_join)>;
 
 void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level = INT16_MIN);
-void ShowSelectRailWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level = INT16_MIN);
+void ShowSelectRailWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE);
 void ShowSelectRoadWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc);
 
 void GuiShowStationRatingTooltip(Window *parent, const Station *st, const CargoSpec *cs);
