@@ -122,8 +122,19 @@ void DemoBuild()
     _settings_game.difficulty.vehicle_breakdowns = static_cast<VehicleBreakdowns>(0);
     _pause_mode = {};
     const bool portal_test = std::getenv("PXP_YIELD_PORTAL") != nullptr;
+    const bool bridge_test = std::getenv("PXP_YIELD_RAIL_BRIDGE") != nullptr;
     for (uint x = 6; x <= 245; ++x) {
-        if (!portal_test || x < 84 || x > 89) DemoRail(x,40,TRACK_X);
+        if ((!portal_test || x < 84 || x > 89) && (!bridge_test || x < 82 || x > 87)) DemoRail(x,40,TRACK_X);
+    }
+    if (bridge_test) {
+        DemoRequire(CmdBuildBridge(DoCommandFlag::Execute, TileXY(87, 40), TileXY(82, 40), TransportType::Rail,
+            0, RAILTYPE_RAIL, BuildBridgeFlags::None), "shared automatic-yield bridge");
+        for (uint x : {81u, 88u}) {
+            const TileIndex tile = TileXY(x, 40);
+            DemoRequire(CmdBuildSingleSignal(DoCommandFlag::Execute, tile, TRACK_X, SignalType::Path,
+                SignalVariant::Electric, 0, 1, BuildSignalFlags::None, {}, 0, SignalOnTrack(TRACK_X)), "both approach signal faces");
+            SetSignalAlwaysReserveThrough(tile, TRACK_X, true);
+        }
     }
     if (portal_test) {
         const int16_t z = GetTileZ(TileXY(84,40));
@@ -487,6 +498,10 @@ void EmergencyStrictTick() {
   for(auto*s:TraceRestrictSlot::Iterate())if(s->automatic_yield_area && !s->occupants.empty()){fprintf(demo_log,"FAIL leaked internal slot\n");exit(37);}
   if(distant_scenario&&!far_resumed){fprintf(demo_log,"FAIL missing far resume\n");exit(41);}
   if (std::getenv("PXP_YIELD_PORTAL") != nullptr) { assert(entered_portal[0] && entered_portal[1] && demo_slow->GetMovingBack()->x_pos >= 91 * TILE_SIZE && demo_fast->GetMovingBack()->x_pos >= 91 * TILE_SIZE); }
+  if (std::getenv("PXP_YIELD_RAIL_BRIDGE") != nullptr) {
+   assert(demo_slow->GetMovingBack()->x_pos >= 88 * TILE_SIZE && demo_fast->GetMovingBack()->x_pos >= 88 * TILE_SIZE);
+   assert(!HasAcrossTunnelBridgeReservation(TileXY(82,40)) && !HasAcrossTunnelBridgeReservation(TileXY(87,40)));
+  }
   fprintf(demo_log,"STRICT PASS mode=%s entered=%u stopped=%u hold_ticks=%u main_pass=%u released=1 slots_released=1 reload=%u conflict=%u pass_while_stopped=%u second_pass_while_stopped=%u third_pass_while_stopped=%u express_min=%u\n",std::string(distant_scenario?raw_mode:mode).c_str(),entered,stopped,stopped_ticks,main_pass,reload,conflict,pass_stopped_ticks,second_pass_stopped_ticks,third_pass_stopped_ticks,express_min);fflush(demo_log);_exit_game=true;
  }
  if(n>15000){fprintf(demo_log,"FAIL timeout\n");fflush(demo_log);exit(38);}

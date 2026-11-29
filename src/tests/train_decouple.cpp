@@ -7771,10 +7771,21 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Detached bridge reservation repa
 	SECTION("a train on the crossing at ground level does not occupy the bridge") {
 		Place(waiting, 13);
 		waiting->track = TRACK_BIT_Y;
+		REQUIRE(TryReserveRailTrack(below, TRACK_Y));
 	}
 	SECTION("bridge occupied by a wagon indexed at either end") {
 		Place(waiting, TileX(other));
 		waiting->track = TRACK_BIT_WORMHOLE;
+		keep = true;
+	}
+	SECTION("entry ramp occupied with the span empty") {
+		Place(waiting, TileX(reserved));
+		waiting->track = TRACK_BIT_X;
+		keep = true;
+	}
+	SECTION("exit ramp occupied with the span empty") {
+		Place(waiting, TileX(other));
+		waiting->track = TRACK_BIT_X;
 		keep = true;
 	}
 	SECTION("connected PBS approach") {
@@ -7794,10 +7805,12 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Detached bridge reservation repa
 	}
 
 	const bool other_reserved = HasAcrossBridgeReservation(other);
+	const auto ground_reserved = GetReservedTrackbits(below);
 	CHECK(TryClearDetachedRailBridgeReservation(reserved) == !keep);
 	CHECK(HasAcrossBridgeReservation(reserved) == keep);
 	CHECK(HasAcrossBridgeReservation(other) == other_reserved);
 	CHECK_FALSE(TryClearDetachedRailBridgeReservation(other));
+	CHECK(GetReservedTrackbits(below) == ground_reserved);
 }
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Releasing a train path clears its detached bridge ramp")
