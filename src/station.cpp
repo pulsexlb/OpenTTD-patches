@@ -98,6 +98,9 @@ Station::Station(StationID index, TileIndex tile) :
 static std::map<TileIndex, std::map<TileIndex, Station *>> _bridge_platform_ramps;
 static std::map<TileIndex, Station *> _bridge_platform_tiles;
 
+/** Stations with rail platforms that cannot be discovered from surface station tiles. */
+static btree::btree_set<StationID> _layered_catchment_stations;
+
 Station *GetBridgePlatform(TileIndex tile)
 {
 	auto it = _bridge_platform_tiles.find(tile);
@@ -266,6 +269,7 @@ void Station::IndexBridgePlatform(bool add)
  */
 Station::~Station()
 {
+	_layered_catchment_stations.erase(this->index);
 	if (this->platform_bridge != INVALID_TILE) {
 		if (CleaningPool()) {
 			_bridge_platform_tiles.clear();
@@ -531,6 +535,11 @@ void Station::MarkTilesDirty(bool cargo_change) const
 	return length;
 }
 
+static uint GetRailCatchmentRadius()
+{
+	return (_settings_game.station.modified_catchment ? CA_TRAIN : CA_UNMODIFIED) + _settings_game.station.catchment_increase;
+}
+
 /**
  * Get the catchment size of an individual station tile.
  * @param tile Station tile to get catchment size of.
@@ -546,7 +555,7 @@ static uint GetTileCatchmentRadius(TileIndex tile, const Station *st)
 
 	if (_settings_game.station.modified_catchment) {
 		switch (GetStationType(tile)) {
-			case StationType::Rail:    return CA_TRAIN + inc;
+			case StationType::Rail:    return GetRailCatchmentRadius();
 			case StationType::Oilrig:  return CA_UNMODIFIED + inc;
 			case StationType::Airport: return st->airport.AirportCatchmentRadius() + inc;
 			case StationType::Truck:   return CA_TRUCK + inc;
@@ -714,6 +723,12 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 	this->industries_near.clear();
 	if (!no_clear_nearby_lists) this->RemoveFromAllNearbyLists();
 
+	if (!this->rect.IsEmpty() && (this->platform_bridge != INVALID_TILE || !this->buried_levels.empty())) {
+		_layered_catchment_stations.insert(this->index);
+	} else {
+		_layered_catchment_stations.erase(this->index);
+	}
+
 	if (this->rect.IsEmpty()) {
 		this->catchment_tiles.Reset();
 		return;
@@ -763,9 +778,11 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 		this->catchment_tiles.SetTiles(ta2);
 	}
 
+	/* Each layered platform contributes the rail radius, just like a surface platform. */
+	const uint rail_radius = GetRailCatchmentRadius();
 	if (this->platform_bridge != INVALID_TILE) {
 		this->station_tiles += this->bridge_platform_tiles.size();
-		for (TileIndex tile : this->bridge_platform_tiles) this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(this->GetCatchmentRadius()));
+		for (TileIndex tile : this->bridge_platform_tiles) this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(rail_radius));
 	}
 
 	for (auto level : this->buried_levels) {
@@ -773,7 +790,7 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 			auto rail = _buried_tracks.find({level, tile});
 			if (rail == _buried_tracks.end() || rail->second.facility != this->index.base()) continue;
 			++this->station_tiles;
-			this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(this->GetCatchmentRadius()));
+			this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(rail_radius));
 		}
 	}
 
@@ -807,6 +824,38 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 	for (Town *t : Town::Iterate()) { t->stations_near.clear(); }
 	for (Industry *i : Industry::Iterate()) { i->stations_near.clear(); }
 	for (Station *st : Station::Iterate()) { st->RecomputeCatchment(true); }
+}
+
+void ForAllStationsAroundTilesIntl(const TileArea &ta, ForAllStationsAroundTilesIntlFunc *func, uintptr_t data)
+{
+	/* Not using, or don't have a nearby stations list, so we need to scan. */
+	btree::btree_set<StationID> seen_stations;
+
+	/* Scan an area around the building covering the maximum possible station
+	 * to find the possible nearby stations. */
+	uint max_c = _settings_game.station.modified_catchment ? MAX_CATCHMENT : CA_UNMODIFIED;
+	max_c += _settings_game.station.catchment_increase;
+	TileArea ta_ext = TileArea(ta).Expand(max_c);
+	for (TileIndex tile : ta_ext) {
+		if (IsTileType(tile, TileType::Station)) seen_stations.insert(GetStationIndex(tile));
+	}
+
+	/* Layered rail platforms have no surface station tile. The bitmap's
+	 * bounds narrow the candidates; the callback still tests individual bits. */
+	for (StationID id : _layered_catchment_stations) {
+		const Station *st = Station::Get(id);
+		if (st->catchment_tiles.Intersects(ta)) seen_stations.insert(id);
+	}
+
+	for (StationID stationid : seen_stations) {
+		Station *st = Station::GetIfValid(stationid);
+		if (st == nullptr) continue; /* Waypoint */
+
+		/* Check if station is attached to an industry */
+		if (!_settings_game.station.serve_neutral_industries && st->industry != nullptr) continue;
+
+		func(st, ta, data);
+	}
 }
 
 /************************************************************************/
