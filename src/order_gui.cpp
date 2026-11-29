@@ -3831,6 +3831,7 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 	if (const BaseStation *deck = GetBridgeOrderTarget(tile, select_deck); deck != nullptr && v->type == VehicleType::Train && IsInfraUsageAllowed(v->type, v->owner, deck->owner)) {
 		if (Waypoint::IsExpected(deck)) return MakeRailWaypointOrder(deck->index);
 		order.MakeGoToStation(deck->index);
+		order.SetStopLocation(_settings_client.gui.stop_location);
 		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
 		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 		return order;
@@ -3941,6 +3942,7 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 	if (const BaseStation *deck = GetBridgeOrderTarget(tile, select_deck); deck != nullptr) {
 		if (Waypoint::IsExpected(deck)) return MakeRailWaypointOrder(deck->index);
 		order.MakeGoToStation(deck->index);
+		order.SetStopLocation(_settings_client.gui.stop_location);
 		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
 		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 		return order;
