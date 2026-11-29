@@ -24,6 +24,7 @@
 #include "core/pool_func.hpp"
 #include "station_base.h"
 #include "rail_platform_geometry.h"
+#include "landscape.h"
 #include "station_kdtree.h"
 #include "roadstop_base.h"
 #include "industry.h"
@@ -319,6 +320,30 @@ void Station::MarkTilesDirty(bool cargo_change) const
 	}
 }
 
+int GetCornerRailHeight(Slope slope, int base, TrackBits tracks, Track track)
+{
+	static constexpr Corner corners[] = {Corner::N, Corner::S, Corner::W, Corner::E};
+	assert(track >= TRACK_UPPER && track <= TRACK_RIGHT);
+	base += ApplyFoundationToSlope(GetRailFoundation(slope, tracks), slope);
+	return base + GetSlopeZInCorner(RemoveHalftileSlope(slope), corners[track - TRACK_UPPER]);
+}
+
+int GetRailPlatformHeight(TileIndex tile, Track track)
+{
+	if (!IsDiagonalRailStationTile(tile)) return GetTileMaxZ(tile);
+	const auto [slope, base] = GetTileSlopeZ(tile);
+	return GetCornerRailHeight(slope, base, GetRailStationTrackBits(tile), track);
+}
+
+bool CanChangeDiagonalStationTracks(Slope slope, TrackBits current, TrackBits future)
+{
+	if (GetRailFoundation(slope, future) == Foundation::Invalid) return false;
+	for (Track track : SetTrackBitIterator(current & future)) {
+		if (GetCornerRailHeight(slope, 0, current, track) != GetCornerRailHeight(slope, 0, future, track)) return false;
+	}
+	return true;
+}
+
 /** Advance to the unique connecting platform track across the exit edge. */
 bool AdvanceRailPlatform(RailPlatformPosition &p)
 {
@@ -334,7 +359,8 @@ bool AdvanceRailPlatform(RailPlatformPosition &p)
 	const RailType rt = GetRailTypeByTrack(p.tile, p.GetTrack());
 	const RailType next_rt = GetRailTypeByTrack(next, TrackdirToTrack(td));
 	if (!IsCompatibleRail(next_rt, rt)) return false;
-	if (td != NextTrackdir(p.td) && GetTileMaxZ(next) != GetTileMaxZ(p.tile)) return false;
+	if ((IsDiagonalRailStationTile(p.tile) || IsDiagonalRailStationTile(next) || td != NextTrackdir(p.td)) &&
+			GetRailPlatformHeight(next, TrackdirToTrack(td)) != GetRailPlatformHeight(p.tile, p.GetTrack())) return false;
 	if ((reachable & TrackdirCrossesTrackdirs(p.td)) != TRACKDIR_BIT_NONE && Rail90DegTurnDisallowed(rt, next_rt, _settings_game.pf.forbid_90_deg)) return false;
 
 	p = {next, td};

@@ -17,6 +17,7 @@
 #include "tile_map.h"
 #include "water_map.h"
 #include "signal_type.h"
+#include "station_type.h"
 #include "tunnelbridge_map.h"
 
 
@@ -64,6 +65,16 @@ enum class RailTileType : uint8_t {
 }
 
 
+/** Half-tile rail stations use the low nibble of m3 for their rail track mask. */
+inline bool IsDiagonalRailStationTile(TileIndex t)
+{
+	return IsTileType(t, TileType::Station) && GB(_me[t].m6, 3, 4) == to_underlying(StationType::Rail) && GB(_m[t].m3, 0, 4) != 0;
+}
+
+/* A half-tile station can have one signalled bare track. For these tiles m4
+ * holds the signal presence and state, m5 the type, variant and style, and m7
+ * the aspect and signal flags. Ordinary station graphics and specs are absent. */
+
 /**
  * Checks if a rail tile has signals.
  * @param t the tile to get the information from
@@ -72,7 +83,8 @@ enum class RailTileType : uint8_t {
  */
 inline bool HasSignals(TileIndex t)
 {
-	return GetRailTileType(t) == RailTileType::Signals;
+	if (IsTileType(t, TileType::Railway)) return GetRailTileType(t) == RailTileType::Signals;
+	return IsDiagonalRailStationTile(t) && GB(_m[t].m4, 0, 4) != 0;
 }
 
 /**
@@ -83,6 +95,7 @@ inline bool HasSignals(TileIndex t)
  */
 inline void SetHasSignals(TileIndex tile, bool signals)
 {
+	if (IsDiagonalRailStationTile(tile)) return; // Inferred from the presence bits.
 	dbg_assert_tile(IsPlainRailTile(tile), tile);
 	AssignBit(_m[tile].m5, 6, signals);
 }
@@ -322,7 +335,8 @@ inline TrackBits GetDepotReservationTrackBits(TileIndex t)
  */
 inline SignalType GetSignalType(TileIndex t, Track track)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) return static_cast<SignalType>(GB(_m[t].m5, 0, 3));
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 4 : 0;
 	return static_cast<SignalType>(GB(_m[t].m2, pos, 3));
 }
@@ -336,7 +350,11 @@ inline SignalType GetSignalType(TileIndex t, Track track)
  */
 inline void SetSignalType(TileIndex t, Track track, SignalType s)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) {
+		SB(_m[t].m5, 0, 3, to_underlying(s));
+		return;
+	}
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 4 : 0;
 	SB(_m[t].m2, pos, 3, to_underlying(s));
 	if (track == INVALID_TRACK) SB(_m[t].m2, 4, 3, to_underlying(s));
@@ -403,6 +421,7 @@ inline bool IsOnewaySignal(TileIndex t, Track track)
  */
 inline SignalVariant GetSignalVariant(TileIndex t, Track track)
 {
+	if (IsDiagonalRailStationTile(t)) return static_cast<SignalVariant>(GB(_m[t].m5, 3, 1));
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 7 : 3;
 	return static_cast<SignalVariant>(GB(_m[t].m2, pos, 1));
 }
@@ -416,6 +435,10 @@ inline SignalVariant GetSignalVariant(TileIndex t, Track track)
  */
 inline void SetSignalVariant(TileIndex t, Track track, SignalVariant v)
 {
+	if (IsDiagonalRailStationTile(t)) {
+		SB(_m[t].m5, 3, 1, to_underlying(v));
+		return;
+	}
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 7 : 3;
 	SB(_m[t].m2, pos, 1, to_underlying(v));
 	if (track == INVALID_TRACK) SB(_m[t].m2, 7, 1, to_underlying(v));
@@ -423,26 +446,33 @@ inline void SetSignalVariant(TileIndex t, Track track, SignalVariant v)
 
 inline uint8_t GetSignalAspect(TileIndex t, Track track)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) return GB(_me[t].m7, 0, 3);
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 3 : 0;
 	return GB(_me[t].m7, pos, 3);
 }
 
 inline void SetSignalAspect(TileIndex t, Track track, uint8_t aspect)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) {
+		SB(_me[t].m7, 0, 3, aspect);
+		return;
+	}
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 3 : 0;
 	SB(_me[t].m7, pos, 3, aspect);
 }
 
 inline bool NonZeroSignalStylePossiblyOnTile(TileIndex t)
 {
+	if (IsDiagonalRailStationTile(t)) return GB(_m[t].m5, 4, 4) != 0;
 	return _me[t].m6 != 0;
 }
 
 inline uint8_t GetSignalStyle(TileIndex t, Track track)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) return GB(_m[t].m5, 4, 4);
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 4 : 0;
 	return GB(_me[t].m6, pos, 4);
 }
@@ -450,6 +480,9 @@ inline uint8_t GetSignalStyle(TileIndex t, Track track)
 inline uint8_t GetSignalStyleGeneric(TileIndex t, Track track)
 {
 	switch (GetTileType(t)) {
+		case TileType::Station:
+			if (!IsDiagonalRailStationTile(t)) return 0;
+			[[fallthrough]];
 		case TileType::Railway:
 			return GetSignalStyle(t, track);
 		case TileType::TunnelBridge:
@@ -461,35 +494,49 @@ inline uint8_t GetSignalStyleGeneric(TileIndex t, Track track)
 
 inline void SetSignalStyle(TileIndex t, Track track, uint8_t style)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) {
+		SB(_m[t].m5, 4, 4, style);
+		return;
+	}
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 4 : 0;
 	SB(_me[t].m6, pos, 4, style);
 }
 
 inline bool GetSignalAlwaysReserveThrough(TileIndex t, Track track)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) return HasBit(_me[t].m7, 3);
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 7 : 6;
 	return HasBit(_me[t].m7, pos);
 }
 
 inline void SetSignalAlwaysReserveThrough(TileIndex t, Track track, bool reserve_through)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) {
+		AssignBit(_me[t].m7, 3, reserve_through);
+		return;
+	}
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 7 : 6;
 	AssignBit(_me[t].m7, pos, reserve_through);
 }
 
 inline bool GetSignalSpecialPropagationFlag(TileIndex t, Track track)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) return HasBit(_me[t].m7, 4);
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 6 : 5;
 	return HasBit(_m[t].m1, pos);
 }
 
 inline void SetSignalSpecialPropagationFlag(TileIndex t, Track track, bool special)
 {
-	dbg_assert_tile(GetRailTileType(t) == RailTileType::Signals, t);
+	if (IsDiagonalRailStationTile(t)) {
+		AssignBit(_me[t].m7, 4, special);
+		return;
+	}
+	dbg_assert_tile(IsDiagonalRailStationTile(t) || HasSignals(t), t);
 	uint8_t pos = (track == TRACK_LOWER || track == TRACK_RIGHT) ? 6 : 5;
 	AssignBit(_m[t].m1, pos, special);
 }
@@ -532,6 +579,10 @@ inline SignalState GetSingleSignalState(TileIndex t, uint8_t signalbit)
  */
 inline void SetPresentSignals(TileIndex tile, uint signals)
 {
+	if (IsDiagonalRailStationTile(tile)) {
+		SB(_m[tile].m4, 0, 4, signals);
+		return;
+	}
 	SB(_m[tile].m3, 4, 4, signals);
 }
 
@@ -542,6 +593,7 @@ inline void SetPresentSignals(TileIndex tile, uint signals)
  */
 inline uint GetPresentSignals(TileIndex tile)
 {
+	if (IsDiagonalRailStationTile(tile)) return GB(_m[tile].m4, 0, 4);
 	return GB(_m[tile].m3, 4, 4);
 }
 
@@ -566,7 +618,7 @@ inline bool IsSignalPresent(TileIndex t, uint8_t signalbit)
 inline bool HasSignalOnTrack(TileIndex tile, Track track)
 {
 	dbg_assert(IsValidTrack(track));
-	return GetRailTileType(tile) == RailTileType::Signals && (GetPresentSignals(tile) & SignalOnTrack(track)) != 0;
+	return HasSignals(tile) && (GetPresentSignals(tile) & SignalOnTrack(track)) != 0;
 }
 
 /**
@@ -582,7 +634,7 @@ inline bool HasSignalOnTrack(TileIndex tile, Track track)
 inline bool HasSignalOnTrackdir(TileIndex tile, Trackdir trackdir)
 {
 	dbg_assert (IsValidTrackdir(trackdir));
-	return GetRailTileType(tile) == RailTileType::Signals && GetPresentSignals(tile) & SignalAlongTrackdir(trackdir);
+	return HasSignals(tile) && GetPresentSignals(tile) & SignalAlongTrackdir(trackdir);
 }
 
 /**
@@ -625,7 +677,7 @@ inline void SetSignalStateByTrackdir(TileIndex tile, Trackdir trackdir, SignalSt
  */
 inline bool HasPbsSignalOnTrackdir(TileIndex tile, Trackdir td)
 {
-	return IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, td) &&
+	return HasSignalOnTrackdir(tile, td) &&
 			IsPbsSignal(GetSignalType(tile, TrackdirToTrack(td)));
 }
 
@@ -638,11 +690,11 @@ inline bool HasPbsSignalOnTrackdir(TileIndex tile, Trackdir td)
  */
 inline bool HasOnewaySignalBlockingTrackdir(TileIndex tile, Trackdir td)
 {
-	if (IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, ReverseTrackdir(td)) &&
+	if (HasSignalOnTrackdir(tile, ReverseTrackdir(td)) &&
 			!HasSignalOnTrackdir(tile, td) && IsOnewaySignal(tile, TrackdirToTrack(td))) {
 		return true;
 	}
-	if (IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, td) &&
+	if (HasSignalOnTrackdir(tile, td) &&
 			IsNoEntrySignal(tile, TrackdirToTrack(td))) {
 		return true;
 	}
@@ -659,7 +711,8 @@ inline bool HasOnewaySignalBlockingTrackdir(TileIndex tile, Trackdir td)
  */
 inline bool IsRestrictedSignal(TileIndex tile)
 {
-	dbg_assert_tile(GetRailTileType(tile) == RailTileType::Signals, tile);
+	if (IsDiagonalRailStationTile(tile)) return HasBit(_me[tile].m7, 5);
+	dbg_assert_tile(HasSignals(tile), tile);
 	return (bool) GB(_m[tile].m2, 12, 1);
 }
 
@@ -669,7 +722,11 @@ inline bool IsRestrictedSignal(TileIndex tile)
  */
 inline void SetRestrictedSignal(TileIndex tile, bool is_restricted)
 {
-	dbg_assert_tile(GetRailTileType(tile) == RailTileType::Signals, tile);
+	if (IsDiagonalRailStationTile(tile)) {
+		AssignBit(_me[tile].m7, 5, is_restricted);
+		return;
+	}
+	dbg_assert_tile(HasSignals(tile), tile);
 	AssignBit(_m[tile].m2, 12, is_restricted);
 }
 
@@ -681,7 +738,7 @@ inline void SetRestrictedSignal(TileIndex tile, bool is_restricted)
  */
 inline bool HasBlockSignalOnTrackdir(TileIndex tile, Trackdir td)
 {
-	return IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, td) &&
+	return HasSignalOnTrackdir(tile, td) &&
 		!IsPbsSignal(GetSignalType(tile, TrackdirToTrack(td)));
 }
 

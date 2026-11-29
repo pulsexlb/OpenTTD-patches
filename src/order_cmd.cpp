@@ -6711,6 +6711,7 @@ bool ProcessOrders(Vehicle *v)
 	if (((v->current_order.IsType(OT_GOTO_STATION) && (v->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)) ||
 			(v->current_order.IsType(OT_GOTO_WAYPOINT) && ((!v->current_order.IsWaitTimetabled() && !v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Stop)) || v->type != VehicleType::Train))) &&
 			IsTileType(moving_front->tile, TileType::Station) &&
+			(v->type != VehicleType::Train || RailPlatformPosition{moving_front->tile, moving_front->GetVehicleTrackdir()}.IsPlatform()) &&
 			v->current_order.GetDestination() == GetStationIndex(moving_front->tile)) {
 		v->DeleteUnreachedImplicitOrders();
 		/* We set the last visited station here because we do not want

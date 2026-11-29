@@ -21,6 +21,7 @@
  *
  * API additions:
  * \li AIRail.RemoveRailDepot
+ * \li AIRail::GetRailStationPlatformTracks queries the track bits with platforms on a station tile.
  *
  * \b 15.0
  *

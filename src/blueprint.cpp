@@ -99,6 +99,37 @@ static TileIndexDiffC BlueprintOffset(TileIndex tile, TileIndex origin)
 	return {static_cast<int16_t>(TileX(tile) - TileX(origin)), static_cast<int16_t>(TileY(tile) - TileY(origin))};
 }
 
+/** Copy the signal on a railway track, including its routing program. */
+static void CopyRailSignal(Blueprint &blueprint, TileIndex tile, TileIndexDiffC offset, Track track)
+{
+	if (!HasSignalOnTrack(tile, track)) return;
+	Trackdir td = TrackToTrackdir(track);
+	BlueprintSpecRef spec{};
+	uint8_t style = GetSignalStyle(tile, track);
+	if (style != 0) {
+		const auto &mapping = _new_signal_style_mapping[style - 1];
+		spec = {mapping.grfid, mapping.grf_local_id};
+	}
+	blueprint.signals.push_back({offset, track, GetSignalType(tile, track), GetSignalVariant(tile, track),
+			HasSignalOnTrackdir(tile, td), HasSignalOnTrackdir(tile, ReverseTrackdir(td)), spec});
+	BlueprintSignal &signal = blueprint.signals.back();
+	if (const TraceRestrictProgram *program = GetTraceRestrictProgram(MakeTraceRestrictRefId(tile, track), false); program != nullptr) {
+		for (auto item : program->items) signal.restriction_items.push_back(item.base());
+		if (program->texts != nullptr) signal.restriction_labels = program->texts->labels;
+		const TileIndex origin = TileAddXY(tile, -offset.x, -offset.y);
+		for (auto iter : program->IterateInstructions()) {
+			const auto type = GetTraceRestrictTypeProperties(iter.Instruction()).value_type;
+			if (type != TRVT_TILE_INDEX && type != TRVT_TILE_INDEX_THROUGH) continue;
+			TileIndex referenced{iter.Secondary()};
+			if (!IsValidTile(referenced)) continue;
+			const auto pos = BlueprintOffset(referenced, origin);
+			if (pos.x >= 0 && pos.y >= 0 && pos.x < blueprint.width && pos.y < blueprint.height) {
+				signal.restriction_tiles.push_back({uint32_t(iter.ItemIter() - program->items.begin() + 1), pos});
+			}
+		}
+	}
+}
+
 /**
  * Copy rail tracks and signals of a plain rail tile (or its depot).
  * @param blueprint Blueprint to copy into.
@@ -115,33 +146,7 @@ static void CopyRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC of
 	for (Track track : SetTrackBitIterator(GetTrackBits(tile))) {
 		blueprint.rail_tracks.push_back({offset, track, GetRailType(tile)});
 
-		if (HasSignalOnTrack(tile, track)) {
-			Trackdir td = TrackToTrackdir(track);
-			BlueprintSpecRef spec{};
-			uint8_t style = GetSignalStyle(tile, track);
-			if (style != 0) {
-				const auto &mapping = _new_signal_style_mapping[style - 1];
-				spec = {mapping.grfid, mapping.grf_local_id};
-			}
-			blueprint.signals.push_back({offset, track, GetSignalType(tile, track), GetSignalVariant(tile, track),
-					HasSignalOnTrackdir(tile, td), HasSignalOnTrackdir(tile, ReverseTrackdir(td)), spec});
-			BlueprintSignal &signal = blueprint.signals.back();
-			if (const TraceRestrictProgram *program = GetTraceRestrictProgram(MakeTraceRestrictRefId(tile, track), false); program != nullptr) {
-				for (auto item : program->items) signal.restriction_items.push_back(item.base());
-				if (program->texts != nullptr) signal.restriction_labels = program->texts->labels;
-				const TileIndex origin = TileAddXY(tile, -offset.x, -offset.y);
-				for (auto iter : program->IterateInstructions()) {
-					const auto type = GetTraceRestrictTypeProperties(iter.Instruction()).value_type;
-					if (type != TRVT_TILE_INDEX && type != TRVT_TILE_INDEX_THROUGH) continue;
-					TileIndex referenced{iter.Secondary()};
-					if (!IsValidTile(referenced)) continue;
-					const auto pos = BlueprintOffset(referenced, origin);
-					if (pos.x >= 0 && pos.y >= 0 && pos.x < blueprint.width && pos.y < blueprint.height) {
-						signal.restriction_tiles.push_back({uint32_t(iter.ItemIter() - program->items.begin() + 1), pos});
-					}
-				}
-			}
-		}
+		CopyRailSignal(blueprint, tile, offset, track);
 	}
 }
 
@@ -264,6 +269,8 @@ static void CopyStationTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC
 					if (HasBit(GetRailStationPlatformBits(tile), track)) {
 						st.diagonal_track = track;
 						blueprint.station_tiles.push_back(st);
+					} else {
+						CopyRailSignal(blueprint, tile, offset, track);
 					}
 				}
 				break;
@@ -1810,7 +1817,7 @@ static void TrimBlueprintUndoRecord(BlueprintUndoRecord &record)
 	std::erase_if(bp.signals, [&](const BlueprintSignal &v) {
 		if (!on_map(v.offset)) return true;
 		TileIndex t = target(v.offset);
-		return !(IsTileType(t, TileType::Railway) && ours(t) && HasSignalOnTrack(t, v.track));
+		return !(ours(t) && HasSignalOnTrack(t, v.track));
 	});
 	std::erase_if(bp.rail_depots, [&](const BlueprintRailDepot &v) {
 		return !on_map(v.offset) || !IsRailDepotTile(target(v.offset)) || !ours(target(v.offset));
@@ -2232,16 +2239,61 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		if (IsTileType(tile, TileType::Station)) new_station_ids[original] = GetStationIndex(tile);
 	};
 
-	/* If a pasted platform shares an existing station tile, anchor the other
-	 * pieces to that station even when the overlap comes later in the copy. */
-	for (const auto &st : bp.station_tiles) {
-		if (st.diagonal_track == INVALID_TRACK || !tile_valid(st.offset)) continue;
-		const TileIndex tile = target_tile(st.offset);
-		if (IsDiagonalRailStationTile(tile) && IsTileOwner(tile, _current_company) &&
-				HasBit(GetRailStationTrackBits(tile), st.diagonal_track)) register_new_station(st.station, st.offset);
+	/* Visit touching parts of a copied rail station from an existing overlap,
+	 * or from the first piece in an empty site. A local join then has a built
+	 * neighbour even when distant joining is disabled. */
+	std::vector<size_t> station_order;
+	std::vector<bool> queued(station_rects.size());
+	std::vector<StationID> rail_station_ids(station_rects.size(), NEW_STATION);
+	std::multimap<std::pair<int, int>, size_t> rects_by_tile;
+	auto enqueue = [&](size_t index) {
+		if (queued[index]) return;
+		queued[index] = true;
+		station_order.push_back(index);
+	};
+	for (size_t index = 0; index < station_rects.size(); ++index) {
+		const auto &rect = station_rects[index];
+		if (rect.is_waypoint) continue;
+		for (int y = rect.offset.y; y < rect.offset.y + rect.h; ++y) {
+			for (int x = rect.offset.x; x < rect.offset.x + rect.w; ++x) rects_by_tile.emplace(std::pair{x, y}, index);
+		}
+		if (!tile_valid(rect.offset)) continue;
+		const TileIndex tile = target_tile(rect.offset);
+		if (!IsRailStationTile(tile) || !IsTileOwner(tile, _current_company)) continue;
+		if (rect.diagonal_track != INVALID_TRACK ?
+				IsDiagonalRailStationTile(tile) && HasBit(GetRailStationTrackBits(tile), rect.diagonal_track) &&
+						GetRailTypeByTrack(tile, rect.diagonal_track) == rect.railtype :
+				!IsDiagonalRailStationTile(tile) && GetRailStationAxis(tile) == rect.axis && GetRailType(tile) == rect.railtype) {
+			rail_station_ids[index] = GetStationIndex(tile);
+			register_new_station(rect.station, rect.offset);
+			enqueue(index);
+		}
+	}
+	auto visit_nearby_rects = [&](const BlueprintStationRect &rect, auto visit) {
+		for (int y = rect.offset.y - 1; y <= rect.offset.y + rect.h; ++y) {
+			for (int x = rect.offset.x - 1; x <= rect.offset.x + rect.w; ++x) {
+				auto [begin, end] = rects_by_tile.equal_range({x, y});
+				for (auto it = begin; it != end; ++it) {
+					if (station_rects[it->second].station == rect.station) visit(it->second);
+				}
+			}
+		}
+	};
+	size_t next = 0;
+	auto enqueue_neighbours = [&] {
+		for (; next < station_order.size(); ++next) {
+			const auto &rect = station_rects[station_order[next]];
+			if (!rect.is_waypoint) visit_nearby_rects(rect, enqueue);
+		}
+	};
+	enqueue_neighbours();
+	for (size_t index = 0; index < station_rects.size(); ++index) {
+		enqueue(index);
+		enqueue_neighbours();
 	}
 
-	for (const BlueprintStationRect &rect : station_rects) {
+	for (size_t index : station_order) {
+		const BlueprintStationRect &rect = station_rects[index];
 		if (!tile_valid(rect.offset)) continue;
 		StationClassID station_class = rect.is_waypoint ? STAT_CLASS_WAYP : STAT_CLASS_DFLT;
 		uint16_t station_type = 0;
@@ -2251,21 +2303,43 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 			station_class = spec->class_index;
 			station_type = spec->index;
 		}
+		std::vector<StationID> targets;
+		if (!rect.is_waypoint) {
+			if (_settings_game.station.distant_join_stations) {
+				targets.push_back(join_target(rect.station));
+			} else {
+				/* A discontinuous copy can produce several stations. Keep joining each
+				 * local run to its own built neighbour, starting with any overlap. */
+				if (rail_station_ids[index] != NEW_STATION) targets.push_back(rail_station_ids[index]);
+				visit_nearby_rects(rect, [&](size_t nearby) {
+					if (rail_station_ids[nearby] != NEW_STATION) include(targets, rail_station_ids[nearby]);
+				});
+			}
+			include(targets, NEW_STATION);
+		}
+		auto register_rail_station = [&] {
+			if (!flags.Test(DoCommandFlag::Execute)) return;
+			rail_station_ids[index] = GetStationIndex(target_tile(rect.offset));
+			register_new_station(rect.station, rect.offset);
+		};
 		if (rect.diagonal_track != INVALID_TRACK) {
 			TileIndex tile = target_tile(rect.offset);
 			if (GetTileRailTypeByTrack(tile, rect.diagonal_track) != rect.railtype) continue;
-			const StationID join = join_target(rect.station);
 			/* On an occupied tile use the normal local extension command. This
 			 * also works when distant station joining is disabled. */
 			if (IsDiagonalRailStationTile(tile)) {
-				if (join != NEW_STATION && join != GetStationIndex(tile)) continue;
-				BlueprintDoCommand<Commands::BuildDiagonalRailStation>(state, flags, tile, tile, rect.diagonal_track, NEW_STATION, false);
-			} else {
-				bool built = BlueprintDoCommand<Commands::BuildDiagonalRailStation>(state, flags, tile, tile, rect.diagonal_track, join, true);
-				if (!built && join != NEW_STATION) {
-					built = BlueprintDoCommand<Commands::BuildDiagonalRailStation>(state, flags, tile, tile, rect.diagonal_track, NEW_STATION, true);
+				const StationID existing = GetStationIndex(tile);
+				if (std::ranges::find(targets, existing) == targets.end() &&
+						!(_settings_game.station.distant_join_stations && targets.front() == NEW_STATION)) continue;
+				if (BlueprintDoCommand<Commands::BuildDiagonalRailStation>(state, flags, tile, tile, rect.diagonal_track, NEW_STATION, false)) {
+					register_rail_station();
 				}
-				if (built) register_new_station(rect.station, rect.offset);
+			} else {
+				for (StationID join : targets) {
+					if (!BlueprintDoCommand<Commands::BuildDiagonalRailStation>(state, flags, tile, tile, rect.diagonal_track, join, true)) continue;
+					register_rail_station();
+					break;
+				}
 			}
 		} else if (rect.is_waypoint) {
 			/* Waypoints can only be placed on existing straight tracks; lay those first. */
@@ -2300,16 +2374,12 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		} else {
 			uint8_t numtracks = static_cast<uint8_t>(rect.axis == Axis::X ? rect.h : rect.w);
 			uint8_t plat_len = static_cast<uint8_t>(rect.axis == Axis::X ? rect.w : rect.h);
-			StationID join = join_target(rect.station);
-
-			bool built = BlueprintDoCommand<CMD_BUILD_RAIL_STATION>(state, flags, target_tile(rect.offset), rect.railtype, rect.axis, numtracks, plat_len,
-					station_class, station_type, join, true);
-			if (!built && join != NEW_STATION) {
-				/* Joining may be impossible (e.g. distant join disabled); build separately. */
-				built = BlueprintDoCommand<CMD_BUILD_RAIL_STATION>(state, flags, target_tile(rect.offset), rect.railtype, rect.axis, numtracks, plat_len,
-						station_class, station_type, NEW_STATION, true);
+			for (StationID join : targets) {
+				if (!BlueprintDoCommand<CMD_BUILD_RAIL_STATION>(state, flags, target_tile(rect.offset), rect.railtype, rect.axis, numtracks, plat_len,
+						station_class, station_type, join, true)) continue;
+				register_rail_station();
+				break;
 			}
-			if (built) register_new_station(rect.station, rect.offset);
 		}
 	}
 
@@ -2687,8 +2757,7 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintSignal &sig : bp.signals) {
 		if (!tile_valid(sig.offset)) continue;
 		TileIndex tile = target_tile(sig.offset);
-		if (!IsTileType(tile, TileType::Railway) || !IsTileOwner(tile, _current_company)) continue;
-		if (!HasSignalOnTrack(tile, sig.track)) continue;
+		if (!HasSignalOnTrack(tile, sig.track) || !IsTileOwner(tile, _current_company)) continue;
 		BlueprintDoCommand<CMD_REMOVE_SINGLE_SIGNAL>(state, flags, tile, sig.track, RemoveSignalFlags{});
 	}
 

@@ -21,6 +21,7 @@
  *
  * API additions:
  * \li GSRail.RemoveRailDepot
+ * \li GSRail::GetRailStationPlatformTracks queries the track bits with platforms on a station tile.
  *
  * Other changes:
  * \li GSTown::ExpandTown Change to town expansion to match expected behaviour with the 'allow_town_roads' setting

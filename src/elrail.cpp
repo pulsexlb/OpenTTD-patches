@@ -449,8 +449,12 @@ static void DrawRailCatenaryRailway(const TileInfo *ti)
 
 		Foundation foundation = Foundation::None;
 
-		/* Station and road crossings are always "flat", so adjust the tileh accordingly */
-		if (IsTileType(neighbour, TileType::Station) || IsTileType(neighbour, TileType::Road)) tileh[TileSource::Neighbour] = SLOPE_FLAT;
+		/* Corner platforms retain the railway foundation under both tracks. */
+		if (IsDiagonalRailStationTile(neighbour)) {
+			tileh[TileSource::Neighbour] = GetFoundationSlope(neighbour).first;
+		} else if (IsTileType(neighbour, TileType::Station) || IsTileType(neighbour, TileType::Road)) {
+			tileh[TileSource::Neighbour] = SLOPE_FLAT;
+		}
 
 		/* Read the foundations if they are present, and adjust the tileh */
 		if (track_config[TileSource::Neighbour] != TRACK_BIT_NONE && IsTileType(neighbour, TileType::Railway) && HasRailCatenary(GetTileRailTypeByEntryDir(neighbour, i))) foundation = GetRailFoundation(tileh[TileSource::Neighbour], track_config[TileSource::Neighbour]);

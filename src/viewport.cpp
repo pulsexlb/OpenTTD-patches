@@ -79,6 +79,7 @@
 #include "viewport_func.h"
 #include "roadveh_transport.h"
 #include "station_base.h"
+#include "station_map.h"
 #include "waypoint_base.h"
 #include "town.h"
 #include "signs_base.h"
@@ -1856,6 +1857,17 @@ static void DrawTileSelection(const TileInfo *ti)
 					/* The blueprint ghost decides for itself which tiles it marks, and says
 					 * so for the ones it leaves alone. */
 					if (DrawBlueprintPastePreview(ti)) break;
+					if ((_thd.place_mode & HT_SPECIAL) && _thd.select_proc == DDSP_REMOVE_RAIL_STATION) {
+						if (IsDiagonalRailStationTile(ti->tile)) {
+							DrawTileSelectionRect(ti, PAL_NONE);
+							for (Track track : SetTrackBitIterator(GetRailStationPlatformBits(ti->tile))) DrawAutorailSelection(ti, static_cast<HighLightStyle>(track));
+							break;
+						}
+						if (!IsRailStationTile(ti->tile)) {
+							DrawTileSelectionRect(ti, PAL_NONE);
+							break;
+						}
+					}
 					DrawTileSelectionRect(ti, _thd.square_palette);
 				} else if (_thd.outersize.x > 0 && (tht == TileHighlightType::None || tht == TileHighlightType::Red) &&
 						/* Check if it's inside the outer area? */
@@ -1898,7 +1910,12 @@ static void DrawTileSelection(const TileInfo *ti)
 		case HT_LINE: {
 			HighLightStyle type = GetPartOfAutoLine(ti->x, ti->y, _thd.selstart, _thd.selend, _thd.drawstyle & HT_DIR_MASK);
 			if (type < HT_DIR_END) {
-				DrawAutorailSelection(ti, type);
+				const bool removing_platforms = _thd.select_proc == DDSP_DIAGONAL_STATION && _thd.square_palette == PALETTE_SEL_TILE_RED;
+				if (removing_platforms && !HasBit(GetRailStationPlatformBits(ti->tile), static_cast<Track>(type))) {
+					DrawAutorailSelection(ti, type, PAL_NONE);
+				} else {
+					DrawAutorailSelection(ti, type);
+				}
 			} else if (_thd.dir2 < HT_DIR_END) {
 				type = GetPartOfAutoLine(ti->x, ti->y, _thd.selstart2, _thd.selend2, _thd.dir2);
 				if (type < HT_DIR_END) DrawAutorailSelection(ti, type, PALETTE_SEL_TILE_BLUE);
@@ -6739,7 +6756,8 @@ void VpSelectDiagonalStationTiles(int x, int y, Track track)
 	_thd.selend = {static_cast<int>(TileX(p.tile) * TILE_SIZE), static_cast<int>(TileY(p.tile) * TILE_SIZE)};
 	_thd.dir2 = HT_DIR_END;
 	_thd.next_drawstyle = HT_LINE | static_cast<HighLightStyle>(track);
-	ShowLengthMeasurement(_thd.next_drawstyle, start, p.tile);
+	const int pieces = DistanceManhattan(start, p.tile) + 1;
+	ShowMeasurementTooltips(GetEncodedString(STR_MEASURE_PLATFORM_LENGTH, pieces * 5, 1));
 }
 
 /**

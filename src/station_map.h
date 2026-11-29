@@ -69,7 +69,7 @@ inline RoadStopType GetRoadStopType(TileIndex t)
 inline StationGfx GetStationGfx(TileIndex t)
 {
 	dbg_assert_tile(IsTileType(t, TileType::Station), t);
-	return _m[t].m5;
+	return IsDiagonalRailStationTile(t) ? 0 : _m[t].m5;
 }
 
 /**
@@ -575,11 +575,6 @@ inline Axis GetRailStationAxis(TileIndex t)
  * The low nibble of m3 holds the track mask shifted down by TRACK_UPPER.
  * m8 stores both rail types, two reservation bits and two platform bits.
  */
-inline bool IsDiagonalRailStationTile(TileIndex t)
-{
-	return IsRailStationTile(t) && GB(_m[t].m3, 0, 4) != 0;
-}
-
 /**
  * Get the rail track of a rail station tile.
  * @param t Tile to query
@@ -611,6 +606,14 @@ inline TrackBits GetRailStationPlatformBits(TileIndex t)
 		return static_cast<TrackBits>(GB(_me[t].m8, 14, 2) << first);
 	}
 	return GetRailStationTrackBits(t);
+}
+
+/** Railway tracks on which normal signals can be placed. */
+inline TrackBits GetSignallableTrackBits(TileIndex t)
+{
+	if (IsPlainRailTile(t)) return GetTrackBits(t);
+	if (IsDiagonalRailStationTile(t)) return GetRailStationTrackBits(t) & ~GetRailStationPlatformBits(t);
+	return TRACK_BIT_NONE;
 }
 
 inline void SetDiagonalRailStationTracks(TileIndex t, TrackBits tracks, TrackBits platforms)
@@ -768,7 +771,7 @@ inline bool IsDockWaterPart(TileIndex t)
 inline bool IsCustomStationSpecIndex(TileIndex t)
 {
 	dbg_assert_tile(HasStationTileRail(t), t);
-	return _m[t].m4 != 0;
+	return !IsDiagonalRailStationTile(t) && _m[t].m4 != 0;
 }
 
 /**
@@ -792,7 +795,7 @@ inline void SetCustomStationSpecIndex(TileIndex t, uint8_t specindex)
 inline uint GetCustomStationSpecIndex(TileIndex t)
 {
 	dbg_assert_tile(HasStationTileRail(t), t);
-	return _m[t].m4;
+	return IsDiagonalRailStationTile(t) ? 0 : _m[t].m4;
 }
 
 /**

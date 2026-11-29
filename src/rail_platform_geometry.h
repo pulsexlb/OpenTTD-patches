@@ -12,6 +12,17 @@
 
 #include "station_map.h"
 
+std::vector<RailPlatformPosition> GetDiagonalStationDrag(TileIndex start, TileIndex end, Track track);
+
+/** Height in terrain levels of one corner track on its railway foundation. */
+int GetCornerRailHeight(Slope slope, int base, TrackBits tracks, Track track);
+
+/** Height in terrain levels of the rail beside this platform. */
+int GetRailPlatformHeight(TileIndex tile, Track track);
+
+/** Whether changing the tracks leaves all remaining corner tracks at their old heights. */
+bool CanChangeDiagonalStationTracks(Slope slope, TrackBits current, TrackBits future);
+
 /** Advance from a station platform to the connected piece, including across bends. */
 bool AdvanceRailPlatform(RailPlatformPosition &p);
 

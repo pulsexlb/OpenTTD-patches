@@ -17,6 +17,7 @@
 #include "vehicle_gui.h"
 #include "cargotype.h"
 #include "station_gui.h"
+#include "rail_platform_geometry.h"
 #include "strings_func.h"
 #include "string_func.h"
 #include "window_func.h"
@@ -102,12 +103,29 @@ int DrawStationCoverageAreaText(const Rect &r, StationCoverageType sct, int rad,
 {
 	TileIndex tile = TileVirtXY(_thd.pos.x, _thd.pos.y);
 	CargoTypes cargo_mask{};
-	if (_thd.drawstyle == HT_RECT && tile < Map::Size()) {
+	const bool line = (_thd.drawstyle & HT_DRAG_MASK) == HT_LINE && _thd.select_proc == DDSP_DIAGONAL_STATION;
+	BitmapTileArea coverage;
+	int width = _thd.size.x / TILE_SIZE;
+	int height = _thd.size.y / TILE_SIZE;
+	if (line && _thd.selend.x != -1) {
+		const TileIndex start = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
+		const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
+		const auto pieces = GetDiagonalStationDrag(start, end, static_cast<Track>(_thd.drawstyle & HT_DIR_MASK));
+		if (!pieces.empty()) {
+			coverage.Initialize(TileArea(start, end).Expand(rad));
+			for (const auto &piece : pieces) coverage.SetTiles(TileArea(piece.tile, 1, 1).Expand(rad));
+			tile = coverage.tile;
+			width = coverage.w;
+			height = coverage.h;
+			rad = 0;
+		}
+	}
+	if ((_thd.drawstyle == HT_RECT && tile < Map::Size()) || !coverage.IsEmpty()) {
 		CargoArray cargoes{};
 		if (supplies) {
-			cargoes = GetProductionAroundTiles(tile, _thd.size.x / TILE_SIZE, _thd.size.y / TILE_SIZE, rad);
+			cargoes = GetProductionAroundTiles(tile, width, height, rad, line ? &coverage : nullptr);
 		} else {
-			cargoes = GetAcceptanceAroundTiles(tile, _thd.size.x / TILE_SIZE, _thd.size.y / TILE_SIZE, rad).first;
+			cargoes = GetAcceptanceAroundTiles(tile, width, height, rad, line ? &coverage : nullptr).first;
 		}
 
 		/* Convert cargo counts to a set of cargo bits, and draw the result. */

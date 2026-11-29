@@ -328,6 +328,7 @@ STR_OSK_KEYBOARD_LAYOUT_CAPS                                    :¬!"£$%^&*()_+
 
 # Measurement tooltip
 STR_MEASURE_LENGTH                                              :{BLACK}Length: {NUM}
+STR_MEASURE_PLATFORM_LENGTH                                     :{BLACK}Platform length: {DECIMAL}
 STR_MEASURE_AREA                                                :{BLACK}Area: {NUM} x {NUM}
 STR_MEASURE_LENGTH_HEIGHTDIFF                                   :{BLACK}Length: {NUM}{}Height difference: {HEIGHT}
 STR_MEASURE_AREA_HEIGHTDIFF                                     :{BLACK}Area: {NUM} x {NUM}{}Height difference: {HEIGHT}
@@ -3047,7 +3048,7 @@ STR_STATION_BUILD_NUMBER_OF_TRACKS_TOOLTIP                      :{BLACK}Select n
 STR_STATION_BUILD_PLATFORM_LENGTH                               :{BLACK}Platform length
 STR_STATION_BUILD_PLATFORM_LENGTH_TOOLTIP                       :{BLACK}Select length of railway station
 STR_STATION_BUILD_DIAGONAL                                      :{BLACK}Diagonal track
-STR_STATION_BUILD_DIAGONAL_TOOLTIP                              :{BLACK}Drag along an existing horizontal or vertical rail track. Select the track at the start of the drag. Use Remove to take off just that platform.
+STR_STATION_BUILD_DIAGONAL_TOOLTIP                              :{BLACK}Drag along an existing horizontal or vertical track. In Remove mode, choose Diagonal track to remove one platform track or an ordinary orientation to select an area. Hold Ctrl to remove the selected platform tracks as well.
 STR_STATION_BUILD_DRAG_DROP                                     :{BLACK}Drag & Drop
 STR_STATION_BUILD_DRAG_DROP_TOOLTIP                             :{BLACK}Build a station using drag & drop
 

@@ -33,6 +33,7 @@
 #include "depot_map.h"
 #include "tile_track_func.h"
 #include "station_base.h"
+#include "station_map.h"
 #include "waypoint_base.h"
 #include "depot_base.h"
 #include "error.h"
@@ -3268,7 +3269,9 @@ public:
 	 */
 	void OnPlaceObjectSignal(Point pt, TileIndex source_tile, WidgetID widget, StringID error_message)
 	{
-		if (!IsPlainRailTile(source_tile) && !IsRailTunnelBridgeTile(source_tile)) {
+		const bool tunnel_bridge = IsRailTunnelBridgeTile(source_tile);
+		const TrackBits signallable = GetSignallableTrackBits(source_tile);
+		if (signallable == TRACK_BIT_NONE && !tunnel_bridge) {
 			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
 			return;
 		}
@@ -3287,8 +3290,8 @@ public:
 			return;
 		}
 
-		if (IsTileType(source_tile, TileType::Railway)) {
-			if (!HasTrack(source_tile, source_track)) {
+		if (!tunnel_bridge) {
+			if (!HasBit(signallable, source_track)) {
 				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
 				return;
 			}
@@ -3390,7 +3393,7 @@ public:
 		} else if (IsTileType(tile, TileType::TunnelBridge) && IsTunnelBridgeWithSignalSimulation(tile)) {
 			/* OK */
 		} else {
-			if (!IsPlainRailTile(tile)) {
+			if (GetSignallableTrackBits(tile) == TRACK_BIT_NONE) {
 				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
 				return;
 			}

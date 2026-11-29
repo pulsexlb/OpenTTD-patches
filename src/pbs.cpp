@@ -677,7 +677,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 				}
 			}
 
-			if (IsTileType(tile, TileType::Railway) && HasSignalOnTrack(tile, TrackdirToTrack(trackdir))) {
+			if (HasSignalOnTrack(tile, TrackdirToTrack(trackdir))) {
 				TraceRestrictProgramActionsUsedFlags au_flags;
 				if (HasSignalOnTrackdir(tile, trackdir)) {
 					/* Passing through a signal from the front side */
@@ -851,7 +851,7 @@ static void FollowReservationEnumerate(Owner o, RailTypes rts, TileIndex tile, T
 			break;
 		}
 		/* Non-pbs signal? Reservation can't continue. */
-		if (IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, trackdir) && !IsPbsSignal(GetSignalType(tile, TrackdirToTrack(trackdir)))) break;
+		if (HasSignalOnTrackdir(tile, trackdir) && !IsPbsSignal(GetSignalType(tile, TrackdirToTrack(trackdir)))) break;
 	}
 }
 
@@ -1505,7 +1505,7 @@ TileIndex VehiclePosTraceRestrictPreviousSignalCallback(const Train *v, const vo
 	CFollowTrackRail ft(v);
 
 	for (;;) {
-		if (IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, trackdir)) {
+		if (HasSignalOnTrackdir(tile, trackdir)) {
 			if (HasPbsSignalOnTrackdir(tile, trackdir)) {
 				// found PBS signal
 				return tile;
@@ -1960,7 +1960,7 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 			return true;
 		}
 		/* One-way PBS signal against us? Safe if end-of-line is allowed. */
-		if (IsTileType(ft.new_tile, TileType::Railway) && HasSignalOnTrackdir(ft.new_tile, ReverseTrackdir(td)) &&
+		if (HasSignalOnTrackdir(ft.new_tile, ReverseTrackdir(td)) &&
 				GetSignalType(ft.new_tile, TrackdirToTrack(td)) == SignalType::PathOneWay) {
 			return include_line_end;
 		}
@@ -2050,7 +2050,7 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 		return true;
 	};
 
-	if (IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, trackdir) && !IsPbsSignal(GetSignalType(tile, track))) {
+	if (HasSignalOnTrackdir(tile, trackdir) && !IsPbsSignal(GetSignalType(tile, track))) {
 		return pbs_res_end_wait_test(tile, trackdir, false);
 	}
 

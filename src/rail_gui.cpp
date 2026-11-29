@@ -282,7 +282,7 @@ void CcStation(const CommandCost &result, TileIndex tile)
  */
 static void PlaceRail_Station(TileIndex tile)
 {
-	if (_station_gui.IsDiagonal() || (_remove_button_clicked && IsDiagonalRailStationTile(tile))) {
+	if (_station_gui.IsDiagonal()) {
 		TrackBits tracks = TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0));
 		if (tracks == TRACK_BIT_VERT) {
 			tracks = _tile_fract_coords.x <= _tile_fract_coords.y ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
@@ -290,14 +290,15 @@ static void PlaceRail_Station(TileIndex tile)
 			tracks = _tile_fract_coords.x + _tile_fract_coords.y < TILE_SIZE ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
 		}
 		if (!HasExactlyOneBit(tracks) || (tracks & (TRACK_BIT_HORZ | TRACK_BIT_VERT)) == TRACK_BIT_NONE) {
-			ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION), GetEncodedString(STR_ERROR_DIAGONAL_STATION_NEEDS_TRACK), WarningLevel::Info);
+			const StringID title = _remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_PART_OF_STATION : STR_ERROR_CAN_T_BUILD_RAILROAD_STATION;
+			ShowErrorMessage(GetEncodedString(title), GetEncodedString(STR_ERROR_DIAGONAL_STATION_NEEDS_TRACK), WarningLevel::Info);
 			return;
 		}
 		_diagonal_station_drag_track = FindFirstTrack(tracks);
 		VpStartPlaceSizing(tile, VPM_RAILDIRS, DDSP_DIAGONAL_STATION);
 		VpSetPlaceSizingLimit(_remove_button_clicked ? 0 : _settings_game.station.station_spread);
 	} else if (_remove_button_clicked) {
-		VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_REMOVE_STATION);
+		VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_REMOVE_RAIL_STATION);
 		VpSetPlaceSizingLimit(-1);
 	} else if (_settings_client.gui.station_dragdrop) {
 		VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_BUILD_STATION);
@@ -341,11 +342,11 @@ static void GenericPlaceSignals(TileIndex tile)
 {
 	TrackBits trackbits = TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0));
 
-	if (trackbits & TRACK_BIT_VERT) { // N-S direction
+	if (trackbits == TRACK_BIT_VERT) { // N-S direction
 		trackbits = (_tile_fract_coords.x <= _tile_fract_coords.y) ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
 	}
 
-	if (trackbits & TRACK_BIT_HORZ) { // E-W direction
+	if (trackbits == TRACK_BIT_HORZ) { // E-W direction
 		trackbits = (_tile_fract_coords.x + _tile_fract_coords.y <= 15) ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
 	}
 
@@ -357,7 +358,8 @@ static void GenericPlaceSignals(TileIndex tile)
 	}
 
 	if (_trace_restrict_button) {
-		if (IsPlainRailTile(tile) && HasTrack(tile, track) && HasSignalOnTrack(tile, track)) {
+		if (!IsValidTrack(track)) return;
+		if (HasSignalOnTrack(tile, track)) {
 			ShowTraceRestrictProgramWindow(tile, track);
 		}
 		if (IsTunnelBridgeWithSignalSimulation(tile) && HasTrack(GetAcrossTunnelBridgeTrackBits(tile), track)) {
@@ -367,7 +369,7 @@ static void GenericPlaceSignals(TileIndex tile)
 	}
 
 	if (_program_signal_button) {
-		if (IsPlainRailTile(tile) && HasTrack(tile, track) && HasSignalOnTrack(tile,track) && IsPresignalProgrammable(tile, track)) {
+		if (IsValidTrack(track) && HasSignalOnTrack(tile, track) && IsPresignalProgrammable(tile, track)) {
 			// Show program gui if there is a programmable pre-signal
 			ShowSignalProgramWindow(SignalReference(tile, track));
 			return;
@@ -1083,6 +1085,7 @@ struct BuildRailToolbarWindow : Window {
 					}
 					break;
 				}
+				case DDSP_REMOVE_RAIL_STATION:
 				case DDSP_REMOVE_STATION:
 				case DDSP_BUILD_STATION:
 					if (this->IsWidgetLowered(WID_RAT_BUILD_STATION)) {

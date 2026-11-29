@@ -328,6 +328,7 @@ STR_OSK_KEYBOARD_LAYOUT_CAPS                                    :~!@#$%^&*()_+|Q
 
 # Measurement tooltip
 STR_MEASURE_LENGTH                                              :{BLACK}长度：{NUM}
+STR_MEASURE_PLATFORM_LENGTH                                     :{BLACK}站台长度：{DECIMAL}
 STR_MEASURE_AREA                                                :{BLACK}面积：{NUM} × {NUM}
 STR_MEASURE_LENGTH_HEIGHTDIFF                                   :{BLACK}长度：{NUM}{}高度差：{HEIGHT}
 STR_MEASURE_AREA_HEIGHTDIFF                                     :{BLACK}面积：{NUM} × {NUM}{}高度差：{HEIGHT}
@@ -2912,7 +2913,7 @@ STR_STATION_BUILD_NUMBER_OF_TRACKS_TOOLTIP                      :{BLACK}选择�
 STR_STATION_BUILD_PLATFORM_LENGTH                               :{BLACK}站台长度
 STR_STATION_BUILD_PLATFORM_LENGTH_TOOLTIP                       :{BLACK}选择车站站台的长度
 STR_STATION_BUILD_DIAGONAL                                      :{BLACK}斜向股道
-STR_STATION_BUILD_DIAGONAL_TOOLTIP                              :{BLACK}沿已有的屏幕水平或竖直股道拖建。拖动起点决定股道。打开拆除模式可单独拆除该股道的站台。
+STR_STATION_BUILD_DIAGONAL_TOOLTIP                              :{BLACK}沿现有横向或纵向轨道拖动。拆除时，选择斜向轨道可按股拆除，选择普通站台方向可框选拆除。按住 Ctrl 可同时拆掉所选站台轨道。
 STR_STATION_BUILD_DRAG_DROP                                     :{BLACK}拖动模式
 STR_STATION_BUILD_DRAG_DROP_TOOLTIP                             :{BLACK}使用拖动模式建设车站
 

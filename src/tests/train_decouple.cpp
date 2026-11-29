@@ -28,6 +28,7 @@
 #include "../group.h"
 #include "../vehicle_func.h"
 #include "../roadveh.h"
+#include "../economy_func.h"
 #include "../core/pool_func.hpp"
 #include "../station_base.h"
 #include "../waypoint_base.h"
@@ -37,17 +38,22 @@
 #include "../aircraft.h"
 #include "../engine_base.h"
 #include "../newgrf.h"
+#include "../newgrf_station.h"
 #include "../newgrf_newsignals.h"
 #include "../newgrf_spritegroup.h"
 #include "../settings_type.h"
 #include "../core/random_func.hpp"
 #include "../core/backup_type.hpp"
 #include "../map_func.h"
+#include "../landscape.h"
 #include "../station_map.h"
 #include "../rail_map.h"
 #include "../rail_cmd.h"
 #include "../signal_func.h"
 #include "../bridge_map.h"
+#include "../tunnelbridge_cmd.h"
+#include "../terraform_cmd.h"
+#include "../town.h"
 #include "../depot_base.h"
 #include "../external_city.h"
 #include "../external_city_cmd.h"
@@ -64,6 +70,8 @@
 extern void AdjustVehicleStateTicksBase(StateTicksDelta delta);
 #include "../sl/saveload_func.h"
 #include "../strings_func.h"
+#include "../table/strings.h"
+#include "../script/api/script_rail.hpp"
 
 extern std::string _savegame_format;
 extern bool ValidateVehicleTileHash(const Vehicle *v);
@@ -1705,6 +1713,32 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - allow only an adjacent engine o
 	MakeRailNormal(front->tile, OWNER_NONE, TRACK_BIT_X, RAILTYPE_RAIL);
 	CHECK(GetTrainCouplingStation(front) == StationID::Invalid());
 	DeallocateMap();
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - an adjacent signallable lane can hold the overhanging engine", "[diagonal-station]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] { DeallocateMap(); });
+	Train *front = MakeTrain();
+	Train *rear = MakeTrain();
+	front->SetNext(rear);
+	const RailPlatformPosition lead{TileXY(10, 10), TRACKDIR_LOWER_E};
+	const RailPlatformPosition platform = lead.Next();
+	front->tile = lead.tile;
+	front->track = TrackToTrackBits(lead.GetTrack());
+	rear->tile = platform.tile;
+	rear->track = TrackToTrackBits(platform.GetTrack());
+	front->last_station_visited = StationID{7};
+	MakeRailStation(platform.tile, OWNER_NONE, StationID{7}, Axis::X, 0, RAILTYPE_RAIL);
+	SetDiagonalRailStationTracks(platform.tile, rear->track, rear->track);
+	MakeRailNormal(lead.tile, OWNER_NONE, TRACK_BIT_HORZ, RAILTYPE_RAIL);
+	CHECK(GetTrainCouplingStation(front) == StationID{7});
+	MakeRailStation(lead.tile, OWNER_NONE, StationID{8}, Axis::X, 0, RAILTYPE_RAIL);
+	SetDiagonalRailStationTracks(lead.tile, TRACK_BIT_HORZ, TRACK_BIT_UPPER);
+	CHECK(GetTrainCouplingStation(front) == StationID{7});
+	rear->track ^= TRACK_BIT_HORZ;
+	SetDiagonalRailStationTracks(platform.tile, TRACK_BIT_HORZ, rear->track);
+	CHECK(GetTrainCouplingStation(front) == StationID::Invalid());
 }
 
 TEST_CASE_METHOD(TrainDecoupleFixture, "Schedule - finishing any schedule returns to the primary list")
@@ -7392,6 +7426,293 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - paste and und
 	CHECK(GetRailStationTrackBits(target) == TRACK_BIT_LEFT);
 	CHECK(GetRailStationPlatformBits(target) == TRACK_BIT_LEFT);
 	CHECK(GetStationIndex(target) == station->index);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - a continuous mixed blueprint joins locally", "[diagonal-station]")
+{
+	AutoRestoreBackup local(_local_company, _current_company);
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, false);
+	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{16});
+	if (StationClass::GetClassCount() == 0) StationClass::Reset();
+	Company *company = Company::Get(_current_company);
+	company->avail_railtypes.Set(RAILTYPE_RAIL);
+	company->clear_limit = 64U << 16;
+	company->money = 100000;
+	auto cleanup = scope_guard([] { ClearBlueprintUndoStack(); });
+	Town *town = Town::Create(TileXY(35, 35));
+	RebuildTownKdtree();
+	auto clear_town = scope_guard([&] {
+		for (Station *st : Station::Iterate()) {
+			if (st->town == town) st->town = nullptr;
+		}
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+	});
+
+	const RailPlatformPosition first{TileXY(20, 20), GENERATE(TRACKDIR_UPPER_E, TRACKDIR_LEFT_S)};
+	const auto end = first.Next().Next().Next();
+	const auto approach = first.Reverse().Next();
+	const Axis axis = DiagDirToAxis(TrackdirToExitdir(approach.Reverse().td));
+	MakeRailStation(approach.tile, _current_company, station->index, axis, 0, RAILTYPE_RAIL);
+	for (auto p = first; p.tile != end.tile; p = p.Next()) {
+		const TrackBits bit = TrackToTrackBits(p.GetTrack());
+		MakeRailStation(p.tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+		SetDiagonalRailStationTracks(p.tile, bit, bit);
+	}
+	const TileArea source(approach.tile, first.Next().Next().tile);
+	const TileIndex target = TileXY(30, 30);
+	const TileIndex unrelated = TileXY(29, 30);
+	MakeRailStation(unrelated, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	BlueprintPasteData data;
+	CopyAreaToBlueprint(source, data.blueprint);
+	REQUIRE(data.blueprint.station_tiles.size() == 4);
+	const auto pasted_result = Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, data);
+	CAPTURE(pasted_result.GetErrorMessage().base());
+	REQUIRE(pasted_result.Succeeded());
+	const auto first_offset = data.blueprint.station_tiles.front().offset;
+	const TileIndex first_pasted = TileAddXY(target, first_offset.x, first_offset.y);
+	REQUIRE(IsRailStationTile(first_pasted));
+	const StationID pasted = GetStationIndex(first_pasted);
+	CHECK(pasted != station->index);
+	for (const auto &piece : data.blueprint.station_tiles) {
+		const TileIndex tile = TileAddXY(target, piece.offset.x, piece.offset.y);
+		REQUIRE(IsRailStationTile(tile));
+		CHECK(GetStationIndex(tile) == pasted);
+	}
+	const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
+	REQUIRE(record != nullptr);
+	BlueprintUndoData undo;
+	undo.built = record->built;
+	REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, target, undo).Succeeded());
+	CHECK_FALSE(IsRailStationTile(first_pasted));
+	CHECK(GetStationIndex(unrelated) == station->index);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - adjacent signal survives conversion and stays on its track", "[diagonal-station]")
+{
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{32});
+	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, true);
+	AutoRestoreBackup styles(_enabled_new_signal_styles_mask, uint16_t{1});
+	const bool build_signal_first = GENERATE(true, false);
+	const TileIndex tile = TileXY(20, 20);
+	MakeRailNormal(tile, _current_company, TRACK_BIT_HORZ, RAILTYPE_RAIL);
+	const auto build_signal = [&](Track track) {
+		return CmdBuildSingleSignal(DoCommandFlag::Execute, tile, track, SignalType::PathOneWay, SignalVariant::Electric,
+				0, 1, BuildSignalFlags::None, SignalCycleGroups{}, 0, SignalAlongTrackdir(TrackToTrackdir(track)));
+	};
+	if (build_signal_first) REQUIRE(build_signal(TRACK_LOWER).Succeeded());
+	REQUIRE(CmdBuildDiagonalRailStation(DoCommandFlag::Execute, tile, tile, TRACK_UPPER, station->index, true).Succeeded());
+	if (!build_signal_first) REQUIRE(build_signal(TRACK_LOWER).Succeeded());
+	CHECK(build_signal(TRACK_UPPER).Failed());
+	CHECK(HasPbsSignalOnTrackdir(tile, TRACKDIR_LOWER_E));
+	CHECK_FALSE(HasSignalOnTrack(tile, TRACK_UPPER));
+	CHECK(ScriptRail::GetRailStationDirection(tile) == ScriptRail::RAILTRACK_INVALID);
+	CHECK(ScriptRail::GetRailStationPlatformTracks(tile) == ScriptRail::RAILTRACK_NW_NE);
+	CHECK(ScriptRail::GetRailStationDirection(station->xy) == ScriptRail::RAILTRACK_NE_SW);
+	CHECK(ScriptRail::GetRailStationPlatformTracks(station->xy) == ScriptRail::RAILTRACK_NE_SW);
+	CHECK(GetSignalStateByTrackdir(tile, TRACKDIR_LOWER_E) == SignalState::Red);
+	REQUIRE(TryReserveRailTrack(tile, TRACK_UPPER, false));
+	REQUIRE(TryReserveRailTrack(tile, TRACK_LOWER, false));
+	UnreserveRailTrack(tile, TRACK_UPPER);
+	CHECK(GetReservedTrackbits(tile) == TRACK_BIT_LOWER);
+	UnreserveRailTrack(tile, TRACK_LOWER);
+	REQUIRE(CmdRemoveSingleSignal(DoCommandFlag::Execute, tile, TRACK_LOWER, RemoveSignalFlags::None).Succeeded());
+	CHECK_FALSE(HasSignals(tile));
+	REQUIRE(build_signal(TRACK_LOWER).Succeeded());
+	REQUIRE(CmdRemoveDiagonalRailStation(DoCommandFlag::Execute, tile, tile, TRACK_UPPER, true).Succeeded());
+	CHECK(IsPlainRailTile(tile));
+	CHECK(HasPbsSignalOnTrackdir(tile, TRACKDIR_LOWER_E));
+	CHECK_FALSE(HasSignalOnTrack(tile, TRACK_UPPER));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - preserves the rail heights across sloped platforms", "[diagonal-station]")
+{
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{32});
+	AutoRestoreBackup slopes(_settings_game.construction.build_on_slopes, true);
+	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, true);
+	const TileIndex tile = TileXY(20, 20);
+	SetTileHeight(tile, 1);
+	SetTileHeight(TileAddXY(tile, 1, 0), 1);
+	SetTileHeight(TileAddXY(tile, 0, 1), 1);
+	const Slope slope = GetTileSlope(tile);
+	Track track = INVALID_TRACK;
+	for (Track candidate : SetTrackBitIterator(TRACK_BIT_HORZ | TRACK_BIT_VERT)) {
+		if (GetRailFoundation(slope, TrackToTrackBits(candidate)) == Foundation::Leveled) {
+			track = candidate;
+			break;
+		}
+	}
+	REQUIRE(track != INVALID_TRACK);
+	MakeRailNormal(tile, _current_company, TrackToTrackBits(track), RAILTYPE_RAIL);
+	const auto flags = DoCommandFlag::Execute;
+	REQUIRE(CmdBuildDiagonalRailStation(flags, tile, tile, track, station->index, true).Succeeded());
+	AutoRestoreBackup autoslope(_settings_game.construction.autoslope, true);
+	AutoRestoreBackup map_height(_settings_game.construction.map_height_limit, uint8_t{16});
+	Company::Get(_current_company)->terraform_limit = 16U << 16;
+	const auto terraform = CmdTerraformLand(flags, TileAddXY(tile, 1, 1), SLOPE_N, true);
+	CAPTURE(terraform.GetErrorMessage().base());
+	CHECK(terraform.Succeeded());
+	CHECK(IsDiagonalRailStationTile(tile));
+	CHECK(GetTileMaxZ(tile) == 1);
+	const TileIndex half = TileXY(24, 24);
+	SetTileHeight(half, 1);
+	MakeRailNormal(half, _current_company, TRACK_BIT_HORZ, RAILTYPE_RAIL);
+	REQUIRE(GetRailFoundation(GetTileSlope(half), TRACK_BIT_HORZ) == HalftileFoundation(Corner::N));
+	const auto upper_z = GetSlopePixelZ(TileX(half) * TILE_SIZE + 4, TileY(half) * TILE_SIZE + 4, true);
+	const auto lower_z = GetSlopePixelZ(TileX(half) * TILE_SIZE + 12, TileY(half) * TILE_SIZE + 12, true);
+	REQUIRE(upper_z == lower_z + TILE_HEIGHT);
+	const RailPlatformPosition lower{half, TRACKDIR_LOWER_E};
+	const auto next = lower.Next();
+	MakeRailNormal(next.tile, _current_company, TrackToTrackBits(next.GetTrack()), RAILTYPE_RAIL);
+	REQUIRE(GetTileSlope(next.tile) == SLOPE_FLAT);
+	REQUIRE(CmdBuildDiagonalRailStation(flags, half, next.tile, lower.GetTrack(), station->index, true).Succeeded());
+	CHECK(CmdBuildDiagonalRailStation(flags, half, half, TRACK_UPPER, station->index, true).Succeeded());
+	CHECK(GetRailStationPlatformBits(half) == TRACK_BIT_HORZ);
+	CHECK(GetSlopePixelZ(TileX(half) * TILE_SIZE + 4, TileY(half) * TILE_SIZE + 4, true) == upper_z);
+	CHECK(GetSlopePixelZ(TileX(half) * TILE_SIZE + 12, TileY(half) * TILE_SIZE + 12, true) == lower_z);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - clearance agrees on both bridge construction orders", "[diagonal-station]")
+{
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup slopes(_settings_game.construction.build_on_slopes, true);
+	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{32});
+	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, true);
+	AutoRestoreBackup bridge_spec(_bridge[0], AutoRestoreBackupNoNewValueTag{});
+	AutoRestoreBackup replacement_spec(_bridge[1], AutoRestoreBackupNoNewValueTag{});
+	AutoRestoreBackup bridge_height(_settings_game.construction.max_bridge_height, uint8_t{16});
+	AutoRestoreBackup bridge_length(_settings_game.construction.max_bridge_length, uint16_t{16});
+	Company *company = Company::Get(_current_company);
+	company->avail_railtypes.Set(RAILTYPE_RAIL);
+	company->clear_limit = 64U << 16;
+	const bool bridge_first = GENERATE(true, false);
+	const int scenario = GENERATE(0, 1, 2);
+	const TileIndex tile = TileXY(20, 20);
+	const TileIndex north = TileXY(17, 20);
+	const TileIndex south = TileXY(23, 20);
+	_bridge[0].avail_year = CalTime::Year{0};
+	_bridge[0].min_length = 1;
+	_bridge[0].max_length = 16;
+	ClrBit(_bridge[0].ctrl_flags, BSCF_INVALID_PILLAR_FLAGS);
+	std::ranges::fill(_bridge[0].pillar_flags, scenario == 2 ? BPPF_EDGE_NE : BPPF_ALL_CORNERS);
+	for (TileIndex end : {north, south}) {
+		for (TileIndex corner : TileArea(end, 2, 2)) SetTileHeight(corner, scenario == 1 ? 0 : 1);
+	}
+	MakeRailNormal(tile, _current_company, TRACK_BIT_UPPER, RAILTYPE_RAIL);
+	auto build_bridge = [&](BridgeType type = 0) {
+		return CmdBuildBridge(DoCommandFlag::Execute, south, north, TransportType::Rail, type, RAILTYPE_RAIL, BuildBridgeFlags::None);
+	};
+	auto build_platform = [&] {
+		return CmdBuildDiagonalRailStation(DoCommandFlag::Execute, tile, tile, TRACK_UPPER, station->index, true);
+	};
+	if (bridge_first) {
+		const auto result = build_bridge();
+		CAPTURE(result.GetErrorMessage().base());
+		REQUIRE(result.Succeeded());
+	} else {
+		REQUIRE(build_platform().Succeeded());
+	}
+	const CommandCost result = bridge_first ? build_platform() : build_bridge();
+	CAPTURE(result.GetErrorMessage().base());
+	if (scenario == 0) {
+		REQUIRE(result.Succeeded());
+		_bridge[1] = _bridge[0];
+		++_bridge[1].speed;
+		std::ranges::fill(_bridge[1].pillar_flags, BPPF_EDGE_NE);
+		CHECK(build_bridge(1).GetErrorMessage() == STR_ERROR_BRIDGE_PILLARS_OBSTRUCT_STATION);
+		std::ranges::fill(_bridge[1].pillar_flags, BPPF_ALL_CORNERS);
+		CHECK(build_bridge(1).Succeeded());
+	} else {
+		REQUIRE(result.Failed());
+		CHECK(result.GetErrorMessage() == (scenario == 1 ? STR_ERROR_BRIDGE_TOO_LOW_FOR_STATION : STR_ERROR_BRIDGE_PILLARS_OBSTRUCT_STATION));
+	}
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - removing a platform ignores an occupied bare lane", "[diagonal-station]")
+{
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{32});
+	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, true);
+	const bool area = GENERATE(true, false);
+	const bool keep_rail = GENERATE(true, false);
+	const TileIndex tile = TileXY(20, 20);
+	MakeRailNormal(tile, _current_company, TRACK_BIT_HORZ, RAILTYPE_RAIL);
+	REQUIRE(CmdBuildDiagonalRailStation(DoCommandFlag::Execute, tile, tile, TRACK_UPPER, station->index, true).Succeeded());
+	moving->tile = tile;
+	moving->track = TRACK_BIT_LOWER;
+	moving->x_pos = TileX(tile) * TILE_SIZE + 12;
+	moving->y_pos = TileY(tile) * TILE_SIZE + 12;
+	UpdateVehicleTileHash(moving, false);
+	const CommandCost result = area ?
+			CmdRemoveFromRailStation(DoCommandFlag::Execute, tile, tile, keep_rail) :
+			CmdRemoveDiagonalRailStation(DoCommandFlag::Execute, tile, tile, TRACK_UPPER, keep_rail);
+	REQUIRE(result.Succeeded());
+	CHECK(IsPlainRailTile(tile));
+	CHECK(GetTrackBits(tile) == (keep_rail ? TRACK_BIT_HORZ : TRACK_BIT_LOWER));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - a bare lane does not complete a via order or a coupling checkpoint", "[diagonal-station]")
+{
+	const bool on_platform = GENERATE(false, true);
+	const TileIndex tile = TileXY(20, 20);
+	MakeRailStation(tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	SetDiagonalRailStationTracks(tile, TRACK_BIT_HORZ, TRACK_BIT_UPPER);
+	moving->tile = tile;
+	moving->track = on_platform ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
+	moving->direction = Direction::E;
+	moving->last_station_visited = StationID::Invalid();
+	moving->SetDestTile(station->xy);
+	Order via;
+	via.MakeGoToStation(station->index);
+	via.SetNonStopType(ONSF_NO_STOP_AT_DESTINATION_STATION);
+	moving->current_order = via;
+	moving->orders = OrderList::Create(Order(via), moving);
+	moving->primary_order = moving->orders->index;
+
+	SECTION("via order") {
+		Order stop;
+		stop.MakeGoToStation(station->index);
+		moving->orders->InsertOrderAt(std::move(stop), 1);
+		ProcessOrders(moving);
+		CHECK(moving->cur_real_order_index == (on_platform ? 1 : 0));
+		CHECK(moving->current_order.GetNonStopType() == (on_platform ? ONSF_STOP_EVERYWHERE : ONSF_NO_STOP_AT_DESTINATION_STATION));
+	}
+	SECTION("ahead-of-time coupling check") {
+		Order couple;
+		couple.MakeGoToCouple();
+		couple.SetCoupleCheckPoint(station->index);
+		moving->orders->InsertOrderAt(std::move(couple), 1);
+		bool at_checkpoint = false;
+		TrainShouldWaitForCoupleAtCheckpoint(moving, &at_checkpoint);
+		CHECK(at_checkpoint == on_platform);
+	}
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - half pieces pay the same removal fee per platform length", "[diagonal-station]")
+{
+	AutoRestoreBackup clear_station(_price[Price::ClearStationRail], Money{50});
+	AutoRestoreBackup clear_track(_price[Price::ClearRail], Money{-70});
+	const TileIndex ordinary = TileXY(20, 20);
+	MakeRailStation(ordinary, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	const RailPlatformPosition first{TileXY(22, 20), TRACKDIR_UPPER_E};
+	const auto last = first.Next();
+	for (auto p : {first, last}) {
+		const TrackBits bit = TrackToTrackBits(p.GetTrack());
+		MakeRailStation(p.tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+		SetDiagonalRailStationTracks(p.tile, bit, bit);
+	}
+	const auto normal = CmdRemoveFromRailStation({}, ordinary, ordinary, true);
+	const auto area = CmdRemoveFromRailStation({}, first.tile, last.tile, true);
+	const auto lane = CmdRemoveDiagonalRailStation({}, first.tile, last.tile, first.GetTrack(), true);
+	REQUIRE(normal.Succeeded());
+	REQUIRE(area.Succeeded());
+	REQUIRE(lane.Succeeded());
+	CHECK(normal.GetCost() == 120);
+	CHECK(area.GetCost() == normal.GetCost());
+	CHECK(lane.GetCost() == normal.GetCost());
 }
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - staggered parallel platforms follow the selected track", "[diagonal-station]")

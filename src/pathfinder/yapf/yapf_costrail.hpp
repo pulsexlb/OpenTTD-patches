@@ -321,7 +321,7 @@ private:
 				CFollowTrackRail ft(v);
 
 				for (;;) {
-					if (IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, trackdir)) {
+					if (HasSignalOnTrackdir(tile, trackdir)) {
 						if (HasPbsSignalOnTrackdir(tile, trackdir)) {
 							// found PBS signal
 							candidate_tile = tile;
@@ -447,7 +447,7 @@ public:
 	{
 		int cost = 0;
 		/* if there is one-way signal in the opposite direction, then it is not our way */
-		if (IsTileType(tile, TileType::Railway)) {
+		if (HasSignals(tile)) {
 			bool has_signal_against = HasSignalOnTrackdir(tile, ReverseTrackdir(trackdir));
 			bool has_signal_along = HasSignalOnTrackdir(tile, trackdir);
 			if (has_signal_against && !has_signal_along && IsOnewaySignal(tile, TrackdirToTrack(trackdir))) {

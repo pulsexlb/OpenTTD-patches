@@ -2813,7 +2813,7 @@ void UpdateAutoYieldSlotSignals(const TraceRestrictSlot *slot)
 	auto area = areas.find({CompanyID{slot->owner}, id});
 	if (area == areas.end()) return;
 	for (const SignalReference &signal : area->second.signal_dependants) {
-		if (IsValidTile(signal.tile) && ((IsPlainRailTile(signal.tile) && HasSignalOnTrack(signal.tile, signal.track)) ||
+		if (IsValidTile(signal.tile) && (HasSignalOnTrack(signal.tile, signal.track) ||
 				(IsRailTunnelBridgeTile(signal.tile) && IsTunnelBridgeWithSignalSimulation(signal.tile) && IsTrackAcrossTunnelBridge(signal.tile, signal.track)))) {
 			AddTrackToSignalBuffer(signal.tile, signal.track, GetTileOwner(signal.tile));
 		}
@@ -2833,7 +2833,7 @@ void UpdateAutoYieldAreas()
 		if (!IsValidTile(tile)) continue;
 		Trackdir td = TrackToTrackdir(track);
 		bool directional;
-		if (IsPlainRailTile(tile) && HasSignalOnTrack(tile, track)) {
+		if (HasSignalOnTrack(tile, track)) {
 			directional = HasSignalOnTrackdir(tile, td) != HasSignalOnTrackdir(tile, ReverseTrackdir(td));
 			if (!HasSignalOnTrackdir(tile, td)) td = ReverseTrackdir(td);
 		} else if (IsRailTunnelBridgeTile(tile) && IsTunnelBridgeWithSignalSimulation(tile) && IsTrackAcrossTunnelBridge(tile, track)) {

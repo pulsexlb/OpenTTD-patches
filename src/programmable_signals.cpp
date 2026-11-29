@@ -8,6 +8,7 @@
 /** @file programmable_signals.cpp Programmable Pre-Signals */
 
 #include "stdafx.h"
+#include "station_map.h"
 #include "programmable_signals.h"
 #include "programmable_signals_cmd.h"
 #include "debug.h"
@@ -278,7 +279,7 @@ SignalStateCondition::SignalStateCondition(SignalReference this_sig, TileIndex s
 
 bool SignalStateCondition::IsSignalValid() const
 {
-	return IsValidTile(this->sig_tile) && IsTileType(this->sig_tile, TileType::Railway) && HasSignalOnTrackdir(this->sig_tile, this->sig_track);
+	return IsValidTile(this->sig_tile) && HasSignalOnTrackdir(this->sig_tile, this->sig_track);
 }
 
 bool SignalStateCondition::CheckSignalValid()
@@ -653,7 +654,7 @@ static CommandCost ValidateSignalTileTrack(TileIndex tile, Track track)
 {
 	if (!IsValidTrack(track)) return CMD_ERROR;
 
-	if (!IsPlainRailTile(tile) || !HasTrack(tile, track) || !HasSignalOnTrack(tile, track) || !IsPresignalProgrammable(tile, track)) {
+	if (!IsValidTrack(track) || !HasSignalOnTrack(tile, track) || !IsPresignalProgrammable(tile, track)) {
 		return CommandCost(STR_ERR_PROGSIG_NOT_THERE);
 	}
 
@@ -1053,7 +1054,7 @@ CommandCost CmdProgPresigProgramMgmt(DoCommandFlags flags, TileIndex tile, Track
 		case PPMGMTCT_CLONE: {
 			SignalProgram *prog = GetSignalProgram(SignalReference(tile, track));
 
-			if (!IsValidTrack(src_track) || !IsPlainRailTile(src_tile) || !HasTrack(src_tile, src_track)) {
+			if (!IsValidTrack(src_track) || !HasTrack(GetSignallableTrackBits(src_tile), src_track)) {
 				return CMD_ERROR;
 			}
 

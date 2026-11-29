@@ -4559,8 +4559,8 @@ static TrainForceProceeding DetermineNextTrainForceProceeding(const Train *t)
 
 	const Train *moving_front = t->GetMovingFront();
 	TileIndex next_tile = TileAddByDiagDir(moving_front->tile, TrackdirToExitdir(moving_front->GetVehicleTrackdir()));
-	if (next_tile == INVALID_TILE || !IsTileType(next_tile, TileType::Railway) || !HasSignals(next_tile)) return TFP_STUCK;
-	TrackBits new_tracks = DiagdirReachesTracks(TrackdirToExitdir(moving_front->GetVehicleTrackdir())) & GetTrackBits(next_tile);
+	if (next_tile == INVALID_TILE || !HasSignals(next_tile)) return TFP_STUCK;
+	TrackBits new_tracks = DiagdirReachesTracks(TrackdirToExitdir(moving_front->GetVehicleTrackdir())) & GetSignallableTrackBits(next_tile);
 	return new_tracks != TRACK_BIT_NONE && HasSignalOnTrack(next_tile, FindFirstTrack(new_tracks)) ? TFP_SIGNAL : TFP_STUCK;
 }
 
@@ -4648,8 +4648,10 @@ static void CheckNextTrainTile(Train *moving_front)
 	/* Exit if we are currently in a waiting order */
 	if (consist->current_order.IsType(OT_WAITING)) return;
 
-	/* Exit if we are on a station tile and are going to stop. */
-	if (HasStationTileRail(moving_front->tile) && consist->current_order.ShouldStopAtStation(consist, GetStationIndex(moving_front->tile), IsRailWaypoint(moving_front->tile))) return;
+	const Trackdir td = moving_front->GetVehicleTrackdir();
+	const RailPlatformPosition platform{moving_front->tile, td};
+	/* Exit if we are on the platform where we are going to stop. */
+	if (platform.IsPlatform() && consist->current_order.ShouldStopAtStation(consist, GetStationIndex(platform.tile), IsRailWaypoint(platform.tile))) return;
 
 	switch (consist->current_order.GetType()) {
 		/* Exit if we reached our destination depot. */
@@ -4672,8 +4674,6 @@ static void CheckNextTrainTile(Train *moving_front)
 		default:
 			break;
 	}
-
-	Trackdir td = moving_front->GetVehicleTrackdir();
 
 	/* On a tile with a red non-pbs signal, don't look ahead. */
 	if (HasBlockSignalOnTrackdir(moving_front->tile, td) && GetSignalStateByTrackdir(moving_front->tile, td) == SignalState::Red) return;
@@ -5250,7 +5250,7 @@ static void HoldWaitingTrainBody(Train *consist)
 				tile = ntile;
 				td = ntd;
 				/* The chain ends at a signal facing our direction. */
-				if (IsTileType(ntile, TileType::Railway) && HasSignalOnTrackdir(ntile, ntd)) break;
+				if (HasSignalOnTrackdir(ntile, ntd)) break;
 			}
 		}
 	}
@@ -5486,7 +5486,7 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 				if (t == front_ahead) {
 					/* The just-decoupled partner may straddle the cut onto the
 					 * first tile ahead of us; like on the cut tile itself, that
-					 * does not stand in our way (see IsDecouplePartnerOnCutTile).
+					 * does not stand in our way (see IsDecoupledPartBehindDeparture).
 					 * Only exempt when nothing but such a partner is there. */
 					bool only_decouple_partner = true;
 					for (const Train *w : VehiclesOnTile<VehicleType::Train>(t)) {
@@ -5571,7 +5571,7 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			return PBSTileInfo(tile, cur_td, true);
 		}
 
-		if (IsTileType(tile, TileType::Railway) && HasSignals(tile) && IsRestrictedSignal(tile) && HasSignalOnTrack(tile, TrackdirToTrack(cur_td))) {
+		if (HasSignals(tile) && IsRestrictedSignal(tile) && HasSignalOnTrack(tile, TrackdirToTrack(cur_td))) {
 			const bool front_side = HasSignalOnTrackdir(tile, cur_td);
 
 			TraceRestrictProgramActionsUsedFlags au_flags = TRPAUF_SLOT_ACQUIRE;
@@ -5809,7 +5809,8 @@ public:
 
 		Train *moving_front = v->GetMovingFront();
 		if (v->current_order.IsBaseStationOrder() ?
-				HasStationTileRail(moving_front->tile) && v->current_order.GetDestination() == GetStationIndex(moving_front->tile) :
+				RailPlatformPosition{moving_front->tile, moving_front->GetVehicleTrackdir()}.IsPlatform() &&
+						v->current_order.GetDestination() == GetStationIndex(moving_front->tile) :
 				moving_front->tile == v->dest_tile) {
 			if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC && v->current_order.IsBaseStationOrder()) {
 				if (v->current_order.ShouldStopAtStation(v, v->current_order.GetDestination().ToStationID(), v->current_order.IsType(OT_GOTO_WAYPOINT))) {
@@ -6458,9 +6459,10 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 
 	result_flags |= CTTRF_RESERVATION_MADE;
 
-	auto check_destination_seen = [&](TileIndex tile) {
+	auto check_destination_seen = [&](const PBSTileInfo &dest) {
+		const auto tile = dest.tile;
 		if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC && consist->current_order.IsBaseStationOrder() &&
-				HasStationTileRail(tile)) {
+				RailPlatformPosition{tile, dest.trackdir}.IsPlatform()) {
 			if (consist->current_order.ShouldStopAtStation(consist, GetStationIndex(tile), IsRailWaypoint(tile))) {
 				SetBit(lookahead_state.flags, CTTLASF_STOP_FOUND);
 			} else if (consist->current_order.IsType(OT_GOTO_WAYPOINT) && consist->current_order.GetDestination() == GetStationIndex(tile) && consist->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) {
@@ -6472,7 +6474,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 		}
 	};
 
-	check_destination_seen(res_dest.tile);
+	check_destination_seen(res_dest);
 
 	/* Reservation target found and free, check if it is safe. */
 	while (!IsSafeWaitingPosition(consist, res_dest.tile, res_dest.trackdir, true, _settings_game.pf.forbid_90_deg)) {
@@ -6492,7 +6494,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 			if (cur_dest.tile != INVALID_TILE) {
 				res_dest = cur_dest;
 				if (res_dest.okay) {
-					check_destination_seen(res_dest.tile);
+					check_destination_seen(res_dest);
 					continue;
 				}
 				/* Path found, but could not be reserved. */
@@ -6517,7 +6519,8 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 
 	if (result_flags & CTTRF_RESERVATION_MADE) {
 		if (temporary_slot_state.IsActive()) temporary_slot_state.PopFromChangeStackApplyTemporaryChanges(consist);
-		if (consist->current_order.IsBaseStationOrder() && HasStationTileRail(res_dest.tile) && consist->current_order.GetDestination() == GetStationIndex(res_dest.tile)) {
+		if (consist->current_order.IsBaseStationOrder() && RailPlatformPosition{res_dest.tile, res_dest.trackdir}.IsPlatform() &&
+				consist->current_order.GetDestination() == GetStationIndex(res_dest.tile)) {
 			if (consist->current_order.ShouldStopAtStation(consist, consist->current_order.GetDestination().ToStationID(), consist->current_order.IsType(OT_GOTO_WAYPOINT))) {
 				consist->last_station_visited = consist->current_order.GetDestination().ToStationID();
 			}
@@ -6581,39 +6584,22 @@ static bool IsCouplePartnerOf(const Train *consist, const Train *other)
 /** A cut can leave the departing head and the waiting split part on one tile.
  * The waiting part can already have cleared JustDecoupled while retaining its
  * same-direction departure obligation. Only exclude a whole vehicle strictly
- * behind the departing end, on the same straight platform track and level.
+ * behind the departing end, on the same platform track and level.
  * Tile sharing alone is never proof that a vehicle ahead can be passed. */
 bool IsDecoupledPartBehindDeparture(const Train *consist, const Train *part)
 {
 	const Train *front = consist->GetMovingFront();
 	if (!consist->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending}) ||
 			!part->Primary()->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending}) ||
-			front->tile != part->tile || !IsRailStationTile(front->tile) ||
+			front->tile != part->tile ||
 			front->track != part->track || front->z_pos != part->z_pos ||
-			!IsDiagonalDirection(front->GetMovingDirection())) return false;
+			!IsRailStationTile(front->tile) || !RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform()) return false;
 	const TileIndexDiffC delta = TileIndexDiffCByDir(front->GetMovingDirection());
 	const int dx = part->x_pos - front->x_pos, dy = part->y_pos - front->y_pos;
 	const int along = dx * delta.x + dy * delta.y;
 	const int across = dx * delta.y - dy * delta.x;
 	const int separation = CeilDiv(front->gcache.cached_veh_length + part->gcache.cached_veh_length, 2);
-	return across == 0 && along <= -separation;
-}
-
-/**
- * Whether \a other is the former partner of a just-performed decouple, still
- * standing on the cut tile both parts necessarily share: the position where the
- * two parts meet. That partner does not stand in our way there. Both flags have
- * to count: an opposite-direction part carries JustDecoupled, a same-direction
- * part carries SameDirDecouplePending instead, and those two wait for each
- * other, so only exempting one of them deadlocks both.
- * @param consist The train whose front tile is the cut tile.
- * @param other   The vehicle found on that tile.
- * @param tile    The tile the vehicle was found on.
- * @return \c true when this is the decouple partner on the shared cut tile.
- */
-static bool IsDecouplePartnerOnCutTile(const Train *consist, const Train *other, TileIndex tile)
-{
-	return tile == consist->GetMovingFront()->tile && IsDecoupledPartBehindDeparture(consist, other);
+	return across == 0 && along <= -separation * (delta.x * delta.x + delta.y * delta.y);
 }
 
 /**
@@ -6644,25 +6630,16 @@ static bool IsPlatformAheadOccupied(const Train *consist)
 	if (consist->current_order.IsAnyLoadingType() || IsHoldingForCouple(consist)) return false;
 
 	const RailPlatformPosition origin{moving_front->tile, moving_front->GetVehicleTrackdir()};
-	for (auto p = origin; p.IsContinuationOf(origin); p = p.Next()) {
+	if (!origin.IsPlatform()) return false;
+	auto p = origin;
+	do {
 		for (const Train *u : VehiclesOnTile<VehicleType::Train>(p.tile)) {
 			if (!HasBit(u->track, p.GetTrack()) || u->Primary() == consist->Primary()) continue;
 			if (IsCouplePartnerOf(consist, u)) continue;
 			if (IsDecoupledPartBehindDeparture(consist, u)) continue;
-			/* The partner of a just-performed decouple necessarily shares the tile
-			 * around the cut with us; it does not stand in our way. Restrict the
-			 * exemption to that cut tile: once we have turned around to follow the
-			 * partner's direction, the partner still leaving the station stands
-			 * ahead of us on the platform and very much blocks us, and a blanket
-			 * exemption let us reserve a path straight into its tail. The flags
-			 * are only kept while the part is still in the station it decoupled
-			 * at, so this exemption cannot hide a consist we later meet on the
-			 * same platform after having left and returned. Both decouple flags
-			 * count: the same-direction part carries SameDirDecouplePending. */
-			if (IsDecouplePartnerOnCutTile(consist, u, p.tile)) continue;
 			return true;
 		}
-	}
+	} while (AdvanceRailPlatform(p) && (p.tile != origin.tile || p.td != origin.td));
 	return false;
 }
 
@@ -6672,12 +6649,14 @@ static bool IsOtherConsistOnPlatform(const Train *consist)
 	const Train *front = consist->GetMovingFront();
 	if (!IsRailStationTile(front->tile)) return false;
 	const RailPlatformPosition origin{front->tile, front->GetVehicleTrackdir()};
+	if (!origin.IsPlatform()) return false;
 	for (auto direction : {origin, origin.Reverse()}) {
-		for (auto p = direction; p.IsContinuationOf(direction); p = p.Next()) {
+		auto p = direction;
+		do {
 			for (const Train *other : VehiclesOnTile<VehicleType::Train>(p.tile)) {
 				if (HasBit(other->track, p.GetTrack()) && other->Primary() != consist->Primary()) return true;
 			}
-		}
+		} while (AdvanceRailPlatform(p) && (p.tile != direction.tile || p.td != direction.td));
 	}
 	return false;
 }
@@ -7021,15 +7000,26 @@ StationID GetTrainCouplingStation(const Train *v)
 	 * rail tile. Do not accept an unrelated train standing outside a station. */
 	const Train *unit_main = Train::From(v->GetUnitMain());
 	const Train *next = v->GetNextVehicle();
-	if (!unit_main->IsEngine() || next == nullptr || !IsPlainRailTile(v->tile) ||
+	if (!unit_main->IsEngine() || next == nullptr ||
 			!IsRailStationTile(next->tile) || DistanceManhattan(v->tile, next->tile) != 1) return StationID::Invalid();
-	const StationID station = GetStationIndex(next->tile);
-	if (v->Primary()->last_station_visited != station) return StationID::Invalid();
-	for (const Train *u = next; u != nullptr; u = u->Next()) {
-		if (!IsRailStationTile(u->tile) || GetStationIndex(u->tile) != station) return StationID::Invalid();
-		if (IsDiagonalRailStationTile(u->tile) && (GetRailStationPlatformBits(u->tile) & u->track) == TRACK_BIT_NONE) return StationID::Invalid();
+	TrackBits bare_tracks = TRACK_BIT_NONE;
+	if (IsPlainRailTile(v->tile)) {
+		bare_tracks = GetTrackBits(v->tile);
+	} else if (IsDiagonalRailStationTile(v->tile)) {
+		bare_tracks = GetRailStationTrackBits(v->tile) & ~GetRailStationPlatformBits(v->tile);
 	}
-	return station;
+	if ((bare_tracks & v->track) == TRACK_BIT_NONE) return StationID::Invalid();
+	const TrackBits next_platform = GetRailStationPlatformBits(next->tile) & next->track;
+	bool connected = false;
+	for (DiagDirection exit : EnumRange(DiagDirection::End)) {
+		if (v->tile + TileOffsByDiagDir(exit) != next->tile) continue;
+		connected = (v->track & DiagdirReachesTracks(ReverseDiagDir(exit))) != TRACK_BIT_NONE &&
+				(next_platform & DiagdirReachesTracks(exit)) != TRACK_BIT_NONE;
+		break;
+	}
+	if (!connected) return StationID::Invalid();
+	const StationID station = GetStationIndex(next->tile);
+	return v->Primary()->last_station_visited == station && TrainFitStation(next) ? station : StationID::Invalid();
 }
 
 /**
@@ -8209,7 +8199,8 @@ static const Order *GetReadyPowerCoupleOrder(const Train *train, bool arriving_a
 			(!current->IsType(OT_GOTO_STATION) && !current->IsType(OT_GOTO_WAYPOINT)) ||
 			current->GetDestination() != couple->GetCoupleCheckPoint()) return nullptr;
 	const Train *front = train->GetMovingFront();
-	if ((IsRailStationTile(front->tile) || IsRailWaypointTile(front->tile)) && GetStationIndex(front->tile) == couple->GetCoupleCheckPoint()) return couple;
+	if (RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() &&
+			GetStationIndex(front->tile) == couple->GetCoupleCheckPoint()) return couple;
 	if (train->current_order.IsAnyLoadingType() && train->last_station_visited == couple->GetCoupleCheckPoint()) return couple;
 	return nullptr;
 }
@@ -8406,7 +8397,7 @@ bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, St
 	} else if (moving->current_order.IsType(OT_LOADING) && current->IsType(OT_GOTO_STATION) && moving->last_station_visited == point && moving->cur_speed == 0) {
 		/* A long train may have its moving front beyond the platform tile while
 		 * loading. The active station order still identifies the checkpoint. */
-	} else if ((!IsRailStationTile(front->tile) && !IsRailWaypointTile(front->tile)) || GetStationIndex(front->tile) != point) {
+	} else if (!RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() || GetStationIndex(front->tile) != point) {
 		return false;
 	}
 	const Order *couple = nullptr;
@@ -8830,6 +8821,11 @@ static void MoveTrainToPosition(Train *v, int x, int y, Trackdir facing)
 void TrainMoveToPosition(Train *v, int x, int y)
 {
 	MoveTrainToPosition(v, x, y);
+}
+
+void TrainMoveToPosition(Train *v, int x, int y, Trackdir facing)
+{
+	MoveTrainToPosition(v, x, y, facing);
 }
 
 /**
@@ -10551,7 +10547,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					reverse_at_signal = (result.ctt_flags & CTTRF_REVERSE_AT_SIGNAL);
 					dbg_assert_msg_tile(chosen_track & (bits | GetReservedTrackbits(gp.new_tile)), gp.new_tile, "0x{:X}, 0x{:X}, 0x{:X}", chosen_track, bits, GetReservedTrackbits(gp.new_tile));
 
-					if (consist->force_proceed != TFP_NONE && IsPlainRailTile(gp.new_tile) && HasSignals(gp.new_tile)) {
+					if (consist->force_proceed != TFP_NONE && HasSignals(gp.new_tile)) {
 						/* For each signal we find decrease the counter by one.
 						 * We start at two, so the first signal we pass decreases
 						 * this to one, then if we reach the next signal it is
@@ -10630,7 +10626,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					} else {
 						TryReserveRailTrack(gp.new_tile, TrackBitsToTrack(chosen_track), false);
 
-						if (IsPlainRailTile(gp.new_tile) && HasSignals(gp.new_tile) && IsRestrictedSignal(gp.new_tile)) {
+						if (HasSignals(gp.new_tile) && IsRestrictedSignal(gp.new_tile)) {
 							const Trackdir dir = FindFirstTrackdir(trackdirbits);
 							if (HasSignalOnTrack(gp.new_tile, TrackdirToTrack(dir))) {
 								TrainControllerTraceRestrictFrontEvaluation(gp.new_tile, dir, consist, TRPAUF_REVERSE_BEHIND, [&]() -> bool {
@@ -10775,7 +10771,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					/* A via waypoint can advance its order while the reservation is
 					 * extended on entry. Hold the moving train on the checkpoint tile
 					 * before that happens, so the selected earlier stop is not skipped. */
-					if (IsTileType(gp.new_tile, TileType::Station) &&
+					if ((GetRailStationPlatformBits(gp.new_tile) & chosen_track) != TRACK_BIT_NONE &&
 							TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, GetStationIndex(gp.new_tile))) {
 						consist->cur_speed = 0;
 						consist->subspeed = 0;
@@ -11002,8 +10998,8 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		if (update_signals_crossing) {
 
 			if (v->IsMovingFront()) {
-				if (_settings_game.vehicle.train_speed_adaptation && IsTileType(gp.old_tile, TileType::Railway) && HasSignals(gp.old_tile)) {
-					const TrackdirBits rev_tracks = TrackBitsToTrackdirBits(GetTrackBits(gp.old_tile)) & DiagdirReachesTrackdirs(ReverseDiagDir(enterdir));
+				if (_settings_game.vehicle.train_speed_adaptation && HasSignals(gp.old_tile)) {
+					const TrackdirBits rev_tracks = TrackBitsToTrackdirBits(IsDiagonalRailStationTile(gp.old_tile) ? GetRailStationTrackBits(gp.old_tile) : GetTrackBits(gp.old_tile)) & DiagdirReachesTrackdirs(ReverseDiagDir(enterdir));
 					const Trackdir rev_trackdir = FindFirstTrackdir(rev_tracks);
 					if (HasSignalOnTrackdir(gp.old_tile, ReverseTrackdir(rev_trackdir))) {
 						ApplySignalTrainAdaptationSpeed(v, gp.old_tile, TrackdirToTrack(rev_trackdir));
@@ -11052,8 +11048,8 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				TrainMovedChangeSignal(consist, gp.old_tile, ReverseDiagDir(enterdir), false);
 				if (IsLevelCrossingTile(gp.old_tile)) UpdateLevelCrossing(gp.old_tile);
 
-				if (IsTileType(gp.old_tile, TileType::Railway) && HasSignals(gp.old_tile)) {
-					const TrackdirBits rev_tracks = TrackBitsToTrackdirBits(GetTrackBits(gp.old_tile)) & DiagdirReachesTrackdirs(ReverseDiagDir(enterdir));
+				if (HasSignals(gp.old_tile)) {
+					const TrackdirBits rev_tracks = TrackBitsToTrackdirBits(IsDiagonalRailStationTile(gp.old_tile) ? GetRailStationTrackBits(gp.old_tile) : GetTrackBits(gp.old_tile)) & DiagdirReachesTrackdirs(ReverseDiagDir(enterdir));
 					const Trackdir rev_trackdir = FindFirstTrackdir(rev_tracks);
 					const Track track = TrackdirToTrack(rev_trackdir);
 

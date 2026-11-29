@@ -2703,7 +2703,9 @@ void DrawBridgeMiddle(const TileInfo *ti)
 
 	/* Add a bounding box that separates the bridge from things below it. */
 	ViewportSortableSpriteSpecialFlags special_flags = VSSF_NONE;
-	if (IsPlainRailTile(ti->tile) && (GetTrackBits(ti->tile) & (TRACK_BIT_LEFT | TRACK_BIT_RIGHT | TRACK_BIT_LOWER)) != 0) {
+	const TrackBits tracks_below = IsDiagonalRailStationTile(ti->tile) ? GetRailStationTrackBits(ti->tile) :
+			IsPlainRailTile(ti->tile) ? GetTrackBits(ti->tile) : TRACK_BIT_NONE;
+	if ((tracks_below & (TRACK_BIT_LEFT | TRACK_BIT_RIGHT | TRACK_BIT_LOWER)) != TRACK_BIT_NONE) {
 		/* Problematic diagonal rail track is underneath this bridge */
 		special_flags = VSSSF_SORT_SPECIAL | VSSSF_SORT_SORT_BRIDGE_BB;
 	}

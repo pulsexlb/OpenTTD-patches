@@ -29,6 +29,7 @@
 #include "newgrf_roadstop.h"
 #include "newgrf_station.h"
 #include "newgrf_object.h"
+#include "object_base.h"
 #include "object_cmd.h"
 #include "querystring_gui.h"
 #include "textbuf_gui.h"
@@ -898,13 +899,17 @@ static void RecomputePasteBlocked(TileIndex origin)
 			block(depot.offset.x + (depot.axis == Axis::X ? 1 : 0), depot.offset.y + (depot.axis == Axis::Y ? 1 : 0));
 		}
 	}
+	std::map<TileIndex, TrackBits> planned_tracks;
 	for (const BlueprintRailTrack &rt : bp.rail_tracks) {
 		if (tile_valid(rt.offset)) {
 			TileIndex tile = target(rt.offset);
 			if (((IsPlainRailTile(tile) && HasTrack(tile, rt.track)) ||
 					(IsDiagonalRailStationTile(tile) && HasBit(GetRailStationTrackBits(tile), rt.track))) &&
 					IsTileOwner(tile, _local_company) && GetRailTypeByTrack(tile, rt.track) == rt.railtype) continue;
-			if (PreviewTest<CMD_BUILD_SINGLE_RAIL>(tile, rt.railtype, rt.track, BuildRailTrackFlags{})) continue;
+			if (PreviewTest<CMD_BUILD_SINGLE_RAIL>(tile, rt.railtype, rt.track, BuildRailTrackFlags{})) {
+				planned_tracks[tile] |= TrackToTrackBits(rt.track);
+				continue;
+			}
 		}
 		block(rt.offset.x, rt.offset.y);
 	}
@@ -942,10 +947,25 @@ static void RecomputePasteBlocked(TileIndex origin)
 			/* The track can be supplied by the same paste, as for waypoints. */
 			if (tile_valid(rect.offset)) {
 				TileIndex tile = target(rect.offset);
-				if (GetTileSlope(tile) == SLOPE_FLAT && !IsBridgeAbove(tile) &&
-						(PreviewTest<Commands::BuildDiagonalRailStation>(tile, tile, rect.diagonal_track, NEW_STATION, !IsDiagonalRailStationTile(tile)) ||
-						(IsDiagonalRailStationTile(tile) && IsTileOwner(tile, _local_company) && HasBit(GetRailStationPlatformBits(tile), rect.diagonal_track)) ||
-						PreviewTest<CMD_BUILD_SINGLE_RAIL>(tile, rect.railtype, rect.diagonal_track, BuildRailTrackFlags{}))) continue;
+				const bool station = IsDiagonalRailStationTile(tile);
+				const Track track = rect.diagonal_track;
+				const TrackBits platforms = GetRailStationPlatformBits(tile);
+				const TrackBits existing = station ? GetRailStationTrackBits(tile) : (IsPlainRailTile(tile) ? GetTrackBits(tile) : TRACK_BIT_NONE);
+				if (HasBit(existing, track)) {
+					if (GetRailTypeByTrack(tile, track) == rect.railtype &&
+							((IsTileOwner(tile, _local_company) && HasBit(platforms, track)) ||
+							PreviewTest<Commands::BuildDiagonalRailStation>(tile, tile, track, NEW_STATION, !station))) continue;
+				} else if (auto planned = planned_tracks.find(tile); planned != planned_tracks.end() && HasBit(planned->second, track)) {
+					const TrackBits tracks = existing | planned->second;
+					const TrackBits parallel = HasBit(TRACK_BIT_HORZ, track) ? TRACK_BIT_HORZ : TRACK_BIT_VERT;
+					const Slope slope = GetTileSlope(tile);
+					const bool half_water = IsPlainRailTile(tile) ? GetRailGroundType(tile) == RailGroundType::HalfTileWater :
+							IsSlopeWithOneCornerRaised(slope) && (IsTileType(tile, TileType::Water) ||
+							(IsTileType(tile, TileType::Object) && WouldObjectLeaveWaterBehind(tile)));
+					if (!half_water && (station || slope == SLOPE_FLAT || _settings_game.construction.build_on_slopes) &&
+							(tracks & ~parallel) == TRACK_BIT_NONE && GetRailFoundation(slope, tracks) != Foundation::Invalid &&
+							CheckDiagonalPlatformBridgeAbove(tile, tracks, platforms | TrackToTrackBits(track)).Succeeded()) continue;
+				}
 			}
 			block(rect.offset.x, rect.offset.y);
 			continue;

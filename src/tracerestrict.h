@@ -1417,6 +1417,7 @@ void TraceRestrictNotifySignalRemoval(TileIndex tile, Track track);
 inline bool IsRestrictedSignalTile(TileIndex t)
 {
 	switch (GetTileType(t)) {
+		case TileType::Station:
 		case TileType::Railway:
 			return HasSignals(t) && IsRestrictedSignal(t);
 		case TileType::TunnelBridge:

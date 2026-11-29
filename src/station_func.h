@@ -25,8 +25,9 @@ void ShowStationViewWindow(StationID station);
 void UpdateAllStationVirtCoords();
 void ClearAllStationCachedNames();
 
-CargoArray GetProductionAroundTiles(TileIndex tile, int w, int h, int rad);
-std::pair<CargoArray, CargoTypes> GetAcceptanceAroundTiles(TileIndex tile, int w, int h, int rad);
+class BitmapTileArea;
+CargoArray GetProductionAroundTiles(TileIndex tile, int w, int h, int rad, const BitmapTileArea *coverage = nullptr);
+std::pair<CargoArray, CargoTypes> GetAcceptanceAroundTiles(TileIndex tile, int w, int h, int rad, const BitmapTileArea *coverage = nullptr);
 
 void UpdateStationAcceptance(Station *st, bool show_msg);
 CargoTypes GetAcceptanceMask(const Station *st);

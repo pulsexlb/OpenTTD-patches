@@ -551,6 +551,7 @@ void DrawTrainDepotSprite(int x, int y, DiagDirection dir, RailType railtype);
 int TicksToLeaveDepot(const Train *v);
 
 Foundation GetRailFoundation(Slope tileh, TrackBits bits);
+void DrawSignals(TileIndex tile, TrackBits rails, const RailTypeInfo *rti);
 
 
 bool HasRailTypeAvail(const CompanyID company, const RailType railtype);

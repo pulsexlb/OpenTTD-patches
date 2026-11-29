@@ -18,7 +18,10 @@
 
 enum RailType : uint8_t;
 enum Track : uint8_t;
+enum TrackBits : uint8_t;
 enum RoadType : uint8_t;
+
+CommandCost CheckDiagonalPlatformBridgeAbove(TileIndex tile, TrackBits tracks, TrackBits platforms);
 
 /** Station naming classes. */
 enum class StationNaming : uint8_t {
