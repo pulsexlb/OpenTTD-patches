@@ -5716,7 +5716,11 @@ static bool ReleaseUnsignalledCrossing(const Train *v, TileIndex &tile, Trackdir
 	CFollowTrackRail crossing(v, v->GetIndirectCompatibleRailTypes());
 	if (!crossing.Follow(tile, td) || !(crossing.is_tunnel || crossing.is_bridge)) return false;
 	const TrackdirBits far_reserved = crossing.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(crossing.new_tile));
-	if (far_reserved == TRACKDIR_BIT_NONE || KillFirstBit(far_reserved) != TRACKDIR_BIT_NONE) return false;
+	if (far_reserved == TRACKDIR_BIT_NONE) {
+		TryClearDetachedRailBridgeReservation(tile);
+		return false;
+	}
+	if (KillFirstBit(far_reserved) != TRACKDIR_BIT_NONE) return false;
 	if (!TryClearUnsignalledRailTunnelBridgeReservation(tile)) return false;
 	tile = crossing.new_tile;
 	td = FindFirstTrackdir(far_reserved);

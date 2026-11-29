@@ -7751,6 +7751,79 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail wrecks release unsignalled 
 	CHECK(HasStationReservation(station->xy));
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Detached bridge reservation repair preserves live paths")
+{
+	const TileIndex entrance = TileXY(12, 10), exit = TileXY(15, 10);
+	const TileIndex approach = TileXY(11, 10), below = TileXY(13, 10);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	MakeRailNormal(below, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+	SetBridgeMiddle(below, Axis::X);
+	SetBridgeMiddle(TileXY(14, 10), Axis::X);
+	Place(waiting, 25);
+
+	bool keep = false;
+	const bool from_exit = GENERATE(false, true);
+	const TileIndex reserved = from_exit ? exit : entrance;
+	const TileIndex other = from_exit ? entrance : exit;
+	REQUIRE(TryReserveRailTrack(reserved, TRACK_X));
+	SECTION("empty bridge with no attached path") {}
+	SECTION("a train on the crossing at ground level does not occupy the bridge") {
+		Place(waiting, 13);
+		waiting->track = TRACK_BIT_Y;
+	}
+	SECTION("bridge occupied by a wagon indexed at either end") {
+		Place(waiting, TileX(other));
+		waiting->track = TRACK_BIT_WORMHOLE;
+		keep = true;
+	}
+	SECTION("connected PBS approach") {
+		const TileIndex attached = from_exit ? TileXY(16, 10) : approach;
+		MakeRailNormal(attached, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(attached, TRACK_X));
+		keep = true;
+	}
+	SECTION("complete reservation") {
+		REQUIRE(TryReserveRailTrack(other, TRACK_X));
+		keep = true;
+	}
+	SECTION("bridge with simulated signals") {
+		SetTunnelBridgeSignalSimulationEntrance(entrance);
+		SetTunnelBridgeSignalSimulationExit(exit);
+		keep = true;
+	}
+
+	const bool other_reserved = HasAcrossBridgeReservation(other);
+	CHECK(TryClearDetachedRailBridgeReservation(reserved) == !keep);
+	CHECK(HasAcrossBridgeReservation(reserved) == keep);
+	CHECK(HasAcrossBridgeReservation(other) == other_reserved);
+	CHECK_FALSE(TryClearDetachedRailBridgeReservation(other));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Releasing a train path clears its detached bridge ramp")
+{
+	const TileIndex signal = TileXY(11, 10), entrance = TileXY(12, 10), exit = TileXY(15, 10);
+	Place(waiting, 25);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	SetBridgeMiddle(TileXY(13, 10), Axis::X);
+	SetBridgeMiddle(TileXY(14, 10), Axis::X);
+	SB(_m[signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(signal, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(signal, TRACK_X, SignalType::PathOneWay);
+	REQUIRE(TryReserveRailTrackdir(moving, signal, TRACKDIR_X_SW));
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	REQUIRE_FALSE(HasAcrossBridgeReservation(exit));
+
+	FreeTrainTrackReservation(moving);
+
+	CHECK(GetSignalStateByTrackdir(signal, TRACKDIR_X_SW) == SignalState::Red);
+	CHECK_FALSE(HasReservedTracks(signal, TRACK_BIT_X));
+	CHECK_FALSE(HasAcrossBridgeReservation(entrance));
+	CHECK_FALSE(HasAcrossBridgeReservation(exit));
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserved approach recognises a claimed rear vehicle")
 {
 	Train *rear = MakeTrain();

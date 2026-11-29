@@ -30,6 +30,7 @@
 #include "../date_func.h"
 #include "../roadveh.h"
 #include "../train.h"
+#include "../pbs.h"
 #include "../station_base.h"
 #include "../waypoint_base.h"
 #include "../roadveh_transport.h"
@@ -5112,6 +5113,14 @@ bool AfterLoadGame()
 	for (Vehicle *vehicle : Vehicle::Iterate()) if (ExternalCity::GetIfValid(vehicle->external_trip_city) == nullptr) vehicle->external_trip_city = ExternalCityID::Invalid();
 
 	AfterLoadVehiclesRemoveAnyFoundInvalid();
+
+	/* Repair saved PBS remnants after the vehicle tile hash is ready. Clients
+	 * joining a live game must keep the server's authoritative snapshot. */
+	if (!_networking || _network_server) {
+		for (TileIndex tile(0); tile != Map::Size(); ++tile) {
+			TryClearDetachedRailBridgeReservation(tile);
+		}
+	}
 
 	/* Shared chains and stations have been reconstructed. Repair only lists
 	 * nobody is following, without running the runtime station-removal path.

@@ -346,6 +346,19 @@ bool TryClearUnsignalledRailTunnelBridgeReservationAfterWreck(TileIndex tile, co
 	return TryClearUnsignalledRailTunnelBridgeReservation(tile);
 }
 
+/** Repair an incomplete bridge reservation only when no live path can reach it. */
+bool TryClearDetachedRailBridgeReservation(TileIndex tile)
+{
+	if (!IsRailBridgeHeadTile(tile) || !HasAcrossBridgeReservation(tile) || IsTunnelBridgeWithSignalSimulation(tile)) return false;
+
+	const TileIndex other_end = GetOtherBridgeEnd(tile);
+	if (HasAcrossBridgeReservation(other_end) || IsTunnelBridgeWithSignalSimulation(other_end)) return false;
+
+	/* The wreck cleanup with no ignored vehicle also checks every attached
+	 * approach and both heads for live traffic. Clear only the across bits. */
+	return TryClearUnsignalledRailTunnelBridgeReservationAfterWreck(tile, nullptr);
+}
+
 /** Flags for FollowReservation */
 enum FollowReservationFlags {
 	FRF_NONE                 = 0,        ///< No flags
