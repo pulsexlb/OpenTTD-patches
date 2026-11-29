@@ -12,6 +12,7 @@
 #include "tunnelbridge.h"
 #include "tunnelbridge_map.h"
 #include "bridge_signal_map.h"
+#include "station_base.h"
 #include "debug.h"
 #include "newgrf_newsignals.h"
 
@@ -132,12 +133,21 @@ bool SetAllBridgeEntranceSimulatedSignalsGreenExtended(TileIndex t)
 
 void SetAllBridgeEntranceSimulatedSignalsRed(TileIndex t, TileIndex other_end)
 {
-	_m[t].m2 |= GetBitMaskSC<uint16_t>(BRIDGE_M2_SIGNAL_STATE_OFFSET, BRIDGE_M2_SIGNAL_STATE_COUNT);
-
 	const uint simulated_wormhole_signals = GetTunnelBridgeSignalSimulationSpacing(t);
 	const uint bridge_length = GetTunnelBridgeLength(t, other_end);
 	const uint signal_count = bridge_length / simulated_wormhole_signals;
 
+	if (GetBridgePlatformByRamp(t) != nullptr) {
+		SetAllBridgeEntranceSimulatedSignalsGreen(t);
+		for (uint i = 0; i < signal_count; ++i) {
+			if (IsTunnelBridgeMiddleSignalPosition(t, (i + 1) * simulated_wormhole_signals)) {
+				SetBridgeEntranceSimulatedSignalState(t, i, SignalState::Red);
+			}
+		}
+		return;
+	}
+
+	_m[t].m2 |= GetBitMaskSC<uint16_t>(BRIDGE_M2_SIGNAL_STATE_OFFSET, BRIDGE_M2_SIGNAL_STATE_COUNT);
 	if (signal_count <= BRIDGE_M2_SIGNAL_STATE_COUNT) return;
 
 	_m[t].m2 |= BRIDGE_M2_SIGNAL_STATE_EXT_FLAG;

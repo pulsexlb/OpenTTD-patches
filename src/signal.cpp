@@ -643,6 +643,7 @@ static uint8_t GetSignalledTunnelBridgeEntranceForwardAspect(TileIndex tile, Til
 	if (IsBridge(tile)) {
 		uint8_t aspect = 0;
 		for (uint i = 0; i < signal_count; i++) {
+			if (!IsTunnelBridgeMiddleSignalPosition(tile, (i + 1) * spacing)) continue;
 			if (GetBridgeEntranceSimulatedSignalState(tile, i) == SignalState::Green) {
 				aspect++;
 			} else {
@@ -1393,12 +1394,10 @@ static void RefreshBridgeOnExitAspectChange(TileIndex entrance, TileIndex exit)
 	const TileIndexDiffC offset = TileIndexDiffCByDiagDir(GetTunnelBridgeDirection(entrance));
 	const TileIndexDiff diff = TileDiffXY(offset.x * simulated_wormhole_signals, offset.y * simulated_wormhole_signals);
 	const uint signal_count = bridge_length / simulated_wormhole_signals;
-	if (signal_count == 0) return;
-	TileIndex tile = entrance + ((int)signal_count * diff);
-	const uint redraw_count = std::min<uint>(_extra_aspects, signal_count);
-	for (uint i = 0; i < redraw_count; i++) {
-		MarkSingleBridgeSignalDirty(tile, entrance);
-		tile -= diff;
+	for (uint offset = signal_count * simulated_wormhole_signals, redraw_count = 0; offset > 0 && redraw_count < _extra_aspects; offset -= simulated_wormhole_signals) {
+		if (!IsTunnelBridgeMiddleSignalPosition(entrance, offset)) continue;
+		MarkSingleBridgeSignalDirty(entrance + (static_cast<int>(offset / simulated_wormhole_signals) * diff), entrance);
+		++redraw_count;
 	}
 }
 

@@ -1916,17 +1916,13 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 
 		const TileIndex tile_exit = GetOtherTunnelBridgeEnd(tile);
 
-		auto get_entrance_signal_count = [&]() -> uint {
-			uint spacing;
-			if (IsTunnelBridgeWithSignalSimulation(tile)) {
-				spacing = GetTunnelBridgeSignalSimulationSpacing(tile);
-			} else {
-				spacing = GetBestTunnelBridgeSignalSimulationSpacing(tile, tile_exit, signal_spacing);
-			}
-			return 1 + (GetTunnelBridgeLength(tile, tile_exit) / spacing);
+		const uint spacing = IsTunnelBridgeWithSignalSimulation(tile) ? GetTunnelBridgeSignalSimulationSpacing(tile) :
+				GetBestTunnelBridgeSignalSimulationSpacing(tile, tile_exit, signal_spacing);
+		auto get_entrance_signal_count = [&](TileIndex entrance) -> uint {
+			return 1 + CountTunnelBridgeMiddleSignals(entrance, entrance == tile ? tile_exit : tile, spacing);
 		};
-		auto get_one_way_signal_count = [&]() -> uint {
-			return get_entrance_signal_count() + 1;
+		auto get_one_way_signal_count = [&](TileIndex entrance) -> uint {
+			return get_entrance_signal_count(entrance) + 1;
 		};
 
 		if (TracksOverlap(GetTunnelBridgeTrackBits(tile)) || TracksOverlap(GetTunnelBridgeTrackBits(tile_exit))) return CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
@@ -1949,7 +1945,9 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 			/* Previously unsignalled tunnel/bridge */
 			change_both_ends = true;
 			if (convert_signal) return CommandCost(STR_ERROR_THERE_ARE_NO_SIGNALS);
-			cost = CommandCost(ExpensesType::Construction, _price[Price::BuildSignals] * get_one_way_signal_count() * (bidirectional ? 2 : 1)); // minimal 1
+			const uint count = bidirectional ? get_one_way_signal_count(tile) + get_one_way_signal_count(tile_exit) :
+					get_one_way_signal_count(p2_signal_out ? tile_exit : tile);
+			cost = CommandCost(ExpensesType::Construction, _price[Price::BuildSignals] * count);
 			if (bidirectional) {
 				if (HasBit(_signal_style_masks.no_tunnel_bridge_entrance | _signal_style_masks.no_tunnel_bridge_exit, signal_style)) {
 					/* Bidirectional: both ends must be the same style */
@@ -2044,19 +2042,19 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 				CommandCost subcost = CommandCost(ExpensesType::Construction, 0);
 				if ((is_semaphore != will_be_semaphore) || (will_be_style != is_style)) {
 					uint signal_count = 0;
-					if (IsTunnelBridgeSignalSimulationEntrance(t)) signal_count += get_entrance_signal_count();
+					if (IsTunnelBridgeSignalSimulationEntrance(t)) signal_count += get_entrance_signal_count(t);
 					if (IsTunnelBridgeSignalSimulationExit(t)) signal_count += 1;
 
 					subcost.AddCost(_price[Price::ClearSignals] * signal_count);
 
 					if (will_be_bidi) {
-						signal_count = get_one_way_signal_count();
+						signal_count = get_one_way_signal_count(t);
 					}
 
 					subcost.AddCost(_price[Price::BuildSignals] * signal_count);
 				} else if (is_bidi != will_be_bidi) {
 					if (will_be_bidi != IsTunnelBridgeSignalSimulationEntrance(t)) {
-						subcost.AddCost(_price[will_be_bidi ? Price::BuildSignals : Price::ClearSignals] * get_one_way_signal_count());
+						subcost.AddCost(_price[will_be_bidi ? Price::BuildSignals : Price::ClearSignals] * get_one_way_signal_count(t));
 					}
 				}
 				if (!is_style_usable(will_be_semaphore ? SignalVariant::Semaphore : SignalVariant::Electric, will_be_style, SignalTypeMask{will_be_bidi ? SignalType::Path : (will_be_pbs ? SignalType::PathOneWay : SignalType::Block)})) {

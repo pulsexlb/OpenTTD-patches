@@ -962,6 +962,32 @@ static void AfterLoadValidateCoupleClaims()
 
 }
 
+/** Older saves may already have projected the removed signals into a train's braking lookahead. */
+static void RemoveObsoleteBridgePlatformSignalsFromLookAhead()
+{
+	for (Train *train : Train::IterateFrontOnly()) {
+		if (train->lookahead == nullptr) continue;
+		auto &ahead = *train->lookahead;
+		std::vector<std::pair<int32_t, int32_t>> platforms;
+		for (const auto &item : ahead.items) {
+			if (item.type == TRLIT_STATION && item.data_aux == LOOKAHEAD_BRIDGE_PLATFORM &&
+					Station::IsValidID(static_cast<StationID>(item.data_id))) {
+				platforms.emplace_back(item.start, item.end);
+			}
+		}
+		if (platforms.empty()) continue;
+
+		auto end = std::remove_if(ahead.items.begin(), ahead.items.end(), [&](const auto &item) {
+			if (item.type != TRLIT_SIGNAL && (item.type != TRLIT_SPEED_ADAPTATION || item.data_aux < 0x100)) return false;
+			return std::ranges::any_of(platforms, [&](const auto &span) { return item.start >= span.first && item.start < span.second; });
+		});
+		if (end == ahead.items.end()) continue;
+		ahead.items.erase(end, ahead.items.end());
+		ahead.SetNextExtendPosition();
+		ahead.lookahead_end_position = AdvanceTrainReservationLookaheadEnd(train, ahead.current_position);
+	}
+}
+
 /**
  * Perform a (large) amount of savegame conversion *magic* in order to
  * load older savegames and to fill the caches for various purposes.
@@ -5143,6 +5169,7 @@ bool AfterLoadGame()
 
 	bool update_always_reserve_through = SlXvIsFeaturePresent(XSLFI_REALISTIC_TRAIN_BRAKING, 8, 10);
 	UpdateExtraAspectsVariable(update_always_reserve_through);
+	if (SlXvIsFeaturePresent(XSLFI_BRIDGE_PLATFORMS)) RemoveObsoleteBridgePlatformSignalsFromLookAhead();
 
 	if (SlXvIsFeatureMissing(XSLFI_SIGNAL_SPECIAL_PROPAGATION_FLAG, 2)) {
 		UpdateAllSignalsSpecialPropagationFlag();

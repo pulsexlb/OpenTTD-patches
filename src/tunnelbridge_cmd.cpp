@@ -187,6 +187,26 @@ uint GetBestTunnelBridgeSignalSimulationSpacing(TileIndex begin, TileIndex end, 
 	return best_spacing;
 }
 
+/** Whether an interior slot of the regular signal grid is usable, without renumbering other slots. */
+bool IsTunnelBridgeMiddleSignalPosition(TileIndex entrance, uint offset)
+{
+	if (!IsBridge(entrance)) return true;
+	const TileIndexDiff step = TileOffsByDiagDir(GetTunnelBridgeDirection(entrance));
+	return GetBridgePlatform(entrance + step * static_cast<int>(offset)) == nullptr;
+}
+
+uint CountTunnelBridgeMiddleSignals(TileIndex entrance, TileIndex exit, uint spacing)
+{
+	const uint length = GetTunnelBridgeLength(entrance, exit);
+	if (!IsBridge(entrance) || GetBridgePlatformByRamp(entrance) == nullptr) return length / spacing;
+
+	uint count = 0;
+	for (uint offset = spacing; offset <= length; offset += spacing) {
+		if (IsTunnelBridgeMiddleSignalPosition(entrance, offset)) ++count;
+	}
+	return count;
+}
+
 /**
  * Get number of signals on bridge or tunnel with signal simulation.
  * @param begin The begin of the tunnel or bridge.
@@ -195,9 +215,53 @@ uint GetBestTunnelBridgeSignalSimulationSpacing(TileIndex begin, TileIndex end, 
  */
 uint GetTunnelBridgeSignalSimulationSignalCount(TileIndex begin, TileIndex end)
 {
-	uint result = 2 + (GetTunnelBridgeLength(begin, end) / GetTunnelBridgeSignalSimulationSpacing(begin));
-	if (IsTunnelBridgeSignalSimulationBidirectional(begin)) result *= 2;
+	uint result = 0;
+	for (TileIndex entrance : {begin, end}) {
+		if (!IsTunnelBridgeSignalSimulationEntrance(entrance)) continue;
+		const TileIndex exit = entrance == begin ? end : begin;
+		result += 2 + CountTunnelBridgeMiddleSignals(entrance, exit, GetTunnelBridgeSignalSimulationSpacing(entrance));
+	}
 	return result;
+}
+
+/** Discard the signal state of this platform tile for each direction across the bridge. */
+void ClearBridgeMiddleSignalsAtPlatform(TileIndex ramp, TileIndex tile)
+{
+	for (TileIndex entrance : {ramp, GetOtherBridgeEnd(ramp)}) {
+		if (!IsTunnelBridgeSignalSimulationEntrance(entrance)) continue;
+		const uint spacing = GetTunnelBridgeSignalSimulationSpacing(entrance);
+		const uint offset = DistanceManhattan(entrance, tile);
+		if (offset % spacing != 0) continue;
+		const uint signal = offset / spacing - 1;
+		if (GetBridgeEntranceSimulatedSignalState(entrance, signal) == SignalState::Red) {
+			SetBridgeEntranceSimulatedSignalState(entrance, signal, SignalState::Green);
+		}
+	}
+}
+
+/** Refresh both ends when a platform changes the bridge's signal layout. */
+void UpdateBridgeSignalsAfterPlatformChange(TileIndex ramp, TileIndex end, uint previous_count)
+{
+	const uint count = GetTunnelBridgeSignalSimulationSignalCount(ramp, end);
+	if (count == previous_count) return;
+
+	const Owner owner = GetTileOwner(ramp);
+	if (auto *company = Company::GetIfValid(owner)) {
+		company->infrastructure.signal -= previous_count;
+		company->infrastructure.signal += count;
+	}
+	const Track track = DiagDirToDiagTrack(GetTunnelBridgeDirection(ramp));
+	for (TileIndex head : {ramp, end}) {
+		AddSideToSignalBuffer(head, DiagDirection::Invalid, owner);
+		if (_extra_aspects > 0 && IsTunnelBridgeSignalSimulationEntrance(head)) {
+			UpdateAspectDeferred(head, GetTunnelBridgeEntranceTrackdir(head));
+		}
+		YapfNotifyTrackLayoutChange(head, track);
+		AutoYieldSignalChanged(head, track);
+	}
+	UpdateSignalsInBuffer();
+	MarkBridgeDirty(ramp, end, VMDF_NOT_MAP_MODE);
+	DirtyCompanyInfrastructureWindows(owner);
 }
 
 /** Reset the data been eventually changed by the grf loaded. */
@@ -2866,6 +2930,7 @@ static void DrawBridgeSignalOnMiddlePart(const TileInfo *ti, TileIndex bridge_st
 	int m2_position = 0;
 
 	const uint bridge_section = GetTunnelBridgeLength(ti->tile, bridge_start_tile) + 1;
+	if (!IsTunnelBridgeMiddleSignalPosition(bridge_start_tile, bridge_section)) return;
 	const uint simulated_wormhole_signals = GetTunnelBridgeSignalSimulationSpacing(bridge_start_tile);
 
 	while (bridge_signal_position <= bridge_section) {
@@ -2905,6 +2970,7 @@ static void DrawBridgeSignalOnMiddlePart(const TileInfo *ti, TileIndex bridge_st
 							break;
 						}
 						m2_position++;
+						if (!IsTunnelBridgeMiddleSignalPosition(bridge_start_tile, bridge_signal_position)) continue;
 						if (GetBridgeEntranceSimulatedSignalState(bridge_start_tile, m2_position) != SignalState::Green) break;
 						aspect++;
 						if (aspect >= GetMaximumSignalAspect()) break;

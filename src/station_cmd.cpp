@@ -59,6 +59,7 @@ extern CommandCost RemoveAirport(TileIndex tile, DoCommandFlags flags);
 #include "waypoint_func.h"
 #include "underground_rail.h"
 #include "underground_reservation.h"
+#include "tunnelbridge.h"
 #include "tunnelbridge_cmd.h"
 #include "object_base.h"
 #include "pbs.h"
@@ -1686,6 +1687,8 @@ void RemoveRailBridgePlatform(Station *st, const TileArea &area)
 {
 	assert(!area.IsEmpty());
 	const TileIndex ramp = GetNorthernBridgeEnd(area.tile);
+	const TileIndex end = GetOtherBridgeEnd(ramp);
+	const uint previous_signal_count = GetTunnelBridgeSignalSimulationSignalCount(ramp, end);
 	const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(ramp));
 	st->IndexBridgePlatform(false);
 	std::set<uint8_t> released;
@@ -1709,6 +1712,7 @@ void RemoveRailBridgePlatform(Station *st, const TileArea &area)
 	}
 	st->AfterStationTileSetChange(false, StationType::Rail);
 	YapfNotifyTrackLayoutChange(ramp, AxisToTrack(axis));
+	UpdateBridgeSignalsAfterPlatformChange(ramp, end, previous_signal_count);
 }
 
 static CommandCost RemoveBuriedFacility(DoCommandFlags flags, TileIndex tile, int16_t level, bool waypoint, TileIndex end, bool reconnect, bool keep_rail = true, TileIndex anchor = INVALID_TILE)
@@ -2258,7 +2262,11 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 		if (remove) {
 			RemoveRailBridgePlatform(st, area);
 		} else {
-			if (added != 0 && st->platform_bridge != INVALID_TILE) st->IndexBridgePlatform(false);
+			std::vector<uint> previous_signal_counts;
+			if (added != 0) {
+				for (TileIndex north : ramps) previous_signal_counts.push_back(GetTunnelBridgeSignalSimulationSignalCount(north, GetOtherBridgeEnd(north)));
+				if (st->platform_bridge != INVALID_TILE) st->IndexBridgePlatform(false);
+			}
 			const int index = AllocateSpecToStation(spec, st, true);
 			std::set<uint8_t> replaced_specs;
 			for (TileIndex part : area) {
@@ -2285,7 +2293,12 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 				st->IndexBridgePlatform(true);
 				Company::Get(st->owner)->infrastructure.station += added;
 				st->AfterStationTileSetChange(true, StationType::Rail);
-				for (TileIndex north : ramps) YapfNotifyTrackLayoutChange(north, AxisToTrack(axis));
+				for (TileIndex part : area) ClearBridgeMiddleSignalsAtPlatform(GetNorthernBridgeEnd(part), part);
+				for (size_t i = 0; i < ramps.size(); ++i) {
+					const TileIndex north = ramps[i];
+					UpdateBridgeSignalsAfterPlatformChange(north, GetOtherBridgeEnd(north), previous_signal_counts[i]);
+					YapfNotifyTrackLayoutChange(north, AxisToTrack(axis));
+				}
 			}
 			for (TileIndex t : area) MarkTileDirtyByTile(t);
 		}

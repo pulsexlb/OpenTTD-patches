@@ -47,6 +47,7 @@
 #include "autoreplace_func.h"
 #include "engine_func.h"
 #include "bridge_signal_map.h"
+#include "tunnelbridge.h"
 #include "scope_info.h"
 #include "scope.h"
 #include "core/checksum_func.hpp"
@@ -5526,6 +5527,18 @@ static bool CheckTrainStayInDepot(Train *v)
 
 static int GetAndClearLastBridgeEntranceSetSignalIndex(TileIndex bridge_entrance)
 {
+	if (GetBridgePlatformByRamp(bridge_entrance) != nullptr) {
+		const uint spacing = GetTunnelBridgeSignalSimulationSpacing(bridge_entrance);
+		const uint slots = GetTunnelBridgeLength(bridge_entrance, GetOtherBridgeEnd(bridge_entrance)) / spacing;
+		for (uint slot = slots; slot > 0; --slot) {
+			if (!IsTunnelBridgeMiddleSignalPosition(bridge_entrance, slot * spacing) ||
+					GetBridgeEntranceSimulatedSignalState(bridge_entrance, slot - 1) != SignalState::Red) continue;
+			SetBridgeEntranceSimulatedSignalState(bridge_entrance, slot - 1, SignalState::Green);
+			return slot;
+		}
+		return 0;
+	}
+
 	uint16_t m = _m[bridge_entrance].m2;
 	if (m & BRIDGE_M2_SIGNAL_STATE_EXT_FLAG) {
 		auto it = _long_bridge_signal_sim_map.find(bridge_entrance);
@@ -5588,12 +5601,14 @@ static void UpdateEntranceAspectFromMiddleSignalChange(TileIndex entrance, int s
 
 static void UpdateAspectFromBridgeMiddleSignalChange(TileIndex entrance, TileIndexDiff diff, int signal_number)
 {
-	UpdateEntranceAspectFromMiddleSignalChange(entrance, signal_number);
-	if (signal_number > 0) {
-		for (int i = std::max<int>(0, signal_number - _extra_aspects); i < signal_number; i++) {
-			MarkSingleBridgeSignalDirty(entrance + (diff * (i + 1)), entrance);
-		}
+	int remaining = _extra_aspects;
+	const uint spacing = GetTunnelBridgeSignalSimulationSpacing(entrance);
+	for (int i = signal_number - 1; i >= 0 && remaining > 0; --i) {
+		if (!IsTunnelBridgeMiddleSignalPosition(entrance, (i + 1) * spacing)) continue;
+		MarkSingleBridgeSignalDirty(entrance + (diff * (i + 1)), entrance);
+		--remaining;
 	}
+	if (remaining > 0) UpdateEntranceAspectFromMiddleSignalChange(entrance, 0);
 }
 
 static void HandleLastTunnelBridgeSignals(TileIndex tile, TileIndex end, DiagDirection dir, bool free)
@@ -10819,7 +10834,7 @@ bool CheckTrainCollision(Train *moving_front)
 
 struct FindSpaceBetweenTrainsChecker {
 	int32_t pos;
-	uint16_t distance;
+	uint distance;
 	DiagDirection direction;
 
 	bool operator()(const Train *v) const;
@@ -10851,10 +10866,32 @@ bool FindSpaceBetweenTrainsChecker::operator()(const Train *v) const
 	return false;
 }
 
-static bool IsTooCloseBehindTrain(Train *moving_front, TileIndex tile, uint16_t distance, bool check_endtile)
+/** Extend the regular signal interval across any platform tiles, without changing the train's saved counters. */
+static uint GetStructureSignalCheckDistance(const Train *front, TileIndex tile, uint distance)
+{
+	const TileIndex entrance = front->tile;
+	if (!IsBridge(entrance) || GetBridgePlatformByRamp(entrance) == nullptr ||
+			DirToDiagDirAlongAxis(front->GetMovingDirection(), DiagDirToAxis(GetTunnelBridgeDirection(entrance))) != GetTunnelBridgeDirection(entrance)) return distance;
+
+	const uint exit_offset = DistanceManhattan(entrance, GetOtherBridgeEnd(entrance));
+	const uint offset = DistanceManhattan(entrance, tile);
+	if (offset >= exit_offset) return distance;
+
+	const uint spacing = GetTunnelBridgeSignalSimulationSpacing(entrance);
+	const uint regular_boundary = (offset / spacing + 1) * spacing;
+	uint boundary = regular_boundary;
+	while (boundary < exit_offset && !IsTunnelBridgeMiddleSignalPosition(entrance, boundary)) boundary += spacing;
+	return boundary == regular_boundary ? distance : (std::min(boundary, exit_offset) - offset) * TILE_SIZE;
+}
+
+static bool IsTooCloseBehindTrain(Train *moving_front, TileIndex tile, uint distance, bool check_endtile)
 {
 	Train *consist = moving_front->Primary();
 	if (consist->force_proceed != 0) return false;
+
+	const uint effective_distance = GetStructureSignalCheckDistance(moving_front, tile, distance);
+	check_endtile |= effective_distance != distance;
+	distance = effective_distance;
 
 	if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) {
 		if (unlikely(consist->lookahead == nullptr)) {
@@ -11144,6 +11181,18 @@ static void HandleSignalBehindTrain(Train *v, int signal_number)
 		case Direction::SE: tile = TileVirtXY(v->x_pos, v->y_pos - (TILE_SIZE * simulated_wormhole_signals) ); break;
 		case Direction::SW: tile = TileVirtXY(v->x_pos - (TILE_SIZE * simulated_wormhole_signals), v->y_pos); break;
 		case Direction::NW: tile = TileVirtXY(v->x_pos, v->y_pos + (TILE_SIZE * simulated_wormhole_signals)); break;
+	}
+
+	if (IsBridge(v->tile) && GetBridgePlatformByRamp(v->tile) != nullptr) {
+		const int spacing = simulated_wormhole_signals;
+		const int passed = (signal_number + 2) * spacing;
+		if (!IsTunnelBridgeMiddleSignalPosition(v->tile, passed)) return;
+
+		/* Release the start of the block the tail just cleared, not a skipped slot. */
+		int previous = passed - spacing;
+		while (previous > 0 && !IsTunnelBridgeMiddleSignalPosition(v->tile, previous)) previous -= spacing;
+		signal_number = previous / spacing - 1;
+		tile = v->tile + TileOffsByDiagDir(GetTunnelBridgeDirection(v->tile)) * previous;
 	}
 
 	if (tile == v->tile) {
@@ -11978,12 +12027,13 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							consist->vehstatus.Set(VehState::TrainSlowing);
 							return false;
 						}
+						const bool at_signal = distance == 0 && IsTunnelBridgeMiddleSignalPosition(v->tile, (v->tunnel_bridge_signal_num + 1) * simulated_wormhole_signals);
 						/* flip signal in front to red on bridges*/
-						if (distance == 0 && IsBridge(v->tile) && IsTunnelBridgeSignalSimulationEntrance(v->tile)) {
+						if (at_signal && IsBridge(v->tile) && IsTunnelBridgeSignalSimulationEntrance(v->tile)) {
 							SetBridgeEntranceSimulatedSignalState(v->tile, v->tunnel_bridge_signal_num, SignalState::Red);
 							MarkSingleBridgeSignalDirty(gp.new_tile, v->tile);
 						}
-						if (_settings_game.vehicle.train_speed_adaptation && distance == 0 && IsTunnelBridgeSignalSimulationEntrance(v->tile)) {
+						if (_settings_game.vehicle.train_speed_adaptation && at_signal && IsTunnelBridgeSignalSimulationEntrance(v->tile)) {
 							ApplySignalTrainAdaptationSpeed(v, v->tile, 0x100 + v->tunnel_bridge_signal_num);
 						}
 					}
@@ -11991,7 +12041,8 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				if (v->GetMovingNext() == nullptr) {
 					if (v->tunnel_bridge_signal_num > 0 && distance == (simulated_wormhole_signals - 1)) {
 						HandleSignalBehindTrain(v, v->tunnel_bridge_signal_num - 2);
-						if (_settings_game.vehicle.train_speed_adaptation) {
+						const uint passed = v->tunnel_bridge_signal_num * simulated_wormhole_signals;
+						if (_settings_game.vehicle.train_speed_adaptation && IsTunnelBridgeMiddleSignalPosition(v->tile, passed)) {
 							SetSignalTrainAdaptationSpeed(v, v->tile, 0x100 + v->tunnel_bridge_signal_num - 1);
 						}
 					}

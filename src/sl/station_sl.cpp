@@ -25,6 +25,7 @@
 #include "table/strings.h"
 
 #include "../bridge_map.h"
+#include "../tunnelbridge.h"
 #include "../tunnelbridge_map.h"
 #include "../map_func.h"
 #include "../safeguards.h"
@@ -185,6 +186,7 @@ void AfterLoadStations()
 				}
 				if (GetNorthernBridgeEnd(tiles.front()) != sta->platform_bridge) SlErrorCorrupt("invalid bridge platform ramp");
 				sta->IndexBridgePlatform(true);
+				for (TileIndex part : tiles) ClearBridgeMiddleSignalsAtPlatform(GetNorthernBridgeEnd(part), part);
 				const TileArea &area = sta->train_station;
 				sta->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
 			}

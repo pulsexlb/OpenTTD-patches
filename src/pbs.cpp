@@ -23,6 +23,7 @@
 #include "newgrf_newsignals.h"
 #include "train_speed_adaptation.h"
 #include "bridge_signal_map.h"
+#include "tunnelbridge.h"
 #include "3rdparty/cpp-btree/btree_set.h"
 
 #include "table/strings.h"
@@ -761,6 +762,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 					for (int i = 0; i < signals; i++) {
 						offset += TILE_SIZE * spacing;
 						platforms.AddBefore(*lookahead, offset);
+						if (!IsTunnelBridgeMiddleSignalPosition(tile, (i + 1) * spacing)) continue;
 						const int signal_z = chunnel ? LookaheadTileHeightForChunnel(length, i * spacing) : z;
 						AddSignalToLookAhead(lookahead, signal_speed, entrance_signal_flags, tile, 0x100 + i, offset, signal_z);
 					}
@@ -1160,8 +1162,10 @@ void ApplyAvailableFreeTunnelBridgeTiles(TrainReservationLookAhead *lookahead, i
 		free_tiles = DistanceManhattan(tile, end) - 1;
 	} else {
 		if (free_tiles > 0) {
-			int spacing = GetTunnelBridgeSignalSimulationSpacing(tile);
-			free_tiles = (((free_tiles - 1) / spacing) * spacing) - 1;
+			const int spacing = GetTunnelBridgeSignalSimulationSpacing(tile);
+			int offset = ((free_tiles - 1) / spacing) * spacing;
+			while (offset > 0 && !IsTunnelBridgeMiddleSignalPosition(tile, offset)) offset -= spacing;
+			free_tiles = offset - 1;
 		} else {
 			free_tiles = -1;
 		}
@@ -1297,6 +1301,7 @@ static void TryCreateLookAheadForTrainInTunnelBridge(Train *consist, Train *movi
 			for (int i = 0; i < signals; i++) {
 				offset += TILE_SIZE * spacing;
 				platforms.AddBefore(lookahead, offset);
+				if (!IsTunnelBridgeMiddleSignalPosition(tile, (i + 1) * spacing)) continue;
 				const int signal_z = lookahead.flags.Test(TrainReservationLookAheadFlag::Chunnel) ? LookaheadTileHeightForChunnel(length, i * spacing) : z;
 				AddSignalToLookAhead(&lookahead, signal_speed, signal_flags, tile, 0x100 + i, offset, signal_z);
 			}

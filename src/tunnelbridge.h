@@ -14,7 +14,11 @@
 #include "tile_map.h"
 
 uint GetBestTunnelBridgeSignalSimulationSpacing(TileIndex begin, TileIndex end, int target);
+bool IsTunnelBridgeMiddleSignalPosition(TileIndex entrance, uint offset);
+uint CountTunnelBridgeMiddleSignals(TileIndex entrance, TileIndex exit, uint spacing);
 uint GetTunnelBridgeSignalSimulationSignalCount(TileIndex begin, TileIndex end);
+void ClearBridgeMiddleSignalsAtPlatform(TileIndex ramp, TileIndex tile);
+void UpdateBridgeSignalsAfterPlatformChange(TileIndex ramp, TileIndex end, uint previous_count);
 
 void MarkTunnelBridgeSignalDirty(TileIndex tile, bool exit);
 int GetTunnelBridgeSignalZ(TileIndex tile, bool exit);
