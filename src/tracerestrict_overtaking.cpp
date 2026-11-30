@@ -3852,9 +3852,8 @@ static std::optional<uint> BuriedYieldApproachLength(const Train *v, const Under
 	return std::nullopt;
 }
 
-/** Link a native reservation to the first reachable mouth when the
- * continuation is unique. At unresolved forks we wait for native PBS to
- * choose the entrant's path before treating it as a following train. */
+/** Link the owned native path to the first mouth on the current order's
+ * route. Use native route selection only where the directed track forks. */
 static std::vector<UndergroundRouteStep> ForecastBuriedYieldEntry(const Train *v, uint &approach_length)
 {
 	const auto *front = v->GetMovingFront();
@@ -3868,7 +3867,36 @@ static std::vector<UndergroundRouteStep> ForecastBuriedYieldEntry(const Train *v
 	auto tile = end.tile;
 	auto td = end.trackdir;
 	for (size_t step = prefix.size(); step < MAX_ROUTE_NODES; ++step) {
-		const auto mouth = GetUndergroundApproach(tile, td);
+		auto mouth = GetUndergroundApproach(tile, td);
+		if (mouth == INVALID_TILE && !IsRailDepotTile(tile)) {
+			AutoYieldTrack follow(v);
+			if (!follow.Follow(tile, td)) return {};
+			auto next = follow.new_td_bits;
+			for (const Trackdir candidate : SetTrackdirBitIterator(follow.new_td_bits)) {
+				if (HasOnewaySignalBlockingTrackdir(follow.new_tile, candidate)) next &= ~TrackdirToTrackdirBits(candidate);
+			}
+			if (next == TRACKDIR_BIT_NONE) return {};
+			if (HasExactlyOneBit(next)) {
+				tile = follow.new_tile;
+				td = FindFirstTrackdir(next);
+				if (!SignalAllowsRoute(v, tile, td, true)) return {};
+				approach_length += (IsDiagonalTrackdir(td) ? TILE_SIZE : TILE_SIZE / 2) + follow.tiles_skipped * TILE_SIZE;
+				continue;
+			}
+
+			const auto at_mouth = [](TileIndex origin, Trackdir direction) {
+				return GetUndergroundApproach(origin, direction) != INVALID_TILE;
+			};
+			const auto selected = YapfTrainPlanRoute(v, tile, td, MAX_ROUTE_NODES, {}, INVALID_TILE,
+					INVALID_TRACKDIR, MAX_ROUTE_NODES - step, std::nullopt, at_mouth);
+			if (!selected.complete || selected.path.empty()) return {};
+			for (const auto &piece : std::span(selected.path).subspan(1)) {
+				approach_length += (IsDiagonalTrackdir(piece.trackdir) ? TILE_SIZE : TILE_SIZE / 2) + piece.wormhole_tiles * TILE_SIZE;
+			}
+			tile = selected.path.back().tile;
+			td = selected.path.back().trackdir;
+			mouth = GetUndergroundApproach(tile, td);
+		}
 		if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth)) {
 			auto route = UndergroundStationApproach(v, tile, td);
 			if (!route.empty()) return route;
@@ -3880,18 +3908,7 @@ static std::vector<UndergroundRouteStep> ForecastBuriedYieldEntry(const Train *v
 			route.push_back({exit, DiagDirToDiagTrackdir(outward), out, out});
 			return route;
 		}
-		if (IsRailDepotTile(tile)) return {};
-		AutoYieldTrack follow(v);
-		if (!follow.Follow(tile, td)) return {};
-		auto next = follow.new_td_bits;
-		for (const Trackdir candidate : SetTrackdirBitIterator(follow.new_td_bits)) {
-			if (HasOnewaySignalBlockingTrackdir(follow.new_tile, candidate)) next &= ~TrackdirToTrackdirBits(candidate);
-		}
-		if (!HasExactlyOneBit(next)) return {};
-		tile = follow.new_tile;
-		td = FindFirstTrackdir(next);
-		if (!SignalAllowsRoute(v, tile, td, true)) return {};
-		approach_length += (IsDiagonalTrackdir(td) ? TILE_SIZE : TILE_SIZE / 2) + follow.tiles_skipped * TILE_SIZE;
+		return {};
 	}
 	return {};
 }
