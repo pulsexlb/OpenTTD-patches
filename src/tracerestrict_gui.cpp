@@ -3300,7 +3300,8 @@ public:
 	{
 		const auto buried = _underground_rail_view ? FindBuriedTile(_rail_slice_level, source_tile) : _buried_tracks.end();
 		const bool surface = buried == _buried_tracks.end();
-		if (surface && !IsPlainRailTile(source_tile) && !IsRailTunnelBridgeTile(source_tile)) {
+		if (surface && ((!IsPlainRailTile(source_tile) && !IsRailTunnelBridgeTile(source_tile)) ||
+				(_underground_rail_view && GetTileMaxZ(source_tile) > _rail_slice_level))) {
 			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
 			return;
 		}
@@ -3376,6 +3377,7 @@ public:
 			this->PostInstructionCommand(TRDCT_MODIFY_ITEM, item.base(), STR_TRACE_RESTRICT_ERROR_CAN_T_MODIFY_ITEM);
 			return;
 		}
+		if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) return;
 
 		if (IsDepotTypeTile(tile, TransportType::Rail)) {
 			if (stations_only) return;
