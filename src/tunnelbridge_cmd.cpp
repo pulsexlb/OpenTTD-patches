@@ -1433,7 +1433,7 @@ CommandCost CmdUndergroundRail(DoCommandFlags flags, TileIndex start, TileIndex 
 
 /** Explore physical rail from a mouth, keeping direction and height distinct at crossings. */
 static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex destination, std::vector<UndergroundRouteStep> *route, const Train *train, StationID station, const UndergroundRouteStep *from = nullptr, bool stop_before_signal = false, uint clearance = 0, bool follow_incoming = false,
-		const std::function<bool(const UndergroundRouteStep &)> *visit = nullptr)
+		const std::function<bool(const UndergroundRouteStep &)> *visit = nullptr, const UndergroundRouteStep *goal = nullptr)
 {
 	UndergroundConnections result;
 	if (route != nullptr) route->clear();
@@ -1543,6 +1543,18 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 					penalty = out.penalty;
 				}
 			}
+			const UndergroundRouteStep current{tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(out)};
+			if (goal != nullptr && current.tile == goal->tile && current.direction == goal->direction &&
+					current.entry_level == goal->entry_level && current.exit_level == goal->exit_level) {
+				route->push_back(current);
+				for (Position pos = node.position; pos != first;) {
+					const auto &previous = predecessors.at(pos);
+					route->push_back(previous.second);
+					pos = previous.first;
+				}
+				std::reverse(route->begin(), route->end());
+				return result;
+			}
 			const auto exit = TrackdirToExitdir(directed);
 			/* Detect facing and trailing junctions. A one-exit native tunnel must
 			 * never consume a branch merely because it was approached backwards. */
@@ -1595,6 +1607,18 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 void VisitBuriedRailAhead(const UndergroundRouteStep &from, const std::function<bool(const UndergroundRouteStep &)> &visit)
 {
 	SearchUnderground(from.tile, INVALID_TILE, nullptr, nullptr, StationID::Invalid(), &from, false, 0, false, &visit);
+}
+
+std::vector<UndergroundRouteStep> PlanBuriedRailToStep(const Train *train, const UndergroundRouteStep &from, const UndergroundRouteStep &goal, size_t &budget)
+{
+	std::vector<UndergroundRouteStep> route;
+	const std::function<bool(const UndergroundRouteStep &)> spend = [&budget](const auto &) {
+		if (budget == 0) return false;
+		--budget;
+		return true;
+	};
+	SearchUnderground(from.tile, INVALID_TILE, &route, train, StationID::Invalid(), &from, false, 0, false, &spend, &goal);
+	return route;
 }
 
 UndergroundConnections FindUndergroundConnections(TileIndex entrance, TileIndex destination, std::vector<UndergroundRouteStep> *route, const Train *train)

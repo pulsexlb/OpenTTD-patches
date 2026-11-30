@@ -8494,3 +8494,36 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Underground yielding - stacked signal i
 		CHECK(Resource(lane) != nullptr);
 	}
 }
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground yielding - failed siding block keeps the owned prefix and original plan")
+{
+	using Step = UndergroundRouteStep;
+	constexpr int16_t z = -2;
+	const std::vector<Step> normal{
+		{TileXY(7, 10), TRACKDIR_X_SW, z, z},
+		{TileXY(8, 10), TRACKDIR_X_SW, z, z},
+		{TileXY(9, 10), TRACKDIR_X_SW, z, z},
+	};
+	const auto turn = TrackEnterdirToTrackdir(TRACK_RIGHT, DiagDirection::SW);
+	const std::vector<Step> siding{
+		{TileXY(8, 10), turn, z, z},
+		{TileXY(8, 11), TrackEnterdirToTrackdir(TRACK_Y, DiagDirection::SE), z, z},
+		{TileXY(8, 12), TrackEnterdirToTrackdir(TRACK_LEFT, DiagDirection::SE), z, z},
+		{TileXY(9, 12), TRACKDIR_X_SW, z, z},
+	};
+	UndergroundReservations reservations;
+	REQUIRE(siding.front().Continues(normal.front()));
+	REQUIRE(reservations.Restore(slow->index, normal, 0, 1));
+	REQUIRE(reservations.Restore(fast->index, {siding[1]}, 0));
+	CHECK_FALSE(reservations.TryReplaceUnreservedSuffixAndExtend(slow->index, siding));
+	const auto &claim = reservations.Claims().at(slow->index);
+	CHECK(claim.end == 1);
+	CHECK(std::ranges::equal(claim.route, normal, [](const Step &a, const Step &b) {
+		return std::tie(a.tile, a.direction, a.entry_level, a.exit_level) == std::tie(b.tile, b.direction, b.entry_level, b.exit_level);
+	}));
+	CHECK(reservations.IsDirectionReserved(normal.front().tile, z, TRACKDIR_X_SW));
+	REQUIRE(reservations.ReleaseThrough(fast->index, 1));
+	CHECK(reservations.TryReplaceUnreservedSuffixAndExtend(slow->index, siding));
+	CHECK(claim.end == siding.size() + 1);
+	CHECK(claim.route.back().tile == siding.back().tile);
+}

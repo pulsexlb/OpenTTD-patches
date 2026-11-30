@@ -42,6 +42,7 @@
 #include "newgrf_debug.h"
 #include "framerate_type.h"
 #include "tracerestrict.h"
+#include "tracerestrict_overtaking.h"
 #include "tracerestrict_early_route.h"
 #include "tbtr_template_vehicle_func.h"
 #include "autoreplace_func.h"
@@ -1608,7 +1609,7 @@ static bool WaitAtBuriedSignal(Train *train)
 				if (rail != _buried_tracks.end() && (depot || rail->second.facility != train->current_order.GetDestination().base() || train->last_station_visited == train->current_order.GetDestination().ToStationID())) ExtendUndergroundStationJourney(train);
 			}
 			if (claim.end < claim.route.size()) {
-				if (needs_following_block && !_underground_reservations.ExtendAtSignal(train->index) &&
+				if (needs_following_block && !ExtendBuriedAutoYieldReservation(train) &&
 						ReplanBlockedUndergroundSignal(train)) {
 					_underground_reservations.ExtendAtSignal(train->index);
 				}
@@ -11455,7 +11456,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						gp.y = v->y_pos + dy;
 						gp.new_tile = TileVirtXY(gp.x, gp.y);
 						if (v->IsMovingFront() && it->second.end < path.size() && gp.new_tile == path[it->second.end].tile &&
-								!_underground_reservations.ExtendAtSignal(consist->index)) {
+								!ExtendBuriedAutoYieldReservation(consist)) {
 							consist->cur_speed = 0;
 							consist->subspeed = 0;
 							return false;

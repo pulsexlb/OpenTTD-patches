@@ -3,6 +3,7 @@
 #define UNDERGROUND_RESERVATION_H
 
 #include <set>
+#include <span>
 
 #include "underground_rail.h"
 #include "vehicle_type.h"
@@ -37,7 +38,7 @@ class UndergroundReservations {
 		return route.size();
 	}
 
-	bool Free(const std::vector<UndergroundRouteStep> &route, size_t first, size_t end) const
+	bool Free(std::span<const UndergroundRouteStep> route, size_t first, size_t end) const
 	{
 		for (size_t i = first; i < end; ++i) {
 			const auto [a, b] = this->occupied.equal_range(route[i].tile);
@@ -61,6 +62,8 @@ class UndergroundReservations {
 
 public:
 	const auto &Claims() const { return this->claims; }
+
+	bool IsFree(std::span<const UndergroundRouteStep> route) const { return this->Free(route, 0, route.size()); }
 	uint8_t GetSignalAspect(TileIndex tile, int level, Trackdir td) const;
 
 	/** Can the entire train wait before the first protected underground signal? */
@@ -206,6 +209,19 @@ public:
 		std::vector<UndergroundRouteStep> previous(claim.route.begin() + claim.end, claim.route.end());
 		claim.route.resize(claim.end);
 		if (this->Append(owner, suffix)) return true;
+		claim.route.insert(claim.route.end(), previous.begin(), previous.end());
+		return false;
+	}
+
+	/** Try reserving a different continuation without cancelling any owned rail.
+	 * On a failed block/signalling check, recover the original planned suffix. */
+	bool TryReplaceUnreservedSuffixAndExtend(VehicleID owner, const std::vector<UndergroundRouteStep> &suffix)
+	{
+		auto &claim = this->claims.at(owner);
+		std::vector<UndergroundRouteStep> previous(claim.route.begin() + claim.end, claim.route.end());
+		if (!this->ReplaceUnreservedSuffix(owner, suffix)) return false;
+		if (this->ExtendAtSignal(owner)) return true;
+		claim.route.resize(claim.end);
 		claim.route.insert(claim.route.end(), previous.begin(), previous.end());
 		return false;
 	}

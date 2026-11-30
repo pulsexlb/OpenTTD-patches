@@ -30,6 +30,7 @@ void AutoYieldSettingsChanged();
 void AutoYieldSlotVacated(TraceRestrictSlotID slot, VehicleID vehicle);
 void UpdateAutoYieldSlotSignals(const TraceRestrictSlot *slot);
 void AutoYieldGameTick();
+bool ExtendBuriedAutoYieldReservation(const Train *train);
 bool EvaluateAutoYield(const Train *train, uint16_t slot, AutoYieldCondition condition, bool invert = false);
 void ExecuteAutoYield(const Train *train, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out, uint16_t area, AutoYieldRole role, bool &ignore_pathfinder_penalty);
 #endif

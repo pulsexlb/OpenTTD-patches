@@ -259,7 +259,13 @@ uint DetectionSpeed(const Area &area, const Train *v)
 	for (const Binding &binding : area.bindings) {
 		if (binding.role != AutoYieldRole::Approach) continue;
 		const TileIndex tile = GetTraceRestrictRefIdTileIndex(binding.ref);
-		const uint cap = binding.speed_cap != 0 ? binding.speed_cap : GetRailTypeInfo(GetRailTypeByTrack(tile, GetTraceRestrictRefIdTrack(binding.ref)))->max_speed;
+		RailType type = INVALID_RAILTYPE;
+		if (binding.level == INT16_MIN) {
+			type = GetRailTypeByTrack(tile, GetTraceRestrictRefIdTrack(binding.ref));
+		} else if (const auto rail = _buried_tracks.find({binding.level, tile}); rail != _buried_tracks.end()) {
+			type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->second.label));
+		}
+		const uint cap = binding.speed_cap != 0 ? binding.speed_cap : type != INVALID_RAILTYPE ? GetRailTypeInfo(type)->max_speed : 0;
 		if (cap != 0) speed = std::min(speed, cap);
 	}
 	return speed;
@@ -3303,6 +3309,7 @@ void AutoYieldSettingsChanged()
 			if (area.pending == nullptr) continue;
 			const auto occupants = area.pending->occupants;
 			for (const auto id : occupants) area.detection->VacateByID(id);
+			for (const auto &[ref, lane] : area.buried_lanes) lane->Clear();
 		}
 		for (auto &[key, area] : areas) {
 			if (area.pending != nullptr) {
@@ -3712,12 +3719,217 @@ bool EvaluateAutoYield(const Train *v, uint16_t id, AutoYieldCondition condition
 	return result != invert;
 }
 
+
+static TraceRestrictSignalRef BuriedYieldSignal(const UndergroundRouteStep &step)
+{
+	return {MakeTraceRestrictRefId(step.tile, TrackdirToTrack(step.direction)), std::min(step.entry_level, step.exit_level)};
+}
+
+static bool BuriedYieldMarkerMatches(const Binding &marker, const UndergroundRouteStep &step)
+{
+	return marker.td == step.direction && marker.Signal() == BuriedYieldSignal(step);
+}
+
+static UndergroundRouteStep BuriedYieldStep(const Binding &marker)
+{
+	const TileIndex tile = GetTraceRestrictRefIdTileIndex(marker.ref);
+	const auto &rail = _buried_tracks.at({marker.level, tile});
+	const auto travel = TrackdirToExitdir(marker.td);
+	const bool ramp = rail.uphill != DiagDirection::Invalid;
+	return {tile, marker.td, static_cast<int16_t>(marker.level + (ramp && travel != rail.uphill)),
+			static_cast<int16_t>(marker.level + (ramp && travel == rail.uphill))};
+}
+
+static uint BuriedYieldLength(std::span<const UndergroundRouteStep> route)
+{
+	uint len = 0;
+	for (const auto &step : route) len += IsDiagonalTrackdir(step.direction) ? TILE_SIZE : TILE_SIZE / 2;
+	return len;
+}
+
+static auto BuriedYieldFront(const Train *v, std::span<const UndergroundRouteStep> booked)
+{
+	const auto *front = v->GetMovingFront();
+	return std::ranges::find_if(booked, [front](const auto &step) {
+		return step.MatchesPosition(TileVirtXY(front->x_pos, front->y_pos), front->z_pos);
+	});
+}
+
+static bool BuriedYieldRoutesOverlap(std::span<const UndergroundRouteStep> a, std::span<const UndergroundRouteStep> b, bool directed)
+{
+	return std::ranges::any_of(a, [&](const auto &left) {
+		return std::ranges::any_of(b, [&](const auto &right) {
+			return (!directed || left.direction == right.direction) && left.ConflictsWith(right);
+		});
+	});
+}
+
+/** Use the actual selected routes and the reserved rear boundary. A front which
+ * passed the merge can still own the rail needed by the siding's departure. */
+static std::vector<VehicleID> BuriedYieldFollowers(const Area &area, const Train *slow,
+		std::span<const UndergroundRouteStep> shared, const UndergroundRouteStep *main = nullptr, uint slow_distance = 0)
+{
+	std::vector<VehicleID> result;
+	if (shared.empty() || area.detection->occupants.size() > MAX_PARTICIPANTS) return result;
+	const auto &claims = _underground_reservations.Claims();
+	for (const VehicleID id : area.detection->occupants) {
+		const auto *fast = GetTrain(id);
+		if (fast == slow || !Active(fast, true) || !HigherPriority(area, fast, slow, area.percent)) continue;
+		const auto found = claims.find(id);
+		if (found == claims.end()) continue;
+		const auto &claim = found->second;
+		const auto route = std::span(claim.route).subspan(claim.first);
+		const auto window = route.first(std::min(route.size(), MAX_ROUTE_NODES));
+		if (main != nullptr) {
+			const auto front = BuriedYieldFront(fast, window.first(std::min(window.size(), claim.end - claim.first)));
+			const auto main_piece = std::ranges::find_if(window, [main](const auto &step) {
+				return step.direction == main->direction && BuriedYieldSignal(step) == BuriedYieldSignal(*main);
+			});
+			if (front == window.begin() + std::min(window.size(), claim.end - claim.first) || main_piece == window.end() || front > main_piece) continue;
+			const uint fast_distance = BuriedYieldLength(std::span(front, main_piece));
+			if (fast_distance <= slow_distance) continue;
+		}
+		if (BuriedYieldRoutesOverlap(shared, window, true)) result.push_back(id);
+	}
+	return result;
+}
+
+static std::span<const UndergroundRouteStep> BuriedYieldDeparture(const Area &area, std::span<const UndergroundRouteStep> route)
+{
+	route = route.first(std::min(route.size(), MAX_ROUTE_NODES));
+	const auto clear = std::ranges::find_if(route, [&](const auto &step) {
+		return std::ranges::any_of(area.bindings, [&](const auto &b) {
+			return b.role == AutoYieldRole::Clear && BuriedYieldMarkerMatches(b, step);
+		});
+	});
+	return clear != route.end() ? std::span(route.begin(), std::next(clear)) : std::span<const UndergroundRouteStep>{};
+}
+
+static bool BuriedYieldHasLane(const Area &area, VehicleID id)
+{
+	return std::ranges::any_of(area.buried_lanes, [id](const auto &lane) { return lane.second->IsOccupant(id); });
+}
+
+/** Record obligations using the existing persisted per-lane slots. PBS itself
+ * remains authoritative for occupied rail and each signal program. */
+static void UpdateBuriedYieldTargets(const Area &area, const Train *v, std::span<const UndergroundRouteStep> departure)
+{
+	const auto followers = BuriedYieldFollowers(area, v, departure);
+	for (const auto &[signal, lane] : area.buried_lanes) {
+		if (!lane->IsOccupant(v->index)) continue;
+		auto *targets = area.buried_targets.at(signal);
+		const auto previous = targets->occupants;
+		for (const VehicleID id : previous) if (std::ranges::find(followers, id) == followers.end()) targets->VacateByID(id);
+		for (const VehicleID id : followers) targets->Occupy(GetTrain(id));
+	}
+}
+
+/** Prove a path via a marked siding and exit back into the selected route.
+ * Own only the first native PBS block, retaining the original prefix and order. */
+static bool TryBuriedYieldLane(const Area &area, const Train *v, UndergroundRouteStep pivot,
+		const std::vector<UndergroundRouteStep> &usual, UndergroundRouteStep main, uint slow_distance)
+{
+	const auto until_clear = BuriedYieldDeparture(area, usual);
+	if (until_clear.empty()) return false;
+	size_t budget = MAX_PROBE_NODES_PER_EVALUATION;
+	for (const auto &[signal, lane] : area.buried_lanes) {
+		if (area.exit_only || !lane->occupants.empty()) continue;
+		const auto entry = std::ranges::find_if(area.bindings, [&](const auto &b) { return b.Signal() == signal && b.role == AutoYieldRole::Siding; });
+		if (entry == area.bindings.end()) continue;
+		auto ingress = PlanBuriedRailToStep(v, pivot, BuriedYieldStep(*entry), budget);
+		if (ingress.empty() || BuriedYieldRoutesOverlap(ingress, std::span(&main, 1), false)) continue;
+		for (const auto &exit : area.bindings) {
+			if (exit.role != AutoYieldRole::Exit) continue;
+			auto parking = PlanBuriedRailToStep(v, ingress.back(), BuriedYieldStep(exit), budget);
+			if (parking.size() < 2) continue;
+			const auto stand = std::span(parking).first(parking.size() - 1);
+			if (BuriedYieldLength(stand) < v->gcache.cached_total_length + TILE_SIZE ||
+					BuriedYieldRoutesOverlap(stand, until_clear, false) ||
+					!_underground_reservations.IsFree(ingress) || !_underground_reservations.IsFree(stand)) continue;
+			/* If PBS may stop within the siding, the first stop must fit the
+			 * consist beyond the entrance. There is no moving of occupied rail. */
+			uint stand_length = TILE_SIZE;
+			bool too_short = false;
+			for (const auto &step : stand) {
+				const auto rail = _buried_tracks.find({BuriedYieldSignal(step).level, step.tile});
+				if (rail != _buried_tracks.end() && HasBit(rail->second.signals, step.direction) &&
+						stand_length < v->gcache.cached_total_length + TILE_SIZE) {
+					too_short = true;
+					break;
+				}
+				stand_length += IsDiagonalTrackdir(step.direction) ? TILE_SIZE : TILE_SIZE / 2;
+			}
+			if (too_short) continue;
+			auto departure = PlanBuriedRailToStep(v, parking.back(), until_clear.back(), budget);
+			if (departure.empty()) continue;
+			departure.insert(departure.begin(), parking.back());
+			if (BuriedYieldFollowers(area, v, departure, &main, slow_distance).empty()) continue;
+			auto alternate = ingress;
+			alternate.insert(alternate.end(), stand.begin(), stand.end());
+			alternate.insert(alternate.end(), departure.begin(), departure.end());
+			alternate.insert(alternate.end(), usual.begin() + until_clear.size(), usual.end());
+			if (!lane->Occupy(v)) continue;
+			if (_underground_reservations.TryReplaceUnreservedSuffixAndExtend(v->index, alternate)) {
+				UpdateBuriedYieldTargets(area, v, departure);
+				Debug(yapf, 6, "Buried auto yield area={} train={} lane={} level={}", area.id, v->index, signal.ref, signal.level);
+				return true;
+			}
+			lane->VacateByID(v->index);
+		}
+	}
+	return false;
+}
+
+bool ExtendBuriedAutoYieldReservation(const Train *v)
+{
+	auto &reservations = _underground_reservations;
+	const auto &claim = reservations.Claims().at(v->index);
+	if (!_settings_game.vehicle.automatic_yield || dirty || buried_areas.empty() ||
+			claim.end >= claim.route.size() || !Active(v)) return reservations.ExtendAtSignal(v->index);
+	std::vector<TraceRestrictSlotID> memberships;
+	TraceRestrictGetVehicleSlots(v->index, memberships);
+	for (const auto id : memberships) {
+		const auto *slot = TraceRestrictSlot::GetIfValid(id);
+		if (slot == nullptr || slot->automatic_yield_area != 0) continue;
+		const auto found = buried_areas.find({CompanyID{slot->owner}, id.base()});
+		if (found == buried_areas.end() || !found->second.enabled) continue;
+		const auto &area = found->second;
+		const auto route = std::span(claim.route);
+		const auto unreserved = route.subspan(claim.end);
+		const auto head = BuriedYieldFront(v, route.subspan(claim.first, claim.end - claim.first));
+		if (head == route.begin() + claim.end) break;
+		if (BuriedYieldHasLane(area, v->index)) {
+			if (std::ranges::any_of(area.bindings, [&](const auto &b) { return b.role == AutoYieldRole::Exit && BuriedYieldMarkerMatches(b, unreserved.front()); })) {
+				UpdateBuriedYieldTargets(area, v, BuriedYieldDeparture(area, unreserved));
+			}
+			continue;
+		}
+		const auto main = std::ranges::find_if(unreserved.first(std::min(unreserved.size(), MAX_ROUTE_NODES)), [&](const auto &step) {
+			return std::ranges::any_of(area.bindings, [&](const auto &b) { return b.role == AutoYieldRole::Main && BuriedYieldMarkerMatches(b, step); });
+		});
+		if (main >= unreserved.begin() + std::min(unreserved.size(), MAX_ROUTE_NODES)) continue;
+		const auto usual = BuriedYieldDeparture(area, unreserved);
+		if (usual.empty()) continue;
+		if (v->current_order.IsBaseStationOrder() && std::ranges::any_of(usual, [&](const auto &step) {
+			const auto rail = _buried_tracks.find({BuriedYieldSignal(step).level, step.tile});
+			return rail != _buried_tracks.end() && rail->second.facility == v->current_order.GetDestination().base();
+		})) continue; // The original stop must remain beyond the rejoin.
+		const uint slow_distance = BuriedYieldLength(std::span(head, main));
+		if (BuriedYieldFollowers(area, v, usual, &*main, slow_distance).empty()) continue;
+		/* A failed trial can reallocate the claim's route while restoring the
+		 * old suffix. Keep independent copies for the remaining lane probes. */
+		const std::vector<UndergroundRouteStep> usual_suffix(unreserved.begin(), unreserved.end());
+		if (TryBuriedYieldLane(area, v, route[claim.end - 1], usual_suffix, *main, slow_distance)) return true;
+	}
+	return reservations.ExtendAtSignal(v->index);
+}
+
 /** A detector may publish membership only through a committed block or a
  * physical crossing. The native slot transaction also covers buried PBS. */
 static void ExecuteBuriedYieldDetector(const Train *v, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out, uint16_t id, AutoYieldRole role)
 {
 	if (dirty || !input.buried_signal_facing || input.buried_signal_level == INT16_MIN ||
-			(role != AutoYieldRole::Approach && role != AutoYieldRole::Clear)) return;
+			(role != AutoYieldRole::Approach && role != AutoYieldRole::Exit && role != AutoYieldRole::Clear)) return;
 	const auto *slot = TraceRestrictSlot::GetIfValid(id);
 	if (slot == nullptr) return;
 	const auto found = buried_areas.find({CompanyID{slot->owner}, id});
@@ -3734,6 +3946,21 @@ static void ExecuteBuriedYieldDetector(const Train *v, const TraceRestrictProgra
 		return;
 	}
 	if (!_settings_game.vehicle.automatic_yield || !Active(v, true)) return;
+	if (role == AutoYieldRole::Exit) {
+		if ((permissions & TRPISP_ACQUIRE_TEMP_STATE) && BuriedYieldHasLane(area, v->index)) {
+			const auto &claims = _underground_reservations.Claims();
+			const auto claim = claims.find(v->index);
+			if (claim != claims.end() && claim->second.end < claim->second.route.size()) {
+				const auto departure = std::span(claim->second.route).subspan(claim->second.end);
+				if (!BuriedYieldMarkerMatches(*marker, departure.front())) return;
+				const bool existing = std::ranges::any_of(area.buried_lanes, [&](const auto &item) {
+					return item.second->IsOccupant(v->index) && !area.buried_targets.at(item.first)->occupants.empty();
+				});
+				if (existing || !BuriedYieldFollowers(area, v, BuriedYieldDeparture(area, departure)).empty()) out.flags |= TRPRF_WAIT_AT_PBS;
+			}
+		}
+		return;
+	}
 	if (permissions & (TRPISP_RELEASE_FRONT | TRPISP_RELEASE_BACK)) {
 		const bool crossed = marker->registration == AutoYieldRegistration::Front ? permissions & TRPISP_RELEASE_FRONT :
 				marker->registration == AutoYieldRegistration::Tail && (permissions & TRPISP_RELEASE_BACK);

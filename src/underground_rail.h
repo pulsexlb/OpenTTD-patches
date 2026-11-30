@@ -111,6 +111,8 @@ struct Train;
 UndergroundConnections FindUndergroundConnections(TileIndex entrance, TileIndex destination = INVALID_TILE, std::vector<UndergroundRouteStep> *route = nullptr, const Train *train = nullptr);
 /** Visit directed rail pieces reachable from this piece. A false visitor result stops the search. */
 void VisitBuriedRailAhead(const UndergroundRouteStep &from, const std::function<bool(const UndergroundRouteStep &)> &visit);
+/** Plan to an exact directed rail piece, honoring the train's restrictions. */
+std::vector<UndergroundRouteStep> PlanBuriedRailToStep(const Train *train, const UndergroundRouteStep &from, const UndergroundRouteStep &goal, size_t &budget);
 bool IsFollowedTrainPartOnAdjacentLevel(const Train *part);
 bool HasIncomingUndergroundConnection(TileIndex mouth);
 bool IsTrainOnBuriedRail(const Train *part);
