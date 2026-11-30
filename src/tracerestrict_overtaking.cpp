@@ -3831,6 +3831,71 @@ static bool BuriedYieldRoutesOverlap(std::span<const UndergroundRouteStep> a, st
 	});
 }
 
+/** The entry may already be booked while the following train is still on
+ * native rail. Count its approach only if its owned native path reaches
+ * the same directed mouth as the underground claim. */
+static std::optional<uint> BuriedYieldApproachLength(const Train *v, const UndergroundRouteStep &entry)
+{
+	if (IsTrainOnBuriedRail(v->GetMovingFront()) || !IsBuriedPortal(entry) || IsBuriedPortalExit(entry)) return std::nullopt;
+	const auto direction = TrackdirToExitdir(entry.direction);
+	const auto approach = AddTileIndexDiffCWrap(entry.tile, TileIndexDiffCByDiagDir(ReverseDiagDir(direction)));
+	if (!IsValidTile(approach)) return std::nullopt;
+	const auto candidates = GetTileTrackdirBits(approach, TransportType::Rail, 0);
+	std::vector<std::pair<TileIndex, Trackdir>> path;
+	for (const Trackdir td : SetTrackdirBitIterator(candidates)) {
+		if (TrackdirToExitdir(td) != direction || GetUndergroundApproach(approach, td) != entry.tile) continue;
+		if (!GetTrainReservationPathTo(v, approach, td, MAX_ROUTE_NODES, path)) continue;
+		uint distance = 0;
+		for (const auto &[tile, heading] : path) distance += IsDiagonalTrackdir(heading) ? TILE_SIZE : TILE_SIZE / 2;
+		return distance;
+	}
+	return std::nullopt;
+}
+
+/** Link a native reservation to the first reachable mouth when the
+ * continuation is unique. At unresolved forks we wait for native PBS to
+ * choose the entrant's path before treating it as a following train. */
+static std::vector<UndergroundRouteStep> ForecastBuriedYieldEntry(const Train *v, uint &approach_length)
+{
+	const auto *front = v->GetMovingFront();
+	if (front->vehstatus.Test(VehState::Hidden) || v->IsInDepot()) return {};
+	const auto end = FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::OkayUnused);
+	if (!IsValidTile(end.tile) || !IsValidTrackdir(end.trackdir)) return {};
+	std::vector<std::pair<TileIndex, Trackdir>> prefix;
+	if (!GetTrainReservationPathTo(v, end.tile, end.trackdir, MAX_ROUTE_NODES, prefix)) return {};
+	approach_length = 0;
+	for (const auto &[tile, heading] : prefix) approach_length += IsDiagonalTrackdir(heading) ? TILE_SIZE : TILE_SIZE / 2;
+	auto tile = end.tile;
+	auto td = end.trackdir;
+	for (size_t step = prefix.size(); step < MAX_ROUTE_NODES; ++step) {
+		const auto mouth = GetUndergroundApproach(tile, td);
+		if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth)) {
+			auto route = UndergroundStationApproach(v, tile, td);
+			if (!route.empty()) return route;
+			const auto exit = PlanUndergroundExit(v, mouth, route);
+			if (exit == INVALID_TILE || route.empty()) return {};
+			const int16_t in = route.front().entry_level, out = route.back().exit_level;
+			route.insert(route.begin(), {mouth, DiagDirToDiagTrackdir(TrackdirToExitdir(td)), in, in});
+			const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
+			route.push_back({exit, DiagDirToDiagTrackdir(outward), out, out});
+			return route;
+		}
+		if (IsRailDepotTile(tile)) return {};
+		AutoYieldTrack follow(v);
+		if (!follow.Follow(tile, td)) return {};
+		auto next = follow.new_td_bits;
+		for (const Trackdir candidate : SetTrackdirBitIterator(follow.new_td_bits)) {
+			if (HasOnewaySignalBlockingTrackdir(follow.new_tile, candidate)) next &= ~TrackdirToTrackdirBits(candidate);
+		}
+		if (!HasExactlyOneBit(next)) return {};
+		tile = follow.new_tile;
+		td = FindFirstTrackdir(next);
+		if (!SignalAllowsRoute(v, tile, td, true)) return {};
+		approach_length += (IsDiagonalTrackdir(td) ? TILE_SIZE : TILE_SIZE / 2) + follow.tiles_skipped * TILE_SIZE;
+	}
+	return {};
+}
+
 /** Use the actual selected routes and the reserved rear boundary. A front which
  * passed the merge can still own the rail needed by the siding's departure. */
 static std::vector<VehicleID> BuriedYieldFollowers(const Area &area, const Train *slow,
@@ -3843,17 +3908,39 @@ static std::vector<VehicleID> BuriedYieldFollowers(const Area &area, const Train
 		const auto *fast = GetTrain(id);
 		if (fast == slow || !Active(fast, true) || !HigherPriority(area, fast, slow, area.percent)) continue;
 		const auto found = claims.find(id);
-		if (found == claims.end()) continue;
+		if (found == claims.end()) {
+			if (!area.native) continue;
+			uint distance = 0;
+			const auto forecast = ForecastBuriedYieldEntry(fast, distance);
+			if (main != nullptr) {
+				const auto main_piece = std::ranges::find_if(forecast, [main](const auto &piece) {
+					return piece.direction == main->direction && BuriedYieldSignal(piece) == BuriedYieldSignal(*main);
+				});
+				if (main_piece == forecast.end() || distance + BuriedYieldLength(std::span(forecast.begin(), main_piece)) <= slow_distance) continue;
+			}
+			const auto bounded = std::span(forecast).first(std::min(forecast.size(), MAX_ROUTE_NODES));
+			if (BuriedYieldRoutesOverlap(shared, bounded, true)) result.push_back(id);
+			continue;
+		}
 		const auto &claim = found->second;
 		const auto route = std::span(claim.route).subspan(claim.first);
 		const auto window = route.first(std::min(route.size(), MAX_ROUTE_NODES));
 		if (main != nullptr) {
-			const auto front = BuriedYieldFront(fast, window.first(std::min(window.size(), claim.end - claim.first)));
+			const auto booked = window.first(std::min(window.size(), claim.end - claim.first));
+			const auto front = BuriedYieldFront(fast, booked);
 			const auto main_piece = std::ranges::find_if(window, [main](const auto &step) {
 				return step.direction == main->direction && BuriedYieldSignal(step) == BuriedYieldSignal(*main);
 			});
-			if (front == window.begin() + std::min(window.size(), claim.end - claim.first) || main_piece == window.end() || front > main_piece) continue;
-			const uint fast_distance = BuriedYieldLength(std::span(front, main_piece));
+			if (main_piece == window.end()) continue;
+			uint fast_distance;
+			if (front == booked.end()) {
+				const auto approach = BuriedYieldApproachLength(fast, window.front());
+				if (!approach) continue;
+				fast_distance = *approach + BuriedYieldLength(std::span(window.begin(), main_piece));
+			} else {
+				if (front > main_piece) continue;
+				fast_distance = BuriedYieldLength(std::span(front, main_piece));
+			}
 			if (fast_distance <= slow_distance) continue;
 		}
 		if (BuriedYieldRoutesOverlap(shared, window, true)) result.push_back(id);
@@ -3977,8 +4064,10 @@ bool ExtendBuriedAutoYieldReservation(const Train *v)
 		const auto &area = found->second;
 		const auto route = std::span(claim.route);
 		const auto unreserved = route.subspan(claim.end);
-		const auto head = BuriedYieldFront(v, route.subspan(claim.first, claim.end - claim.first));
-		if (head == route.begin() + claim.end) break;
+		const auto booked = route.subspan(claim.first, claim.end - claim.first);
+		const auto head = BuriedYieldFront(v, booked);
+		const auto approach_length = head == booked.end() ? BuriedYieldApproachLength(v, booked.front()) : std::optional<uint>{0};
+		if (!approach_length) break;
 		if (BuriedYieldHasLane(area, v->index)) {
 			if (std::ranges::any_of(area.bindings, [&](const auto &b) { return b.role == AutoYieldRole::Exit && BuriedYieldMarkerMatches(b, unreserved.front()); })) {
 				UpdateBuriedYieldTargets(area, v, BuriedYieldDeparture(area, unreserved));
@@ -3995,7 +4084,8 @@ bool ExtendBuriedAutoYieldReservation(const Train *v)
 			const auto rail = _buried_tracks.find({BuriedYieldSignal(step).level, step.tile});
 			return rail != _buried_tracks.end() && rail->second.facility == v->current_order.GetDestination().base();
 		})) continue; // The original stop must remain beyond the rejoin.
-		const uint slow_distance = BuriedYieldLength(std::span(head, main));
+		const auto start = head == booked.end() ? booked.begin() : head;
+		const uint slow_distance = *approach_length + BuriedYieldLength(std::span(start, main));
 		if (BuriedYieldFollowers(area, v, usual, &*main, slow_distance).empty()) continue;
 		/* A failed trial can reallocate the claim's route while restoring the
 		 * old suffix. Keep independent copies for the remaining lane probes. */

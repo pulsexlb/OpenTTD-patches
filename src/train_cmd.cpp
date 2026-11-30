@@ -1795,7 +1795,7 @@ static void ExtendBuriedEntryLookAhead(Train *train)
 	}
 	/* Keep programmed signals on the normal passage and retry path. */
 	if (distance <= BuriedReservationRetryDistance(train, front->z_pos, lowest_z) &&
-			BuriedProgramFacing(path.route[path.end]) == nullptr) _underground_reservations.ExtendAtSignal(train->index);
+			BuriedProgramFacing(path.route[path.end]) == nullptr) ExtendBuriedAutoYieldReservation(train);
 }
 
 static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_surface = false)
