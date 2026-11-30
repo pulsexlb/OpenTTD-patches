@@ -38,6 +38,7 @@
 #include "../core/random_func.hpp"
 #include "../core/backup_type.hpp"
 #include "../map_func.h"
+#include "../landscape.h"
 #include "../station_map.h"
 #include "../rail_map.h"
 #include "../rail_cmd.h"
@@ -8341,4 +8342,64 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Underground signal programs - a buried 
 	input.buried_signal_owner = INVALID_OWNER;
 	clear->Execute(slow, input, result);
 	CHECK_FALSE(membership->IsOccupant(slow->index));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground route geometry - a portal on a different level does not interrupt the railway below")
+{
+	const auto entrance = TileXY(10, 10);
+	const auto exit = TileXY(20, 10);
+	const auto overlay = TileXY(15, 10);
+	for (uint x = 10; x <= 21; ++x) {
+		for (uint y : {10u, 11u}) SetTileHeight(TileXY(x, y), x > 10 && x <= 20 ? 1 : 0);
+	}
+	REQUIRE(GetInclinedSlopeDirection(GetTileSlope(entrance)) == DiagDirection::SW);
+	REQUIRE(GetInclinedSlopeDirection(GetTileSlope(exit)) == DiagDirection::NE);
+	const uint32_t label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	for (const TileIndex portal : {entrance, overlay, exit}) _unfinished_portals.emplace(portal, label);
+	const auto cleanup = scope_guard([&] {
+		for (const TileIndex portal : {entrance, overlay, exit}) _unfinished_portals.erase(portal);
+		for (uint x = 11; x < 20; ++x) {
+			for (const int level : {-1, 0}) _buried_tracks.erase({level, TileXY(x, 10)});
+		}
+	});
+	for (uint x = 11; x < 20; ++x) {
+		const auto tile = TileXY(x, 10);
+		const int16_t low = x >= 12 && x <= 18 ? -1 : 0;
+		const auto uphill = x == 12 ? DiagDirection::NE : x == 18 ? DiagDirection::SW : DiagDirection::Invalid;
+		_buried_tracks.emplace(std::pair{int(low), tile}, BuriedTrack{tile, low, label, TRACK_BIT_X, _current_company.base(), uphill});
+	}
+
+	std::vector<UndergroundRouteStep> route;
+	REQUIRE(FindUndergroundConnections(entrance, exit, &route, slow).exits.contains(exit));
+	REQUIRE(route.size() == 9);
+	CHECK(std::ranges::equal(route | std::views::transform(&UndergroundRouteStep::tile),
+			std::views::iota(11u, 20u) | std::views::transform([](uint x) { return TileXY(x, 10); })));
+	const auto &below = route[4];
+	CHECK(below.tile == overlay);
+	CHECK(below.entry_level == -1);
+	CHECK_FALSE(IsBuriedPortal(below));
+	CHECK(below.MatchesPosition(overlay, -int(TILE_HEIGHT)));
+	CHECK_FALSE(below.MatchesPosition(overlay, int(TILE_HEIGHT)));
+	CHECK(route[1].MatchesPosition(TileXY(12, 10), -int(TILE_HEIGHT / 2)));
+	CHECK(IsBuriedPortalExit({exit, TRACKDIR_X_SW, 0, 0}));
+	CHECK_FALSE(IsBuriedPortalExit({exit, TRACKDIR_X_SW, -1, -1}));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground route geometry - PBS permits overlapping coordinates only on independent rails")
+{
+	const TileIndex same_position = TileXY(12, 10);
+	const UndergroundRouteStep upper{same_position, TRACKDIR_X_SW, -1, -1};
+	const UndergroundRouteStep lower{same_position, TRACKDIR_X_NE, -2, -2};
+	const UndergroundRouteStep crossing{same_position, TRACKDIR_Y_SE, -1, -1};
+	const UndergroundRouteStep ramp{same_position, TRACKDIR_X_NE, -2, -1};
+	UndergroundReservations reservations;
+	REQUIRE(reservations.Restore(slow->index, {upper}, 0));
+	REQUIRE(reservations.Restore(medium->index, {lower}, 0));
+	CHECK_FALSE(reservations.Restore(fast->index, {crossing}, 0));
+	CHECK_FALSE(reservations.Restore(fast->index, {ramp}, 0));
+	CHECK(reservations.IsDirectionReserved(same_position, -1, upper.direction));
+	CHECK(reservations.IsDirectionReserved(same_position, -2, lower.direction));
+	REQUIRE(reservations.ReleaseThrough(slow->index, 1));
+	CHECK(reservations.IsDirectionReserved(same_position, -2, lower.direction));
+	CHECK_FALSE(reservations.IsDirectionReserved(same_position, -1, upper.direction));
 }

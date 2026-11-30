@@ -101,6 +101,7 @@ struct UndergroundRouteStep {
 	int16_t entry_level;
 	int16_t exit_level;
 
+	bool MatchesPosition(TileIndex physical_tile, int pixel_z) const;
 	bool ConflictsWith(const UndergroundRouteStep &other) const;
 	bool Continues(const UndergroundRouteStep &previous) const;
 };
@@ -136,6 +137,8 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);
 extern bool _underground_rail_view;
 extern int _rail_slice_level; ///< Absolute elevation of the local cut plane, in terrain levels.
 void SetUndergroundRailView(bool enabled, int level);
+/** A route step actually using a portal, at the elevation of its mouth. */
+bool IsBuriedPortal(const UndergroundRouteStep &step);
 /** A layered route step whose travel direction leads out onto the surface. */
 bool IsBuriedPortalExit(const UndergroundRouteStep &step);
 

@@ -127,12 +127,12 @@ public:
 
 	/** Reverse only the occupied part. The next block in the new travel
 	 * direction must be acquired normally, including after a save/reload. */
-	bool ReverseOccupied(VehicleID owner, TileIndex head)
+	bool ReverseOccupied(VehicleID owner, TileIndex head, int z)
 	{
 		const auto &claim = this->claims.at(owner);
 		const auto begin = claim.route.begin() + claim.first;
 		const auto end = claim.route.begin() + claim.end;
-		const auto front = std::find_if(begin, end, [head](const auto &step) { return step.tile == head; });
+		const auto front = std::find_if(begin, end, [head, z](const auto &step) { return step.MatchesPosition(head, z); });
 		if (front == end) return false;
 		const auto nose = std::next(front) == end ? end : std::next(front, 2);
 		std::vector<UndergroundRouteStep> footprint(begin, nose);

@@ -1574,7 +1574,7 @@ static bool WaitAtBuriedSignal(Train *train)
 		const auto retry_distance = BuriedReservationRetryDistance(train, front->z_pos, boundary.exit_level * int(TILE_HEIGHT));
 		const auto scan_tiles = train->UsingRealisticBraking() ? std::max<int64_t>(3, retry_distance / (TILE_SIZE / 2) + 2) : 16;
 		const auto begin = end - std::min<size_t>(claim.end - claim.first, scan_tiles);
-		const auto physical = std::find_if(begin, end, [here](const auto &step) { return step.tile == here; });
+		const auto physical = std::find_if(begin, end, [here, front](const auto &step) { return step.MatchesPosition(here, front->z_pos); });
 		if (physical != end) {
 			int distance = std::max(0, GetTileMarginInFrontOfTrain(front));
 			for (auto step = std::next(physical); step != end; ++step) {
@@ -1603,7 +1603,7 @@ static bool WaitAtBuriedSignal(Train *train)
 			const bool depot = train->current_order.IsType(OT_GOTO_DEPOT);
 			const auto exit = std::find_if(physical, end, IsBuriedPortalExit);
 			if (exit != end) ReserveBuriedExitAhead(train, &*physical, &*exit);
-			if (train->reverse_distance == 0 && claim.end == claim.route.size() && !_unfinished_portals.contains(last.tile) && (depot || train->current_order.IsBaseStationOrder())) {
+			if (train->reverse_distance == 0 && claim.end == claim.route.size() && !IsBuriedPortal(last) && (depot || train->current_order.IsBaseStationOrder())) {
 				const auto rail = FindBuriedTile(last.exit_level, last.tile);
 				if (rail != _buried_tracks.end() && (depot || rail->second.facility != train->current_order.GetDestination().base() || train->last_station_visited == train->current_order.GetDestination().ToStationID())) ExtendUndergroundStationJourney(train);
 			}
@@ -1612,7 +1612,7 @@ static bool WaitAtBuriedSignal(Train *train)
 						ReplanBlockedUndergroundSignal(train)) {
 					_underground_reservations.ExtendAtSignal(train->index);
 				}
-			} else if (train->cur_speed == 0 && here == claim.route.back().tile && !_unfinished_portals.contains(here) &&
+			} else if (train->cur_speed == 0 && here == claim.route.back().tile && !IsBuriedPortal(claim.route.back()) &&
 					train->current_order.IsType(OT_GOTO_STATION) && train->reverse_distance == 0 &&
 					ShouldReverseForBuriedStation(train)) {
 				/* A terminal may need a shunt beyond the crossover before the
@@ -1623,7 +1623,7 @@ static bool WaitAtBuriedSignal(Train *train)
 		}
 	}
 	const auto &boundary = claim.route[claim.end - 1];
-	if (boundary.tile != here || _unfinished_portals.contains(here)) return false;
+	if (boundary.tile != here || IsBuriedPortal(boundary)) return false;
 	const auto delta = TileIndexDiffCByDiagDir(TrackdirToExitdir(boundary.direction));
 	return TileVirtXY(front->x_pos + delta.x, front->y_pos + delta.y) != here;
 }
@@ -1641,7 +1641,7 @@ static bool CanRestoreBuriedCab(const Train *consist)
 	const int sx = (dx > 0) - (dx < 0), sy = (dy > 0) - (dy < 0);
 	const auto &path = claim->second;
 	const auto end = path.route.begin() + path.end;
-	auto piece = std::find_if(path.route.begin() + path.first, end, [&](const auto &step) { return step.tile == TileVirtXY(back->x_pos, back->y_pos); });
+	auto piece = std::find_if(path.route.begin() + path.first, end, [&](const auto &step) { return step.MatchesPosition(TileVirtXY(back->x_pos, back->y_pos), back->z_pos); });
 	for (; piece != end; ++piece) {
 		const auto heading = TileIndexDiffCByDiagDir(TrackdirToExitdir(piece->direction));
 		if (piece->entry_level != piece->exit_level || piece->entry_level * int(TILE_HEIGHT) != front->z_pos ||
@@ -1820,7 +1820,8 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 		}
 		distance = std::max(0, ahead.reservation_end_position - ahead.current_position) + TILE_SIZE;
 	} else {
-		here = std::find_if(begin, end, [tile = TileVirtXY(front->x_pos, front->y_pos)](const auto &step) { return step.tile == tile; });
+		const auto tile = TileVirtXY(front->x_pos, front->y_pos);
+		here = std::find_if(begin, end, [tile, front](const auto &step) { return step.MatchesPosition(tile, front->z_pos); });
 		if (here == end) return false;
 		distance = Clamp(GetTileMarginInFrontOfTrain(front), 0, IsDiagonalTrackdir(here->direction) ? int(TILE_SIZE) - 1 : int(TILE_SIZE / 2) - 1);
 	}
@@ -4858,7 +4859,7 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 					_settings_game.difficulty.train_flip_reverse_allowed != TrainFlipReversingAllowed::None;
 			if (consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) FreeTrainTrackReservation(consist);
 			if (flip) AdvanceWagonsBeforeSwap(moving_front);
-			if (!_underground_reservations.ReverseOccupied(consist->index, TileVirtXY(moving_front->x_pos, moving_front->y_pos))) return;
+			if (!_underground_reservations.ReverseOccupied(consist->index, TileVirtXY(moving_front->x_pos, moving_front->y_pos), moving_front->z_pos)) return;
 			if (flip) {
 				ReverseTrainSwapVehicles(first);
 				AdvanceWagonsAfterSwap(moving_front);
@@ -11387,7 +11388,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				const auto &claim = it->second;
 				const auto end = claim.route.begin() + claim.end;
 				return std::find_if(claim.route.begin() + claim.first, end, [&](const auto &step) {
-					return step.tile == gp.new_tile && !IsBuriedPortalExit(step);
+					return step.tile == gp.new_tile && IsBuriedPortal(step) && !IsBuriedPortalExit(step);
 				}) != end;
 			};
 			/* A loaded train can reach the boundary before its periodic retry.
@@ -11419,7 +11420,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				auto entry = reserved_end;
 				if (crossing_portal) {
 					entry = std::find_if(path.begin() + it->second.first, reserved_end, [&](const auto &step) {
-						return step.tile == gp.new_tile && TrackdirToExitdir(step.direction) == TrackdirToExitdir(v->GetVehicleTrackdir());
+						return step.tile == gp.new_tile && IsBuriedPortal(step) && TrackdirToExitdir(step.direction) == TrackdirToExitdir(v->GetVehicleTrackdir());
 					});
 				}
 				const bool entering = entry != reserved_end;
@@ -11440,7 +11441,9 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						v->UpdateIsDrawn();
 					} else {
 						const TileIndex here = TileVirtXY(v->x_pos, v->y_pos);
-						const auto piece = std::ranges::find(path.begin() + it->second.first, path.begin() + it->second.end, here, &UndergroundRouteStep::tile);
+						const auto piece = std::find_if(path.begin() + it->second.first, reserved_end, [&](const auto &step) {
+							return step.MatchesPosition(here, v->z_pos);
+						});
 						if (piece == path.begin() + it->second.end) return false;
 						const auto delta = TileIndexDiffCByDiagDir(TrackdirToExitdir(piece->direction));
 						const int tx = int(TileX(here) * TILE_SIZE + TILE_SIZE / 2) + delta.x * (int(TILE_SIZE / 2) + (delta.x < 0));

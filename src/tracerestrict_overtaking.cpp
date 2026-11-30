@@ -119,7 +119,17 @@ struct SplitRouteTile {
 	Trackdir td = INVALID_TRACKDIR;
 	uint distance = 0; ///< Forward distance from the moving front, in route tiles.
 	bool body = false; ///< Already occupied: a head beyond a junction is not tail clearance.
+	std::optional<UndergroundRouteStep> buried;
 };
+
+static bool OverlapSplitRouteTiles(const SplitRouteTile &a, const SplitRouteTile &b)
+{
+	if (a.buried && b.buried) return a.buried->ConflictsWith(*b.buried);
+	if (a.buried && !IsBuriedPortal(*a.buried)) return false;
+	if (b.buried && !IsBuriedPortal(*b.buried)) return false;
+	return (a.tracks & b.tracks) != TRACK_BIT_NONE || TracksOverlap(a.tracks | b.tracks);
+}
+
 struct SplitRouteProof {
 	const Area *area = nullptr;
 	const Train *train = nullptr;
@@ -864,10 +874,11 @@ const SplitRouteProof *GetSplitRouteProof(const Area &area, const Train *v, Tile
 	const Train *front = v->GetMovingFront();
 	TileIndex tile = start == INVALID_TILE ? front->tile : start;
 	Trackdir td = start == INVALID_TILE ? front->GetVehicleTrackdir() : start_td;
+	const bool starts_buried = start == INVALID_TILE && IsTrainOnBuriedRail(front);
 	YapfRailRoute selected;
-	const bool actual_route = area.clear_count > 1 && AutoYieldGetNativeRoute(v, area.id, tile, td, selected);
+	const bool actual_route = !starts_buried && area.clear_count > 1 && AutoYieldGetNativeRoute(v, area.id, tile, td, selected);
 	uint distance = 0;
-	const auto append = [&](TileIndex tile, TrackBits tracks, Trackdir td, bool body = false) {
+	const auto append = [&](TileIndex tile, TrackBits tracks, Trackdir td, bool body = false, const UndergroundRouteStep *buried = nullptr) {
 		if ((!actual_route && probe_budget_remaining == 0) || split_probe_remaining == 0 || proof.tiles.size() == MAX_ROUTE_NODES ||
 				!IsValidTile(tile) || tracks == TRACK_BIT_NONE || (tracks & ~TRACK_BIT_ALL) != TRACK_BIT_NONE) return false;
 		/* Reading an already selected corridor is not a topology search. Use
@@ -875,13 +886,44 @@ const SplitRouteProof *GetSplitRouteProof(const Area &area, const Train *v, Tile
 		 * neither cap is raised, and unknown paths still require search budget. */
 		if (!actual_route) probe_budget_remaining--;
 		split_probe_remaining--;
-		proof.tiles.push_back({tile, tracks, td, distance, body});
+		proof.tiles.push_back({tile, tracks, td, distance, body,
+				buried == nullptr ? std::nullopt : std::optional(*buried)});
 		return true;
 	};
 	/* Include every occupied body tile: an engine beyond the junction does
 	 * not make its still-conflicting tail independent of the other exit. */
+	const auto &claims = _underground_reservations.Claims();
+	const auto claim = claims.find(v->index);
+	const auto find_buried_piece = [&](const Train *part) -> const UndergroundRouteStep * {
+		if (claim == claims.end()) return nullptr;
+		const auto &path = claim->second;
+		const auto end = path.route.begin() + path.end;
+		const auto tile = TileVirtXY(part->x_pos, part->y_pos);
+		const auto piece = std::find_if(path.route.begin() + path.first, end, [&](const auto &step) {
+			return step.MatchesPosition(tile, part->z_pos);
+		});
+		return piece == end ? nullptr : &*piece;
+	};
 	for (const Train *part = v->First(); part != nullptr; part = part->Next()) {
-		if (!append(part->tile, part->track, part->GetVehicleTrackdir(), true)) return &proof;
+		if (IsTrainOnBuriedRail(part)) {
+			const auto *piece = find_buried_piece(part);
+			if (piece == nullptr || !append(piece->tile, TrackToTrackBits(TrackdirToTrack(piece->direction)), piece->direction, true, piece)) return &proof;
+		} else if (!append(part->tile, part->track, part->GetVehicleTrackdir(), true)) {
+			return &proof;
+		}
+	}
+	if (starts_buried) {
+		const auto *head = find_buried_piece(front);
+		if (head == nullptr) return &proof;
+		const auto &path = claim->second;
+		const auto *end = path.route.data() + path.end;
+		for (auto *piece = head; piece != end; ++piece) {
+			if (!append(piece->tile, TrackToTrackBits(TrackdirToTrack(piece->direction)), piece->direction, false, piece)) return &proof;
+			distance++;
+			if (IsBuriedPortalExit(*piece)) break;
+		}
+		/* This owned prefix proves overlap, but not independence beyond its end. */
+		return &proof;
 	}
 	if (actual_route) {
 		bool first_step = true;
@@ -1008,7 +1050,7 @@ std::optional<CommonConflict> FindCommonConflict(const Area &area, const Train *
 		auto found = index.find(node.tile);
 		if (found == index.end()) continue;
 		for (const auto *other : found->second) {
-			if ((node.tracks & other->tracks) == TRACK_BIT_NONE && !TracksOverlap(node.tracks | other->tracks)) continue;
+			if (!OverlapSplitRouteTiles(node, *other)) continue;
 			same_directed_track |= IsValidTrackdir(node.td) && node.td == other->td;
 			const bool directed = IsValidTrackdir(node.td) && IsValidTrackdir(other->td) &&
 					(node.td == other->td || TrackdirToExitdir(node.td) == TrackdirToExitdir(other->td));
@@ -1084,6 +1126,10 @@ bool ProvenIndependentExits(const Area &area, const Train *a, const Train *b)
 	if (first == nullptr || !first->clearance) return false;
 	const auto *second = GetSplitRouteProof(area, b);
 	if (second == nullptr || !second->clearance || first->clearance == second->clearance) return false;
+	const auto has_buried_pieces = [](const SplitRouteProof &proof) {
+		return std::ranges::any_of(proof.tiles, [](const auto &piece) { return piece.buried.has_value(); });
+	};
+	if (has_buried_pieces(*first) || has_buried_pieces(*second)) return !FindCommonConflict(area, a, b);
 	/* Sorted, bounded corridors make each pair check linear, including all
 	 * body parts sharing a tile; there is no quadratic scan on long trains. */
 	size_t i = 0, j = 0;
@@ -1705,7 +1751,9 @@ OutletProof ComputeOutlet(const Area &area, const Train *v, TileIndex start = IN
 		if (claim == claims.end()) return {};
 		const auto end = claim->second.route.begin() + claim->second.end;
 		const auto head_tile = TileVirtXY(front->x_pos, front->y_pos);
-		const auto head = std::find_if(claim->second.route.begin() + claim->second.first, end, [head_tile](const auto &step) { return step.tile == head_tile; });
+		const auto head = std::find_if(claim->second.route.begin() + claim->second.first, end, [head_tile, front](const auto &step) {
+			return step.MatchesPosition(head_tile, front->z_pos);
+		});
 		const auto exit = std::find_if(head, end, IsBuriedPortalExit);
 		if (exit == end) return {};
 		const auto distance = static_cast<uint>(exit - head + 1);
