@@ -3174,12 +3174,17 @@ STR_TQ_CHANGE :Transfers
 STR_TQ_FAST :Earliest arrival
 STR_TQ_SEATS :Available only
 STR_TQ_EMPTY :No matching service in the current forecast
+STR_TQ_LOADING :Searching passenger services…
+STR_TQ_LIMITED :Search limit reached; some connections may not be shown
+STR_TQ_FAILED :Could not start the passenger service search
 STR_TQ_START :Select departure and arrival stations, then search
 STR_TQ_STAMP :Results as of {RAW_STRING}
 STR_TQ_SOLD :Sold out
 STR_TQ_ROOM :{COMMA} seats
 STR_TQ_BUS :Walk-up bus
 STR_TQ_UNSURE :Connection unconfirmed
+STR_TQ_TOPOLOGY_ONLY :Route exists; departure and connection times unconfirmed
+STR_TQ_LINK_GRAPH :Passenger network route
 STR_TQ_TIME :Time pending
 STR_TQ_DURATION :{NUM} min
 STR_TQ_PRICE :Pay on arrival
@@ -3188,6 +3193,9 @@ STR_TQ_MARGIN :Transfer at {STATION}: {RAW_STRING}
 STR_TQ_SAME :Choose two different stations
 STR_TQ_EARLIER : · {NUM} min earlier than the fastest available direct service
 STR_TQ_RENUMBER :Continues as {RAW_STRING} · stay aboard
+STR_TQ_VERIFIED :Verified itinerary
+STR_TQ_CANDIDATES :Candidate trains · times pending
+STR_TQ_CANDIDATE :Candidate train
 STR_TQ_SERVICE :Service
 STR_TQ_TIMES :Departure / Arrival
 STR_TQ_STOCK :Seats available
