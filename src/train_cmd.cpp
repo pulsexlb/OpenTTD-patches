@@ -6781,37 +6781,31 @@ static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td
 	if (exit_tile != INVALID_TILE) {
 		CFollowTrackRail ft(v);
 		Trackdir exit_td = GetTunnelBridgeExitTrackdir(exit_tile);
+		const TraceRestrictProgram *prog = IsTunnelBridgeRestrictedSignal(exit_tile) ?
+				GetExistingTraceRestrictProgram(exit_tile, TrackdirToTrack(exit_td)) : nullptr;
+		auto allow_long_reserve = [&]() -> bool {
+			if (prog == nullptr || !(prog->actions_used_flags & TRPAUF_LONG_RESERVE)) return !long_enough;
+			TraceRestrictProgramResult out;
+			if (!long_enough) out.flags |= TRPRF_LONG_RESERVE;
+			TraceRestrictProgramInput input(exit_tile, exit_td, nullptr, nullptr);
+			if (HasBit(lookahead_state.flags, CTTLASF_STOP_FOUND)) input.input_flags.Set(TraceRestrictProgramInputFlag::PassedStop);
+			prog->Execute(v, input, out);
+			return (out.flags & TRPRF_LONG_RESERVE) != 0;
+		};
 		if (ft.Follow(exit_tile, exit_td)) {
 			const TrackBits reserved_bits = GetReservedTrackbits(ft.new_tile);
 			if ((ft.new_td_bits & TrackBitsToTrackdirBits(reserved_bits)) == TRACKDIR_BIT_NONE) {
 				/* next tile is not reserved */
 
-				bool long_reserve = !long_enough;
-				if (IsTunnelBridgeRestrictedSignal(exit_tile)) {
-					/* Test for TRPRF_LONG_RESERVE in a separate execution from TRPRF_WAIT_AT_PBS/slot operations.
-					 * This is to avoid prematurely acquiring slots on the exit signal before we try to make an exit reservation.
-					 */
-					const TraceRestrictProgram *prog = GetExistingTraceRestrictProgram(exit_tile, TrackdirToTrack(exit_td));
-					if (prog != nullptr && (prog->actions_used_flags & TRPAUF_LONG_RESERVE)) {
-						TraceRestrictProgramResult out;
-						if (long_reserve) out.flags |= TRPRF_LONG_RESERVE;
-						TraceRestrictProgramInput input(exit_tile, exit_td, nullptr, nullptr);
-						if (HasBit(lookahead_state.flags, CTTLASF_STOP_FOUND)) input.input_flags.Set(TraceRestrictProgramInputFlag::PassedStop);
-						prog->Execute(v, input, out);
-						long_reserve = (out.flags & TRPRF_LONG_RESERVE);
-					}
-					if (!long_reserve) return;
-					if (prog != nullptr && prog->actions_used_flags & (TRPAUF_WAIT_AT_PBS | TRPAUF_SLOT_ACQUIRE | TRPAUF_REVERSE_AT)) {
-						TraceRestrictProgramResult out;
-						TraceRestrictProgramInput input(exit_tile, exit_td, nullptr, nullptr);
-						input.permitted_slot_operations = TRPISP_ACQUIRE;
-						prog->Execute(v, input, out);
-						if (out.flags & (TRPRF_WAIT_AT_PBS | TRPRF_REVERSE_AT)) {
-							return;
-						}
-					}
+				/* Check permission before attempting slot acquisition. */
+				if (!allow_long_reserve()) return;
+				if (prog != nullptr && prog->actions_used_flags & (TRPAUF_WAIT_AT_PBS | TRPAUF_SLOT_ACQUIRE | TRPAUF_REVERSE_AT)) {
+					TraceRestrictProgramResult out;
+					TraceRestrictProgramInput input(exit_tile, exit_td, nullptr, nullptr);
+					input.permitted_slot_operations = TRPISP_ACQUIRE;
+					prog->Execute(v, input, out);
+					if (out.flags & (TRPRF_WAIT_AT_PBS | TRPRF_REVERSE_AT)) return;
 				}
-				if (!long_reserve) return;
 
 				const SignalState orig_exit_state = GetTunnelBridgeExitSignalState(exit_tile);
 
@@ -6846,6 +6840,16 @@ static void TryLongReserveChooseTrainTrack(Train *v, TileIndex tile, Trackdir td
 					MarkTileDirtyByTile(exit_tile, VMDF_NOT_MAP_MODE);
 				}
 			}
+		} else if (!long_enough && IsBridge(tile) && GetUndergroundApproach(exit_tile, exit_td) != INVALID_TILE &&
+				v->reverse_distance == 0 && !v->flags.Test(VehicleRailFlag::Reversing)) {
+			/* A layered mouth has no surface track for the follower. Once
+			 * inside a clear bridge, use the same exit-ramp and first-block
+			 * transaction as actual passage. */
+			Train *front = v->GetMovingFront();
+			if (front->tile != tile || !(front->track & TRACK_BIT_WORMHOLE) || !allow_long_reserve()) return;
+			/* Leave reversing programs and their slot effects to actual passage. */
+			if (prog != nullptr && prog->actions_used_flags & TRPAUF_REVERSE_AT) return;
+			if (CheckTrainStayInWormHolePathReserve(v, front, exit_tile)) FillTrainReservationLookAhead(v);
 		}
 		return;
 	}
@@ -13135,9 +13139,18 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		 * the regular long-reserve path still checks signals and occupancy. */
 		const auto *ahead = consist->lookahead.get();
 		const Train *front = consist->GetMovingFront();
+		/* The simulated bridge can be clear while its exit track is still
+		 * unreserved. Its next signal sighting may be too close to that stop
+		 * boundary, especially when there are no intermediate signals. */
+		const bool bridge_exit_pending = ahead != nullptr &&
+				IsBridgeTile(ahead->reservation_end_tile) &&
+				IsTunnelBridgeSignalSimulationEntranceTile(ahead->reservation_end_tile) &&
+				IsValidTrackdir(ahead->reservation_end_trackdir) &&
+				TrackdirEntersTunnelBridge(ahead->reservation_end_tile, ahead->reservation_end_trackdir);
 		if (consist->UsingRealisticBraking() && consist->cur_speed > 0 && ahead != nullptr &&
-				ahead->next_extend_position <= ahead->current_position && !ahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd) &&
-				!front->vehstatus.Test(VehState::Hidden) && !(front->track & TRACK_BIT_WORMHOLE) &&
+				!ahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd) &&
+				!front->vehstatus.Test(VehState::Hidden) &&
+				(bridge_exit_pending || (ahead->next_extend_position <= ahead->current_position && !(front->track & TRACK_BIT_WORMHOLE))) &&
 				!HasReservationBrakingRoom(consist, ReservationRetryMargin(consist))) {
 			TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
 		}
