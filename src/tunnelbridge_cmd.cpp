@@ -1604,9 +1604,9 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 	return result;
 }
 
-void VisitBuriedRailAhead(const UndergroundRouteStep &from, const std::function<bool(const UndergroundRouteStep &)> &visit)
+UndergroundConnections VisitBuriedRailAhead(const UndergroundRouteStep &from, const std::function<bool(const UndergroundRouteStep &)> &visit)
 {
-	SearchUnderground(from.tile, INVALID_TILE, nullptr, nullptr, StationID::Invalid(), &from, false, 0, false, &visit);
+	return SearchUnderground(from.tile, INVALID_TILE, nullptr, nullptr, StationID::Invalid(), &from, false, 0, false, &visit);
 }
 
 std::vector<UndergroundRouteStep> PlanBuriedRailToStep(const Train *train, const UndergroundRouteStep &from, const UndergroundRouteStep &goal, size_t &budget)
@@ -2127,6 +2127,7 @@ TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vecto
 
 void ConnectLaidPortals()
 {
+	AutoYieldTrackLayoutChanged();
 	if (_unfinished_portals.size() < 2) return;
 	std::vector<TileIndex> entrances;
 	for (const auto &[tile, label] : _unfinished_portals) if (IsTileOwner(tile, _current_company)) entrances.push_back(tile);

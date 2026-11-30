@@ -21,6 +21,7 @@ constexpr uint32_t AUTO_YIELD_PENDING_REF = UINT32_MAX - 1; ///< Hidden pre-entr
 bool IsAutoYieldInstruction(TraceRestrictItemType type);
 void MigrateLegacyAutoYieldSpeedCaps(TraceRestrictProgram &program);
 void InvalidateAutoYieldAreas();
+void AutoYieldTrackLayoutChanged();
 void ResetAutoYieldAreas();
 void UpdateAutoYieldAreas();
 void FlushAutoYieldAreaUpdates();
