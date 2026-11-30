@@ -564,8 +564,9 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 					case TRIT_COND_AUTO_YIELD_FULL:
 					case TRIT_COND_AUTO_YIELD_EVACUATE:
 					case TRIT_COND_AUTO_YIELD_LEAVE:
-						/* An absent membership disables both positive and negated yield conditions. */
-						result = EvaluateAutoYield(v, item.GetValue(), static_cast<AutoYieldCondition>(type - TRIT_COND_AUTO_YIELD_FASTER), condop == TRCO_ISNOT);
+						/* Native yield areas still identify their signals by surface tile and track. */
+						result = input.buried_signal_owner == INVALID_OWNER &&
+								EvaluateAutoYield(v, item.GetValue(), static_cast<AutoYieldCondition>(type - TRIT_COND_AUTO_YIELD_FASTER), condop == TRCO_ISNOT);
 						break;
 
 					case TRIT_COND_MAX_SPEED:
@@ -954,7 +955,9 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 				switch(type) {
 					case TRIT_AUTO_YIELD_AREA:
 					case TRIT_AUTO_YIELD_CLEAR:
-						ExecuteAutoYield(v, input, out, item.GetValue(), type == TRIT_AUTO_YIELD_CLEAR ? AutoYieldRole::Clear : static_cast<AutoYieldRole>(item.GetAuxField()), ignore_pathfinder_penalty);
+						if (input.buried_signal_owner == INVALID_OWNER) {
+							ExecuteAutoYield(v, input, out, item.GetValue(), type == TRIT_AUTO_YIELD_CLEAR ? AutoYieldRole::Clear : static_cast<AutoYieldRole>(item.GetAuxField()), ignore_pathfinder_penalty);
+						}
 						break;
 
 					case TRIT_PF_DENY:

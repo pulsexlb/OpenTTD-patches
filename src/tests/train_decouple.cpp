@@ -8325,3 +8325,20 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Underground signal programs - independe
 	CHECK(retained->GetReferenceCount() == 1);
 	CHECK(manage(-2, TRMDCT_PROG_RESET).Failed());
 }
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground signal programs - a buried clear instruction leaves the surface yield membership intact")
+{
+	const auto tile = TileXY(27, 10);
+	const auto *clear = GetExistingTraceRestrictProgram(tile, TRACK_X);
+	REQUIRE(clear != nullptr);
+	REQUIRE(membership->Occupy(slow));
+	TraceRestrictProgramInput input(tile, TRACKDIR_X_SW, nullptr, nullptr);
+	input.buried_signal_owner = slow->owner;
+	input.permitted_slot_operations = TRPISP_RELEASE_BACK;
+	TraceRestrictProgramResult result;
+	clear->Execute(slow, input, result);
+	CHECK(membership->IsOccupant(slow->index));
+	input.buried_signal_owner = INVALID_OWNER;
+	clear->Execute(slow, input, result);
+	CHECK_FALSE(membership->IsOccupant(slow->index));
+}
