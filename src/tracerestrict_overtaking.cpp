@@ -2887,12 +2887,17 @@ bool CheckAutoYieldBridgeLane(const Train *v, TileIndex entrance, Trackdir td, b
 	const Trackdir direction = GetTunnelBridgeExitTrackdir(exit);
 	const auto ref = MakeTraceRestrictRefId(exit, TrackdirToTrack(direction));
 	const auto *program = GetExistingTraceRestrictProgram(exit, TrackdirToTrack(direction));
-	if (program == nullptr) return true;
+	if (program == nullptr || (program->actions_used_flags & TRPAUF_PBS_RES_END_SIMULATE) == 0) return true;
+	/* Respect the branches of the bridge exit program. The probe collects
+	 * markers only, with no slot permissions and no execute-on-exit effects. */
+	std::vector<uint16_t> exit_areas;
+	TraceRestrictProgramInput probe(exit, direction, nullptr, nullptr);
+	probe.bridge_yield_exits = &exit_areas;
+	TraceRestrictProgramResult inspected;
+	program->Execute(v, probe, inspected);
 	std::vector<std::pair<const Area *, TraceRestrictSlot *>> claims;
-	for (const auto it : program->IterateInstructions()) {
-		const auto item = it.Instruction();
-		if (item.GetType() != TRIT_AUTO_YIELD_AREA || item.GetAuxField() != to_underlying(AutoYieldRole::Exit)) continue;
-		const auto *area = FindArea(v, item.GetValue());
+	for (const auto id : exit_areas) {
+		const auto *area = FindArea(v, id);
 		if (area == nullptr || !area->exit_only || !area->detection->IsOccupant(v->index)) continue;
 		const auto lane = area->lanes.find(ref);
 		const auto *binding = FindBinding(*area, ref);

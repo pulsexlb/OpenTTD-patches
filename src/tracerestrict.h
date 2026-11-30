@@ -946,6 +946,7 @@ struct TraceRestrictProgramInput {
 	TraceRestrictProgramInputSlotPermissions permitted_slot_operations; ///< Permitted slot operations
 	PreviousSignalProc *previous_signal_callback; ///< Callback to retrieve tile and direction of previous signal, may be nullptr
 	const void *previous_signal_ptr;              ///< Opaque pointer suitable to be passed to previous_signal_callback
+	std::vector<uint16_t> *bridge_yield_exits = nullptr; ///< Collect active exit markers for a bridge-entrance probe.
 
 	TraceRestrictProgramInput(TileIndex tile_, Trackdir trackdir_, PreviousSignalProc *previous_signal_callback_, const void *previous_signal_ptr_, TraceRestrictProgramInputFlags input_flags_ = {})
 			: tile(tile_), trackdir(trackdir_), input_flags(input_flags_), permitted_slot_operations(TRPISP_NONE),

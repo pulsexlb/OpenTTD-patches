@@ -955,6 +955,12 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 				switch(type) {
 					case TRIT_AUTO_YIELD_AREA:
 					case TRIT_AUTO_YIELD_CLEAR:
+						if (input.bridge_yield_exits != nullptr) {
+							if (type == TRIT_AUTO_YIELD_AREA && item.GetAuxField() == to_underlying(AutoYieldRole::Exit)) {
+								input.bridge_yield_exits->push_back(item.GetValue());
+							}
+							break;
+						}
 						ExecuteAutoYield(v, input, out, item.GetValue(), type == TRIT_AUTO_YIELD_CLEAR ? AutoYieldRole::Clear : static_cast<AutoYieldRole>(item.GetAuxField()), ignore_pathfinder_penalty);
 						break;
 
