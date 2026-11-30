@@ -94,6 +94,7 @@ struct FileStringReader : StringReader {
 	std::optional<FileHandle> fh;  ///< The file we are reading.
 	std::optional<FileHandle> fh2; ///< The file we are reading.
 	std::string file2;
+	bool reading_extra_file = false; ///< Reading the optional extra language file.
 
 	/**
 	 * Create the reader.
@@ -124,6 +125,7 @@ struct FileStringReader : StringReader {
 		if (result == nullptr && this->fh2.has_value()) {
 			this->fh = std::move(this->fh2);
 			this->fh2.reset();
+			this->reading_extra_file = true;
 			this->file = std::move(this->file2);
 			_strgen.file = this->file.c_str();
 			_strgen.cur_line = 1;
@@ -207,7 +209,7 @@ void FileStringReader::HandlePragma(std::string_view str, LanguagePackHeader &la
 			lang.num_cases++;
 		}
 	} else if (name == "override") {
-		if (this->translation) FatalError("Overrides are only allowed in the base translation.");
+		if (this->translation && !this->reading_extra_file) FatalError("Overrides are only allowed in the base or extra translation files.");
 		consumer.SkipUntilCharNotIn(StringConsumer::WHITESPACE_NO_NEWLINE);
 		std::string_view mode = consumer.ReadUntilCharIn(StringConsumer::WHITESPACE_NO_NEWLINE);
 		if (mode == "on") {
