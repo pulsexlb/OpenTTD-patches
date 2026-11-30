@@ -1549,6 +1549,7 @@ CommandCost CmdBuriedSignal(DoCommandFlags flags, TileIndex end, TileIndex start
 			AssignBit(rail->semaphore, TrackdirToTrack(dir), !remove && variant == to_underlying(SignalVariant::Semaphore));
 		}
 		if (remove) ConnectLaidPortals();
+		InvalidateAutoYieldAreas();
 		YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
 		MarkWholeScreenDirty();
 	}
@@ -1613,6 +1614,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 			}
 		}
 		ConnectLaidPortals();
+		InvalidateAutoYieldAreas();
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();
 	}

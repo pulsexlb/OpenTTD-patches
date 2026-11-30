@@ -2,6 +2,7 @@
 #ifndef UNDERGROUND_RAIL_H
 #define UNDERGROUND_RAIL_H
 
+#include <functional>
 #include <map>
 #include "tile_map.h"
 #include "direction_func.h"
@@ -101,12 +102,17 @@ struct UndergroundRouteStep {
 	int16_t entry_level;
 	int16_t exit_level;
 
+	bool MatchesPosition(TileIndex physical_tile, int pixel_z) const;
 	bool ConflictsWith(const UndergroundRouteStep &other) const;
 	bool Continues(const UndergroundRouteStep &previous) const;
 };
 
 struct Train;
 UndergroundConnections FindUndergroundConnections(TileIndex entrance, TileIndex destination = INVALID_TILE, std::vector<UndergroundRouteStep> *route = nullptr, const Train *train = nullptr);
+/** Visit directed rail pieces reachable from this piece. A false visitor result stops the search. */
+UndergroundConnections VisitBuriedRailAhead(const UndergroundRouteStep &from, const std::function<bool(const UndergroundRouteStep &)> &visit);
+/** Plan to an exact directed rail piece, honoring the train's restrictions. */
+std::vector<UndergroundRouteStep> PlanBuriedRailToStep(const Train *train, const UndergroundRouteStep &from, const UndergroundRouteStep &goal, size_t &budget);
 bool IsFollowedTrainPartOnAdjacentLevel(const Train *part);
 bool HasIncomingUndergroundConnection(TileIndex mouth);
 bool IsTrainOnBuriedRail(const Train *part);
@@ -123,6 +129,7 @@ bool WaitForBuriedWaypointRoute(const Train *train);
 std::vector<UndergroundRouteStep> UndergroundStationApproach(const Train *train, TileIndex from, Trackdir td);
 bool ShouldReverseForBuriedStation(const Train *train);
 bool ExtendUndergroundStationJourney(const Train *train);
+bool ReplanBlockedUndergroundSignal(const Train *train);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
 TileIndex FindLaidTunnelAt(TileIndex tile, int level);
 void ConnectLaidPortals();
@@ -135,6 +142,8 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);
 extern bool _underground_rail_view;
 extern int _rail_slice_level; ///< Absolute elevation of the local cut plane, in terrain levels.
 void SetUndergroundRailView(bool enabled, int level);
+/** A route step actually using a portal, at the elevation of its mouth. */
+bool IsBuriedPortal(const UndergroundRouteStep &step);
 /** A layered route step whose travel direction leads out onto the surface. */
 bool IsBuriedPortalExit(const UndergroundRouteStep &step);
 

@@ -16,6 +16,7 @@
 #include "../tunnelbridge_map.h"
 #include "../tunnelbridge.h"
 #include "../station_base.h"
+#include "../waypoint_base.h"
 #include "../underground_rail.h"
 #include "../settings_func.h"
 #include "../strings_func.h"
@@ -42,6 +43,10 @@ void AfterLoadCompanyStats()
 		if (track.facility != UINT16_MAX) {
 			if (auto *owner = Company::GetIfValid(CompanyID{track.owner})) owner->infrastructure.station++;
 		}
+	}
+
+	for (const Waypoint *wp : Waypoint::Iterate()) {
+		if (auto *owner = Company::GetIfValid(wp->owner)) owner->infrastructure.station += wp->bridge_waypoint_tiles.size();
 	}
 
 	/* Collect airport count. */

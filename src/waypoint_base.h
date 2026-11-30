@@ -25,7 +25,15 @@ bool IsUndergroundMaintenanceDepot(StationID id);
 
 struct Waypoint final : SpecializedStation<Waypoint, true> {
 	TileIndex bridge_ramp = INVALID_TILE; ///< Northern ramp of this independent deck waypoint.
+	std::vector<TileIndex> bridge_waypoint_tiles; ///< Actual deck tiles, sorted along the bridge.
+	std::vector<uint16_t> bridge_waypoint_styles; ///< Layout and NewGRF spec index for each deck tile.
 	void IndexBridgeWaypoint(bool add);
+	uint16_t GetBridgeWaypointStyle(TileIndex tile) const
+	{
+		const auto it = std::ranges::lower_bound(this->bridge_waypoint_tiles, tile);
+		assert(it != this->bridge_waypoint_tiles.end() && *it == tile);
+		return this->bridge_waypoint_styles[it - this->bridge_waypoint_tiles.begin()];
+	}
 	uint16_t town_cn = 0;          ///< The N-1th waypoint for this town (consecutive number)
 	uint16_t waypoint_flags{};     ///< Waypoint flags, see WaypointFlags
 	TileArea road_waypoint_area{}; ///< Tile area the road waypoint part covers
@@ -82,6 +90,6 @@ struct Waypoint final : SpecializedStation<Waypoint, true> {
 	}
 };
 
-Waypoint *FindDeletedWaypointCloseTo(TileIndex tile, StringID str, CompanyID cid, bool is_road);
+Waypoint *FindDeletedWaypointCloseTo(TileIndex tile, StringID str, CompanyID cid, bool is_road, TileIndex bridge_ramp = INVALID_TILE);
 
 #endif /* WAYPOINT_BASE_H */

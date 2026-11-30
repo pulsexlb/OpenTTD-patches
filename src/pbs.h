@@ -195,8 +195,12 @@ struct PBSWaitingPositionRestrictedSignalState {
 	const TraceRestrictProgram *prog = nullptr;
 	TileIndex tile = INVALID_TILE;
 	Trackdir  trackdir = INVALID_TRACKDIR;
+	TileIndex bridge_lane_entrance = INVALID_TILE;
+	Trackdir bridge_lane_direction = INVALID_TRACKDIR;
 	bool defer_test_if_slot_conditional = false;
 	bool deferred_test = false;
+
+	bool TryAcquireBridgeLane(const Train *v) const;
 
 	inline void TraceRestrictExecuteResEndSlot(const Train *v)
 	{
@@ -217,6 +221,7 @@ bool IsCoupleApproachPathClearTo(const Train *v, const Train *tgt);
 bool IsCoupleApproachPathClear(const Train *v);
 
 bool TryClearUnsignalledRailTunnelBridgeReservationAfterWreck(TileIndex tile, const Train *remaining_wreck);
+bool TryClearDetachedRailBridgeReservation(TileIndex tile);
 using TrainHoldReservation = std::vector<std::pair<TileIndex, Trackdir>>;
 /** Read the forward path only if the moving front is its unique physical anchor. */
 bool GetTrainHoldReservation(const Train *v, TrainHoldReservation &path);

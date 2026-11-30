@@ -15,6 +15,7 @@
 #include "tile_cmd.h"
 #include "bridge_map.h"
 #include "waypoint_base.h"
+#include "waypoint_func.h"
 #include "roadstop_base.h"
 #include "newgrf_badge.h"
 #include "newgrf_cargo.h"
@@ -390,6 +391,21 @@ uint32_t StationScopeResolver::GetNearbyStationInfo(uint32_t parameter, StationS
 					const int pos = extent(-along), row = extent(-across);
 					return GetPlatformInfo(*this->deck_layout, row + 1 + extent(across), pos + 1 + extent(along), row, pos, variable == 0x46 || variable == 0x47);
 				}
+				if (const auto *wp = Waypoint::GetIfValid(this->st->index); wp != nullptr) {
+					const auto along = TileOffsByAxis(this->axis);
+					const bool same_type = variable == 0x41 || variable == 0x47;
+					auto extent = [&](TileIndexDiff step) {
+						int count = 0;
+						for (TileIndex t = this->tile + step; GetBridgeWaypoint(t) == wp; t += step) {
+							const uint index = wp->GetBridgeWaypointStyle(t) >> 8;
+							if (same_type && (index == 0 || wp->speclist[index].spec != this->statspec)) break;
+							++count;
+						}
+						return count;
+					};
+					const int pos = extent(-along);
+					return GetPlatformInfo(*this->deck_layout, 1, pos + 1 + extent(along), 0, pos, variable == 0x46 || variable == 0x47);
+				}
 				const Station *station = Station::From(this->st);
 				const int height = GetBridgeHeight(GetNorthernBridgeEnd(this->tile));
 				const bool same_type = variable == 0x41 || variable == 0x47;
@@ -433,11 +449,17 @@ uint32_t StationScopeResolver::GetNearbyStationInfo(uint32_t parameter, StationS
 					style = rail->second.style;
 					axis = rail->second.bits == TRACK_BIT_X ? Axis::X : Axis::Y;
 				} else {
-					const auto *platform = GetBridgePlatform(nearby);
-					if (platform == nullptr || GetBridgeHeight(GetNorthernBridgeEnd(nearby)) != GetBridgeHeight(GetNorthernBridgeEnd(this->tile))) return UINT_MAX;
-					other = platform;
-					const auto it = std::lower_bound(platform->bridge_platform_tiles.begin(), platform->bridge_platform_tiles.end(), nearby);
-					style = platform->bridge_platform_styles[it - platform->bridge_platform_tiles.begin()];
+					if (!IsBridgeAbove(nearby) || GetBridgeHeight(GetNorthernBridgeEnd(nearby)) != GetBridgeHeight(GetNorthernBridgeEnd(this->tile))) return UINT_MAX;
+					if (const auto *wp = GetBridgeWaypoint(nearby); wp != nullptr) {
+						other = wp;
+						style = wp->GetBridgeWaypointStyle(nearby);
+					} else if (const auto *platform = GetBridgePlatform(nearby); platform != nullptr) {
+						other = platform;
+						const auto it = std::ranges::lower_bound(platform->bridge_platform_tiles, nearby);
+						style = platform->bridge_platform_styles[it - platform->bridge_platform_tiles.begin()];
+					} else {
+						return UINT_MAX;
+					}
 					axis = GetBridgeAxis(nearby);
 				}
 				const uint index = style >> 8;
@@ -467,7 +489,7 @@ uint32_t StationScopeResolver::GetNearbyStationInfo(uint32_t parameter, StationS
 					const auto ramp = GetNorthernBridgeEnd(this->tile);
 					height = GetBridgeHeight(ramp);
 					if (!IsBridgeAbove(tile) || GetBridgeHeight(GetNorthernBridgeEnd(tile)) != height) return GetNearbyTileInformation(tile, this->ro.grffile->grf_version >= 8, extra.mask);
-					type = GetBridgePlatform(tile) == nullptr ? TileType::TunnelBridge : TileType::Station;
+					type = GetBridgePlatform(tile) != nullptr || GetBridgeWaypoint(tile) != nullptr ? TileType::Station : TileType::TunnelBridge;
 				}
 				if (this->axis == Axis::Y && HasBit(slope, to_underlying(Corner::W)) != HasBit(slope, to_underlying(Corner::E))) slope = static_cast<Slope>(slope ^ SLOPE_EW);
 				return (uint32_t(to_underlying(type)) << 24) | (uint32_t(ClampTo<uint8_t>(height * (this->ro.grffile->grf_version >= 8 ? 1 : int(TILE_HEIGHT)))) << 16) | (GetTerrainType(tile) << 10) | slope;
@@ -920,6 +942,10 @@ void DeallocateSpecFromStation(BaseStation *st, uint8_t specindex)
 	}
 	if (Station::IsExpected(st)) {
 		for (uint16_t style : Station::From(st)->bridge_platform_styles) {
+			if ((style >> 8) == specindex) return;
+		}
+	} else if (Waypoint::IsExpected(st)) {
+		for (uint16_t style : Waypoint::From(st)->bridge_waypoint_styles) {
 			if ((style >> 8) == specindex) return;
 		}
 	}

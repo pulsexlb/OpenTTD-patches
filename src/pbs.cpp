@@ -20,6 +20,7 @@
 #include "newgrf_station.h"
 #include "pathfinder/follow_track.hpp"
 #include "tracerestrict.h"
+#include "tracerestrict_overtaking.h"
 #include "newgrf_newsignals.h"
 #include "train_speed_adaptation.h"
 #include "bridge_signal_map.h"
@@ -347,6 +348,19 @@ bool TryClearUnsignalledRailTunnelBridgeReservationAfterWreck(TileIndex tile, co
 	return TryClearUnsignalledRailTunnelBridgeReservation(tile);
 }
 
+/** Repair an incomplete bridge reservation only when no live path can reach it. */
+bool TryClearDetachedRailBridgeReservation(TileIndex tile)
+{
+	if (!IsRailBridgeHeadTile(tile) || !HasAcrossBridgeReservation(tile) || IsTunnelBridgeWithSignalSimulation(tile)) return false;
+
+	const TileIndex other_end = GetOtherBridgeEnd(tile);
+	if (HasAcrossBridgeReservation(other_end) || IsTunnelBridgeWithSignalSimulation(other_end)) return false;
+
+	/* The wreck cleanup with no ignored vehicle also checks every attached
+	 * approach and both heads for live traffic. Clear only the across bits. */
+	return TryClearUnsignalledRailTunnelBridgeReservationAfterWreck(tile, nullptr);
+}
+
 /** Flags for FollowReservation */
 enum FollowReservationFlags {
 	FRF_NONE                 = 0,        ///< No flags
@@ -537,7 +551,7 @@ public:
 				++this->next;
 				continue;
 			}
-			const auto area = waypoint != nullptr ? waypoint->train_station : GetBridgePlatformArea(tile, station);
+			const auto area = waypoint != nullptr ? GetBridgeWaypointArea(tile, waypoint) : GetBridgePlatformArea(tile, station);
 			if (area.IsEmpty()) {
 				++this->next;
 				continue;
@@ -1600,8 +1614,24 @@ Train *GetTrainForReservation(TileIndex tile, Track track)
 					ftoti.best = GetTrainClosestToTunnelBridgeEnd(ftoti.res.tile, GetOtherTunnelBridgeEnd(ftoti.res.tile));
 				}
 			} else {
-				/* Special case for bridges/tunnels: check the other end as well. */
-				CheckTrainsOnTrack(ftoti, GetOtherTunnelBridgeEnd(ftoti.res.tile));
+				const TileIndex other = GetOtherTunnelBridgeEnd(ftoti.res.tile);
+				if (IsCustomBridgeHeadTile(ftoti.res.tile) || IsCustomBridgeHeadTile(other)) {
+					/* A curved head may use a different track from the opposite
+					 * ramp. Match the actual reserved crossing track there, so
+					 * a train's last vehicle remains visible on the exit ramp. */
+					const Trackdir into = TrackdirEntersTunnelBridge(ftoti.res.tile, ftoti.res.trackdir) ?
+						ftoti.res.trackdir : ReverseTrackdir(ftoti.res.trackdir);
+					CFollowTrackRail crossing(GetTileOwner(ftoti.res.tile), rts);
+					if (crossing.Follow(ftoti.res.tile, into) && crossing.is_bridge && crossing.new_tile == other) {
+						const auto tracks = crossing.new_td_bits & TrackBitsToTrackdirBits(GetAcrossBridgeReservationTrackBits(other));
+						if (HasExactlyOneBit(tracks)) {
+							ftoti.res = PBSTileInfo(other, FindFirstTrackdir(tracks), false);
+							CheckTrainsOnTrack(ftoti, other);
+						}
+					}
+				} else {
+					CheckTrainsOnTrack(ftoti, other);
+				}
 			}
 			if (ftoti.best != nullptr) return ftoti.best;
 		}
@@ -2360,6 +2390,12 @@ void PBSWaitingPositionRestrictedSignalState::TraceRestrictExecuteResEndSlotIntl
 	}
 }
 
+bool PBSWaitingPositionRestrictedSignalState::TryAcquireBridgeLane(const Train *v) const
+{
+	return this->bridge_lane_entrance == INVALID_TILE ||
+			CheckAutoYieldBridgeLane(v, this->bridge_lane_entrance, this->bridge_lane_direction, true);
+}
+
 bool IsWaitingPositionFreeTraceRestrictExecute(const TraceRestrictProgram *prog, const Train *v, TileIndex tile, Trackdir trackdir)
 {
 	if (prog != nullptr && prog->actions_used_flags & TRPAUF_PBS_RES_END_WAIT) {
@@ -2427,6 +2463,13 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 
 	if (IsTunnelBridgeSignalSimulationEntranceTile(tile) && IsTrackAcrossTunnelBridge(tile, TrackdirToTrack(trackdir))) {
 		bool free = pbs_res_end_wait_test(tile, trackdir, true);
+		if (free && IsBridgeTile(tile) && TrackdirEntersTunnelBridge(tile, trackdir)) {
+			free = CheckAutoYieldBridgeLane(v, tile, trackdir, false);
+			if (free && restricted_signal_state != nullptr) {
+				restricted_signal_state->bridge_lane_entrance = tile;
+				restricted_signal_state->bridge_lane_direction = trackdir;
+			}
+		}
 		if (free && IsTunnelBridgeSignalSimulationBidirectional(tile)) {
 			TileIndex other_end = GetOtherTunnelBridgeEnd(tile);
 			if (HasAcrossTunnelBridgeReservation(other_end) && GetTunnelBridgeExitSignalState(other_end) == SignalState::Red) return false;

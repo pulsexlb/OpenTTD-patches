@@ -252,8 +252,9 @@ static void PlaceRail_Waypoint(TileIndex tile)
 {
 	const TileIndex deck = GetRailBridgeDeckBelowCursor();
 	if (deck != INVALID_TILE) {
-		Command<Commands::BridgePlatform>::Post(_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_PART_OF_STATION : STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT,
-				deck, 1, _remove_button_clicked, StationID::Invalid(), true, STAT_CLASS_WAYP, 0, 1);
+		const Axis axis = GetBridgeAxis(deck);
+		VpStartPlaceSizing(deck, axis == Axis::X ? VPM_FIX_Y : VPM_FIX_X,
+				_remove_button_clicked ? DDSP_REMOVE_STATION : DDSP_BUILD_STATION, GetNorthernBridgeEnd(deck));
 		return;
 	}
 	if (_remove_button_clicked) {
@@ -321,6 +322,27 @@ static void PlaceBridgePlatform(TileIndex tile, uint8_t length, bool remove, uin
 	}
 	TileIndex first = tile == ramp ? ramp + TileOffsByAxis(axis) : tile == other ? other - TileOffsByAxis(axis) * length : tile;
 	ShowSelectStationIfNeeded(TileArea(first, axis == Axis::X ? length : tracks, axis == Axis::Y ? length : tracks), place);
+}
+
+static void PlaceBridgeWaypoint(TileIndex tile, uint8_t length, bool remove)
+{
+	const bool adjacent = _ctrl_pressed;
+	const auto selection = _waypoint_gui;
+	auto place = [=](bool test, StationID join) {
+		const auto cls = remove ? STAT_CLASS_WAYP : selection.sel_class;
+		const auto spec = remove ? 0 : selection.sel_type;
+		if (test) return Command<Commands::BridgePlatform>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BridgePlatform>()),
+				tile, length, remove, join, adjacent, cls, spec, 1).Succeeded();
+		return Command<Commands::BridgePlatform>::Post(remove ? STR_ERROR_CAN_T_REMOVE_RAIL_WAYPOINT : STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT,
+				CommandCallback::PlaySound_CONSTRUCTION_RAIL, tile, length, remove, join, adjacent, cls, spec, 1);
+	};
+	if (remove) {
+		place(false, StationID::Invalid());
+	} else {
+		const Axis axis = GetBridgeAxis(tile);
+		ShowSelectRailWaypointIfNeeded(TileArea(tile, axis == Axis::X ? length : 1, axis == Axis::Y ? length : 1),
+				place, INT16_MIN, GetNorthernBridgeEnd(tile));
+	}
 }
 
 static void PlaceRail_Station(TileIndex tile)
@@ -1007,6 +1029,7 @@ struct BuildRailToolbarWindow : Window {
 
 			case WID_RAT_BUILD_WAYPOINT:
 				if (started) {
+					_thd.prefer_bridge_deck = true;
 					ShowBuildWaypointPicker(this);
 				}
 				break;
@@ -1161,7 +1184,15 @@ struct BuildRailToolbarWindow : Window {
 			const int reach = _settings_game.station.station_spread - 1;
 			int low = std::max(coordinate(north) + 1, coordinate(start) - reach);
 			int high = std::min(coordinate(south) - 1, coordinate(start) + reach);
-			if (select_proc == DDSP_REMOVE_STATION) {
+			if (this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT)) {
+				const TileIndex deck = GetRailBridgeDeckBelowCursor();
+				if (deck == INVALID_TILE || GetNorthernBridgeEnd(deck) != north) return;
+				if (select_proc == DDSP_REMOVE_STATION) {
+					low = coordinate(north) + 1;
+					high = coordinate(south) - 1;
+				}
+				pt = {int(TileX(deck) * TILE_SIZE + TILE_SIZE / 2), int(TileY(deck) * TILE_SIZE + TILE_SIZE / 2)};
+			} else if (select_proc == DDSP_REMOVE_STATION) {
 				const Station *station = GetBridgePlatform(start);
 				if (station == nullptr) return;
 				const TileArea area = GetBridgePlatformArea(start, station);
@@ -1263,7 +1294,11 @@ struct BuildRailToolbarWindow : Window {
 						if (!IsBridgeAbove(start_tile) || !IsBridgeAbove(end_tile) || GetNorthernBridgeEnd(start_tile) != GetNorthernBridgeEnd(end_tile)) break;
 						const uint length = DistanceManhattan(start_tile, end_tile) + 1;
 						if (length <= UINT8_MAX && (select_proc == DDSP_REMOVE_STATION || length <= _settings_game.station.station_spread)) {
-							PlaceBridgePlatform(std::min(start_tile, end_tile), length, select_proc == DDSP_REMOVE_STATION);
+							if (this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT)) {
+								PlaceBridgeWaypoint(std::min(start_tile, end_tile), length, select_proc == DDSP_REMOVE_STATION);
+							} else {
+								PlaceBridgePlatform(std::min(start_tile, end_tile), length, select_proc == DDSP_REMOVE_STATION);
+							}
 						}
 						break;
 					}

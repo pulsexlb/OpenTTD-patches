@@ -3,6 +3,7 @@
 #define UNDERGROUND_RESERVATION_H
 
 #include <set>
+#include <span>
 
 #include "underground_rail.h"
 #include "vehicle_type.h"
@@ -37,7 +38,7 @@ class UndergroundReservations {
 		return route.size();
 	}
 
-	bool Free(const std::vector<UndergroundRouteStep> &route, size_t first, size_t end) const
+	bool Free(std::span<const UndergroundRouteStep> route, size_t first, size_t end) const
 	{
 		for (size_t i = first; i < end; ++i) {
 			const auto [a, b] = this->occupied.equal_range(route[i].tile);
@@ -61,6 +62,8 @@ class UndergroundReservations {
 
 public:
 	const auto &Claims() const { return this->claims; }
+
+	bool IsFree(std::span<const UndergroundRouteStep> route) const { return this->Free(route, 0, route.size()); }
 	uint8_t GetSignalAspect(TileIndex tile, int level, Trackdir td) const;
 
 	/** Can the entire train wait before the first protected underground signal? */
@@ -127,12 +130,12 @@ public:
 
 	/** Reverse only the occupied part. The next block in the new travel
 	 * direction must be acquired normally, including after a save/reload. */
-	bool ReverseOccupied(VehicleID owner, TileIndex head)
+	bool ReverseOccupied(VehicleID owner, TileIndex head, int z)
 	{
 		const auto &claim = this->claims.at(owner);
 		const auto begin = claim.route.begin() + claim.first;
 		const auto end = claim.route.begin() + claim.end;
-		const auto front = std::find_if(begin, end, [head](const auto &step) { return step.tile == head; });
+		const auto front = std::find_if(begin, end, [head, z](const auto &step) { return step.MatchesPosition(head, z); });
 		if (front == end) return false;
 		const auto nose = std::next(front) == end ? end : std::next(front, 2);
 		std::vector<UndergroundRouteStep> footprint(begin, nose);
@@ -196,6 +199,31 @@ public:
 		}
 		claim.route.insert(claim.route.end(), suffix.begin(), suffix.end());
 		return true;
+	}
+
+	/** Replace only the unbooked route. Existing blocks and slot ownership stay intact. */
+	bool ReplaceUnreservedSuffix(VehicleID owner, const std::vector<UndergroundRouteStep> &suffix)
+	{
+		auto &claim = this->claims.at(owner);
+		if (claim.end >= claim.route.size() || suffix.empty() || !suffix.front().Continues(claim.route[claim.end - 1])) return false;
+		std::vector<UndergroundRouteStep> previous(claim.route.begin() + claim.end, claim.route.end());
+		claim.route.resize(claim.end);
+		if (this->Append(owner, suffix)) return true;
+		claim.route.insert(claim.route.end(), previous.begin(), previous.end());
+		return false;
+	}
+
+	/** Try reserving a different continuation without cancelling any owned rail.
+	 * On a failed block/signalling check, recover the original planned suffix. */
+	bool TryReplaceUnreservedSuffixAndExtend(VehicleID owner, const std::vector<UndergroundRouteStep> &suffix)
+	{
+		auto &claim = this->claims.at(owner);
+		std::vector<UndergroundRouteStep> previous(claim.route.begin() + claim.end, claim.route.end());
+		if (!this->ReplaceUnreservedSuffix(owner, suffix)) return false;
+		if (this->ExtendAtSignal(owner)) return true;
+		claim.route.resize(claim.end);
+		claim.route.insert(claim.route.end(), previous.begin(), previous.end());
+		return false;
 	}
 
 	/** At a standstill retain the physical footprint, including the nose, while

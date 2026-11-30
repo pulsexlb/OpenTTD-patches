@@ -818,6 +818,8 @@ enum class Commands : uint16_t {
 	ProgramBuriedSignal,                    ///< Edit one restriction program on a specific underground layer.
 	BuildBuriedRailVehicle,                 ///< Buy rail stock in a depot on a specified underground level.
 	CloneBuriedRailVehicle,                 ///< Clone a train into a depot on a specified underground level.
+	ManageLayeredSignal,                    ///< Manage signal programs across height layers.
+	RestoreLayeredSignal,                   ///< Restore a signal program on a selected layer.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 

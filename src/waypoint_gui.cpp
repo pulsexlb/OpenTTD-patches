@@ -23,6 +23,7 @@
 #include "window_func.h"
 #include "station_base.h"
 #include "waypoint_base.h"
+#include "bridge_map.h"
 #include "waypoint_func.h"
 
 #include "waypoint_cmd.h"
@@ -72,7 +73,21 @@ private:
 			default:
 				NOT_REACHED();
 		}
+		if (!this->wp->bridge_waypoint_tiles.empty()) {
+			return this->wp->bridge_waypoint_tiles[this->wp->bridge_waypoint_tiles.size() / 2];
+		}
 		return this->wp->GetTileArea(type).GetCenterTile();
+	}
+
+	void CenterOnWaypoint(Window *window, bool instant)
+	{
+		const TileIndex tile = this->GetCenterTile();
+		if (this->wp->bridge_waypoint_tiles.empty()) {
+			ScrollWindowToTile(tile, window, instant);
+		} else {
+			ScrollWindowTo(TileX(tile) * TILE_SIZE + TILE_SIZE / 2, TileY(tile) * TILE_SIZE + TILE_SIZE / 2,
+					GetBridgePixelHeight(this->wp->bridge_ramp), window, instant);
+		}
 	}
 
 public:
@@ -156,9 +171,9 @@ public:
 		switch (widget) {
 			case WID_W_CENTER_VIEW: // scroll to location
 				if (_ctrl_pressed) {
-					ShowExtraViewportWindow(this->GetCenterTile());
+					ShowExtraViewportWindow(this->GetCenterTile(), this->wp->bridge_waypoint_tiles.empty() ? -1 : GetBridgePixelHeight(this->wp->bridge_ramp));
 				} else {
-					ScrollMainWindowToTile(this->GetCenterTile());
+					this->CenterOnWaypoint(GetMainWindow(), false);
 				}
 				break;
 
@@ -203,8 +218,11 @@ public:
 
 	void OnPlaceObject(Point pt, TileIndex tile) override
 	{
-		if (IsTileType(tile, TileType::Station)) {
-			Command<Commands::ExchangeWaypointNames>::Post(STR_ERROR_CAN_T_EXCHANGE_WAYPOINT_NAMES, this->window_number, GetStationIndex(tile));
+		const TileIndex deck = GetRailBridgeDeckBelowCursor();
+		const auto *wp = deck != INVALID_TILE ? GetBridgeWaypoint(deck) : nullptr;
+		if (wp != nullptr || IsTileType(tile, TileType::Station)) {
+			Command<Commands::ExchangeWaypointNames>::Post(STR_ERROR_CAN_T_EXCHANGE_WAYPOINT_NAMES, this->window_number,
+					wp != nullptr ? wp->index : GetStationIndex(tile));
 			ResetObjectToPlace();
 		}
 	}
@@ -248,7 +266,7 @@ public:
 			this->ReInit();
 		}
 
-		ScrollWindowToTile(this->GetCenterTile(), this, true);
+		this->CenterOnWaypoint(this, true);
 	}
 
 	void OnResize() override
@@ -258,7 +276,7 @@ public:
 			nvp->UpdateViewportCoordinates(this);
 			this->wp->UpdateVirtCoord();
 
-			ScrollWindowToTile(this->GetCenterTile(), this, true); // Re-center viewport.
+			this->CenterOnWaypoint(this, true); // Re-center viewport.
 		}
 	}
 

@@ -21,6 +21,7 @@ constexpr uint32_t AUTO_YIELD_PENDING_REF = UINT32_MAX - 1; ///< Hidden pre-entr
 bool IsAutoYieldInstruction(TraceRestrictItemType type);
 void MigrateLegacyAutoYieldSpeedCaps(TraceRestrictProgram &program);
 void InvalidateAutoYieldAreas();
+void AutoYieldTrackLayoutChanged();
 void ResetAutoYieldAreas();
 void UpdateAutoYieldAreas();
 void FlushAutoYieldAreaUpdates();
@@ -30,6 +31,8 @@ void AutoYieldSettingsChanged();
 void AutoYieldSlotVacated(TraceRestrictSlotID slot, VehicleID vehicle);
 void UpdateAutoYieldSlotSignals(const TraceRestrictSlot *slot);
 void AutoYieldGameTick();
+bool ExtendBuriedAutoYieldReservation(const Train *train);
+bool CheckAutoYieldBridgeLane(const Train *train, TileIndex entrance, Trackdir td, bool commit);
 bool EvaluateAutoYield(const Train *train, uint16_t slot, AutoYieldCondition condition, bool invert = false);
 void ExecuteAutoYield(const Train *train, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out, uint16_t area, AutoYieldRole role, bool &ignore_pathfinder_penalty);
 #endif

@@ -109,7 +109,7 @@ bool _town_noise_no_update = false;
  * @return Succeeded command (if zero or one station found) or failed command (for two or more stations found).
  */
 template <class T, class F>
-CommandCost GetStationAround(TileArea ta, StationID closest_station, CompanyID company, T **st, F filter)
+CommandCost GetStationAround(TileArea ta, StationID closest_station, CompanyID company, T **st, F filter, TileIndex waypoint_bridge = INVALID_TILE)
 {
 	ta.Expand(1);
 
@@ -131,15 +131,18 @@ CommandCost GetStationAround(TileArea ta, StationID closest_station, CompanyID c
 				closest_station = deck->index;
 			}
 		}
-		if (IsTileType(tile_cur, TileType::Station)) {
-			StationID t = GetStationIndex(tile_cur);
-			if (!T::IsValidID(t) || T::Get(t)->owner != company || !filter(T::Get(t))) continue;
-			if (closest_station == StationID::Invalid()) {
-				closest_station = t;
-			} else if (closest_station != t) {
-				return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
-			}
+		StationID t;
+		if (waypoint_bridge != INVALID_TILE) {
+			const auto *wp = GetBridgeWaypoint(tile_cur);
+			if (wp == nullptr || wp->bridge_ramp != waypoint_bridge) continue;
+			t = wp->index;
+		} else {
+			if (!IsTileType(tile_cur, TileType::Station)) continue;
+			t = GetStationIndex(tile_cur);
 		}
+		if (!T::IsValidID(t) || T::Get(t)->owner != company || !filter(T::Get(t))) continue;
+		if (closest_station != StationID::Invalid() && closest_station != t) return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
+		closest_station = t;
 	}
 	*st = (closest_station == StationID::Invalid()) ? nullptr : T::Get(closest_station);
 	return CommandCost();
@@ -1457,7 +1460,7 @@ void GetStationLayout(uint8_t *layout, uint numtracks, uint plat_len, const Stat
  * @return command cost with the error or 'okay'
  */
 template <class T, class F>
-CommandCost FindJoiningBaseStation(StationID existing_station, StationID station_to_join, bool adjacent, TileArea ta, T **st, StringID error_message, F filter)
+CommandCost FindJoiningBaseStation(StationID existing_station, StationID station_to_join, bool adjacent, TileArea ta, T **st, StringID error_message, F filter, TileIndex waypoint_bridge = INVALID_TILE)
 {
 	assert(*st == nullptr);
 	bool check_surrounding = true;
@@ -1482,7 +1485,7 @@ CommandCost FindJoiningBaseStation(StationID existing_station, StationID station
 
 	if (check_surrounding) {
 		/* Make sure there is no more than one other station around us that is owned by us. */
-		CommandCost ret = GetStationAround(ta, existing_station, _current_company, st, filter);
+		CommandCost ret = GetStationAround(ta, existing_station, _current_company, st, filter, waypoint_bridge);
 		if (ret.Failed()) return ret;
 	}
 
@@ -2113,6 +2116,164 @@ CommandCost CmdBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_t lev
 	return CommandCost(ExpensesType::Construction, _price[Price::BuildDepotTrain]);
 }
 
+/** Update the common waypoint bounds after changing the deck tiles. */
+static void UpdateBridgeWaypointExtent(Waypoint &wp)
+{
+	wp.rect.MakeEmpty();
+	if (wp.bridge_waypoint_tiles.empty()) {
+		wp.train_station.Clear();
+		wp.facilities.Reset(StationFacility::Train);
+		DeleteStationIfEmpty(&wp);
+	} else {
+		wp.train_station = TileArea(wp.bridge_waypoint_tiles.front(), wp.bridge_waypoint_tiles.back());
+		wp.rect.BeforeAddRect(wp.train_station.tile, wp.train_station.w, wp.train_station.h, StationRect::ADD_FORCE);
+		wp.facilities.Set(StationFacility::Train);
+		if (!wp.train_station.Contains(wp.xy)) wp.xy = wp.bridge_waypoint_tiles.front();
+		wp.IndexBridgeWaypoint(true);
+	}
+	wp.delete_ctr = 0;
+	wp.UpdateVirtCoord();
+	SetWindowClassesDirty(WindowClass::VehicleOrders);
+}
+
+static CommandCost BuildOrRemoveBridgeWaypoint(DoCommandFlags flags, TileIndex ramp, TileIndex tile, uint8_t length, bool remove,
+		StationID join, bool adjacent, StationClassID spec_class, uint16_t spec_type)
+{
+	const TileIndex other = GetOtherBridgeEnd(ramp);
+	const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(ramp));
+	const TileIndexDiff step = TileOffsByAxis(axis);
+	if (length == 0 || (!remove && length > _settings_game.station.station_spread) || !IsBridgeAbove(tile) ||
+			length > DistanceManhattan(tile, other)) return CMD_ERROR;
+	const TileArea area(tile, axis == Axis::X ? length : 1, axis == Axis::Y ? length : 1);
+	if (TileAddWrap(tile, area.w - 1, area.h - 1) == INVALID_TILE) return CMD_ERROR;
+
+	StationID existing = StationID::Invalid();
+	std::set<StationID> affected;
+	uint changed = 0;
+	for (TileIndex part : area) {
+		if (!IsBridgeAbove(part) || GetNorthernBridgeEnd(part) != ramp) return CMD_ERROR;
+		auto *wp = GetBridgeWaypoint(part);
+		if (remove) {
+			if (wp == nullptr) continue;
+			affected.insert(wp->index);
+			++changed;
+		} else {
+			if (GetBridgePlatform(part) != nullptr) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+			if (wp == nullptr) {
+				++changed;
+				continue;
+			}
+			if (existing != StationID::Invalid() && existing != wp->index) return CommandCost(STR_ERROR_WAYPOINT_ADJOINS_MORE_THAN_ONE_EXISTING);
+			existing = wp->index;
+		}
+	}
+
+	if (auto free = TunnelBridgeIsFree(ramp, other); free.Failed()) return free;
+	if (HasAcrossBridgeReservation(ramp) || HasAcrossBridgeReservation(other)) return CMD_ERROR;
+
+	if (remove) {
+		if (affected.empty()) return CommandCost(STR_ERROR_THERE_IS_NO_STATION);
+		if (flags.Test(DoCommandFlag::Execute)) {
+			for (StationID id : affected) {
+				auto *wp = Waypoint::Get(id);
+				wp->IndexBridgeWaypoint(false);
+				const auto first = std::ranges::lower_bound(wp->bridge_waypoint_tiles, tile);
+				const auto last = std::ranges::upper_bound(wp->bridge_waypoint_tiles, tile + (length - 1) * step);
+				auto first_style = wp->bridge_waypoint_styles.begin() + (first - wp->bridge_waypoint_tiles.begin());
+				auto last_style = first_style + (last - first);
+				std::set<uint8_t> old_specs;
+				for (auto it = first_style; it != last_style; ++it) old_specs.insert(*it >> 8);
+				wp->bridge_waypoint_styles.erase(first_style, last_style);
+				wp->bridge_waypoint_tiles.erase(first, last);
+				UpdateBridgeWaypointExtent(*wp);
+				for (uint8_t index : old_specs) DeallocateSpecFromStation(wp, index);
+			}
+			Company::Get(_current_company)->infrastructure.station -= changed;
+		}
+	} else {
+		const auto *cls = StationClass::Get(spec_class);
+		if (spec_type >= cls->GetSpecCount()) return CMD_ERROR;
+		const auto *spec = cls->GetSpec(spec_type);
+		const bool reuse = join != NEW_STATION;
+		if (!reuse) join = StationID::Invalid();
+		const auto eligible = [ramp](const Waypoint *wp) {
+			return wp != nullptr && wp->bridge_ramp == ramp && wp->owner == _current_company;
+		};
+		if (join != StationID::Invalid() && (!_settings_game.station.distant_join_stations || !eligible(Waypoint::GetIfValid(join)))) return CMD_ERROR;
+
+		Waypoint *wp = nullptr;
+		auto result = FindJoiningBaseStation<Waypoint>(existing, join, adjacent, area, &wp,
+				STR_ERROR_MUST_REMOVE_RAILWAYPOINT_FIRST, eligible, ramp);
+		if (result.Failed()) return result;
+		if (wp != nullptr && join != StationID::Invalid() && wp->index != join) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAYPOINT_FIRST);
+		if (wp == nullptr && reuse) wp = FindDeletedWaypointCloseTo(tile + (length / 2) * step, STR_SV_STNAME_WAYPOINT, _current_company, false, ramp);
+		if (wp == nullptr) {
+			if (!Waypoint::CanAllocateItem()) return CommandCost(STR_ERROR_TOO_MANY_STATIONS_LOADING);
+		} else {
+			result = wp->rect.BeforeAddRect(tile, area.w, area.h, StationRect::ADD_TEST);
+			if (result.Failed()) return result;
+		}
+
+		if (AllocateSpecToStation(spec, wp, false) < 0) return CommandCost(STR_ERROR_TOO_MANY_STATION_SPECS);
+		TempBufferST<uint8_t> layouts(length);
+		if (spec == nullptr) {
+			memset(layouts, 0, length);
+		} else {
+			const RailType railtype = GetRailType(ramp);
+			GetStationLayout(layouts, 1, length, spec);
+			for (uint i = 0; i < length; ++i) {
+				const StationGfx gfx = (layouts[i] & ~1u) + to_underlying(axis);
+				const uint32_t info = GetPlatformInfo(gfx, 1, length, 0, i, false);
+				StationResolverObject object(spec, nullptr, tile + i * step, railtype, CBID_STATION_BUILD_TILE_LAYOUT, info);
+				object.station_scope.axis = axis;
+				object.station_scope.deck_layout = gfx;
+				const uint16_t layout = object.ResolveCallback();
+				if (layout <= UINT8_MAX) layouts[i] = layout & ~1u;
+				if (GetStationTileFlags((layouts[i] & ~1u) + to_underlying(axis), spec).Test(StationSpec::TileFlag::Blocked)) return CMD_ERROR;
+			}
+		}
+
+		if (flags.Test(DoCommandFlag::Execute)) {
+			if (wp == nullptr) {
+				wp = Waypoint::Create(tile);
+				wp->bridge_ramp = ramp;
+				wp->owner = _current_company;
+				wp->string_id = STR_SV_STNAME_WAYPOINT;
+				MakeDefaultName(wp);
+			} else {
+				wp->IndexBridgeWaypoint(false);
+			}
+
+			const int index = AllocateSpecToStation(spec, wp, true);
+			std::set<uint8_t> old_specs;
+			for (uint i = 0; i < length; ++i) {
+				const TileIndex part = tile + i * step;
+				auto it = std::ranges::lower_bound(wp->bridge_waypoint_tiles, part);
+				auto style = wp->bridge_waypoint_styles.begin() + (it - wp->bridge_waypoint_tiles.begin());
+				const uint16_t value = (index << 8) | layouts[i];
+				if (it != wp->bridge_waypoint_tiles.end() && *it == part) {
+					old_specs.insert(*style >> 8);
+					*style = value;
+				} else {
+					wp->bridge_waypoint_tiles.insert(it, part);
+					wp->bridge_waypoint_styles.insert(style, value);
+				}
+			}
+			wp->build_date = CalTime::CurDate();
+			UpdateBridgeWaypointExtent(*wp);
+			for (uint8_t old : old_specs) DeallocateSpecFromStation(wp, old);
+			Company::Get(_current_company)->infrastructure.station += changed;
+		}
+	}
+
+	if (flags.Test(DoCommandFlag::Execute)) {
+		for (TileIndex part : area) MarkTileDirtyByTile(part, {}, GetBridgeHeight(ramp) - TileHeight(part));
+		DirtyCompanyInfrastructureWindows(_current_company);
+		YapfNotifyTrackLayoutChange(ramp, AxisToTrack(axis));
+	}
+	return CommandCost(ExpensesType::Construction, _price[remove ? Price::ClearWaypointRail : Price::BuildWaypointRail] * (remove ? changed : length));
+}
+
 /** The bridge keeps its track and reservations. The station owns only the deck platform. */
 CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t length, bool remove, StationID join, bool adjacent, StationClassID spec_class, uint16_t spec_type, uint8_t tracks)
 {
@@ -2130,49 +2291,11 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 		tile = tile == ramp ? ramp + TileOffsByAxis(axis) : other - TileOffsByAxis(axis) * length;
 	}
 	if (tracks == 0 || (remove && tracks != 1) || (!remove && tracks > _settings_game.station.station_spread)) return CMD_ERROR;
-	Waypoint *bridge_waypoint = GetBridgeWaypoint(tile);
-	const bool build_waypoint = !remove && spec_class.base() < StationClass::GetClassCount() &&
+	const bool waypoint_class = spec_class.base() < StationClass::GetClassCount() &&
 			IsWaypointClass(*StationClass::Get(spec_class));
-	if (bridge_waypoint != nullptr || build_waypoint) {
-		const bool remove_waypoint = remove && spec_class == STAT_CLASS_WAYP;
-		if (length == 0 || length > _settings_game.station.station_spread || tracks != 1 ||
-				(remove ? !remove_waypoint || bridge_waypoint == nullptr : spec_class != STAT_CLASS_WAYP ||
-						spec_type != 0 || bridge_waypoint != nullptr || (join != StationID::Invalid() && join != NEW_STATION))) return CMD_ERROR;
-		if (auto free = TunnelBridgeIsFree(ramp, other); free.Failed()) return free;
-		if (HasAcrossBridgeReservation(ramp) || HasAcrossBridgeReservation(other)) return CMD_ERROR;
-		TileArea span;
-		if (remove) {
-			span = bridge_waypoint->train_station;
-		} else {
-			if (DistanceManhattan(tile, other) < length) return CMD_ERROR;
-			span = TileArea(tile, axis == Axis::X ? length : 1, axis == Axis::Y ? length : 1);
-			for (TileIndex part : span) {
-				if (GetBridgePlatform(part) != nullptr || GetBridgeWaypoint(part) != nullptr) return CMD_ERROR;
-			}
-			if (!Waypoint::CanAllocateItem()) return CommandCost(STR_ERROR_TOO_MANY_STATIONS_LOADING);
-		}
-		if (flags.Test(DoCommandFlag::Execute)) {
-			if (remove) {
-				delete bridge_waypoint;
-				Company::Get(_current_company)->infrastructure.station -= span.w * span.h;
-			} else {
-				auto *wp = Waypoint::Create(span.tile);
-				wp->bridge_ramp = ramp;
-				wp->owner = _current_company;
-				wp->string_id = STR_SV_STNAME_WAYPOINT;
-				wp->build_date = CalTime::CurDate();
-				wp->facilities.Set(StationFacility::Train);
-				wp->train_station = span;
-				wp->rect.BeforeAddRect(span.tile, span.w, span.h, StationRect::ADD_FORCE);
-				MakeDefaultName(wp);
-				wp->IndexBridgeWaypoint(true);
-				wp->UpdateVirtCoord();
-				Company::Get(_current_company)->infrastructure.station += span.w * span.h;
-			}
-			for (TileIndex part : span) MarkTileDirtyByTile(part);
-			YapfNotifyTrackLayoutChange(ramp, AxisToTrack(axis));
-		}
-		return CommandCost(ExpensesType::Construction, _price[remove ? Price::ClearStationRail : Price::BuildStationRail] * span.w * span.h);
+	if (waypoint_class) {
+		if (tracks != 1 || (remove && from_ramp)) return CMD_ERROR;
+		return BuildOrRemoveBridgeWaypoint(flags, ramp, tile, length, remove, join, adjacent, spec_class, spec_type);
 	}
 	Station *st = GetBridgePlatform(tile);
 	if (remove) {
@@ -6739,31 +6862,6 @@ void DumpStationFlowStats(format_target &buffer)
 	buffer.append("Flow state shares invalid state distribution:\n");
 	for (const auto &it : invalid_map) {
 		buffer.format("{:<2} {:<5}\n", it.first, it.second);
-	}
-}
-
-void ForAllStationsAroundTilesIntl(const TileArea &ta, ForAllStationsAroundTilesIntlFunc *func, uintptr_t data)
-{
-	/* Not using, or don't have a nearby stations list, so we need to scan. */
-	btree::btree_set<StationID> seen_stations;
-
-	/* Scan an area around the building covering the maximum possible station
-	 * to find the possible nearby stations. */
-	uint max_c = _settings_game.station.modified_catchment ? MAX_CATCHMENT : CA_UNMODIFIED;
-	max_c += _settings_game.station.catchment_increase;
-	TileArea ta_ext = TileArea(ta).Expand(max_c);
-	for (TileIndex tile : ta_ext) {
-		if (IsTileType(tile, TileType::Station)) seen_stations.insert(GetStationIndex(tile));
-	}
-
-	for (StationID stationid : seen_stations) {
-		Station *st = Station::GetIfValid(stationid);
-		if (st == nullptr) continue; /* Waypoint */
-
-		/* Check if station is attached to an industry */
-		if (!_settings_game.station.serve_neutral_industries && st->industry != nullptr) continue;
-
-		func(st, ta, data);
 	}
 }
 
