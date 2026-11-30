@@ -531,6 +531,11 @@ public:
 			}
 		}
 
+		if (!restricted_signal_state.TryAcquireBridgeLane(Yapf().GetVehicle())) {
+			undo_reservation();
+			return false;
+		}
+
 		/* This must be done before calling TraceRestrictExecuteResEndSlot */
 		TraceRestrictSlotTemporaryState::ClearChangeStackApplyAllTemporaryChanges(Yapf().GetVehicle());
 

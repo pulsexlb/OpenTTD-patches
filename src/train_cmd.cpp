@@ -6289,6 +6289,10 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			bool wp_free = IsWaitingPositionFree(v, tile, cur_td, _settings_game.pf.forbid_90_deg, &restricted_signal_state);
 			bool res_ok = wp_free && TryReserveRailTrackdir(v, tile, cur_td);
 			if (!res_ok) break;
+			if (!restricted_signal_state.TryAcquireBridgeLane(v)) {
+				UnreserveRailTrackdir(tile, cur_td);
+				break;
+			}
 			/* Safe position is all good, path valid and okay. */
 			restricted_signal_state.TraceRestrictExecuteResEndSlot(v);
 			return PBSTileInfo(tile, cur_td, true);

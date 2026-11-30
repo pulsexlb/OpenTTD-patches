@@ -2876,6 +2876,47 @@ void AcquireLane(const Area &area, TraceRestrictSlot *lane, const Train *v, cons
 }
 } // namespace
 
+/** An entrance is a PBS boundary before the far-end program can run. Reuse
+ * the actual paired ramp's exit-only lane in the reservation-end transaction. */
+bool CheckAutoYieldBridgeLane(const Train *v, TileIndex entrance, Trackdir td, bool commit)
+{
+	if (!_settings_game.vehicle.automatic_yield || dirty || !IsBridgeTile(entrance) ||
+			!TrackdirEntersTunnelBridge(entrance, td) || IsTunnelBridgeSignalSimulationBidirectional(entrance)) return true;
+	const TileIndex exit = GetOtherTunnelBridgeEnd(entrance);
+	if (!IsTunnelBridgeSignalSimulationExit(exit) || !IsTunnelBridgeRestrictedSignal(exit)) return true;
+	const Trackdir direction = GetTunnelBridgeExitTrackdir(exit);
+	const auto ref = MakeTraceRestrictRefId(exit, TrackdirToTrack(direction));
+	const auto *program = GetExistingTraceRestrictProgram(exit, TrackdirToTrack(direction));
+	if (program == nullptr) return true;
+	std::vector<std::pair<const Area *, TraceRestrictSlot *>> claims;
+	for (const auto it : program->IterateInstructions()) {
+		const auto item = it.Instruction();
+		if (item.GetType() != TRIT_AUTO_YIELD_AREA || item.GetAuxField() != to_underlying(AutoYieldRole::Exit)) continue;
+		const auto *area = FindArea(v, item.GetValue());
+		if (area == nullptr || !area->exit_only || !area->detection->IsOccupant(v->index)) continue;
+		const auto lane = area->lanes.find(ref);
+		const auto *binding = FindBinding(*area, ref);
+		if (lane == area->lanes.end() || binding == nullptr || binding->td != direction) continue;
+		if (lane->second->IsOccupant(v->index)) continue;
+		AutoYieldProbeBudget budget;
+		budget.UseArea(*area);
+		const auto length = SidingParkingLength(*area, v, *binding);
+		if (!length || *length < v->gcache.cached_total_length + TILE_SIZE || !lane->second->OccupyDryRun(v->index)) return false;
+		if (commit) claims.emplace_back(area, lane->second);
+	}
+	for (const auto &[area, lane] : claims) {
+		AutoYieldProbeBudget budget;
+		budget.UseArea(*area);
+		TraceRestrictProgramInput input(exit, direction, nullptr, nullptr);
+		input.permitted_slot_operations = TRPISP_PBS_RES_END_ACQUIRE;
+		TraceRestrictProgramResult result;
+		AcquireLane(*area, lane, v, input, result);
+		Debug(yapf, 6, "AutoYield bridge lane area={} train={} entrance={} exit={} tick={}",
+				area->id, v->index, entrance, exit, _state_ticks);
+	}
+	return true;
+}
+
 bool IsAutoYieldInstruction(TraceRestrictItemType type)
 {
 	return (type >= TRIT_COND_AUTO_YIELD_FASTER && type <= TRIT_COND_AUTO_YIELD_LEAVE) || type == TRIT_AUTO_YIELD_AREA || type == TRIT_AUTO_YIELD_CLEAR;

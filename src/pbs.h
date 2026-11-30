@@ -195,8 +195,12 @@ struct PBSWaitingPositionRestrictedSignalState {
 	const TraceRestrictProgram *prog = nullptr;
 	TileIndex tile = INVALID_TILE;
 	Trackdir  trackdir = INVALID_TRACKDIR;
+	TileIndex bridge_lane_entrance = INVALID_TILE;
+	Trackdir bridge_lane_direction = INVALID_TRACKDIR;
 	bool defer_test_if_slot_conditional = false;
 	bool deferred_test = false;
+
+	bool TryAcquireBridgeLane(const Train *v) const;
 
 	inline void TraceRestrictExecuteResEndSlot(const Train *v)
 	{

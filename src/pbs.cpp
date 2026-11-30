@@ -20,6 +20,7 @@
 #include "newgrf_station.h"
 #include "pathfinder/follow_track.hpp"
 #include "tracerestrict.h"
+#include "tracerestrict_overtaking.h"
 #include "newgrf_newsignals.h"
 #include "train_speed_adaptation.h"
 #include "bridge_signal_map.h"
@@ -2384,6 +2385,12 @@ void PBSWaitingPositionRestrictedSignalState::TraceRestrictExecuteResEndSlotIntl
 	}
 }
 
+bool PBSWaitingPositionRestrictedSignalState::TryAcquireBridgeLane(const Train *v) const
+{
+	return this->bridge_lane_entrance == INVALID_TILE ||
+			CheckAutoYieldBridgeLane(v, this->bridge_lane_entrance, this->bridge_lane_direction, true);
+}
+
 bool IsWaitingPositionFreeTraceRestrictExecute(const TraceRestrictProgram *prog, const Train *v, TileIndex tile, Trackdir trackdir)
 {
 	if (prog != nullptr && prog->actions_used_flags & TRPAUF_PBS_RES_END_WAIT) {
@@ -2451,6 +2458,13 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 
 	if (IsTunnelBridgeSignalSimulationEntranceTile(tile) && IsTrackAcrossTunnelBridge(tile, TrackdirToTrack(trackdir))) {
 		bool free = pbs_res_end_wait_test(tile, trackdir, true);
+		if (free && IsBridgeTile(tile) && TrackdirEntersTunnelBridge(tile, trackdir)) {
+			free = CheckAutoYieldBridgeLane(v, tile, trackdir, false);
+			if (free && restricted_signal_state != nullptr) {
+				restricted_signal_state->bridge_lane_entrance = tile;
+				restricted_signal_state->bridge_lane_direction = trackdir;
+			}
+		}
 		if (free && IsTunnelBridgeSignalSimulationBidirectional(tile)) {
 			TileIndex other_end = GetOtherTunnelBridgeEnd(tile);
 			if (HasAcrossTunnelBridgeReservation(other_end) && GetTunnelBridgeExitSignalState(other_end) == SignalState::Red) return false;
