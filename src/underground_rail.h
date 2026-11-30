@@ -2,6 +2,7 @@
 #ifndef UNDERGROUND_RAIL_H
 #define UNDERGROUND_RAIL_H
 
+#include <functional>
 #include <map>
 #include "tile_map.h"
 #include "direction_func.h"
@@ -108,6 +109,8 @@ struct UndergroundRouteStep {
 
 struct Train;
 UndergroundConnections FindUndergroundConnections(TileIndex entrance, TileIndex destination = INVALID_TILE, std::vector<UndergroundRouteStep> *route = nullptr, const Train *train = nullptr);
+/** Visit directed rail pieces reachable from this piece. A false visitor result stops the search. */
+void VisitBuriedRailAhead(const UndergroundRouteStep &from, const std::function<bool(const UndergroundRouteStep &)> &visit);
 bool IsFollowedTrainPartOnAdjacentLevel(const Train *part);
 bool HasIncomingUndergroundConnection(TileIndex mouth);
 bool IsTrainOnBuriedRail(const Train *part);

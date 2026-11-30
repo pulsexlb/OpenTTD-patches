@@ -11245,6 +11245,7 @@ bool ReserveBuriedSignalProgram(VehicleID id, const UndergroundRouteStep &step)
 	slots.PushToChangeStack();
 	TraceRestrictProgramInput input(step.tile, step.direction, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
 	input.buried_signal_owner = static_cast<Owner>(_buried_tracks.at({std::min(step.entry_level, step.exit_level), step.tile}).owner);
+	input.buried_signal_level = std::min(step.entry_level, step.exit_level);
 	input.permitted_slot_operations = TRPISP_ACQUIRE_TEMP_STATE;
 	TraceRestrictProgramResult out;
 	prog->Execute(train, input, out);
@@ -11285,6 +11286,7 @@ void ReleaseBuriedSignalAtTail(VehicleID id, const UndergroundRouteStep &step)
 	if (prog == nullptr || !(prog->actions_used_flags & TRPAUF_SLOT_RELEASE_BACK)) return;
 	TraceRestrictProgramInput input(step.tile, step.direction, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
 	input.buried_signal_owner = static_cast<Owner>(_buried_tracks.at({std::min(step.entry_level, step.exit_level), step.tile}).owner);
+	input.buried_signal_level = std::min(step.entry_level, step.exit_level);
 	input.permitted_slot_operations = TRPISP_RELEASE_BACK;
 	TraceRestrictProgramResult out;
 	prog->Execute(Train::Get(id), input, out);
@@ -11479,6 +11481,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 								if (const auto *prog = BuriedProgramFacing(*next)) {
 									TraceRestrictProgramInput input(next->tile, td, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
 									input.buried_signal_owner = static_cast<Owner>(_buried_tracks.at({std::min(next->entry_level, next->exit_level), next->tile}).owner);
+									input.buried_signal_level = std::min(next->entry_level, next->exit_level);
 									input.permitted_slot_operations = TRPISP_RELEASE_FRONT | TRPISP_CHANGE_COUNTER;
 									TraceRestrictProgramResult out;
 									prog->Execute(consist, input, out);

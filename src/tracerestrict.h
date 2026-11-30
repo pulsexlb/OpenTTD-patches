@@ -938,6 +938,7 @@ struct TraceRestrictProgramInput {
 	typedef TileIndex PreviousSignalProc(const Train *v, const void *ptr, TraceRestrictPBSEntrySignalAuxField mode);
 
 	Owner buried_signal_owner = INVALID_OWNER; ///< Owner of the underground signal, when applicable.
+	int16_t buried_signal_level = INT16_MIN; ///< Base elevation of the underground signal track.
 	bool buried_signal_facing = true; ///< Whether travel is towards a head on the underground track.
 	TileIndex tile;                               ///< Tile of restrict signal, for direction testing
 	Trackdir trackdir;                            ///< Track direction on tile of restrict signal, for direction testing
@@ -981,7 +982,7 @@ struct TraceRestrictSignalRef {
 	int16_t level;
 	TraceRestrictSignalRef(TraceRestrictRefId ref, int16_t level = INT16_MIN) : ref(ref), level(level) {}
 	bool IsBuried() const { return this->level != INT16_MIN; }
-	bool operator==(const TraceRestrictSignalRef &) const = default;
+	auto operator<=>(const TraceRestrictSignalRef &) const = default;
 };
 
 struct TraceRestrictProgram : TraceRestrictProgramPool::PoolItem<&_tracerestrictprogram_pool> {
@@ -1504,6 +1505,7 @@ struct TraceRestrictSlot : TraceRestrictSlotPool::PoolItem<&_tracerestrictslot_p
 	TraceRestrictSlotGroupID parent_group = INVALID_TRACE_RESTRICT_SLOT_GROUP;
 	uint16_t automatic_yield_area = 0; ///< Internal lane only: associated slot ID + 1; zero for ordinary user slots (v1: numeric area).
 	uint32_t automatic_yield_signal = UINT32_MAX; ///< Signal ref, or UINT32_MAX for detection.
+	int16_t automatic_yield_level = INT16_MIN; ///< Rail level of a buried siding signal, or a sentinel for a whole-area slot.
 	uint32_t max_occupancy = 1;
 	std::string name;
 	ankerl::svector<VehicleID, 3> occupants;

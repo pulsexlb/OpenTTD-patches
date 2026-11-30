@@ -955,9 +955,7 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 				switch(type) {
 					case TRIT_AUTO_YIELD_AREA:
 					case TRIT_AUTO_YIELD_CLEAR:
-						if (input.buried_signal_owner == INVALID_OWNER) {
-							ExecuteAutoYield(v, input, out, item.GetValue(), type == TRIT_AUTO_YIELD_CLEAR ? AutoYieldRole::Clear : static_cast<AutoYieldRole>(item.GetAuxField()), ignore_pathfinder_penalty);
-						}
+						ExecuteAutoYield(v, input, out, item.GetValue(), type == TRIT_AUTO_YIELD_CLEAR ? AutoYieldRole::Clear : static_cast<AutoYieldRole>(item.GetAuxField()), ignore_pathfinder_penalty);
 						break;
 
 					case TRIT_PF_DENY:
@@ -2726,6 +2724,7 @@ void RemoveBuriedSignalProgram(BuriedTrack &rail, Track track)
 	const bool remove_other_mapping = prog->GetReferenceCount() == 2 && prog->items.empty();
 	rail.signal_programs[track] = 0;
 	prog->DecrementRefCount({MakeTraceRestrictRefId(rail.tile, track), rail.level}, static_cast<Owner>(rail.owner));
+	InvalidateAutoYieldAreas();
 	if (remove_other_mapping) RemoveSignalProgram(prog->GetReferences().front());
 	CSegmentCostCacheBase::NotifyTrackLayoutChange();
 	MarkTileDirtyByTile(rail.tile, VMDF_NOT_MAP_MODE);

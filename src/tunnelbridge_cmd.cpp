@@ -1432,7 +1432,8 @@ CommandCost CmdUndergroundRail(DoCommandFlags flags, TileIndex start, TileIndex 
 }
 
 /** Explore physical rail from a mouth, keeping direction and height distinct at crossings. */
-static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex destination, std::vector<UndergroundRouteStep> *route, const Train *train, StationID station, const UndergroundRouteStep *from = nullptr, bool stop_before_signal = false, uint clearance = 0, bool follow_incoming = false)
+static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex destination, std::vector<UndergroundRouteStep> *route, const Train *train, StationID station, const UndergroundRouteStep *from = nullptr, bool stop_before_signal = false, uint clearance = 0, bool follow_incoming = false,
+		const std::function<bool(const UndergroundRouteStep &)> *visit = nullptr)
 {
 	UndergroundConnections result;
 	if (route != nullptr) route->clear();
@@ -1529,6 +1530,7 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 				return result;
 			}
 			if (prohibited) continue;
+			if (visit != nullptr && !(*visit)({tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(out)})) return result;
 			uint32_t penalty = 0;
 			if (train != nullptr) {
 				if (const auto *prog = GetBuriedSignalProgram(rail, piece); prog != nullptr && (prog->actions_used_flags & TRPAUF_PF)) {
@@ -1588,6 +1590,11 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 		}
 	}
 	return result;
+}
+
+void VisitBuriedRailAhead(const UndergroundRouteStep &from, const std::function<bool(const UndergroundRouteStep &)> &visit)
+{
+	SearchUnderground(from.tile, INVALID_TILE, nullptr, nullptr, StationID::Invalid(), &from, false, 0, false, &visit);
 }
 
 UndergroundConnections FindUndergroundConnections(TileIndex entrance, TileIndex destination, std::vector<UndergroundRouteStep> *route, const Train *train)

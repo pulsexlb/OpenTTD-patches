@@ -8403,3 +8403,94 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Underground route geometry - PBS permit
 	CHECK(reservations.IsDirectionReserved(same_position, -2, lower.direction));
 	CHECK_FALSE(reservations.IsDirectionReserved(same_position, -1, upper.direction));
 }
+
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground yielding - stacked signal identities and detector transactions")
+{
+	const uint32_t label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	const std::array<int16_t, 2> levels{-1, -3};
+	std::array<TraceRestrictSlot *, 2> groups{};
+	auto cleanup = scope_guard([&] {
+		for (auto it = _buried_tracks.begin(); it != _buried_tracks.end();) {
+			RemoveBuriedSignalProgram(it->second, TRACK_X);
+			it = _buried_tracks.erase(it);
+		}
+		FlushAutoYieldAreaUpdates();
+	});
+	for (size_t i = 0; i < levels.size(); ++i) {
+		const int16_t level = levels[i];
+		groups[i] = TraceRestrictSlot::Create(_current_company);
+		groups[i]->max_occupancy = 16;
+		for (uint y : {10u, 11u, 12u}) {
+			for (uint x = 2; x <= 30; ++x) {
+				const TileIndex tile = TileXY(x, y);
+				if (!IsPlainRailTile(tile)) continue;
+				_buried_tracks.emplace(std::pair{int(level), tile},
+						BuriedTrack{tile, level, label, GetTrackBits(tile), _current_company.base()});
+			}
+		}
+		const auto marker = [&](uint x, uint y, AutoYieldRole role) {
+			const auto tile = TileXY(x, y);
+			_buried_tracks.at({level, tile}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+			TraceRestrictInstructionItem item{};
+			item.SetType(role == AutoYieldRole::Clear ? TRIT_AUTO_YIELD_CLEAR : TRIT_AUTO_YIELD_AREA);
+			if (role != AutoYieldRole::Clear) item.SetAuxField(to_underlying(role));
+			item.SetValue(groups[i]->index);
+			REQUIRE(CmdProgramBuriedSignal(DoCommandFlag::Execute, tile, level, TRACK_X, TRDCT_INSERT_ITEM, 0, item.base(), "").Succeeded());
+		};
+		marker(3, 10, AutoYieldRole::Approach);
+		marker(10, 10, AutoYieldRole::Main);
+		marker(10, 12, AutoYieldRole::Siding);
+		marker(18, 12, AutoYieldRole::Exit);
+		marker(27, 10, AutoYieldRole::Clear);
+	}
+	const auto resource = [&](size_t layer, uint32_t ref, bool targets = false) -> TraceRestrictSlot * {
+		for (auto *slot : TraceRestrictSlot::Iterate()) {
+			if (slot->automatic_yield_area == groups[layer]->index.base() + 1 && slot->automatic_yield_signal == ref &&
+					slot->flags.Test(TraceRestrictSlot::Flag::AutoYieldTargets) == targets) return slot;
+		}
+		return nullptr;
+	};
+	const auto detector = TileXY(3, 10);
+	const auto clear = TileXY(27, 10);
+	const auto lane = MakeTraceRestrictRefId(TileXY(10, 12), TRACK_X);
+	for (size_t i = 0; i < levels.size(); ++i) {
+		REQUIRE(resource(i, lane) != nullptr);
+		CHECK(resource(i, lane)->automatic_yield_level == levels[i]);
+		REQUIRE(resource(i, lane, true) != nullptr);
+		CHECK(resource(i, lane, true)->automatic_yield_level == levels[i]);
+		REQUIRE(resource(i, AUTO_YIELD_PENDING_REF) != nullptr);
+	}
+
+	SECTION("committed detectors and tail clearance stay on their own layer") {
+		REQUIRE(ReserveBuriedSignalProgram(slow->index, {detector, TRACKDIR_X_SW, -1, -1}));
+		CHECK(groups[0]->IsOccupant(slow->index));
+		CHECK_FALSE(groups[1]->IsOccupant(slow->index));
+		CHECK(resource(0, AUTO_YIELD_PENDING_REF)->IsOccupant(slow->index));
+		REQUIRE(ReserveBuriedSignalProgram(slow->index, {detector, TRACKDIR_X_SW, -3, -3}));
+		CHECK(groups[1]->IsOccupant(slow->index));
+		CHECK(ReserveBuriedSignalProgram(fast->index, {detector, TRACKDIR_X_NE, -3, -3}));
+		CHECK_FALSE(groups[1]->IsOccupant(fast->index));
+		ReleaseBuriedSignalAtTail(slow->index, {clear, TRACKDIR_X_SW, -1, -1});
+		CHECK_FALSE(groups[0]->IsOccupant(slow->index));
+		CHECK_FALSE(resource(0, AUTO_YIELD_PENDING_REF)->IsOccupant(slow->index));
+		CHECK(groups[1]->IsOccupant(slow->index));
+	}
+	SECTION("a denied block reverts detector membership and pending slot") {
+		TraceRestrictInstructionItem deny{};
+		deny.SetType(TRIT_PF_DENY);
+		REQUIRE(CmdProgramBuriedSignal(DoCommandFlag::Execute, detector, -1, TRACK_X, TRDCT_INSERT_ITEM, 1, deny.base(), "").Succeeded());
+		CHECK_FALSE(ReserveBuriedSignalProgram(slow->index, {detector, TRACKDIR_X_SW, -1, -1}));
+		CHECK_FALSE(groups[0]->IsOccupant(slow->index));
+		CHECK_FALSE(resource(0, AUTO_YIELD_PENDING_REF)->IsOccupant(slow->index));
+	}
+	SECTION("disconnecting the lower track leaves the upper layout and surface registry intact") {
+		const auto cut = TileXY(24, 10);
+		_buried_tracks.erase({-3, cut});
+		InvalidateAutoYieldAreas();
+		FlushAutoYieldAreaUpdates();
+		CHECK(resource(1, lane) == nullptr);
+		CHECK(resource(0, lane) != nullptr);
+		CHECK(Resource(lane) != nullptr);
+	}
+}

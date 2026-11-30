@@ -55,6 +55,9 @@ struct Binding {
 	bool platform = false;
 	uint16_t speed_cap = 0; ///< Approach only; zero follows the current rail type limit.
 	AutoYieldRegistration registration = AutoYieldRegistration::Reservation;
+	int16_t level = INT16_MIN;
+
+	TraceRestrictSignalRef Signal() const { return {this->ref, this->level}; }
 };
 struct Area {
 	CompanyID owner;
@@ -69,11 +72,15 @@ struct Area {
 	bool exit_only = false; ///< An exit marks and claims its whole siding when no entrance markers are configured.
 	bool enabled = false;
 	bool has_platform = false;
+	bool buried = false;
+	std::map<TraceRestrictSignalRef, TraceRestrictSlot *> buried_lanes;
+	std::map<TraceRestrictSignalRef, TraceRestrictSlot *> buried_targets;
 	uint clear_count = 0; ///< Separate exits remain associated through the same saved slot.
 	uint main_count = 0; ///< Rebuilt from saved markers; never a local UI preference.
 };
 using AreaKey = std::pair<CompanyID, uint16_t>;
 std::map<AreaKey, Area> areas;
+std::map<AreaKey, Area> buried_areas;
 /* A coarse lookup only narrows candidates. Physical route proofs below, never
  * coordinates, decide whether two trains conflict. Rebuilt with marker edits;
  * track edits need no invalidation because the lookup contains no track data. */
@@ -84,6 +91,9 @@ uint probe_depth = 0;
 /* Keep each path restriction evaluation bounded. Larger areas degrade to
  * ordinary signal behaviour instead of making route search expensive. */
 constexpr size_t MAX_PARTICIPANTS = 16;
+/* Pending belongs to a whole area. This discriminator separates it from an
+ * older surface claim of the same slot; it is not a physical elevation. */
+constexpr int16_t BURIED_PENDING_LEVEL = INT16_MAX;
 constexpr size_t MAX_SIDINGS = 16;
 constexpr size_t MAX_APPROACH_MARKERS = 16;
 constexpr size_t MAX_MAIN_MARKERS = 16;
@@ -2891,7 +2901,7 @@ void AutoYieldSignalChanged(TileIndex tile, Track track)
 	}
 	if (relevant) { InvalidateAutoYieldAreas(); UpdateAutoYieldAreas(); }
 }
-void ResetAutoYieldAreas() { areas.clear(); coordination_index.clear(); dirty = true; }
+void ResetAutoYieldAreas() { areas.clear(); buried_areas.clear(); coordination_index.clear(); dirty = true; }
 
 void AutoYieldSlotVacated(TraceRestrictSlotID slot_id, VehicleID vehicle)
 {
@@ -2899,6 +2909,14 @@ void AutoYieldSlotVacated(TraceRestrictSlotID slot_id, VehicleID vehicle)
 	if (slot == nullptr || slot->flags.Test(TraceRestrictSlot::Flag::AutoYieldTargets)) return;
 	if (slot->automatic_yield_area != 0) {
 		if (slot->automatic_yield_signal == AUTO_YIELD_PENDING_REF) return;
+		if (!dirty && slot->automatic_yield_level != INT16_MIN) {
+			const auto area = buried_areas.find({CompanyID{slot->owner}, uint16_t(slot->automatic_yield_area - 1)});
+			if (area != buried_areas.end()) {
+				const auto targets = area->second.buried_targets.find({slot->automatic_yield_signal, slot->automatic_yield_level});
+				if (targets != area->second.buried_targets.end()) targets->second->Clear();
+			}
+			return;
+		}
 		if (!dirty) {
 			auto area = areas.find({CompanyID{slot->owner}, uint16_t(slot->automatic_yield_area - 1)});
 			if (area != areas.end()) {
@@ -2911,7 +2929,8 @@ void AutoYieldSlotVacated(TraceRestrictSlotID slot_id, VehicleID vehicle)
 		 * Temporary PBS rollback restores both slots without this callback. */
 		for (TraceRestrictSlot *targets : TraceRestrictSlot::Iterate()) {
 			if (targets->flags.Test(TraceRestrictSlot::Flag::AutoYieldTargets) && targets->owner == slot->owner &&
-					targets->automatic_yield_area == slot->automatic_yield_area && targets->automatic_yield_signal == slot->automatic_yield_signal) targets->Clear();
+					targets->automatic_yield_area == slot->automatic_yield_area && targets->automatic_yield_signal == slot->automatic_yield_signal &&
+					targets->automatic_yield_level == slot->automatic_yield_level) targets->Clear();
 		}
 		return;
 	}
@@ -2928,7 +2947,14 @@ void AutoYieldSlotVacated(TraceRestrictSlotID slot_id, VehicleID vehicle)
 		return;
 	}
 	auto area = areas.find({CompanyID{slot->owner}, slot_id.base()});
-	if (area == areas.end()) return;
+	if (area == areas.end()) {
+		const auto buried = buried_areas.find({CompanyID{slot->owner}, slot_id.base()});
+		if (buried == buried_areas.end()) return;
+		if (buried->second.pending != nullptr) buried->second.pending->VacateByID(vehicle);
+		for (const auto &[ref, lane] : buried->second.buried_lanes) lane->VacateByID(vehicle);
+		for (const auto &[ref, targets] : buried->second.buried_targets) targets->VacateByID(vehicle);
+		return;
+	}
 	if (area->second.pending != nullptr) area->second.pending->VacateByID(vehicle);
 	for (const auto &[ref, lane] : area->second.lanes) lane->VacateByID(vehicle);
 	for (const auto &[ref, targets] : area->second.targets) targets->VacateByID(vehicle);
@@ -2957,12 +2983,98 @@ void UpdateAutoYieldSlotSignals(const TraceRestrictSlot *slot)
 	UpdateSignalsInBuffer();
 }
 
+/** Prove the markers are connected by directed underground rail. */
+static bool HasConnectedBuriedYieldMarkers(const Area &area)
+{
+	using DirectedSignal = std::pair<TraceRestrictSignalRef, Trackdir>;
+	std::map<DirectedSignal, size_t> signals;
+	for (size_t i = 0; i < area.bindings.size(); ++i) {
+		const auto &marker = area.bindings[i];
+		signals.emplace(DirectedSignal{marker.Signal(), marker.td}, i);
+	}
+
+	std::vector<std::set<size_t>> approaches;
+	size_t budget = MAX_PROBE_NODES_PER_EVALUATION * 4;
+	for (size_t i = 0; i < area.bindings.size(); ++i) {
+		const auto &marker = area.bindings[i];
+		if (marker.role == AutoYieldRole::Clear) continue;
+		const TileIndex tile = GetTraceRestrictRefIdTileIndex(marker.ref);
+		const auto &rail = _buried_tracks.at({marker.level, tile});
+		const auto travel = TrackdirToExitdir(marker.td);
+		const bool ramp = rail.uphill != DiagDirection::Invalid;
+		const auto entry = static_cast<int16_t>(marker.level + (ramp && travel != rail.uphill));
+		const auto exit = static_cast<int16_t>(marker.level + (ramp && travel == rail.uphill));
+		std::set<size_t> forward;
+		VisitBuriedRailAhead({tile, marker.td, entry, exit}, [&](const UndergroundRouteStep &step) {
+			if (budget == 0) return false;
+			--budget;
+			const TraceRestrictSignalRef signal{MakeTraceRestrictRefId(step.tile, TrackdirToTrack(step.direction)),
+					std::min(step.entry_level, step.exit_level)};
+			const auto match = signals.find({signal, step.direction});
+			if (match != signals.end()) forward.insert(match->second);
+			return true;
+		});
+		if (budget == 0) return false;
+		const auto has_role = [&](AutoYieldRole role) {
+			return std::ranges::any_of(forward, [&](size_t index) { return area.bindings[index].role == role; });
+		};
+		if (marker.role == AutoYieldRole::Approach) {
+			if (!has_role(AutoYieldRole::Main) || !has_role(area.exit_only ? AutoYieldRole::Exit : AutoYieldRole::Siding)) return false;
+			forward.insert(i);
+			approaches.push_back(std::move(forward));
+		} else if (!has_role(marker.role == AutoYieldRole::Siding ? AutoYieldRole::Exit : AutoYieldRole::Clear)) {
+			return false;
+		}
+	}
+
+	/* Separate networks stay separate even when their markers use one slot ID. */
+	auto reached = std::move(approaches.back());
+	bool changed;
+	do {
+		const size_t before = reached.size();
+		for (const auto &approach : approaches) {
+			if (std::ranges::any_of(approach, [&](size_t index) { return reached.contains(index); })) {
+				reached.insert(approach.begin(), approach.end());
+			}
+		}
+		changed = before != reached.size();
+	} while (changed);
+	return reached.size() == area.bindings.size();
+}
+
 void UpdateAutoYieldAreas()
 {
 	multiple_outlets = false;
 	areas.clear();
 	coordination_index.clear();
 	std::map<AreaKey, std::vector<SignalReference>> condition_dependants;
+	buried_areas.clear();
+	const auto register_program = [&](TraceRestrictSignalRef signal, const TraceRestrictProgram *program, CompanyID owner, Trackdir td, bool directional) {
+		for (auto iter : program->IterateInstructions()) {
+			const auto item = iter.Instruction();
+			if (!IsAutoYieldInstruction(item.GetType())) continue;
+			TraceRestrictSlot *slot = TraceRestrictSlot::GetIfValid(item.GetValue());
+			if (slot == nullptr || slot->automatic_yield_area != 0 || slot->vehicle_type != VehicleType::Train || !slot->IsUsableByOwner(owner)) continue;
+			const AreaKey key{CompanyID{slot->owner}, slot->index.base()};
+			if (!signal.IsBuried()) condition_dependants[key].emplace_back(GetTraceRestrictRefIdTileIndex(signal.ref), GetTraceRestrictRefIdTrack(signal.ref));
+			if (item.IsConditional() || !directional) continue;
+			/* Markers require one direction; conditions can be used on either side. */
+			Area &area = (signal.IsBuried() ? buried_areas : areas)[key];
+			area.buried = signal.IsBuried();
+			area.owner = CompanyID{slot->owner};
+			area.id = slot->index.base();
+			area.detection = slot;
+			const AutoYieldRole role = item.GetType() == TRIT_AUTO_YIELD_CLEAR ? AutoYieldRole::Clear : static_cast<AutoYieldRole>(item.GetAuxField());
+			const bool platform = IsAutoYieldLaneRole(role) && (iter.Secondary() & AUTO_YIELD_PLATFORM);
+			/* Clear is a single-word instruction. Its successor (or memory past
+			 * the program) is not configuration and must never enter the area
+			 * signature. Registration is meaningful only for Approach. */
+			const auto registration = role == AutoYieldRole::Approach ? GetAutoYieldRegistration(iter.Secondary()) : AutoYieldRegistration::Reservation;
+			area.bindings.push_back({signal.ref, role, td, platform, role == AutoYieldRole::Approach ? uint16_t(iter.Secondary() & 0xFFFF) : uint16_t{0}, registration, signal.level});
+			area.has_platform |= platform;
+			if (role == AutoYieldRole::Approach) area.percent = std::max<uint16_t>(area.percent, GetAutoYieldPercent(iter.Secondary()));
+		}
+	};
 	for (const auto &[ref, mapping] : _tracerestrictprogram_mapping) {
 		const TileIndex tile = GetTraceRestrictRefIdTileIndex(ref);
 		const Track track = GetTraceRestrictRefIdTrack(ref);
@@ -2981,30 +3093,21 @@ void UpdateAutoYieldAreas()
 		} else {
 			continue;
 		}
-		const CompanyID owner{GetTileOwner(tile)};
-		const TraceRestrictProgram *program = TraceRestrictProgram::Get(mapping.program_id);
-		for (auto iter : program->IterateInstructions()) {
-			const auto item = iter.Instruction();
-			if (!IsAutoYieldInstruction(item.GetType())) continue;
-			TraceRestrictSlot *slot = TraceRestrictSlot::GetIfValid(item.GetValue());
-			if (slot == nullptr || slot->automatic_yield_area != 0 || slot->vehicle_type != VehicleType::Train || !slot->IsUsableByOwner(owner)) continue;
-			const AreaKey key{CompanyID{slot->owner}, slot->index.base()};
-			condition_dependants[key].emplace_back(tile, track);
-			if (item.IsConditional() || !directional) continue;
-			/* Markers require one direction; conditions can be used on either side. */
-			Area &area = areas[key];
-			area.owner = CompanyID{slot->owner};
-			area.id = slot->index.base();
-			area.detection = slot;
-			const AutoYieldRole role = item.GetType() == TRIT_AUTO_YIELD_CLEAR ? AutoYieldRole::Clear : static_cast<AutoYieldRole>(item.GetAuxField());
-			const bool platform = IsAutoYieldLaneRole(role) && (iter.Secondary() & AUTO_YIELD_PLATFORM);
-			/* Clear is a single-word instruction. Its successor (or memory past
-			 * the program) is not configuration and must never enter the area
-			 * signature. Registration is meaningful only for Approach. */
-			const auto registration = role == AutoYieldRole::Approach ? GetAutoYieldRegistration(iter.Secondary()) : AutoYieldRegistration::Reservation;
-			area.bindings.push_back({ref, role, td, platform, role == AutoYieldRole::Approach ? uint16_t(iter.Secondary() & 0xFFFF) : uint16_t{0}, registration});
-			area.has_platform |= platform;
-			if (role == AutoYieldRole::Approach) area.percent = std::max<uint16_t>(area.percent, GetAutoYieldPercent(iter.Secondary()));
+		register_program(ref, TraceRestrictProgram::Get(mapping.program_id), CompanyID{GetTileOwner(tile)}, td, directional);
+	}
+	/* Enumerate existing signal program references, including shared programs. */
+	for (const auto *program : TraceRestrictProgram::Iterate()) {
+		for (const auto &signal : program->GetReferences()) {
+			if (!signal.IsBuried()) continue;
+			const auto rail = _buried_tracks.find({signal.level, GetTraceRestrictRefIdTileIndex(signal.ref)});
+			const Track track = GetTraceRestrictRefIdTrack(signal.ref);
+			if (rail == _buried_tracks.end() || GetBuriedSignalProgram(rail->second, track) != program) continue;
+			Trackdir td = TrackToTrackdir(track);
+			const bool forward = HasBit(rail->second.signals, td);
+			const bool backward = HasBit(rail->second.signals, ReverseTrackdir(td));
+			if (!forward && !backward) continue;
+			if (!forward) td = ReverseTrackdir(td);
+			register_program(signal, program, CompanyID{rail->second.owner}, td, forward != backward);
 		}
 	}
 	for (auto &entry : areas) {
@@ -3018,25 +3121,24 @@ void UpdateAutoYieldAreas()
 		std::sort(dependants.begin(), dependants.end());
 		dependants.erase(std::unique(dependants.begin(), dependants.end()), dependants.end());
 	}
-	std::map<std::tuple<CompanyID, uint16_t, uint32_t>, TraceRestrictSlot *> resources;
+	std::map<std::tuple<CompanyID, uint16_t, TraceRestrictSignalRef>, TraceRestrictSlot *> resources;
 	decltype(resources) target_resources;
 	for (TraceRestrictSlot *slot : TraceRestrictSlot::Iterate()) {
 		if (slot->automatic_yield_area == 0) continue;
 		auto &registry = slot->flags.Test(TraceRestrictSlot::Flag::AutoYieldTargets) ? target_resources : resources;
-		registry[{CompanyID{slot->owner}, slot->automatic_yield_area, slot->automatic_yield_signal}] = slot;
+		registry[{CompanyID{slot->owner}, slot->automatic_yield_area, {slot->automatic_yield_signal, slot->automatic_yield_level}}] = slot;
 	}
-	for (auto &[key, area] : areas) {
-		std::set<uint32_t> refs;
+	const auto allocate_resources = [&](const AreaKey &key, Area &area) {
+		std::set<TraceRestrictSignalRef> refs;
 		/* Zero is a valid user slot ID. Internal lanes store ID + 1 to keep
 		 * the existing zero == ordinary slot representation on disk. */
 		const uint16_t resource_area = area.id + 1;
-		std::set<std::pair<AutoYieldRole, TraceRestrictRefId>> unique_bindings;
-		std::set<TraceRestrictRefId> unique_signals;
+		std::set<TraceRestrictSignalRef> unique_signals;
 		uint approach_count = 0, clear_count = 0, exit_count = 0, main_count = 0;
 		bool valid_bindings = true;
 		for (const Binding &b : area.bindings) {
-			if (!unique_bindings.emplace(b.role, b.ref).second || !unique_signals.emplace(b.ref).second) valid_bindings = false;
-			if (b.role == AutoYieldRole::Siding) refs.insert(b.ref);
+			if (!unique_signals.insert(b.Signal()).second) valid_bindings = false;
+			if (b.role == AutoYieldRole::Siding) refs.insert(b.Signal());
 			approach_count += b.role == AutoYieldRole::Approach;
 			clear_count += b.role == AutoYieldRole::Clear;
 			exit_count += b.role == AutoYieldRole::Exit;
@@ -3045,47 +3147,57 @@ void UpdateAutoYieldAreas()
 		area.main_count = main_count;
 		area.clear_count = clear_count;
 		area.exit_only = refs.empty();
-		if (area.exit_only) for (const Binding &b : area.bindings) if (b.role == AutoYieldRole::Exit) refs.insert(b.ref);
-		area.signal_dependants = std::move(condition_dependants[key]);
+		if (area.exit_only) for (const Binding &b : area.bindings) if (b.role == AutoYieldRole::Exit) refs.insert(b.Signal());
+		if (!area.buried) area.signal_dependants = std::move(condition_dependants[key]);
 		/* Invalid/incomplete layouts are inert, including resource allocation. */
-		if (!valid_bindings || approach_count == 0 || approach_count > MAX_APPROACH_MARKERS || clear_count == 0 || clear_count > MAX_MAIN_MARKERS || exit_count == 0 || main_count == 0 || main_count > MAX_MAIN_MARKERS || refs.empty() || refs.size() > MAX_SIDINGS) continue;
-		size_t missing = !resources.contains({area.owner, resource_area, AUTO_YIELD_PENDING_REF});
-		for (uint32_t ref : refs) {
+		if (!valid_bindings || approach_count == 0 || approach_count > MAX_APPROACH_MARKERS || clear_count == 0 || clear_count > MAX_MAIN_MARKERS || exit_count == 0 || main_count == 0 || main_count > MAX_MAIN_MARKERS || refs.empty() || refs.size() > MAX_SIDINGS) return;
+		if (area.buried && (areas.contains(key) || !HasConnectedBuriedYieldMarkers(area))) return;
+		const TraceRestrictSignalRef pending_ref{AUTO_YIELD_PENDING_REF, area.buried ? BURIED_PENDING_LEVEL : static_cast<int16_t>(INT16_MIN)};
+		size_t missing = !resources.contains({area.owner, resource_area, pending_ref});
+		for (const auto &ref : refs) {
 			missing += !resources.contains({area.owner, resource_area, ref});
 			missing += !target_resources.contains({area.owner, resource_area, ref});
 		}
-		if (!TraceRestrictSlot::CanAllocateItem(missing)) continue;
-		TraceRestrictSlot *&pending = resources[{area.owner, resource_area, AUTO_YIELD_PENDING_REF}];
+		if (!TraceRestrictSlot::CanAllocateItem(missing)) return;
+		TraceRestrictSlot *&pending = resources[{area.owner, resource_area, pending_ref}];
 		if (pending == nullptr) {
 			pending = TraceRestrictSlot::Create(area.owner);
 			pending->automatic_yield_area = resource_area;
-			pending->automatic_yield_signal = AUTO_YIELD_PENDING_REF;
+			pending->automatic_yield_signal = pending_ref.ref;
+			pending->automatic_yield_level = pending_ref.level;
 			pending->max_occupancy = UINT32_MAX;
 			pending->name = "Automatic yielding pending " + std::to_string(area.id);
 		}
 		area.pending = pending;
-		for (uint32_t ref : refs) {
+		for (const auto &ref : refs) {
 			auto resource_key = std::make_tuple(area.owner, resource_area, ref);
 			TraceRestrictSlot *&slot = resources[resource_key];
 			if (slot == nullptr) {
 				slot = TraceRestrictSlot::Create(area.owner);
-				slot->automatic_yield_area = resource_area; slot->automatic_yield_signal = ref;
+				slot->automatic_yield_area = resource_area;
+				slot->automatic_yield_signal = ref.ref;
+				slot->automatic_yield_level = ref.level;
 				slot->max_occupancy = 1;
-				slot->name = "Automatic yielding " + std::to_string(area.id) + ":" + std::to_string(ref);
+				slot->name = "Automatic yielding " + std::to_string(area.id) + ":" + std::to_string(ref.ref);
 			}
-			area.lanes[ref] = slot;
+			if (area.buried) area.buried_lanes[ref] = slot;
+			else area.lanes[ref.ref] = slot;
 			TraceRestrictSlot *&targets = target_resources[resource_key];
 			if (targets == nullptr) {
 				targets = TraceRestrictSlot::Create(area.owner);
-				targets->automatic_yield_area = resource_area; targets->automatic_yield_signal = ref;
+				targets->automatic_yield_area = resource_area;
+				targets->automatic_yield_signal = ref.ref;
+				targets->automatic_yield_level = ref.level;
 				targets->flags.Set(TraceRestrictSlot::Flag::AutoYieldTargets);
 				targets->max_occupancy = MAX_PARTICIPANTS;
-				targets->name = "Automatic yielding targets " + std::to_string(area.id) + ":" + std::to_string(ref);
+				targets->name = "Automatic yielding targets " + std::to_string(area.id) + ":" + std::to_string(ref.ref);
 			}
-			area.targets[ref] = targets;
+			if (area.buried) area.buried_targets[ref] = targets;
+			else area.targets[ref.ref] = targets;
 			if (slot->occupants.empty()) targets->Clear();
 		}
 		area.enabled = true;
+		if (area.buried) return;
 		multiple_outlets |= area.clear_count > 1;
 		for (const auto &binding : area.bindings) {
 			if (binding.role == AutoYieldRole::Approach) continue;
@@ -3095,16 +3207,24 @@ void UpdateAutoYieldAreas()
 				for (uint cy = y > 2 ? y - 2 : 0; cy <= y + 2; cy++) coordination_index[{cx, cy}].insert(key);
 			}
 		}
-	}
+	};
+	for (auto &[key, area] : areas) allocate_resources(key, area);
+	for (auto &[key, area] : buried_areas) allocate_resources(key, area);
+
 	std::vector<TraceRestrictSlot *> unused;
-	for (const auto &[key, slot] : target_resources) {
-		auto a = areas.find({std::get<0>(key), uint16_t(std::get<1>(key) - 1)});
-		if (a == areas.end() || !a->second.targets.contains(std::get<2>(key))) unused.push_back(slot);
-	}
-	for (const auto &[key, slot] : resources) {
-		auto a = areas.find({std::get<0>(key), uint16_t(std::get<1>(key) - 1)});
-		if (a == areas.end() || (a->second.pending != slot && !a->second.lanes.contains(std::get<2>(key)))) unused.push_back(slot);
-	}
+	const auto is_resource_used = [](const auto &key, const TraceRestrictSlot *slot, bool targets) {
+		const auto &[company, resource_area, signal] = key;
+		const AreaKey area_key{company, uint16_t(resource_area - 1)};
+		const auto &registry = signal.IsBuried() ? buried_areas : areas;
+		const auto found = registry.find(area_key);
+		if (found == registry.end()) return false;
+		const auto &area = found->second;
+		if (signal.ref == AUTO_YIELD_PENDING_REF) return area.pending == slot;
+		return signal.IsBuried() ? (targets ? area.buried_targets : area.buried_lanes).contains(signal) :
+				(targets ? area.targets : area.lanes).contains(signal.ref);
+	};
+	for (const auto &[key, slot] : target_resources) if (!is_resource_used(key, slot, true)) unused.push_back(slot);
+	for (const auto &[key, slot] : resources) if (!is_resource_used(key, slot, false)) unused.push_back(slot);
 	for (TraceRestrictSlot *slot : unused) {
 		if (slot->automatic_yield_signal == AUTO_YIELD_PENDING_REF) {
 			if (TraceRestrictSlot *source = TraceRestrictSlot::GetIfValid(slot->automatic_yield_area - 1)) {
@@ -3179,6 +3299,11 @@ void AutoYieldSettingsChanged()
 	InvalidateAutoYieldAreas();
 	UpdateAutoYieldAreas();
 	if (!_settings_game.vehicle.automatic_yield) {
+		for (auto &[key, area] : buried_areas) {
+			if (area.pending == nullptr) continue;
+			const auto occupants = area.pending->occupants;
+			for (const auto id : occupants) area.detection->VacateByID(id);
+		}
 		for (auto &[key, area] : areas) {
 			if (area.pending != nullptr) {
 				const auto occupants = area.pending->occupants;
@@ -3457,6 +3582,26 @@ void AutoYieldGameTick()
 		}
 	}
 	if ((_state_ticks.base() & 63) != 0) return;
+	for (const auto &[key, area] : buried_areas) {
+		if (!area.enabled || area.detection->occupants.empty()) continue;
+		const auto &occupants = area.detection->occupants;
+		const auto id = occupants[(_state_ticks.base() >> 6) % occupants.size()];
+		const auto claim = _underground_reservations.Claims().find(id);
+		if (claim == _underground_reservations.Claims().end() || !Active(GetTrain(id), true)) {
+			area.detection->VacateByID(id);
+			continue;
+		}
+		if (!area.pending->IsOccupant(id)) continue;
+		const auto &path = claim->second;
+		const bool booked_detector = std::any_of(path.route.begin() + path.first, path.route.begin() + path.end, [&](const auto &step) {
+			const TraceRestrictSignalRef signal{MakeTraceRestrictRefId(step.tile, TrackdirToTrack(step.direction)),
+					std::min(step.entry_level, step.exit_level)};
+			return std::ranges::any_of(area.bindings, [&](const auto &marker) {
+				return marker.role == AutoYieldRole::Approach && marker.Signal() == signal && marker.td == step.direction;
+			});
+		});
+		if (!booked_detector) area.detection->VacateByID(id);
+	}
 	/* Reconcile changed ownership/topology and only inspect registered vehicles. */
 	for (auto &[key, area] : areas) {
 		if (!area.enabled || area.detection == nullptr) continue;
@@ -3567,11 +3712,52 @@ bool EvaluateAutoYield(const Train *v, uint16_t id, AutoYieldCondition condition
 	return result != invert;
 }
 
+/** A detector may publish membership only through a committed block or a
+ * physical crossing. The native slot transaction also covers buried PBS. */
+static void ExecuteBuriedYieldDetector(const Train *v, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out, uint16_t id, AutoYieldRole role)
+{
+	if (dirty || !input.buried_signal_facing || input.buried_signal_level == INT16_MIN ||
+			(role != AutoYieldRole::Approach && role != AutoYieldRole::Clear)) return;
+	const auto *slot = TraceRestrictSlot::GetIfValid(id);
+	if (slot == nullptr) return;
+	const auto found = buried_areas.find({CompanyID{slot->owner}, id});
+	if (found == buried_areas.end() || !found->second.enabled) return;
+	const auto &area = found->second;
+	const TraceRestrictSignalRef signal{MakeTraceRestrictRefId(input.tile, TrackdirToTrack(input.trackdir)), input.buried_signal_level};
+	const auto marker = std::ranges::find_if(area.bindings, [&](const auto &b) {
+		return b.Signal() == signal && b.td == input.trackdir && b.role == role;
+	});
+	if (marker == area.bindings.end()) return;
+	const auto permissions = input.permitted_slot_operations;
+	if (role == AutoYieldRole::Clear) {
+		if (permissions & TRPISP_RELEASE_BACK) area.detection->Vacate(v);
+		return;
+	}
+	if (!_settings_game.vehicle.automatic_yield || !Active(v, true)) return;
+	if (permissions & (TRPISP_RELEASE_FRONT | TRPISP_RELEASE_BACK)) {
+		const bool crossed = marker->registration == AutoYieldRegistration::Front ? permissions & TRPISP_RELEASE_FRONT :
+				marker->registration == AutoYieldRegistration::Tail && (permissions & TRPISP_RELEASE_BACK);
+		if (crossed) area.detection->Occupy(v);
+		if (marker->registration != AutoYieldRegistration::Tail || (permissions & TRPISP_RELEASE_BACK)) area.pending->VacateByID(v->index);
+		return;
+	}
+	if (marker->registration == AutoYieldRegistration::Reservation && (permissions & TRPISP_ACQUIRE_TEMP_STATE)) {
+		const bool member = area.detection->IsOccupant(v->index);
+		Acquire(area.detection, v, input, out);
+		if (!member && area.detection->IsOccupant(v->index)) Acquire(area.pending, v, input, out);
+	} else if ((permissions & TRPISP_ACQUIRE_TEMP_STATE) && !area.detection->OccupyDryRun(v->index)) {
+		out.flags |= TRPRF_WAIT_AT_PBS;
+	}
+}
+
 void ExecuteAutoYield(const Train *v, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out, uint16_t id, AutoYieldRole role, bool &ignore_pathfinder_penalty)
 {
-	if (AutoYieldRouteQuerySuppresses(id)) return;
+	if (v == nullptr || AutoYieldRouteQuerySuppresses(id)) return;
+	if (input.buried_signal_owner != INVALID_OWNER) {
+		ExecuteBuriedYieldDetector(v, input, out, id, role);
+		return;
+	}
 	AutoYieldProbeBudget budget;
-	if (v == nullptr) return;
 	struct DecisionLog {
 		const Train *train;
 		const TraceRestrictProgramInput &input;
