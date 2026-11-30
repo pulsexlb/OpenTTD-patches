@@ -1135,6 +1135,30 @@ static inline CommandCost CanBuildChunnel(TileIndex tile, DiagDirection directio
 }
 
 /**
+ * Calculate the excavation cost of a run of buried tunnel tiles.
+ * Uses the same increasing-cost scheme as the vanilla tunnel builder. The
+ * accumulator deliberately contains only excavation cost; portal and rail
+ * costs are added by the callers.
+ * @param tiles number of buried tiles
+ * @return excavation cost
+ */
+Money TunnelExcavationCost(uint tiles)
+{
+	Money cost = 0;
+	int tiles_coef = 3;
+	int tiles_bump = 25;
+	for (int i = 1; i <= static_cast<int>(tiles); i++) {
+		if (i == tiles_bump) {
+			tiles_coef++;
+			tiles_bump *= 2;
+		}
+		cost += _price[Price::BuildTunnel];
+		cost += cost >> tiles_coef;
+	}
+	return cost;
+}
+
+/**
  * Build Tunnel.
  * @param flags type of operation
  * @param start_tile start tile of tunnel
@@ -1194,12 +1218,8 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 
 	TileIndex end_tile = start_tile;
 
-	/* Tile shift coefficient. Will decrease for very long tunnels to avoid exponential growth of price*/
-	int tiles_coef = 3;
 	/* Number of tiles from start of tunnel */
 	int tiles = 0;
-	/* Number of tiles at which the cost increase coefficient per tile is halved */
-	int tiles_bump = 25;
 	/* flags for chunnels. */
 	bool is_chunnel = false;
 	bool crossed_sea = false;
@@ -1234,16 +1254,7 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 		tiles++;
 	}
 	/* The cost of the digging. */
-	CommandCost cost(ExpensesType::Construction);
-	for (int i = 1; i <= tiles; i++) {
-		if (i == tiles_bump) {
-			tiles_coef++;
-			tiles_bump *= 2;
-		}
-
-		cost.AddCost(_price[Price::BuildTunnel]);
-		cost.AddCost(cost.GetCost() >> tiles_coef); // add a multiplier for longer tunnels
-	}
+	CommandCost cost(ExpensesType::Construction, TunnelExcavationCost(tiles));
 
 	/* Add the cost of the entrance */
 	cost.AddCost(_price[Price::BuildTunnel]);
@@ -1359,17 +1370,23 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 		if (uphill == DiagDirection::Invalid) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
 		const Track piece = DiagDirToDiagTrack(uphill);
 		const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
-		CommandCost cost(ExpensesType::Construction, _price[Price::BuildTunnel]);
+		CommandCost cost(ExpensesType::Construction);
 		if (rail == _buried_tracks.end() || rail->second.bits == 0) {
+			const bool new_buried_tile = rail == _buried_tracks.end();
 			auto ret = CmdBuriedTrack(flags, tile, tile, type, piece, level, false);
 			if (ret.Failed()) return ret;
 			cost.AddCost(ret.GetCost());
+			/* A brand-new buried tile already paid the vanilla excavation cost in
+			 * CmdBuriedTrack(); charging BuildTunnel again would double-charge
+			 * the portal tile. An existing tile still needs the portal opening. */
+			if (!new_buried_tile) cost.AddCost(_price[Price::BuildTunnel]);
 			if (!flags.Test(DoCommandFlag::Execute)) return cost;
 			rail = FindBuriedTile(z, tile);
 		} else {
 			if (rail->second.owner != _current_company.base() || rail->second.label != label || rail->second.bits != TrackToTrackBits(piece) ||
 					rail->second.uphill != uphill || rail->second.signals != 0 || rail->second.facility != UINT16_MAX) return CMD_ERROR;
 			if (rail->second.portal_mouth) return CommandCost(STR_ERROR_ALREADY_BUILT);
+			cost.AddCost(_price[Price::BuildTunnel]);
 		}
 		if (flags.Test(DoCommandFlag::Execute)) {
 			rail->second.portal_mouth = true;
@@ -1465,7 +1482,17 @@ CommandCost CmdUndergroundRail(DoCommandFlags flags, TileIndex start, TileIndex 
 	if (IsTunnelInWay(start, height) || IsTunnelInWay(end, height) || (route.empty() && !alignment.Walk([&](TileIndex tile) { return !IsTunnelInWay(tile, height) && !_buried_tracks.contains({height, tile}); }))) {
 		return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 	}
-	CommandCost cost(ExpensesType::Construction, route.empty() ? (length + 1) * (_price[Price::BuildTunnel] + RailBuildCost(rt)) : (int(route.size()) + 2) * _price[Price::BuildTunnel] + 2 * RailBuildCost(rt));
+	CommandCost cost(ExpensesType::Construction);
+	if (route.empty()) {
+		/* Direct dig through untouched hillside: this command creates the whole
+		 * tunnel, so it must pay the same excavation, portal and rail costs as
+		 * CmdBuildTunnel(). */
+		cost.AddCost(TunnelExcavationCost(length - 1));
+		cost.AddCost(2 * _price[Price::BuildTunnel]);
+		cost.AddCost((length + 1) * RailBuildCost(rt));
+	}
+	/* A laid route already paid excavation in CmdBuriedTrack() and portal costs
+	 * in CmdUndergroundPortal(); finalizing the tunnel adds no base cost. */
 	for (TileIndex tile : {start, end}) {
 		if (_unfinished_portals.contains(tile)) {
 			if (!IsTileOwner(tile, _current_company) || !IsTileType(tile, TileType::Object)) return CMD_ERROR;

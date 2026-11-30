@@ -1453,6 +1453,8 @@ CommandCost CmdUndergroundGrade(DoCommandFlags flags, TileIndex tile, TileIndex 
 		track.bits = it->second.bits;
 		if (!flatten && track.bits != TrackToTrackBits(DiagDirToDiagTrack(dir))) return CMD_ERROR;
 	}
+	const int target_level = flatten ? level : low;
+	const bool creates_new_tile = FindBuriedTile(target_level, tile) == _buried_tracks.end();
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (it != _buried_tracks.end()) _buried_tracks.erase(it);
 		if (flatten) track.level = level;
@@ -1461,7 +1463,9 @@ CommandCost CmdUndergroundGrade(DoCommandFlags flags, TileIndex tile, TileIndex 
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();
 	}
-	return CommandCost(ExpensesType::Construction, _price[Price::Terraform]);
+	CommandCost cost(ExpensesType::Construction, _price[Price::Terraform]);
+	if (creates_new_tile) cost.AddCost(_price[Price::BuildTunnel]);
+	return cost;
 }
 
 CommandCost CmdBuriedSignal(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level, uint8_t piece, uint8_t type, uint8_t variant, uint8_t spacing, bool remove, uint8_t style, bool convert, SignalDragFlags drag_flags)
@@ -1561,6 +1565,8 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return CMD_ERROR;
 	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
 	std::vector<std::pair<TileIndex, uint8_t>> changes;
+	uint new_tiles = 0;
+	uint removed_tiles = 0;
 	for (TileIndex t = start;;) {
 		const uint8_t bit = TrackToTrackBits(TrackdirToTrack(td));
 		if (!IsValidTile(t)) return CMD_ERROR;
@@ -1580,7 +1586,12 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		const uint8_t old = it == _buried_tracks.end() ? 0 : it->second.bits;
 		if (it != _buried_tracks.end() && remove && (it->second.signals & (bit | (uint16_t(bit) << 8)))) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
 		const uint8_t updated = remove ? old & ~bit : old | bit;
-		if (old != updated) changes.emplace_back(t, updated);
+		if (old != updated) {
+			changes.emplace_back(t, updated);
+			if (!remove && it == _buried_tracks.end()) new_tiles++;
+			if (remove && updated == 0 && it != _buried_tracks.end() &&
+					(it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == dir))) removed_tiles++;
+		}
 		if (t == end) break;
 		t += ToTileIndexDiff(_trackdelta[td]);
 		if (!IsDiagonalTrackdir(td)) td = GetOtherTrackdir(td);
@@ -1605,7 +1616,13 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();
 	}
-	return CommandCost(ExpensesType::Construction, (remove ? _price[Price::ClearRail] : RailBuildCost(rt)) * static_cast<int>(changes.size()));
+	CommandCost cost(ExpensesType::Construction, (remove ? _price[Price::ClearRail] : RailBuildCost(rt)) * static_cast<int>(changes.size()));
+	if (remove) {
+		cost.AddCost(_price[Price::ClearTunnel] * static_cast<int>(removed_tiles));
+	} else {
+		cost.AddCost(TunnelExcavationCost(new_tiles));
+	}
+	return cost;
 }
 
 /** Convert the selected underground tracks without touching other levels or station facilities. */
