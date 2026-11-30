@@ -110,6 +110,10 @@ add_files(
     cargomonitor.cpp
     cargomonitor.h
     passenger_journey.cpp
+    passenger_query.cpp
+    passenger_query.h
+    passenger_query_topology.cpp
+    passenger_query_topology.h
     cargopacket.cpp
     cargopacket.h
     cargotype.cpp

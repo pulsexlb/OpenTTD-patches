@@ -6749,12 +6749,17 @@ STR_TQ_CHANGE :中转换乘
 STR_TQ_FAST :最快到达
 STR_TQ_SEATS :只看有票
 STR_TQ_EMPTY :当前预测中没有符合条件的班次
+STR_TQ_LOADING :正在查询客运班次……
+STR_TQ_LIMITED :已达到搜索范围，可能还有接续班次未显示
+STR_TQ_FAILED :无法启动客运班次查询
 STR_TQ_START :请选择出发站和到达站，然后查询
 STR_TQ_STAMP :查询时刻 {STRING}
 STR_TQ_SOLD :已售罄
 STR_TQ_ROOM :余 {COMMA} 张
 STR_TQ_BUS :公交到站候乘
 STR_TQ_UNSURE :接续待确认
+STR_TQ_TOPOLOGY_ONLY :线路可达，发车及换乘时刻待确认
+STR_TQ_LINK_GRAPH :客流图路线
 STR_TQ_TIME :时间待定
 STR_TQ_DURATION :{NUM} 分钟
 STR_TQ_PRICE :按实际运输结算
@@ -6763,6 +6768,9 @@ STR_TQ_MARGIN :在{STATION}换乘 · {STRING}
 STR_TQ_SAME :请选择两个不同的车站
 STR_TQ_EARLIER : · 比最快有票直达班次早到 {NUM} 分钟
 STR_TQ_RENUMBER :途中改为 {STRING} · 无需下车
+STR_TQ_VERIFIED :已核实行程
+STR_TQ_CANDIDATES :各区间候选班次 · 时间待定
+STR_TQ_CANDIDATE :候选班次
 STR_TQ_SERVICE :车次
 STR_TQ_TIMES :出发／到达时间
 STR_TQ_STOCK :全程余票
