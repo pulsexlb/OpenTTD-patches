@@ -1458,6 +1458,7 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 	std::priority_queue<Node> frontier;
 	size_t sequence = 0;
 	frontier.push({0, sequence++, first, 0, 0});
+	uint64_t best_facility_cost = UINT64_MAX;
 	/* Keep predecessors only when a caller needs the actual route. */
 	std::map<Position, std::pair<Position, UndergroundRouteStep>> predecessors;
 	std::map<Position, uint64_t> best_cost{{first, 0}};
@@ -1466,6 +1467,7 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 	while (!frontier.empty()) {
 		const auto node = frontier.top();
 		frontier.pop();
+		if (node.cost >= best_facility_cost) break;
 		const auto &[tile, level, travel] = node.position;
 		const uint depth = node.depth;
 		if (!IsValidTile(tile) || (from == nullptr && tile == entrance) || best_cost.at(node.position) != node.cost) continue;
@@ -1526,10 +1528,11 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 			}
 			if (prohibited) continue;
 			uint32_t penalty = 0;
-			if (train != nullptr && HasBit(rail.signals, directed)) {
-				if (const auto *prog = GetBuriedSignalProgram(rail, piece)) {
-					TraceRestrictProgramInput input(tile, directed, nullptr, nullptr);
+			if (train != nullptr) {
+				if (const auto *prog = GetBuriedSignalProgram(rail, piece); prog != nullptr && (prog->actions_used_flags & TRPAUF_PF)) {
+					TraceRestrictProgramInput input(tile, signal_direction, nullptr, nullptr);
 					input.buried_signal_owner = static_cast<Owner>(rail.owner);
+					input.buried_signal_facing = HasBit(rail.signals, signal_direction);
 					TraceRestrictProgramResult out;
 					prog->Execute(train, input, out);
 					if (out.flags & TRPRF_DENY) continue;
@@ -1562,10 +1565,12 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 					return result;
 				}
 			}
-			if (station != StationID::Invalid() && rail.facility == station.base()) {
+			if (station != StationID::Invalid() && rail.facility == station.base() && cost < best_facility_cost) {
 				auto following = FindBuriedTile(out, std::get<0>(successor));
 				if (following == _buried_tracks.end() || following->second.facility != rail.facility ||
 						following->second.bits != rail.bits) {
+					best_facility_cost = cost;
+					route->clear();
 					route->push_back({tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(out)});
 					for (Position pos{tile, level, travel}; pos != first;) {
 						const auto &previous = predecessors.at(pos);
@@ -1574,7 +1579,7 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 					}
 					if (from == nullptr) route->push_back({entrance, DiagDirToDiagTrackdir(dir), int16_t(GetTileZ(entrance)), int16_t(GetTileZ(entrance))});
 					std::reverse(route->begin(), route->end());
-					return result;
+					continue;
 				}
 			}
 			if (better) frontier.push({cost, sequence++, successor, depth + 1, distance});
@@ -1911,6 +1916,41 @@ static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance,
 		SearchUnderground(entrance, best, &route, train, StationID::Invalid(), from);
 	}
 	return best;
+}
+
+/** Replan a denied underground approach from the last committed rail piece. */
+bool ReplanBlockedUndergroundSignal(const Train *train)
+{
+	const auto &claim = _underground_reservations.Claims().at(train->index);
+	if (claim.end >= claim.route.size()) return false;
+	const auto &blocked = claim.route[claim.end];
+	const auto rail = FindBuriedTile(std::min(blocked.entry_level, blocked.exit_level), blocked.tile);
+	if (rail == _buried_tracks.end() || !HasBit(rail->second.signals, blocked.direction)) return false;
+	const auto *program = GetBuriedSignalProgram(rail->second, TrackdirToTrack(blocked.direction));
+	if (program == nullptr) return false;
+	TraceRestrictProgramInput input(blocked.tile, blocked.direction, nullptr, nullptr);
+	input.buried_signal_owner = static_cast<Owner>(rail->second.owner);
+	TraceRestrictProgramResult result;
+	program->Execute(train, input, result);
+	/* Waiting or occupied routes use the normal PBS retry. A deny is a routing
+	 * restriction, so try a legal alternative without moving the reservation boundary. */
+	if (!(result.flags & TRPRF_DENY)) return false;
+
+	const auto entrance = train->GetMovingFront()->tile;
+	const auto &from = claim.route[claim.end - 1];
+	std::vector<UndergroundRouteStep> route;
+	if (train->current_order.IsBaseStationOrder()) {
+		const auto id = train->current_order.GetDestination().ToStationID();
+		const auto *target = BaseStation::GetIfValid(id);
+		if (target != nullptr && target->buried_level != INT16_MIN) FindBuriedFacilityRoute(train, entrance, id, &from, route);
+	}
+	if (route.empty()) {
+		const TileIndex exit = PlanUndergroundExitFrom(train, entrance, route, &from);
+		if (exit == INVALID_TILE) return false;
+		const auto level = route.empty() ? from.exit_level : route.back().exit_level;
+		route.push_back({exit, DiagDirToDiagTrackdir(ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)))), level, level});
+	}
+	return _underground_reservations.ReplaceUnreservedSuffix(train->index, route);
 }
 
 /** Compare actual forward routes, including the surface approach to each portal.

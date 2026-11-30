@@ -2284,9 +2284,14 @@ class NIHTraceRestrict : public NIHelper {
 		output.Print("");
 
 		output.Print("Ref count: {}", prog->GetReferenceCount());
-		for (TraceRestrictRefId ref : prog->GetReferences()) {
-			TileIndex tile = GetTraceRestrictRefIdTileIndex(ref);
-			output.Print("  {:X} x {:X}, track: {:X}", TileX(tile), TileY(tile), GetTraceRestrictRefIdTrack(ref));
+		for (const auto &signal : prog->GetReferences()) {
+			const TileIndex tile = GetTraceRestrictRefIdTileIndex(signal.ref);
+			const Track track = GetTraceRestrictRefIdTrack(signal.ref);
+			if (signal.IsBuried()) {
+				output.Print("  {:X} x {:X}, track: {:X}, level: {}", TileX(tile), TileY(tile), track, signal.level);
+			} else {
+				output.Print("  {:X} x {:X}, track: {:X}", TileX(tile), TileY(tile), track);
+			}
 		}
 		output.Print("");
 

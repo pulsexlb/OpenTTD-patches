@@ -1608,7 +1608,10 @@ static bool WaitAtBuriedSignal(Train *train)
 				if (rail != _buried_tracks.end() && (depot || rail->second.facility != train->current_order.GetDestination().base() || train->last_station_visited == train->current_order.GetDestination().ToStationID())) ExtendUndergroundStationJourney(train);
 			}
 			if (claim.end < claim.route.size()) {
-				if (needs_following_block) _underground_reservations.ExtendAtSignal(train->index);
+				if (needs_following_block && !_underground_reservations.ExtendAtSignal(train->index) &&
+						ReplanBlockedUndergroundSignal(train)) {
+					_underground_reservations.ExtendAtSignal(train->index);
+				}
 			} else if (train->cur_speed == 0 && here == claim.route.back().tile && !_unfinished_portals.contains(here) &&
 					train->current_order.IsType(OT_GOTO_STATION) && train->reverse_distance == 0 &&
 					ShouldReverseForBuriedStation(train)) {

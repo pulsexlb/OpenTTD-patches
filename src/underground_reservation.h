@@ -198,6 +198,18 @@ public:
 		return true;
 	}
 
+	/** Replace only the unbooked route. Existing blocks and slot ownership stay intact. */
+	bool ReplaceUnreservedSuffix(VehicleID owner, const std::vector<UndergroundRouteStep> &suffix)
+	{
+		auto &claim = this->claims.at(owner);
+		if (claim.end >= claim.route.size() || suffix.empty() || !suffix.front().Continues(claim.route[claim.end - 1])) return false;
+		std::vector<UndergroundRouteStep> previous(claim.route.begin() + claim.end, claim.route.end());
+		claim.route.resize(claim.end);
+		if (this->Append(owner, suffix)) return true;
+		claim.route.insert(claim.route.end(), previous.begin(), previous.end());
+		return false;
+	}
+
 	/** At a standstill retain the physical footprint, including the nose, while
 	 * replacing a forward reservation for an obsolete order. Roll back on conflict. */
 	bool RedirectAhead(VehicleID owner, size_t pivot, const std::vector<UndergroundRouteStep> &suffix)

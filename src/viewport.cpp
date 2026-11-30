@@ -1832,8 +1832,14 @@ static TileHighlightType GetTileHighlightType(TileIndex t)
 	}
 
 	if (_viewport_highlight_tracerestrict_program != nullptr) {
-		for (TraceRestrictRefId ref : _viewport_highlight_tracerestrict_program->GetReferences()) {
-			if (GetTraceRestrictRefIdTileIndex(ref) == t) return TileHighlightType::LightBlue;
+		for (const auto &signal : _viewport_highlight_tracerestrict_program->GetReferences()) {
+			if (GetTraceRestrictRefIdTileIndex(signal.ref) != t) continue;
+			if (!signal.IsBuried()) {
+				if (!cut) return TileHighlightType::LightBlue;
+			} else if (_underground_rail_view) {
+				const auto rail = FindBuriedTile(_rail_slice_level, t);
+				if (rail != _buried_tracks.end() && rail->second.level == signal.level) return TileHighlightType::LightBlue;
+			}
 		}
 	}
 

@@ -123,6 +123,7 @@ bool WaitForBuriedWaypointRoute(const Train *train);
 std::vector<UndergroundRouteStep> UndergroundStationApproach(const Train *train, TileIndex from, Trackdir td);
 bool ShouldReverseForBuriedStation(const Train *train);
 bool ExtendUndergroundStationJourney(const Train *train);
+bool ReplanBlockedUndergroundSignal(const Train *train);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
 TileIndex FindLaidTunnelAt(TileIndex tile, int level);
 void ConnectLaidPortals();

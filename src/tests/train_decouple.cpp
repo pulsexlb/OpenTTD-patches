@@ -44,6 +44,8 @@
 #include "../signal_func.h"
 #include "../bridge_map.h"
 #include "../tunnel_base.h"
+#include "../underground_rail.h"
+#include "../underground_reservation.h"
 #include "../depot_base.h"
 #include "../external_city.h"
 #include "../external_city_cmd.h"
@@ -8261,4 +8263,65 @@ TEST_CASE("External CargoDist - retain cargo routed elsewhere and sell only the 
  CHECK(list.DeliverToExternal(70,cargo,TileXY(20,10),9,10,income,destination,&goods)==70);
  CHECK(list.StoredCount()==0);CHECK(income>earned);
  CHECK(CargoPacket::GetNumItems()==initial_packets);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground signal programs - independent layers and native management commands")
+{
+	const auto tile = TileXY(33, 10);
+	const auto surface = GetExistingTraceRestrictProgram(tile, TRACK_X);
+	const auto owner = _current_company.base();
+	const auto heads = static_cast<uint16_t>(TrackdirToTrackdirBits(TRACKDIR_X_SW));
+	for (const int16_t level : {-1, -3}) {
+		REQUIRE(_buried_tracks.try_emplace({level, tile}, BuriedTrack{tile, level, 0, TRACK_BIT_X, owner, DiagDirection::Invalid, heads}).second);
+	}
+	const auto cleanup = scope_guard([&] {
+		for (const int16_t level : {-1, -3}) {
+			auto &rail = _buried_tracks.at({level, tile});
+			RemoveBuriedSignalProgram(rail, TRACK_X);
+			_buried_tracks.erase({level, tile});
+		}
+	});
+	const auto at = [&](int level) { return GetBuriedSignalProgram(_buried_tracks.at({level, tile}), TRACK_X); };
+	const auto manage = [&](int16_t level, TraceRestrictMgmtDoCommandType mode, int16_t source = INT16_MIN) {
+		return CmdManageLayeredSignal(DoCommandFlag::Execute, tile, level, TRACK_X, mode, tile, source, TRACK_X);
+	};
+	TraceRestrictInstructionItem deny{};
+	deny.SetType(TRIT_PF_DENY);
+	REQUIRE(CmdProgramBuriedSignal({}, tile, -1, TRACK_X, TRDCT_INSERT_ITEM, 0, deny.base(), "").Succeeded());
+	CHECK(at(-1) == nullptr);
+	REQUIRE(CmdProgramBuriedSignal(DoCommandFlag::Execute, tile, -1, TRACK_X, TRDCT_INSERT_ITEM, 0, deny.base(), "").Succeeded());
+	REQUIRE(at(-1) != nullptr);
+	CHECK(at(-3) == nullptr);
+	CHECK(GetExistingTraceRestrictProgram(tile, TRACK_X) == surface);
+
+	REQUIRE(manage(-3, TRMDCT_PROG_COPY, -1).Succeeded());
+	REQUIRE(at(-3) != nullptr);
+	CHECK(at(-3) != at(-1));
+	CHECK(at(-3)->items == at(-1)->items);
+
+	REQUIRE(manage(-3, TRMDCT_PROG_SHARE, -1).Succeeded());
+	CHECK(at(-1) == at(-3));
+	CHECK(at(-1)->GetReferenceCount() == 2);
+	TraceRestrictInstructionItem penalty{};
+	penalty.SetType(TRIT_PF_PENALTY);
+	penalty.SetValue(6000);
+	REQUIRE(CmdProgramBuriedSignal(DoCommandFlag::Execute, tile, -3, TRACK_X, TRDCT_MODIFY_ITEM, 0, penalty.base(), "").Succeeded());
+	CHECK(at(-1)->items.front().base() == penalty.base());
+	REQUIRE(manage(-3, TRMDCT_PROG_UNSHARE).Succeeded());
+	CHECK(at(-3) != at(-1));
+	REQUIRE(manage(-3, TRMDCT_PROG_COPY_APPEND, -1).Succeeded());
+	CHECK(at(-3)->GetInstructionCount() == 2);
+	REQUIRE(manage(-3, TRMDCT_PROG_RESET).Succeeded());
+	CHECK(at(-3) == nullptr);
+	CHECK(at(-1)->GetInstructionCount() == 1);
+
+	REQUIRE(manage(INT16_MIN, TRMDCT_PROG_SHARE, -1).Succeeded());
+	CHECK(GetExistingTraceRestrictProgram(tile, TRACK_X) == at(-1));
+	REQUIRE(manage(-1, TRMDCT_PROG_RESET).Succeeded());
+	CHECK(at(-1) == nullptr);
+	const auto *retained = GetExistingTraceRestrictProgram(tile, TRACK_X);
+	REQUIRE(retained != nullptr);
+	CHECK(retained->items.front().base() == penalty.base());
+	CHECK(retained->GetReferenceCount() == 1);
+	CHECK(manage(-2, TRMDCT_PROG_RESET).Failed());
 }

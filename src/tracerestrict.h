@@ -937,7 +937,8 @@ public:
 struct TraceRestrictProgramInput {
 	typedef TileIndex PreviousSignalProc(const Train *v, const void *ptr, TraceRestrictPBSEntrySignalAuxField mode);
 
-	Owner buried_signal_owner = INVALID_OWNER; ///< Owner of the facing underground signal, when applicable.
+	Owner buried_signal_owner = INVALID_OWNER; ///< Owner of the underground signal, when applicable.
+	bool buried_signal_facing = true; ///< Whether travel is towards a head on the underground track.
 	TileIndex tile;                               ///< Tile of restrict signal, for direction testing
 	Trackdir trackdir;                            ///< Track direction on tile of restrict signal, for direction testing
 	TraceRestrictProgramInputFlags input_flags;   ///< Input flags
@@ -975,9 +976,17 @@ struct TraceRestrictProgramTexts {
  * Program type, this stores the instruction list
  * This is refcounted, see info at top of tracerestrict.cpp
  */
+struct TraceRestrictSignalRef {
+	TraceRestrictRefId ref;
+	int16_t level;
+	TraceRestrictSignalRef(TraceRestrictRefId ref, int16_t level = INT16_MIN) : ref(ref), level(level) {}
+	bool IsBuried() const { return this->level != INT16_MIN; }
+	bool operator==(const TraceRestrictSignalRef &) const = default;
+};
+
 struct TraceRestrictProgram : TraceRestrictProgramPool::PoolItem<&_tracerestrictprogram_pool> {
 private:
-	ankerl::svector<TraceRestrictRefId, 3> references;
+	ankerl::svector<TraceRestrictSignalRef, 3> references;
 
 public:
 	std::vector<TraceRestrictProgramItem> items;
@@ -988,7 +997,7 @@ public:
 
 	inline uint32_t GetReferenceCount() const { return static_cast<uint32_t>(this->references.size()); }
 
-	inline std::span<const TraceRestrictRefId> GetReferences() const { return this->references; }
+	inline std::span<const TraceRestrictSignalRef> GetReferences() const { return this->references; }
 
 	/**
 	 * We need an (empty) constructor so struct isn't zeroed (as C++ standard states)
@@ -1003,12 +1012,12 @@ public:
 	/**
 	 * Increment ref count, only use when creating a mapping
 	 */
-	void IncrementRefCount(TraceRestrictRefId ref_id)
+	void IncrementRefCount(TraceRestrictSignalRef ref_id)
 	{
 		this->references.push_back(ref_id);
 	}
 
-	void DecrementRefCount(TraceRestrictRefId ref_id, Owner backup_owner = INVALID_OWNER);
+	void DecrementRefCount(TraceRestrictSignalRef ref_id, Owner backup_owner = INVALID_OWNER);
 
 	static CommandCost Validate(const std::span<const TraceRestrictProgramItem> items, TraceRestrictProgramActionsUsedFlags &actions_used_flags);
 
