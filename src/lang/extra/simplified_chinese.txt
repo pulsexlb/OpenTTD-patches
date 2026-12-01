@@ -3097,6 +3097,7 @@ STR_TQ_START :请选择出发站和到达站，然后查询
 STR_TQ_STAMP :查询时刻 {STRING}
 STR_TQ_SOLD :已售罄
 STR_TQ_ROOM :余 {COMMA} 张
+STR_TQ_ROOM_ESTIMATE :约 {COMMA} 张（按周期估算）
 STR_TQ_BUS :公交到站候乘
 STR_TQ_UNSURE :接续待确认
 STR_TQ_TOPOLOGY_ONLY :线路可达，发车及换乘时刻待确认

@@ -3810,7 +3810,8 @@ struct TicketQueryWindow : Window {
 					}
 					const bool unknown_room = leg.seats == UINT_MAX;
 					o.detail.push_back({fmt::format("{}    {}", name,
-							unknown_room ? GetString(STR_TQ_UNSURE) : leg.bus ? GetString(STR_TQ_BUS) : selling ? GetString(STR_TQ_ROOM, leg.seats) : GetString(STR_TQ_WALKUP)),
+							unknown_room ? GetString(STR_TQ_UNSURE) : leg.bus ? GetString(STR_TQ_BUS) : !selling ? GetString(STR_TQ_WALKUP) :
+							leg.estimated_seats ? GetString(STR_TQ_ROOM_ESTIMATE, leg.seats) : GetString(STR_TQ_ROOM, leg.seats)),
 							fmt::format("{} {} → {} {}", time(leg.departure), StationName(leg.from), time(leg.arrival), StationName(leg.to))});
 					if (!leg.last_number.empty() && leg.number != leg.last_number) o.detail.push_back({GetString(STR_TQ_RENUMBER, leg.last_number), {}});
 				}
@@ -3878,8 +3879,10 @@ struct TicketQueryWindow : Window {
 				uint room;
 				bool bus, pending;
 				o.available = route_available(route, room, bus, pending);
-				o.availability = pending ? GetString(STR_TQ_UNSURE) : !selling ? GetString(STR_TQ_WALKUP) : room == 0 ? GetString(STR_TQ_SOLD) :
-						legs_ref.size() > 1 && end < 0 ? GetString(STR_TQ_UNSURE) : bus ? GetString(STR_TQ_BUS) : GetString(STR_TQ_ROOM, room);
+				const bool estimated = std::ranges::any_of(legs_ref, [](const auto &leg) { return leg.estimated_seats; });
+				o.availability = !selling ? GetString(STR_TQ_WALKUP) : pending ? GetString(STR_TQ_UNSURE) : room == 0 ? GetString(STR_TQ_SOLD) :
+						legs_ref.size() > 1 && end < 0 ? GetString(STR_TQ_UNSURE) : bus ? GetString(STR_TQ_BUS) :
+						estimated ? GetString(STR_TQ_ROOM_ESTIMATE, room) : GetString(STR_TQ_ROOM, room);
 				const int64_t first_departure = legs_ref.front().departure;
 				if (first_departure >= 0 && end >= first_departure) {
 					const auto minutes = (end - first_departure) / ticks_per_minute;

@@ -3181,6 +3181,7 @@ STR_TQ_START :Select departure and arrival stations, then search
 STR_TQ_STAMP :Results as of {RAW_STRING}
 STR_TQ_SOLD :Sold out
 STR_TQ_ROOM :{COMMA} seats
+STR_TQ_ROOM_ESTIMATE :~ {COMMA} seats (cycle estimate)
 STR_TQ_BUS :Walk-up bus
 STR_TQ_UNSURE :Connection unconfirmed
 STR_TQ_TOPOLOGY_ONLY :Route exists; departure and connection times unconfirmed

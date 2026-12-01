@@ -346,10 +346,42 @@ Forecast ForecastCarrier(const Snapshot &snapshot, const Snapshot::Carrier &carr
 	return result;
 }
 
-uint GetRoom(const Snapshot::Carrier &carrier, uint start, uint end, int64_t shift)
+/**
+ * Remaining seats over a ride section. A shifted departure belongs to a later
+ * timetable cycle; when the captured window still covers it, quote the real
+ * sections, otherwise fold the section numbers back into one order cycle and
+ * mark the answer as an estimate. Anything without a stable period stays unknown.
+ */
+uint GetRoom(const Snapshot::Carrier &carrier, uint start, uint end, int64_t shift, int64_t period, uint count, bool &estimated)
 {
-	if (shift != 0 || start >= carrier.seats.size() || end > carrier.seats.size() || start >= end) return UINT_MAX;
-	return *std::min_element(carrier.seats.begin() + start, carrier.seats.begin() + end);
+	estimated = false;
+	if (start >= carrier.seats.size() || end > carrier.seats.size() || start >= end) return UINT_MAX;
+	if (shift == 0) return *std::min_element(carrier.seats.begin() + start, carrier.seats.begin() + end);
+	if (period <= 0 || count == 0 || shift < 0 || shift % period != 0) return UINT_MAX;
+
+	const uint64_t cycles = static_cast<uint64_t>(shift / period);
+	if (cycles > UINT_MAX / count) return UINT_MAX;
+	const uint64_t target_start = uint64_t(start) + cycles * count;
+	const uint64_t target_end = uint64_t(end) + cycles * count;
+	if (target_end <= carrier.seats.size()) {
+		return *std::min_element(carrier.seats.begin() + target_start, carrier.seats.begin() + target_end);
+	}
+
+	const uint mapped_start = static_cast<uint>(target_start % count);
+	const uint mapped_end = static_cast<uint>(target_end % count);
+	estimated = true;
+	uint room = UINT_MAX;
+	auto take = [&](uint s, uint e) {
+		if (s >= e || e > carrier.seats.size()) return;
+		room = std::min(room, *std::min_element(carrier.seats.begin() + s, carrier.seats.begin() + e));
+	};
+	if (mapped_end > mapped_start) {
+		take(mapped_start, mapped_end);
+	} else {
+		take(mapped_start, count);
+		take(0, mapped_end);
+	}
+	return room;
 }
 
 uint FareDistance(const Snapshot::Terminal &a, const Snapshot::Terminal &b)
@@ -423,8 +455,11 @@ PassengerQueryLeg MakeQueryLeg(const Snapshot &snapshot, const std::vector<Forec
 	const auto &unit = snapshot.carriers[leg.start.carrier];
 	const auto &calls = forecasts[leg.start.carrier].calls;
 	const auto &a = calls[leg.start.call], &b = calls[leg.end];
-	const uint seats = complete && a.jumps == b.jumps ? GetRoom(unit, a.section, b.section, leg.shift) : UINT_MAX;
-	return {unit.id, a.station, b.station, a.number, leg.departure, leg.arrival, seats, unit.bus, calls[leg.end - 1].number};
+	bool estimated = false;
+	const uint seats = complete && a.jumps == b.jumps ?
+			GetRoom(unit, a.section, b.section, leg.shift, forecasts[leg.start.carrier].period,
+					static_cast<uint>(snapshot.plans[unit.plan].orders.size()), estimated) : UINT_MAX;
+	return {unit.id, a.station, b.station, a.number, leg.departure, leg.arrival, seats, unit.bus, calls[leg.end - 1].number, estimated};
 }
 
 PassengerQueryRoute MakeRoute(const Snapshot &snapshot, const std::vector<Forecast> &forecasts, const std::vector<Leg> &legs)
