@@ -3024,6 +3024,7 @@ STR_EXTERNAL_TRADE_COVERAGE :Last period: {NUM}/{NUM} types supplied; this perio
 
 ##after STR_CONFIG_SETTING_LINKGRAPH_RECALC_TIME_HELPTEXT
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :Fixed final destination
+STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_TITLE           :Fixed final destination: {STRING2}
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_HELPTEXT        :Each group has a final station and keeps it when splitting or changing vehicles.
 ##end-after
 
@@ -3082,11 +3083,11 @@ STR_BURIED_MAINTENANCE_DEPOT                                    :Underground ser
 
 ##after STR_TRACE_RESTRICT_AUTO_REGISTER_TOOLTIP
 STR_PASSENGER_LEG_FARE_TOOLTIP                                  :{BLACK}{STATION} to {STATION}{}{BLACK}Estimated fare per passenger: {CURRENCY_LONG}{}{BLACK}Based on distance at a standard pace. Actual income is settled on delivery. Staying in the same carriage through a change of locomotive or service number incurs no extra fare.
-STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES :Price rail tickets by chosen itinerary: {STRING}
+STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES :Price rail tickets by chosen itinerary: {STRING2}
 STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES_HELP :With through fares enabled, new tickets use the booked calls and waypoints. Rail sections use observed mileage when available. Changes of train preserve the fare.
 STR_PASSENGER_ROUTE_FARE_TOOLTIP :{BLACK}{STATION} to {STATION}{}{BLACK}Ride estimate at reference speed: {CURRENCY_LONG}. Expand the final destination for the locked ticket price and distance.
 STR_PASSENGER_TICKET_DISTANCE : · Ticket distance: {COMMA} tiles
-STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :Lock fares to the final passenger destination: {STRING}
+STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :Lock fares to the final passenger destination: {STRING2}
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :With fixed passenger destinations and automatic distribution, the first booking locks the fare to the final destination. Among journeys with the same number of changes and similar arrival times, passengers consider price. Company and train tariffs set each operator's share. Changing trains or service numbers preserves the original ticket price until delivery.
 STR_FARE_BUTTON                                                  :Passenger fares
 STR_FARE_COMPANY                                                 :Company fare table
@@ -3207,7 +3208,7 @@ STR_TQ_STATIONS :From / To
 STR_TQ_ELAPSED :Duration
 STR_TQ_RESULTS :{COMMA} itineraries · Updated {RAW_STRING}
 STR_TQ_ELAPSED_HOURS_MINUTES :{NUM} h {NUM} min
-STR_CONFIG_SETTING_PASSENGER_TICKETING :Enable rail ticket sales
+STR_CONFIG_SETTING_PASSENGER_TICKETING :Enable rail ticket sales: {STRING2}
 STR_CONFIG_SETTING_PASSENGER_TICKETING_HELP :Sell seats for specific trains up to each group's alighting station. Requires automatic passenger distribution. Turning sales off releases reservations and preserves fares already agreed.
 STR_PASSENGER_LIST_WALKUP :Travelling without reservations
 STR_PASSENGER_DESTINATION_KNOWN :{YELLOW}{CARGO_SHORT} · destination assigned

@@ -2948,6 +2948,7 @@ STR_CONFIG_EXTERNAL_ECONOMY_TRADE :互惠贸易
 STR_EXTERNAL_TRADE_COVERAGE :上期供货：{NUM}/{NUM} 种；本期每交 1 单位增加 {NUM}/{NUM} 额度
 
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :按最终目的站分配
+STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_TITLE           :按最终目的站分配：{STRING}
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_HELPTEXT        :每组旅客出发时确定最终目的站，分批上车或换乘后继续前往同一站。
 
 STR_UNDERGROUND_BRANCH_EXITS                                    :地下分岔（通向 {NUM} 个出口，沿轨道至最近出口 {NUM} 格）
@@ -3033,7 +3034,7 @@ STR_FARE_EXPRESS                                                 :高速票价�
 STR_FARE_CLASS                                                   :售票席别
 STR_FARE_TAB_DISTANCE                                            :距离
 STR_FARE_TAB_SPEED                                               :速度
-STR_FARE_TAB_COMFORT                                             :舒适度
+STR_FARE_TAB_COMFORT                                             :售票等级
 STR_FARE_RESET_GAME                                              :恢复游戏默认
 STR_FARE_RESET_COMPANY                                           :跟随公司票价
 STR_FARE_SEAT_VALUE                                              :当前席别：{STRING}
@@ -3051,14 +3052,14 @@ STR_FARE_FIELD_SOURCE                                            :{STRING} · {S
 STR_FARE_RATE_VALUE                                              :£{DECIMAL}
 STR_FARE_PLAN_BUTTON                                             :本计划票价
 STR_FARE_TEMPLATE_SAVE                                           :保存为模板
-STR_FARE_NAMED_TEMPLATE                                          :票价模板：{RAW_STRING}
+STR_FARE_NAMED_TEMPLATE                                          :票价模板：{STRING}
 STR_FARE_DEFAULT_CHOICE                                          :默认票价
 STR_FARE_NEW_TEMPLATE                                            :新建票价模板
 STR_FARE_RENAME_TEMPLATE                                         :重命名票价模板
 STR_FARE_COPY_COMPANY_VALUE                                      :取公司当前值
-STR_FARE_LEVEL_SOLD                                              :售票等级：{RAW_STRING}
+STR_FARE_LEVEL_SOLD                                              :售票等级：{STRING}
 STR_FARE_LEVEL_ADD                                               :＋添加等级
-STR_FARE_LEVEL_ENTRY                                             :{RAW_STRING}（{NUM}%）
+STR_FARE_LEVEL_ENTRY                                             :{STRING}（{NUM}%）
 STR_FARE_LEVEL_RENAME                                            :改名
 STR_FARE_LEVEL_REMOVE                                            :删除此档
 STR_FARE_LEVEL_RATE                                              :票价乘数：{NUM}%
@@ -3068,7 +3069,7 @@ STR_FARE_REFERENCED_PLAN                                         :目标计划�
 STR_FARE_TEMPLATE_APPLY                                          :套用模板
 STR_FARE_TEMPLATE_HELP                                           :保存或套用距离和舒适度设置。速度使用本计划原有的设置。
 STR_FARE_TEMPLATE_NAME                                           :模板名称（同名将更新）
-STR_FARE_PLAN_CAPTION                                            :{RAW_STRING} · 本计划票价
+STR_FARE_PLAN_CAPTION                                            :{STRING} · 本计划票价
 STR_FARE_OWN_PLAN                                                :本计划定价
 STR_FARE_FROM_PLAN                                               :采用计划设置
 STR_FARE_RESET_PLAN                                              :跟随计划票价
@@ -3123,7 +3124,7 @@ STR_TQ_STATIONS :出发站／到达站
 STR_TQ_ELAPSED :历时
 STR_TQ_RESULTS :共 {COMMA} 个方案 · 更新于 {STRING}
 STR_TQ_ELAPSED_HOURS_MINUTES :{NUM}小时{NUM}分钟
-STR_CONFIG_SETTING_PASSENGER_TICKETING :启用铁路客票系统
+STR_CONFIG_SETTING_PASSENGER_TICKETING :启用铁路客票系统：{STRING}
 STR_CONFIG_SETTING_PASSENGER_TICKETING_HELP :旅客按班次购买到下车站的区间座位。适用于自动旅客分配。关闭后释放已订座位，已经锁定的全程票价继续有效。
 STR_PASSENGER_LIST_WALKUP :自由乘车
 STR_PASSENGER_DESTINATION_KNOWN :{YELLOW}{CARGO_SHORT} · 已确定目的站

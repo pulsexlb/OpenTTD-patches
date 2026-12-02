@@ -2519,6 +2519,8 @@ STR_CONFIG_SETTING_LINEAR_MAINTENANCE                           :線性維護成
 STR_CONFIG_SETTING_LINEAR_MAINTENANCE_HELPTEXT                  :啟用後，基礎設施維護成本採用線性增長，而非多項式增長。
 
 STR_PASSENGER_LEG_FARE_TOOLTIP                                  :{BLACK}{STATION} 至 {STATION}{}{BLACK}每人參考票價：{CURRENCY_LONG}{}{BLACK}按兩站距離和統一參考速度估算，實際收入於送達時結算。中途留在原車廂，更換車頭或車次均不另收票價。
+STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                  :按最終目的站分配
+STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_TITLE            :按最終目的站分配：{STRING}
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :旅客全程票價鎖定：{STRING}
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :啟用固定旅客目的地與自動分配後，首次購票即鎖定至最終目的地的票價。轉乘次數相同、抵達時間接近時，旅客會比較票價。各段按公司或單車定價分帳。轉乘、更換車頭或車次均沿用原票，送達後結算。
 STR_FARE_BUTTON                                                  :旅客票價
@@ -2550,7 +2552,7 @@ STR_FARE_EXPRESS                                                 :高速票價�
 STR_FARE_CLASS                                                   :售票席別
 STR_FARE_TAB_DISTANCE                                            :距離
 STR_FARE_TAB_SPEED                                               :速度
-STR_FARE_TAB_COMFORT                                             :舒適度
+STR_FARE_TAB_COMFORT                                             :售票等級
 STR_FARE_RESET_GAME                                              :恢復遊戲預設
 STR_FARE_RESET_COMPANY                                           :跟隨公司票價
 STR_FARE_SEAT_VALUE                                              :目前席別：{STRING}
@@ -2568,14 +2570,14 @@ STR_FARE_FIELD_SOURCE                                            :{STRING} · {S
 STR_FARE_RATE_VALUE                                              :£{DECIMAL}
 STR_FARE_PLAN_BUTTON                                             :本計畫票價
 STR_FARE_TEMPLATE_SAVE                                           :儲存為範本
-STR_FARE_NAMED_TEMPLATE                                          :票價範本：{RAW_STRING}
+STR_FARE_NAMED_TEMPLATE                                          :票價範本：{STRING}
 STR_FARE_DEFAULT_CHOICE                                          :預設票價
 STR_FARE_NEW_TEMPLATE                                            :新增票價範本
 STR_FARE_RENAME_TEMPLATE                                         :重新命名票價範本
 STR_FARE_COPY_COMPANY_VALUE                                      :使用公司目前值
-STR_FARE_LEVEL_SOLD                                              :售票等級：{RAW_STRING}
+STR_FARE_LEVEL_SOLD                                              :售票等級：{STRING}
 STR_FARE_LEVEL_ADD                                               :＋新增等級
-STR_FARE_LEVEL_ENTRY                                             :{RAW_STRING}（{NUM}%）
+STR_FARE_LEVEL_ENTRY                                             :{STRING}（{NUM}%）
 STR_FARE_LEVEL_RENAME                                            :改名
 STR_FARE_LEVEL_REMOVE                                            :刪除此級
 STR_FARE_LEVEL_RATE                                              :票價乘數：{NUM}%
@@ -2585,7 +2587,7 @@ STR_FARE_REFERENCED_PLAN                                         :目標計畫�
 STR_FARE_TEMPLATE_APPLY                                          :套用範本
 STR_FARE_TEMPLATE_HELP                                           :儲存或套用距離和舒適度設定。速度沿用本計畫原有的設定。
 STR_FARE_TEMPLATE_NAME                                           :範本名稱（同名將更新）
-STR_FARE_PLAN_CAPTION                                            :{RAW_STRING} · 本計畫票價
+STR_FARE_PLAN_CAPTION                                            :{STRING} · 本計畫票價
 STR_FARE_OWN_PLAN                                                :本計畫定價
 STR_FARE_FROM_PLAN                                               :採用計畫設定
 STR_FARE_RESET_PLAN                                              :跟隨計畫票價
