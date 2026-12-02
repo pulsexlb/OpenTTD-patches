@@ -870,6 +870,7 @@ enum class CommandCallback : uint8_t {
 	RailDepot,
 	Station,
 	BuildRailTunnel,
+	BuildUndergroundPortal,
 
 	/* road_gui.cpp */
 	PlaySound_CONSTRUCTION_OTHER,

@@ -525,6 +525,22 @@ void CcBuildRailTunnel(const CommandCost &result, TileIndex tile)
 	}
 }
 
+/** Open the underground view at a given terrain elevation. */
+static void EnterUndergroundViewAt(int level)
+{
+	SetUndergroundRailView(true, std::clamp(level, -16, int(_settings_game.construction.map_height_limit)));
+	ShowUndergroundView(true);
+}
+
+/** Command callback for adding an underground portal. */
+void CcBuildUndergroundPortal(const CommandCost &result, TileIndex tile, [[maybe_unused]] uint8_t type, int16_t level)
+{
+	if (result.Failed()) return;
+	if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
+	/* A surface portal continues at the elevation of its sloped tile. */
+	EnterUndergroundViewAt(level == INT16_MIN ? int(GetTileZ(tile)) : int(level));
+}
+
 /**
  * Toggles state of the Remove button of Build rail toolbar
  * @param w window the button belongs to
@@ -1155,7 +1171,8 @@ struct BuildRailToolbarWindow : Window {
 				}
 				[[fallthrough]];
 			case WID_RAT_UNDERGROUND:
-				Command<Commands::UndergroundPortal>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, tile, _cur_railtype, _underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN);
+				Command<Commands::UndergroundPortal>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildUndergroundPortal, tile, _cur_railtype,
+						_underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN);
 				break;
 
 			case WID_RAT_CONVERT_RAIL:
@@ -1528,9 +1545,30 @@ Window *ShowBuildRailToolbar(RailType railtype)
 	return w;
 }
 
+/** Elevation of a tile, or of a portal standing on it, for the height picker. */
+static int GetUndergroundViewLevel(TileIndex tile)
+{
+	if (!IsValidTile(tile)) return _rail_slice_level;
+	if (_unfinished_portals.contains(tile)) return int(GetTileZ(tile));
+
+	int best = INT_MIN;
+	for (const auto &[position, track] : _buried_tracks) {
+		if (position.second != tile || !track.portal_mouth) continue;
+		const int distance = track.level > _rail_slice_level ? track.level - _rail_slice_level : _rail_slice_level - track.level;
+		if (best == INT_MIN) {
+			best = track.level;
+		} else {
+			const int best_distance = best > _rail_slice_level ? best - _rail_slice_level : _rail_slice_level - best;
+			if (distance < best_distance) best = track.level;
+		}
+	}
+	return best == INT_MIN ? int(GetTileZ(tile)) : best;
+}
+
 /** View controls remain open independently of the construction tool in use. */
 struct UndergroundViewWindow : Window {
 	bool linked;
+	bool picking_height = false;
 
 	UndergroundViewWindow(WindowDesc &desc, bool activate) : Window(desc), linked(!activate)
 	{
@@ -1552,9 +1590,17 @@ struct UndergroundViewWindow : Window {
 
 	void Close(int = 0) override
 	{
+		if (this->picking_height) ResetObjectToPlace();
 		if (_underground_rail_view) ResetObjectToPlace();
 		SetUndergroundRailView(false, _rail_slice_level);
 		this->Window::Close();
+	}
+
+	Point OnInitialPosition(int16_t sm_width, [[maybe_unused]] int16_t sm_height, [[maybe_unused]] int window_number) override
+	{
+		Point pt = GetToolbarAlignedWindowPosition(sm_width);
+		if (FindWindowByClass(WindowClass::BuildToolbar) != nullptr && !_settings_client.gui.link_terraform_toolbar) pt.y += sm_height;
+		return pt;
 	}
 
 	std::string GetWidgetString(WidgetID widget, StringID id) const override
@@ -1576,7 +1622,35 @@ struct UndergroundViewWindow : Window {
 			ResetObjectToPlace();
 			const int level = std::clamp(_rail_slice_level + (widget == WID_RAT_SLICE_UP ? 1 : -1), -16, int(_settings_game.construction.map_height_limit));
 			SetUndergroundRailView(true, level);
+		} else if (widget == WID_RAT_PICK_HEIGHT) {
+			if (this->picking_height) {
+				ResetObjectToPlace();
+				return;
+			}
+			this->picking_height = true;
+			this->LowerWidget(widget);
+			this->SetWidgetDirty(widget);
+			SetObjectToPlaceWnd(ANIMCURSOR_PICKSTATION, PAL_NONE, HT_RECT, this);
 		}
+	}
+
+	void OnPlaceObject(Point, TileIndex tile) override
+	{
+		if (!this->picking_height) return;
+		this->picking_height = false;
+		this->RaiseWidget(WID_RAT_PICK_HEIGHT);
+		this->SetWidgetDirty(WID_RAT_PICK_HEIGHT);
+		const int level = std::clamp(GetUndergroundViewLevel(tile), -16, int(_settings_game.construction.map_height_limit));
+		SetUndergroundRailView(true, level);
+		ResetObjectToPlace();
+	}
+
+	void OnPlaceObjectAbort() override
+	{
+		if (!this->picking_height) return;
+		this->picking_height = false;
+		this->RaiseWidget(WID_RAT_PICK_HEIGHT);
+		this->SetWidgetDirty(WID_RAT_PICK_HEIGHT);
 	}
 
 	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, [[maybe_unused]] Dimension &fill, [[maybe_unused]] Dimension &resize) override
@@ -1607,14 +1681,15 @@ static constexpr std::initializer_list<NWidgetPart> _underground_view_widgets = 
 		NWidget(WWT_STICKYBOX, Colours::DarkGreen),
 	EndContainer(),
 	NWidget(NWID_HORIZONTAL),
-		NWidget(WWT_PUSHTXTBTN, Colours::DarkGreen, WID_RAT_VIEW_SURFACE), SetToolbarMinimalSize(1), SetFill(0, 1), SetStringTip(STR_RAIL_SLICE_SURFACE, STR_RAIL_SLICE_SURFACE),
+		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_VIEW_SURFACE), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_IMG_SHOW_COUNTOURS, STR_RAIL_SLICE_SURFACE),
+		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_PICK_HEIGHT), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_CURSOR_PICKSTATION_1, STR_RAIL_SLICE_PICK_TOOLTIP),
 		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_SLICE_DOWN), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_ARROW_DOWN, STR_RAIL_SLICE_HELP),
 		NWidget(WWT_TEXTBTN, Colours::DarkGreen, WID_RAT_SLICE_INPUT), SetToolbarMinimalSize(1), SetStringTip(STR_RAIL_SLICE_INPUT, STR_RAIL_SLICE_PROMPT), SetFill(1, 1),
 		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_SLICE_UP), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_ARROW_UP, STR_RAIL_SLICE_HELP),
 	EndContainer(),
 };
 
-static WindowDesc _underground_view_desc(__FILE__, __LINE__, WindowPosition::Automatic, "toolbar_underground", 0, 0,
+static WindowDesc _underground_view_desc(__FILE__, __LINE__, WindowPosition::Manual, "toolbar_underground", 0, 0,
 	WindowClass::UndergroundView, WindowClass::None, {}, _underground_view_widgets);
 
 void ShowUndergroundView(bool activate)
