@@ -1390,6 +1390,7 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 		}
 		if (flags.Test(DoCommandFlag::Execute)) {
 			rail->second.portal_mouth = true;
+			RecordBlueprintUndoPortal(tile, level);
 			MarkTileDirtyByTile(tile);
 		}
 		return cost;
@@ -1401,6 +1402,7 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 	if (flags.Test(DoCommandFlag::Execute)) {
 		BuildObject(OBJECT_OWNED_LAND, tile, _current_company);
 		_unfinished_portals.emplace(tile, FlattenNewGRFLabel(GetRailTypeInfo(rt)->label));
+		RecordBlueprintUndoPortal(tile, INT16_MIN);
 		YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
 		ConnectLaidPortals();
 		MarkTileDirtyByTile(tile);

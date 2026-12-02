@@ -1565,11 +1565,12 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	Trackdir td = TrackToTrackdir(track);
 	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return CMD_ERROR;
 	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
-	std::vector<std::pair<TileIndex, uint8_t>> changes;
+	std::vector<std::tuple<TileIndex, uint8_t, Track>> changes;
 	uint new_tiles = 0;
 	uint removed_tiles = 0;
 	for (TileIndex t = start;;) {
-		const uint8_t bit = TrackToTrackBits(TrackdirToTrack(td));
+		const Track added_track = TrackdirToTrack(td);
+		const uint8_t bit = TrackToTrackBits(added_track);
 		if (!IsValidTile(t)) return CMD_ERROR;
 		const auto [slope, z] = GetUndergroundGround(level, t);
 		const auto dir = GetInclinedSlopeDirection(slope);
@@ -1588,7 +1589,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		if (it != _buried_tracks.end() && remove && (it->second.signals & (bit | (uint16_t(bit) << 8)))) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
 		const uint8_t updated = remove ? old & ~bit : old | bit;
 		if (old != updated) {
-			changes.emplace_back(t, updated);
+			changes.emplace_back(t, updated, added_track);
 			if (!remove && it == _buried_tracks.end()) new_tiles++;
 			if (remove && updated == 0 && it != _buried_tracks.end() &&
 					(it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == dir))) removed_tiles++;
@@ -1599,7 +1600,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	}
 	if (changes.empty()) return CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
 	if (flags.Test(DoCommandFlag::Execute)) {
-		for (auto [t, bits] : changes) {
+		for (auto [t, bits, added_track] : changes) {
 			const auto [slope, z] = GetUndergroundGround(level, t);
 			const auto uphill = GetInclinedSlopeDirection(slope);
 			auto it = FindBuriedTile(z, t);
@@ -1611,6 +1612,10 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 				it->second.bits = bits;
 				if (bits == 0) it->second.portal_mouth = false;
 				else it->second.label = label;
+			}
+			if (!remove && HasBit(bits, added_track)) {
+				SetBlueprintUndoGroupLevel(level);
+				RecordBlueprintUndoRailTrack(t, added_track, rt);
 			}
 		}
 		ConnectLaidPortals();

@@ -593,6 +593,8 @@ static bool PostBlueprintUndo(const BlueprintUndoRecord record)
 	data.built = record.built;
 	FilterBlueprintUndoData(data.built, filters);
 	data.restore_terrain = _settings_client.gui.blueprint_undo_terrain;
+	data.underground_level = record.underground_level;
+	data.portals = filters.rail ? record.portals : std::vector<BlueprintPortalUndo>{};
 
 	/* Nothing left to do that the player has not already excluded, either through
 	 * the transport filters or by turning the landscape off.
@@ -602,7 +604,7 @@ static bool PostBlueprintUndo(const BlueprintUndoRecord record)
 	 * whole of it, so an action that only moved land has to be asked about
 	 * separately or it looks like there is nothing to undo. */
 	bool restores_land = data.restore_terrain && !data.built.corner_heights.empty();
-	if (data.built.IsEmpty() && !restores_land) return false;
+	if (data.built.IsEmpty() && data.portals.empty() && !restores_land) return false;
 
 	if (_networking && GetBlueprintSerialisedSize(data) > MAX_BLUEPRINT_COMMAND_SIZE) {
 		ShowErrorMessage(GetEncodedString(STR_BLUEPRINT_ERROR_UNDO_TOO_LARGE), {}, WarningLevel::Info);
@@ -633,7 +635,7 @@ void UndoLastBlueprintPaste()
  * @param built What the action built.
  * @return Text like "9 track, 1 train depot, 3 signals".
  */
-static std::string DescribeBlueprintUndoRecord(const Blueprint &built, const BlueprintUndoFilters &filters)
+static std::string DescribeBlueprintUndoRecord(const Blueprint &built, const BlueprintUndoFilters &filters, const std::vector<BlueprintPortalUndo> &portals = {})
 {
 	std::string text;
 	auto add = [&text](StringID str, size_t count) {
@@ -658,6 +660,7 @@ static std::string DescribeBlueprintUndoRecord(const Blueprint &built, const Blu
 			tunnels++;
 		}
 	}
+	if (filters.rail) tunnels += static_cast<uint>(portals.size());
 
 	/* Station tiles are recorded one by one; count the platforms they form, which
 	 * is what a player recognises as "a station". */
@@ -2623,13 +2626,13 @@ struct BlueprintUndoListWindow : Window {
 			size_t index = this->RowToIndex(row);
 			bool chosen = this->selected.contains(index);
 			if (chosen) GfxFillRect(ir.left - 2, ir.top - 1, ir.right + 2, ir.bottom + 1, PC_DARK_BLUE);
-			std::string text = DescribeBlueprintUndoRecord(stack[index].built, filters);
+			std::string text = DescribeBlueprintUndoRecord(stack[index].built, filters, stack[index].portals);
 			TextColour colour = chosen ? TextColour::White : TextColour::Black;
 			if (text.empty()) {
 				/* The filters exclude everything this entry holds, so undoing it would do
 				 * nothing. Say what it holds rather than leaving a blank row, greyed to
 				 * show it is out of reach until a filter is turned back on. */
-				text = DescribeBlueprintUndoRecord(stack[index].built, BlueprintUndoFilters{});
+				text = DescribeBlueprintUndoRecord(stack[index].built, BlueprintUndoFilters{}, stack[index].portals);
 				colour = chosen ? TextColour::Silver : TextColour::Grey;
 			}
 			DrawString(ir.left, ir.right, ir.top, text, colour);

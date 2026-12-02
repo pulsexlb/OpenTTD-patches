@@ -80,6 +80,18 @@ inline void DeserialiseBlueprintItem(DeserialisationBuffer &buffer, BlueprintRai
 	buffer.Recv_generic_seq(settings, data.track, data.railtype);
 }
 
+inline void SerialiseBlueprintItem(BufferSerialisationRef buffer, const BlueprintPortalUndo &data)
+{
+	SerialiseBlueprintOffset(buffer, data.offset);
+	buffer.Send_generic(data.level);
+}
+
+inline void DeserialiseBlueprintItem(DeserialisationBuffer &buffer, BlueprintPortalUndo &data, StringValidationSettings settings)
+{
+	DeserialiseBlueprintOffset(buffer, data.offset, settings);
+	buffer.Recv_generic(data.level);
+}
+
 inline void SerialiseBlueprintItem(BufferSerialisationRef buffer, const BlueprintSignal &data)
 {
 	SerialiseBlueprintOffset(buffer, data.offset);
@@ -432,13 +444,13 @@ inline bool DeserialiseBlueprintItem(DeserialisationBuffer &buffer, Blueprint &d
 inline void BlueprintPasteData::Serialise(BufferSerialisationRef buffer) const
 {
 	SerialiseBlueprint(buffer, this->blueprint);
-	buffer.Send_generic_seq(this->terraform_mode, this->height_offset);
+	buffer.Send_generic_seq(this->terraform_mode, this->height_offset, this->underground_level);
 }
 
 inline bool BlueprintPasteData::Deserialise(DeserialisationBuffer &buffer, StringValidationSettings default_string_validation)
 {
 	if (!DeserialiseBlueprint(buffer, this->blueprint, default_string_validation)) return false;
-	buffer.Recv_generic_seq(default_string_validation, this->terraform_mode, this->height_offset);
+	buffer.Recv_generic_seq(default_string_validation, this->terraform_mode, this->height_offset, this->underground_level);
 	return !buffer.error;
 }
 
@@ -453,13 +465,26 @@ inline void BlueprintPasteData::fmt_format_value(struct format_target &buf) cons
 inline void BlueprintUndoData::Serialise(BufferSerialisationRef buffer) const
 {
 	SerialiseBlueprint(buffer, this->built);
-	buffer.Send_generic(this->restore_terrain);
+	buffer.Send_generic_seq(this->restore_terrain, this->underground_level);
+	buffer.Send_generic_integer(uint32_t(this->portals.size()));
+	for (const BlueprintPortalUndo &portal : this->portals) SerialiseBlueprintItem(buffer, portal);
 }
 
 inline bool BlueprintUndoData::Deserialise(DeserialisationBuffer &buffer, StringValidationSettings default_string_validation)
 {
 	if (!DeserialiseBlueprint(buffer, this->built, default_string_validation)) return false;
-	buffer.Recv_generic(this->restore_terrain);
+	buffer.Recv_generic_seq(default_string_validation, this->restore_terrain, this->underground_level);
+	uint32_t portal_count = 0;
+	buffer.Recv_generic_integer(portal_count);
+	if (portal_count > MAX_BLUEPRINT_VECTOR_LENGTH) { buffer.RaiseDeserialisationError(); return false; }
+	this->portals.clear();
+	this->portals.reserve(portal_count);
+	for (uint32_t i = 0; i < portal_count; ++i) {
+		BlueprintPortalUndo portal{};
+		DeserialiseBlueprintItem(buffer, portal, default_string_validation);
+		if (buffer.error) return false;
+		this->portals.push_back(portal);
+	}
 	return !buffer.error;
 }
 
