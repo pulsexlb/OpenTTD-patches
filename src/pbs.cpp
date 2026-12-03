@@ -2328,6 +2328,11 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 				 * approach is the current reservation boundary. Keep the booked
 				 * prefix while the rear clears, then extend it normally. */
 				if (claim != _underground_reservations.Claims().end()) return include_line_end;
+				/* A train leaving a depot has not booked an underground route
+				 * yet; entrance selection happens at the mouth on departure.
+				 * Do not reject the surface approach just because the network
+				 * beyond the mouth has a choice, or the depot can never open. */
+				if (v->GetMovingFront()->track == TRACK_BIT_DEPOT) return include_line_end;
 				const auto network = FindUndergroundConnections(mouth);
 				if (network.has_junction && !network.exits.empty()) return false;
 			}
