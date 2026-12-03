@@ -199,6 +199,26 @@ public:
 	}
 
 	/**
+	 * Remove every entry belonging to one tile, regardless of direction.
+	 * Used when the tile's track layout changes so stored directions become stale.
+	 * @param tile tile whose entries should be removed
+	 * @return number of removed entries
+	 */
+	uint RemoveTile(TileIndex tile)
+	{
+		uint removed = 0;
+		for (uint i = 0; i < this->n;) {
+			if (this->data[i].tile == tile) {
+				this->data[i] = this->data[--this->n];
+				removed++;
+			} else {
+				i++;
+			}
+		}
+		return removed;
+	}
+
+	/**
 	 * Tries to find given tile and dir in the set
 	 * @param tile tile
 	 * @param dir and dir to find
@@ -1235,6 +1255,17 @@ void AddSideToSignalBuffer(TileIndex tile, DiagDirection side, Owner owner)
 		UpdateSignalsInBuffer(_last_owner);
 		_last_owner = INVALID_OWNER;
 	}
+}
+
+/**
+ * Discard pending signal updates starting at one tile before its track layout
+ * changes in a way that makes the recorded direction meaningless, e.g. when
+ * plain rail is replaced by a rail depot.
+ * @param tile tile whose pending entries should be discarded
+ */
+void RemoveTileFromSignalBuffer(TileIndex tile)
+{
+	_globset.RemoveTile(tile);
 }
 
 /**

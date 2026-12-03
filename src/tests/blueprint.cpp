@@ -1273,79 +1273,59 @@ protected:
 	}
 };
 
-TEST_CASE_METHOD(BlueprintRestrictionFixture, "Blueprint - restriction snapshot survives source deletion and payload transport")
+TEST_CASE_METHOD(BlueprintRestrictionFixture, "Blueprint - restriction programs are not copied or restored")
 {
 	InstallSource();
 	BlueprintPasteData data;
 	CopyAreaToBlueprint(TileArea(source, 2, 1), data.blueprint);
 	REQUIRE(data.blueprint.signals.size() == 1);
 	const auto &signal = data.blueprint.signals.front();
-	REQUIRE(signal.restriction_tiles.size() == 1);
-	CHECK(signal.restriction_tiles.front().item == 2);
+	CHECK(signal.restriction_items.empty());
+	CHECK(signal.restriction_labels.empty());
+	CHECK(signal.restriction_tiles.empty());
 	CHECK(data.blueprint.width == 2);
-	CHECK(signal.restriction_labels == std::vector<std::string>{"Route note"});
 	TraceRestrictRemoveProgramMapping(MakeTraceRestrictRefId(source, TRACK_X));
 	std::vector<uint8_t> bytes;
 	data.Serialise(BufferSerialisationRef(bytes));
 	BlueprintPasteData transported;
 	DeserialisationBuffer reader(bytes.data(), bytes.size());
 	REQUIRE(transported.Deserialise(reader, {}));
-	CHECK(transported.blueprint.signals.front().restriction_items == signal.restriction_items);
-	CHECK(transported.blueprint.signals.front().restriction_labels == signal.restriction_labels);
+	CHECK(transported.blueprint.signals.front().restriction_items.empty());
 	const TileIndex target = TileXY(20, 20);
 	MakeRailNormal(target, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
 	GameRandomSeedChecker random_checker;
 	auto paste_result = CmdPasteBlueprint(DoCommandFlag::Execute, target, transported);
 	INFO("Paste error " << paste_result.GetErrorMessage().base());
 	REQUIRE(paste_result.Succeeded());
-	auto *pasted = GetTraceRestrictProgram(MakeTraceRestrictRefId(target, TRACK_X), false);
-	REQUIRE(pasted != nullptr);
-	CHECK(pasted->items[2].base() == TileXY(21, 20).base());
-	CHECK(pasted->items[3].base() == signal.restriction_items[3]);
-	CHECK(pasted->GetLabel(0) == "Route note");
-	CHECK(IsRestrictedSignal(target));
-	const TileIndex second = TileXY(30, 30);
-	MakeRailNormal(second, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
-	REQUIRE(CmdPasteBlueprint(DoCommandFlag::Execute, second, transported).Succeeded());
-	auto *independent = GetTraceRestrictProgram(MakeTraceRestrictRefId(second, TRACK_X), false);
-	REQUIRE(independent != nullptr);
-	CHECK(independent != pasted);
-	pasted->items[3] = TraceRestrictProgramItem{BlueprintRestrictionItem(TRIT_PF_PENALTY, 100)};
-	CHECK(independent->items[3].base() == signal.restriction_items[3]);
-	BlueprintUndoData undo;
-	undo.built.width = undo.built.height = 1;
-	undo.built.signals.push_back({{0, 0}, TRACK_X, SignalType::Path, SignalVariant::Electric, true, false});
-	REQUIRE(CmdUndoBlueprintPaste(DoCommandFlag::Execute, target, undo).Succeeded());
 	CHECK(GetTraceRestrictProgram(MakeTraceRestrictRefId(target, TRACK_X), false) == nullptr);
-	CHECK(GetTraceRestrictProgram(MakeTraceRestrictRefId(second, TRACK_X), false) == independent);
+	CHECK_FALSE(IsRestrictedSignal(target));
 	CHECK(random_checker.Check());
 }
 
-TEST_CASE_METHOD(BlueprintRestrictionFixture, "Blueprint - restriction directions and local references follow all eight transforms")
+TEST_CASE_METHOD(BlueprintRestrictionFixture, "Blueprint - transforms carry no restriction data")
 {
-	auto *program = InstallSource();
-	program->items.push_back(TraceRestrictProgramItem{BlueprintRestrictionItem(TRIT_COND_ENTRY_DIRECTION, 0)});
-	program->items.push_back(TraceRestrictProgramItem{BlueprintRestrictionItem(TRIT_PF_DENY)});
-	program->items.push_back(TraceRestrictProgramItem{BlueprintRestrictionItem(TRIT_COND_ENDIF)});
+	InstallSource();
 	Blueprint bp;
 	CopyAreaToBlueprint(TileArea(source, 2, 1), bp);
 	for (uint8_t rotation = 0; rotation < 4; ++rotation) for (bool mirror : {false, true}) {
 		Blueprint transformed = TransformBlueprint(bp, rotation, mirror);
 		const auto &signal = transformed.signals.front();
-		const auto expected = TransformBlueprintPoint({1, 0}, 2, 1, rotation, mirror);
-		CHECK(signal.restriction_tiles.front().offset.x == expected.x);
-		CHECK(signal.restriction_tiles.front().offset.y == expected.y);
-		CHECK(TraceRestrictInstructionItem{signal.restriction_items[5]}.GetValue() == to_underlying(TransformBlueprintDiagDir(DiagDirection::NE, rotation, mirror)));
-		CHECK(signal.restriction_labels == bp.signals.front().restriction_labels);
+		CHECK(signal.restriction_items.empty());
+		CHECK(signal.restriction_labels.empty());
+		CHECK(signal.restriction_tiles.empty());
 	}
 }
 
 TEST_CASE_METHOD(BlueprintRestrictionFixture, "Blueprint - malformed restrictions fail before terrain changes")
 {
-	InstallSource();
+	const auto *program = InstallSource();
 	BlueprintPasteData data;
 	CopyAreaToBlueprint(TileArea(source, 2, 1), data.blueprint);
 	auto &signal = data.blueprint.signals.front();
+	/* Legacy payloads can still carry a restriction snapshot; keep validating them. */
+	for (auto item : program->items) signal.restriction_items.push_back(item.base());
+	if (program->texts != nullptr) signal.restriction_labels = program->texts->labels;
+	signal.restriction_tiles.push_back({2, {1, 0}});
 	SECTION("truncated double instruction") { signal.restriction_items.resize(2); }
 	SECTION("unbalanced conditional") { signal.restriction_items.pop_back(); }
 	SECTION("missing label") { signal.restriction_labels.clear(); }

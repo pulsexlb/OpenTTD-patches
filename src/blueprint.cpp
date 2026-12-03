@@ -126,23 +126,7 @@ static void CopyRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC of
 				spec = {mapping.grfid, mapping.grf_local_id};
 			}
 			blueprint.signals.push_back({offset, track, GetSignalType(tile, track), GetSignalVariant(tile, track),
-					HasSignalOnTrackdir(tile, td), HasSignalOnTrackdir(tile, ReverseTrackdir(td)), spec});
-			BlueprintSignal &signal = blueprint.signals.back();
-			if (const TraceRestrictProgram *program = GetTraceRestrictProgram(MakeTraceRestrictRefId(tile, track), false); program != nullptr) {
-				for (auto item : program->items) signal.restriction_items.push_back(item.base());
-				if (program->texts != nullptr) signal.restriction_labels = program->texts->labels;
-				const TileIndex origin = TileAddXY(tile, -offset.x, -offset.y);
-				for (auto iter : program->IterateInstructions()) {
-					const auto type = GetTraceRestrictTypeProperties(iter.Instruction()).value_type;
-					if (type != TRVT_TILE_INDEX && type != TRVT_TILE_INDEX_THROUGH) continue;
-					TileIndex referenced{iter.Secondary()};
-					if (!IsValidTile(referenced)) continue;
-					const auto pos = BlueprintOffset(referenced, origin);
-					if (pos.x >= 0 && pos.y >= 0 && pos.x < blueprint.width && pos.y < blueprint.height) {
-						signal.restriction_tiles.push_back({uint32_t(iter.ItemIter() - program->items.begin() + 1), pos});
-					}
-				}
-			}
+					HasSignalOnTrackdir(tile, td), HasSignalOnTrackdir(tile, ReverseTrackdir(td)), spec, {}, {}, {}});
 		}
 	}
 }
@@ -2105,12 +2089,6 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	for (const BlueprintSignal &sig : bp.signals) {
 		if (!ResolveBlueprintSignalStyle(sig.spec).has_value()) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_SIGNAL_STYLE);
 	}
-	/* Reserve enough pool capacity before any building. This is deterministic and
-	 * prevents a large paste from leaving newly built signals without programs. */
-	const size_t program_count = std::count_if(bp.signals.begin(), bp.signals.end(), [](const BlueprintSignal &signal) {
-		return !signal.restriction_items.empty();
-	});
-	if (!TraceRestrictProgram::CanAllocateItem(program_count)) return CMD_ERROR;
 	/* Check required styles before changing any landscape or building tracks. */
 	for (const BlueprintStationTile &st : bp.station_tiles) {
 		if (st.spec.grfid != GrfID{} && StationClass::GetByGrf(st.spec.grfid, st.spec.local_id) == nullptr) return CommandCost(STR_BLUEPRINT_ERROR_MISSING_NEWGRF);
@@ -2240,7 +2218,6 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		if (!tile_valid(rt.offset)) continue;
 		BlueprintDoCommand<CMD_BUILD_SINGLE_RAIL>(state, flags, target_tile(rt.offset), rt.railtype, rt.track, BuildRailTrackFlags{});
 	}
-	std::vector<const BlueprintSignal *> built_signals;
 	for (const BlueprintSignal &sig : bp.signals) {
 		if (!tile_valid(sig.offset)) continue;
 		Trackdir td = TrackToTrackdir(sig.track);
@@ -2250,8 +2227,8 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		TileIndex signal_tile = target_tile(sig.offset);
 		/* No Convert flag: the paste lays the track first, so there is never an
 		 * existing signal to convert and Convert would be rejected as "no signals". */
-		if (BlueprintDoCommand<CMD_BUILD_SINGLE_SIGNAL>(state, flags, signal_tile, sig.track, sig.type, sig.variant,
-				*ResolveBlueprintSignalStyle(sig.spec), 1, BuildSignalFlags::None, SignalCycleGroups{}, 0, signals_copy)) built_signals.push_back(&sig);
+		BlueprintDoCommand<CMD_BUILD_SINGLE_SIGNAL>(state, flags, signal_tile, sig.track, sig.type, sig.variant,
+				*ResolveBlueprintSignalStyle(sig.spec), 1, BuildSignalFlags::None, SignalCycleGroups{}, 0, signals_copy);
 	}
 	for (const BlueprintRailDepot &depot : bp.rail_depots) {
 		if (!tile_valid(depot.offset)) continue;
@@ -2534,22 +2511,6 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		BlueprintDoCommand<Commands::BuildObject>(state, flags, target_tile(v.offset), static_cast<ObjectType>(spec->Index()), v.view);
 	}
 
-	/* Apply snapshots only after all copied stations/waypoints have their new IDs.
-	 * All peers use this payload, never the initiating client's clipboard state. */
-	if (flags.Test(DoCommandFlag::Execute)) for (const BlueprintSignal *signal : built_signals) {
-		if (signal->restriction_items.empty()) continue;
-		auto items = DecodeBlueprintRestriction(*signal);
-		for (const auto &ref : signal->restriction_tiles) items[ref.item] = TraceRestrictProgramItem{tile_valid(ref.offset) ? target_tile(ref.offset).base() : INVALID_TILE.base()};
-		for (auto iter : TraceRestrictInstructionIterateWrapper(items)) {
-			auto item = iter.InstructionRef();
-			if ((item.GetType() == TRIT_COND_CURRENT_ORDER || item.GetType() == TRIT_COND_NEXT_ORDER || item.GetType() == TRIT_COND_LAST_STATION) &&
-					(item.GetAuxField() == TROCAF_STATION || item.GetAuxField() == TROCAF_WAYPOINT)) {
-				auto found = new_station_ids.find(StationID{item.GetValue()});
-				if (found != new_station_ids.end()) item.SetValue(found->second.base());
-			}
-		}
-		ApplyTraceRestrictProgramSnapshot(flags, target_tile(signal->offset), signal->track, items, signal->restriction_labels);
-	}
 	if (!state.any_success) return CMD_ERROR;
 	return state.total;
 }

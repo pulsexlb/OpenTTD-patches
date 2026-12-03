@@ -27,6 +27,7 @@
 #include "elrail_func.h"
 #include "town.h"
 #include "pbs.h"
+#include "signal_func.h"
 #include "company_base.h"
 #include "core/backup_type.hpp"
 #include "date_func.h"
@@ -1491,6 +1492,11 @@ CommandCost CmdBuildTrainDepot(DoCommandFlags flags, TileIndex tile, RailType ra
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (v != nullptr) FreeTrainTrackReservation(v);
+
+		/* LandscapeClear may have queued signal updates for the old track/depot
+		 * on this tile. Those directions are meaningless once the tile becomes
+		 * a depot, and would trip the depot direction assertion at flush. */
+		RemoveTileFromSignalBuffer(tile);
 
 		if (rotate_existing_depot) {
 			SetDepotReservation(tile, false);

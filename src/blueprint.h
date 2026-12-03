@@ -135,7 +135,9 @@ struct BlueprintSignal {
 	bool along;             ///< Signal along the track direction of #track.
 	bool against;           ///< Signal against the track direction of #track.
 	BlueprintSpecRef spec{}; ///< Explicit NewGRF signal style, independent of the game's style slot.
-	std::vector<uint32_t> restriction_items; ///< Independent snapshot, not a live source program ID.
+	/* Legacy wire fields. Blueprint copy no longer records tracerestrict programs
+	 * and paste never restores them; kept so old payloads still deserialise. */
+	std::vector<uint32_t> restriction_items;
 	std::vector<std::string> restriction_labels;
 	std::vector<BlueprintSignalTileRef> restriction_tiles;
 };
