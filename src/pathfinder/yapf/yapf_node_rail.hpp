@@ -133,6 +133,8 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 	typedef CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> base;
 	typedef CYapfRailSegment CachedData;
 
+	TileIndex underground_entrance, underground_exit;
+	uint underground_distance;
 	CYapfRailSegment  *segment;
 	uint16_t          num_signals_passed;
 	union {
@@ -157,6 +159,8 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 			this->key.required_point_seen = parent != nullptr && parent->key.required_point_seen;
 		}
 		this->segment = nullptr;
+		this->underground_entrance = this->underground_exit = INVALID_TILE;
+		this->underground_distance = 0;
 		if (parent == nullptr) {
 			this->num_signals_passed                   = 0;
 			this->last_non_reserve_through_signal_tile = INVALID_TILE;

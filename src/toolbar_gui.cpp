@@ -11,6 +11,7 @@
 #include "external_city.h"
 #include "core/geometry_func.hpp"
 #include "gui.h"
+#include "station_gui.h"
 #include "spritecache.h"
 #include "window_gui.h"
 #include "window_func.h"
@@ -1066,6 +1067,7 @@ static CallBackFunction ToolbarForestClick(Window *w)
 	if (ObjectClass::GetUIClassCount() != 0) {
 		list.push_back(MakeDropDownListIconItem(SPR_IMG_TRANSMITTER, PAL_NONE, STR_LANDSCAPING_MENU_PLACE_OBJECT, 3, false));
 	}
+	list.push_back(MakeDropDownListIconItem(SPR_IMG_TUNNEL_RAIL, PAL_NONE, STR_UNDERGROUND_MODE, 4, false));
 	ShowDropDownList(w, std::move(list), 0, WID_TN_LANDSCAPE, 100, GetToolbarDropDownOptions());
 	return CallBackFunction::None;
 }
@@ -1083,6 +1085,7 @@ static CallBackFunction MenuClickForest(int index)
 		case 1: ShowBuildTreesToolbar(); break;
 		case 2: return SelectSignTool();
 		case 3: ShowBuildObjectPicker(); break;
+		case 4: ShowUndergroundView(); break;
 	}
 	return CallBackFunction::None;
 }
@@ -2073,7 +2076,8 @@ class NWidgetMainToolbarContainer : public NWidgetToolbarContainer {
 			WID_TN_BLUEPRINT_UNDO,
 			WID_TN_MUSIC_SOUND,
 			WID_TN_MESSAGES,
-			WID_TN_HELP
+			WID_TN_HELP,
+			WID_TN_TICKET_QUERY
 		};
 
 		/* If at least BIGGEST_ARRANGEMENT fit, just spread all the buttons nicely */
@@ -2090,7 +2094,14 @@ class NWidgetMainToolbarContainer : public NWidgetToolbarContainer {
 
 		button_count = arrangeable_count = full_buttons;
 		spacer_count = this->spacers;
-		return arrangements[full_buttons - SMALLEST_ARRANGEMENT] + ((_toolbar_mode == ToolbarMode::Lower) ? full_buttons : 0);
+		const WidgetID *row = arrangements[full_buttons - SMALLEST_ARRANGEMENT];
+		if (_toolbar_mode != ToolbarMode::Lower) return row;
+		static std::array<WidgetID, BIGGEST_ARRANGEMENT + 1> lower;
+		std::copy_n(row + full_buttons, full_buttons, lower.begin());
+		lower[full_buttons - 1] = WID_TN_TICKET_QUERY;
+		lower[full_buttons] = WID_TN_SWITCH_BAR;
+		button_count = arrangeable_count = full_buttons + 1;
+		return lower.data();
 	}
 };
 
@@ -2255,6 +2266,7 @@ static ToolbarButtonProc * const _toolbar_button_procs[] = {
 	ToolbarNewspaperClick,
 	ToolbarHelpClick,
 	ToolbarSwitchClick,
+	[](Window *) { ShowPassengerTicketQuery(); return CallBackFunction::None; },
 };
 
 /** Main toolbar. */
@@ -2301,6 +2313,37 @@ struct MainToolbarWindow : Window {
 		this->SetWidgetDisabledState(WID_TN_PAUSE, IsNonAdminNetworkClient()); // if not server, disable pause button
 
 		this->DrawWidgets();
+	}
+
+	void DrawWidget(const Rect &r, WidgetID widget) const override
+	{
+		if (widget != WID_TN_TICKET_QUERY) return;
+
+		/* Cutouts on both ends and a perforation distinguish the ticket from a document. */
+		static constexpr std::string_view ticket[] = {
+			" ############ ",
+			"#WWWWWWWWWWWW#",
+			"#WYYYYYY#WWWW#",
+			" #WYYYYYYYWW# ",
+			" #WY###Y#WWW# ",
+			"#WYYYYYYYWWWW#",
+			"#WYYYYYY#WWWW#",
+			"#YYYYYYYYYYYY#",
+			" ############ ",
+		};
+		const int width = ScaleGUITrad(14);
+		const int height = ScaleGUITrad(std::size(ticket));
+		const int pressed = this->IsWidgetLowered(widget) ? WidgetDimensions::scaled.bevel.left : 0;
+		const int left = r.left + (r.Width() - width) / 2 + pressed;
+		const int top = r.top + (r.Height() - height) / 2 + pressed;
+		for (int y = 0; y < int(std::size(ticket)); ++y) {
+			for (int x = 0; x < int(ticket[y].size()); ++x) {
+				const char dot = ticket[y][x];
+				if (dot == ' ') continue;
+				const PixelColour colour = dot == '#' ? PC_VERY_DARK_BROWN : dot == 'W' ? PC_VERY_LIGHT_YELLOW : PC_LIGHT_YELLOW;
+				GfxFillRect(left + ScaleGUITrad(x), top + ScaleGUITrad(y), left + ScaleGUITrad(x + 1) - 1, top + ScaleGUITrad(y + 1) - 1, colour);
+			}
+		}
 	}
 
 	void OnClick([[maybe_unused]] Point pt, WidgetID widget, [[maybe_unused]] int click_count) override
@@ -2515,6 +2558,7 @@ static constexpr std::tuple<WidgetID, WidgetType, SpriteID> _toolbar_button_spri
 	{WID_TN_MESSAGES,     WWT_IMGBTN,     SPR_IMG_MESSAGES},
 	{WID_TN_HELP,         WWT_IMGBTN,     SPR_IMG_QUERY},
 	{WID_TN_SWITCH_BAR,   WWT_IMGBTN,     SPR_IMG_SWITCH_TOOLBAR},
+	{WID_TN_TICKET_QUERY, WWT_PUSHBTN, SPR_EMPTY},
 };
 
 /**
@@ -2549,7 +2593,7 @@ static std::unique_ptr<NWidgetBase> MakeMainToolbar()
 				hor->Add(std::make_unique<NWidgetSpacer>(0, 0));
 				break;
 		}
-		auto leaf = std::make_unique<NWidgetLeaf>(tp, Colours::Grey, widget, WidgetData{.sprite = sprite}, STR_TOOLBAR_TOOLTIP_PAUSE_GAME + widget);
+		auto leaf = std::make_unique<NWidgetLeaf>(tp, Colours::Grey, widget, WidgetData{.sprite = sprite}, widget == WID_TN_TICKET_QUERY ? STR_TQ_TITLE : STR_TOOLBAR_TOOLTIP_PAUSE_GAME + widget);
 		leaf->SetToolbarMinimalSize(1);
 		hor->Add(std::move(leaf));
 	}

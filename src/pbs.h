@@ -61,7 +61,11 @@ enum TrainReservationSignalLookAheadItemFlags {
 	TRSLAI_NEXT_ONLY       = 1,           ///< This signal only permits lookahead up to the next physical signal, even if that has TRSLAI_NO_ASPECT_INC (e.g. shunt)
 	TRSLAI_COMBINED        = 2,           ///< This signal is a combined normal/shunt signal, special handling
 	TRSLAI_COMBINED_SHUNT  = 3,           ///< This signal is a combined normal/shunt signal, in shunt mode
+	TRSLAI_BURIED          = 4,           ///< Directed underground signal in a joined exit reservation.
 };
+
+/** A station interval on an elevated deck, stored in the station item's auxiliary field. */
+static constexpr uint16_t LOOKAHEAD_BRIDGE_PLATFORM = 1;
 
 struct TrainReservationLookAheadItem {
 	int32_t start;
@@ -84,6 +88,7 @@ enum class TrainReservationLookAheadFlag : uint8_t {
 	DepotEnd                        = 1,  ///< Reservation ends at a depot
 	ApplyAdvisory                   = 2,  ///< Apply advisory speed limit on next iteration
 	Chunnel                         = 3,  ///< Reservation ends at a signalled chunnel entrance
+	BuriedExitApproach              = 5,  ///< Surface PBS acquired from the last block of a manually laid tunnel.
 	TunnelBridgeCombinedDefer       = 4,  ///< Deferred combined normal/shunt tunnel/bridge exit
 };
 using TrainReservationLookAheadFlags = EnumBitSet<TrainReservationLookAheadFlag, uint16_t>;
@@ -174,6 +179,8 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res = null
 Train *FindForeignTrainOnReservation(const Train *v);
 void ApplyAvailableFreeTunnelBridgeTiles(TrainReservationLookAhead *lookahead, int free_tiles, TileIndex tile, TileIndex end);
 int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_position);
+int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);
+uint16_t GetSignalLookAheadFlags(uint8_t style);
 void SetTrainReservationLookaheadEnd(Train *v);
 void FillTrainReservationLookAhead(Train *v);
 bool TrainReservationPassesThroughTile(const Train *v, TileIndex search_tile, Track search_track = INVALID_TRACK);
@@ -188,8 +195,12 @@ struct PBSWaitingPositionRestrictedSignalState {
 	const TraceRestrictProgram *prog = nullptr;
 	TileIndex tile = INVALID_TILE;
 	Trackdir  trackdir = INVALID_TRACKDIR;
+	TileIndex bridge_lane_entrance = INVALID_TILE;
+	Trackdir bridge_lane_direction = INVALID_TRACKDIR;
 	bool defer_test_if_slot_conditional = false;
 	bool deferred_test = false;
+
+	bool TryAcquireBridgeLane(const Train *v) const;
 
 	inline void TraceRestrictExecuteResEndSlot(const Train *v)
 	{
@@ -204,12 +215,13 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 bool IsWaitingPositionFreeTraceRestrictExecute(const TraceRestrictProgram *prog, const Train *v, TileIndex tile, Trackdir trackdir);
 
 bool IsCouplePartnerVehicleTile(const Train *v, TileIndex tile);
-bool HasForeignConsistOnTile(const Train *v, TileIndex tile);
+bool HasForeignConsistOnTile(const Train *v, TileIndex tile, Track requested_track = INVALID_TRACK);
 bool IsCouplePartnerTile(const Train *v, TileIndex tile);
 bool IsCoupleApproachPathClearTo(const Train *v, const Train *tgt);
 bool IsCoupleApproachPathClear(const Train *v);
 
 bool TryClearUnsignalledRailTunnelBridgeReservationAfterWreck(TileIndex tile, const Train *remaining_wreck);
+bool TryClearDetachedRailBridgeReservation(TileIndex tile);
 using TrainHoldReservation = std::vector<std::pair<TileIndex, Trackdir>>;
 /** Read the forward path only if the moving front is its unique physical anchor. */
 bool GetTrainHoldReservation(const Train *v, TrainHoldReservation &path);

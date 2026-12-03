@@ -11,14 +11,24 @@
 #define WAYPOINT_FUNC_H
 
 #include "rail_type.h"
+#include "direction_type.h"
+#include "tile_type.h"
 #include "command_type_fwd_declare.h"
 #include "station_type.h"
 #include "newgrf_station_id.h"
 
+struct Train;
+
 CommandCost RemoveBuoy(TileIndex tile, DoCommandFlags flags);
 
 Axis GetAxisForNewWaypoint(TileIndex tile);
+Waypoint *GetBridgeWaypoint(TileIndex tile);
+Waypoint *GetBridgeWaypointByRamp(TileIndex ramp);
+struct OrthogonalTileArea;
+OrthogonalTileArea GetBridgeWaypointArea(TileIndex tile, const Waypoint *wp);
+const Waypoint *GetTrainBridgeWaypoint(const Train *part);
 Axis GetAxisForNewRoadWaypoint(TileIndex tile);
+void ShowBuriedDepotStockWindow(StationID id);
 void ShowWaypointWindow(const Waypoint *wp);
 void DrawWaypointSprite(int x, int y, StationClassID station_class, uint16_t station_type, RailType railtype);
 

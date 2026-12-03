@@ -135,6 +135,7 @@ void VideoDriver::Tick()
 
 	auto now = std::chrono::steady_clock::now();
 	if (this->HasGUI() && now >= this->next_draw_tick) {
+		std::optional<std::chrono::steady_clock::time_point> window_update;
 		/* Locking video buffer can block (especially with vsync enabled), do it before taking game state lock. */
 		this->LockVideoBuffer();
 
@@ -172,6 +173,7 @@ void VideoDriver::Tick()
 
 			/* Prevent drawing when switching mode, as windows can be removed when they should still appear. */
 			if (_game_mode == GameMode::Bootstrap || _switch_mode == SwitchMode::None || HasModalProgress()) {
+				window_update = std::chrono::steady_clock::now();
 				::UpdateWindows();
 			}
 
@@ -187,6 +189,15 @@ void VideoDriver::Tick()
 		this->Paint();
 
 		this->UnlockVideoBuffer();
+
+		/* After a long simulation tick, consecutive catch-up draws can arrive within
+		 * the same millisecond. UpdateWindows skips those, but Paint still runs.
+		 * Space catch-up attempts without shifting the draw deadlines. Wait outside
+		 * both locks, so the simulation or display driver can continue in parallel. */
+		if (window_update && this->is_game_threaded && this->GetDrawInterval() != std::chrono::steady_clock::duration::zero()) {
+			const auto earliest = *window_update + std::chrono::microseconds(1250);
+			if (this->next_draw_tick < earliest) std::this_thread::sleep_until(earliest);
+		}
 
 		/* Wait till the first successful drawing tick before marking the driver as operational. */
 		static bool first_draw_tick = true;

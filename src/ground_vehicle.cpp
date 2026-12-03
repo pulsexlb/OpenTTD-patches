@@ -370,11 +370,17 @@ bool GroundVehicle<T, Type>::IsChainInDepot() const
 	/* Is the front engine stationary in the depot? */
 	static_assert(to_underlying(TransportType::Rail) == to_underlying(VehicleType::Train));
 	static_assert(to_underlying(TransportType::Road) == to_underlying(VehicleType::Road));
-	if (!IsDepotTypeTile(v->tile, (TransportType)Type) || v->cur_speed != 0) return false;
+	if (v->cur_speed != 0) return false;
+	bool depot = IsDepotTypeTile(v->tile, (TransportType)Type);
+	if constexpr (Type == VehicleType::Train) depot |= v->GetBuriedDepot() != nullptr;
+	if (!depot) return false;
 
 	/* Check whether the rest is also already trying to enter the depot. */
 	for (; v != nullptr; v = v->Next()) {
 		if (!v->T::IsInDepot() || v->tile != this->tile) return false;
+		if constexpr (Type == VehicleType::Train) {
+			if (v->z_pos != this->z_pos) return false;
+		}
 	}
 
 	return true;

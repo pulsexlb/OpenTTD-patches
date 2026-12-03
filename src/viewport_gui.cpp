@@ -8,6 +8,7 @@
 /** @file viewport_gui.cpp Extra viewport window. */
 
 #include "stdafx.h"
+#include "gui.h"
 #include "landscape.h"
 #include "window_gui.h"
 #include "viewport_func.h"
@@ -59,7 +60,7 @@ static constexpr std::initializer_list<NWidgetPart> _nested_extra_viewport_widge
 /** Extra viewport window. */
 class ExtraViewportWindow : public Window {
 public:
-	ExtraViewportWindow(WindowDesc &desc, int window_number, TileIndex tile) : Window(desc)
+	ExtraViewportWindow(WindowDesc &desc, int window_number, TileIndex tile, int z) : Window(desc)
 	{
 		this->invalidation_policy = WindowInvalidationPolicy::QueueSingle;
 		this->InitNested(window_number);
@@ -77,7 +78,7 @@ public:
 			pt.x = w->viewport->scrollpos_x + w->viewport->virtual_width / 2;
 			pt.y = w->viewport->scrollpos_y + w->viewport->virtual_height / 2;
 		} else {
-			pt = RemapCoords(TileX(tile) * TILE_SIZE + TILE_SIZE / 2, TileY(tile) * TILE_SIZE + TILE_SIZE / 2, TilePixelHeight(tile));
+			pt = RemapCoords(TileX(tile) * TILE_SIZE + TILE_SIZE / 2, TileY(tile) * TILE_SIZE + TILE_SIZE / 2, z < 0 ? TilePixelHeight(tile) : z);
 		}
 
 		this->viewport->scrollpos_x = pt.x - this->viewport->virtual_width / 2;
@@ -196,14 +197,14 @@ static WindowDesc _extra_viewport_desc(__FILE__, __LINE__,
  * Show a new Extra Viewport window.
  * @param tile Tile to center the view on. INVALID_TILE means to use the center of main viewport.
  */
-void ShowExtraViewportWindow(TileIndex tile)
+void ShowExtraViewportWindow(TileIndex tile, int z)
 {
 	int i = 0;
 
 	/* find next free window number for extra viewport */
 	while (FindWindowById(WindowClass::ExtraViewport, i) != nullptr) i++;
 
-	new ExtraViewportWindow(_extra_viewport_desc, i, tile);
+	new ExtraViewportWindow(_extra_viewport_desc, i, tile, z);
 }
 
 /**

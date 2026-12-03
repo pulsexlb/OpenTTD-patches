@@ -34,6 +34,9 @@ void InitializeWindowViewport(Window *w, int x, int y, int width, int height, ui
 Viewport *IsPtInWindowViewport(const Window *w, int x, int y);
 Point TranslateXYToTileCoord(const Viewport *vp, int x, int y, bool clamp_to_map = true);
 Point GetTileBelowCursor();
+TileIndex GetRailBridgeDeckBelowCursor();
+struct Waypoint;
+void DrawBridgeWaypointSelection(const TileInfo &deck, const Waypoint *wp);
 void UpdateNextViewportPosition(Window *w, uint32_t delta_ms);
 /** Retarget or detach every viewport following this pool ID. */
 void ChangeVehicleViewports(VehicleID from_index, VehicleID to_index);

@@ -6,7 +6,7 @@ parser=argparse.ArgumentParser(description='Native four-mode shared-city transpo
 parser.add_argument('--build-dir',type=Path,required=True)
 parser.add_argument('--baseset',type=Path,required=True)
 parser.add_argument('--output',type=Path,required=True)
-parser.add_argument('--modes',default='direct,shortage,transfer,freight,roundtrip')
+parser.add_argument('--modes',default='direct,shortage,transfer,freight,roundtrip,tickets')
 parser.add_argument('--distributions',default='manual,asymmetric,symmetric')
 parser.add_argument('--phases',default='new,0,1,2,concurrent')
 args=parser.parse_args()
@@ -29,7 +29,7 @@ src+='\n'+(here/'external_joint_driving.inc').read_text(encoding='utf8')
 g=(root/'src/external_city.cpp').read_text(encoding='utf8').replace('void ServiceExternalCityVehicle(Vehicle *train, bool arrival)','static void ServiceExternalCityVehicleNative(Vehicle *train, bool arrival)',1)
 g+='\nvoid JointMarketBefore(Vehicle*,bool);void JointMarketAfter(Vehicle*,bool);\nvoid ServiceExternalCityVehicle(Vehicle*v,bool arrival){JointMarketBefore(v,arrival);ServiceExternalCityVehicleNative(v,arrival);JointMarketAfter(v,arrival); }\n'
 e=(root/'src/economy.cpp').read_text(encoding='utf8').replace('#include "safeguards.h"','void JointDelivery(VehicleID,const CargoPacket*,uint,Money,bool);\n#include "safeguards.h"',1)
-e=e.replace('this->visual_profit += profit;','this->visual_profit += profit; JointDelivery(this->front->index,cp,count,profit,false);',1)
+e=e.replace('this->visual_profit += profit;','this->visual_profit += profit; JointDelivery(this->front->index,cp,cp->through_fare >= 0 ? accepted : count,profit,false);')
 e=e.replace('this->visual_transfer += profit;','this->visual_transfer += profit; JointDelivery(this->front->index,cp,count,profit,true);',1)
 exe=link(out,{'openttd':src,'external_city':g,'economy':e})
 for name,source in [('lang',build/'lang'),('baseset',args.baseset.resolve())]:shutil.copytree(source,out/name,dirs_exist_ok=True)
@@ -38,9 +38,11 @@ shutil.copy2(here/'regression.cfg',out/'test.cfg')
 rows=[]
 for dist in args.distributions.split(','):
  for mode in args.modes.split(','):
+  if mode=='tickets' and dist=='manual':continue
   if mode=='freight' and dist=='symmetric':continue # Freight UI offers asymmetric routing; already covered above.
   base=out/(dist+'-'+mode);base.mkdir(exist_ok=True)
   for phase in args.phases.split(','):
+   if mode=='tickets' and phase!='new':continue # Marked ticket groups are introduced after the ready checkpoint.
    case=base if phase=='new' else base/('reload-'+phase);case.mkdir(exist_ok=True)
    env={k:v for k,v in os.environ.items() if not k.startswith('PXP_')};env.update(PXP_JOINT_MODE=mode,PXP_JOINT_DIST=dist,PXP_JOINT_OUTPUT=str(case))
    if phase!='new':env['PXP_JOINT_RELOAD']='1'

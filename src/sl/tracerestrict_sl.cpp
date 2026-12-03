@@ -8,6 +8,7 @@
 /** @file tracerestrict_sl.cpp Code handling saving and loading of trace restrict programs */
 
 #include "../stdafx.h"
+#include "../underground_rail.h"
 #include "../tracerestrict.h"
 #include "../tracerestrict_overtaking.h"
 #include "../tracerestrict_backup.h"
@@ -168,6 +169,7 @@ static void Save_TRRP()
 static const NamedSaveLoad _trace_restrict_slot_desc[] = {
 	NSLT("automatic_yield_area", SLE_CONDVAR_X(TraceRestrictSlot, automatic_yield_area, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_AUTOMATIC_YIELD))),
 	NSLT("automatic_yield_signal", SLE_CONDVAR_X(TraceRestrictSlot, automatic_yield_signal, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_AUTOMATIC_YIELD))),
+	NSLT("automatic_yield_level", SLE_CONDVAR_X(TraceRestrictSlot, automatic_yield_level, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_AUTOMATIC_YIELD, 12))),
 	NSL("max_occupancy", SLE_VAR(TraceRestrictSlot, max_occupancy, SLE_UINT32)),
 	NSL("name",          SLE_SSTR(TraceRestrictSlot, name, SLE_STR | SLF_ALLOW_CONTROL)),
 	NSL("owner",         SLE_VAR(TraceRestrictSlot, owner, SLE_UINT8)),
@@ -341,6 +343,15 @@ void AfterLoadTraceRestrict()
 {
 	for (const auto &it : _tracerestrictprogram_mapping) {
 		TraceRestrictProgram::Get(it.second.program_id)->IncrementRefCount(it.first);
+	}
+
+	for (const auto &[key, rail] : _buried_tracks) {
+		for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
+			if (rail.signal_programs[track] == 0) continue;
+			auto *prog = GetBuriedSignalProgram(rail, track);
+			if (prog == nullptr || (prog->GetReferenceCount() != 0 && !SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 14)) || !HasBit(rail.signals | (rail.signals >> 8), track)) SlErrorCorrupt("Invalid underground signal program");
+			prog->IncrementRefCount({MakeTraceRestrictRefId(rail.tile, track), rail.level});
+		}
 	}
 
 	for (const TraceRestrictCompanyBackups &backups : _tracerestrict_backups) {

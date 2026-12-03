@@ -47,6 +47,7 @@ TileArea Waypoint::GetTileArea(StationType type) const
 
 Waypoint::~Waypoint()
 {
+	if (this->bridge_ramp != INVALID_TILE) this->IndexBridgeWaypoint(false);
 	if (CleaningPool()) return;
 	CloseWindowById(WindowClass::WaypointView, this->index);
 	DeleteNewGRFInspectWindow(GrfSpecFeature::FakeStationStruct, this->index.base());

@@ -30,7 +30,13 @@ enum RailToolbarWidgets : WidgetID {
 	WID_RAT_BUILD_TUNNEL,   ///< Build a tunnel.
 	WID_RAT_REMOVE,         ///< Bulldozer to remove rail.
 	WID_RAT_CONVERT_RAIL,   ///< Convert other rail to this type.
+	WID_RAT_UNDERGROUND,    ///< View and build underground railways.
+	WID_RAT_SLICE_UP,
+	WID_RAT_SLICE_DOWN,
+	WID_RAT_SLICE_INPUT, WID_RAT_SLICE_TYPE, WID_RAT_SLICE_GROUP, WID_RAT_SURFACE_GROUP, WID_RAT_CONVERT_GROUP,
 	WID_RAT_CONVERT_RAIL_TRACK, ///< Convert other rail to this type (track).
+	WID_RAT_VIEW_SURFACE,
+	WID_RAT_PICK_HEIGHT, ///< Pick a tile or portal to open the underground view at its elevation.
 };
 
 /** Widgets of the #BuildRailStationWindow class. */
@@ -59,6 +65,7 @@ enum BuildRailStationWidgets : WidgetID {
 
 	WID_BRAS_HIGHLIGHT_OFF,        ///< Button for turning coverage highlighting off.
 	WID_BRAS_HIGHLIGHT_ON,         ///< Button for turning coverage highlighting on.
+	WID_BRAS_BRIDGE_PLATFORM,
 	WID_BRAS_COVERAGE_TEXTS,       ///< Empty space for the coverage texts.
 
 	WID_BRAS_PLATFORM_NUM_BEGIN = WID_BRAS_PLATFORM_NUM_1 - 1, ///< Helper for determining the chosen platform width.

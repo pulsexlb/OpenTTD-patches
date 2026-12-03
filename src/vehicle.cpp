@@ -83,6 +83,8 @@
 
 #include <algorithm>
 
+#include "passenger_journey.h"
+#include "underground_rail.h"
 #include "safeguards.h"
 
 /** @{
@@ -1208,6 +1210,13 @@ void Vehicle::HandlePathfindingResult(bool path_found)
 void Vehicle::PreDestructor()
 {
 	if (CleaningPool()) return;
+	if (this->type == VehicleType::Train) Train::From(this)->ClearSplitPartner();
+
+	if (this->type == VehicleType::Train && this->IsPrimaryVehicle()) {
+		for (CargoPacket *packet : CargoPacket::Iterate()) {
+			if (packet->ticket.train == this->index) packet->SetPassengerTicket({});
+		}
+	}
 
 	SCOPE_INFO_FMT([this], "Vehicle::PreDestructor: {}", VehicleInfoDumper(this));
 
@@ -1271,7 +1280,7 @@ void Vehicle::PreDestructor()
 	}
 
 	if (this->Previous() == nullptr) {
-		InvalidateWindowData(WindowClass::VehicleDepot, this->tile.base());
+		InvalidateVehicleDepotWindow(this);
 	}
 
 	/* Train formation markers may already be cleared by sale or replacement.
@@ -1684,6 +1693,7 @@ void VehicleTickMotion(Vehicle *v, Vehicle *front)
 
 void CallVehicleTicks()
 {
+	RVTransportSetVehicleTick(true);
 	_vehicles_to_autoreplace.clear();
 	_vehicles_to_templatereplace.clear();
 	_vehicles_to_pay_repair.clear();
@@ -1735,9 +1745,10 @@ void CallVehicleTicks()
 		PerformanceMeasurer framerate(PerformanceElement::GameLoopEconomy);
 		Station *si_st = nullptr;
 		SCOPE_INFO_FMT([&si_st], "CallVehicleTicks: LoadUnloadStation: {}", StationInfoDumper(si_st));
+		const Station *sale = NextPassengerSale();
 		for (Station *st : Station::Iterate()) {
 			si_st = st;
-			LoadUnloadStation(st);
+			LoadUnloadStation(st, st == sale);
 		}
 	}
 
@@ -1983,6 +1994,7 @@ void CallVehicleTicks()
 		v->breakdowns_since_last_service = 0;
 	}
 	if (!_vehicles_to_pay_repair.empty()) RecordSyncEvent(NSRE_VEH_REPAIR);
+	RVTransportSetVehicleTick(false);
 	_vehicles_to_pay_repair.clear();
 }
 
@@ -2003,14 +2015,14 @@ void RemoveVirtualTrainsOfUser(ClientID user)
  * Add vehicle sprite for drawing to the screen.
  * @param v Vehicle to draw.
  */
-static void DoDrawVehicle(const Vehicle *v)
+static void DoDrawVehicle(const Vehicle *v, bool inside_cut = false)
 {
 	PaletteID pal = PAL_NONE;
 
 	if (v->vehstatus.Test(VehState::DefaultPalette)) pal = v->vehstatus.Test(VehState::Crashed) ? PALETTE_CRASH : GetVehiclePalette(v);
 
 	/* Check whether the vehicle shall be transparent due to the game state */
-	bool shadowed = v->vehstatus.Any({VehState::Shadow, VehState::Hidden});
+	bool shadowed = !inside_cut && v->vehstatus.Any({VehState::Shadow, VehState::Hidden});
 
 	if (v->type == VehicleType::Effect) {
 		/* Check whether the vehicle shall be transparent/invisible due to GUI settings.
@@ -2074,6 +2086,18 @@ static ViewportHashBound GetViewportHashBound(int l, int r, int t, int b, int x_
 	return { xl, xu, yl, yu };
 };
 
+static bool IsTrainVisibleInCut(const Vehicle *v)
+{
+	if (!_underground_rail_view || v->type != VehicleType::Train || !IsTrainInsideRailTunnel(Train::From(v))) return false;
+	if (GetUndergroundDisplayLevel(v->z_pos) == _rail_slice_level || IsFollowedTrainPartOnAdjacentLevel(Train::From(v))) return true;
+	const TileIndex tile = TileVirtXY(v->x_pos, v->y_pos);
+	const auto [slope, height] = GetUndergroundGround(_rail_slice_level, tile);
+	const auto [rail, visible] = GetBuriedTrackForView(height, tile);
+	if (rail == nullptr || visible == TRACK_BIT_NONE) return false;
+	const int base = rail->level * int(TILE_HEIGHT);
+	return v->z_pos >= base && v->z_pos <= base + (rail->uphill == DiagDirection::Invalid ? 0 : int(TILE_HEIGHT));
+}
+
 template <bool update_vehicles>
 void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 {
@@ -2098,7 +2122,8 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 
 			while (v != nullptr) {
 
-				if (v->IsDrawn()) {
+				const bool inside_cut = IsTrainVisibleInCut(v);
+				if (inside_cut || v->IsDrawn()) {
 					if (update_vehicles &&
 							HasBit(v->vcache.cached_veh_flags, VCF_IMAGE_REFRESH) &&
 							ul <= v->coord.right &&
@@ -2121,7 +2146,7 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 							t <= v->coord.bottom &&
 							r >= v->coord.left &&
 							b >= v->coord.top) {
-						DoDrawVehicle(v);
+						if (inside_cut || !_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)) DoDrawVehicle(v, inside_cut);
 					}
 				}
 				v = v->hash_viewport_next;
@@ -2239,7 +2264,8 @@ Vehicle *CheckClickOnVehicle(const Viewport *vp, int x, int y)
 			Vehicle *v = _vehicle_viewport_hash[hx + hy]; // already masked & 0xFFF
 
 			while (v != nullptr) {
-				if (!v->vehstatus.Test(VehState::Unclickable) && v->IsDrawn() &&
+				if (!v->vehstatus.Test(VehState::Unclickable) &&
+					(IsTrainVisibleInCut(v) || (v->IsDrawn() && (!_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)))) &&
 					x >= v->coord.left && x <= v->coord.right &&
 					y >= v->coord.top && y <= v->coord.bottom) {
 
@@ -2909,6 +2935,10 @@ bool Vehicle::TickExternalTrip()
 					this->external_return_tick += StateTicksDelta{1};
 					return true;
 				}
+				if (this->type == VehicleType::Train) {
+					const ExternalCity *city = ExternalCity::GetIfValid(this->external_trip_city);
+					if (city) ReleaseMissedPassengerTickets(*this, city->market_station);
+				}
 				this->HandleWaiting(true, false);
 				this->external_departure_handled = true;
 				InvalidateWindowData(WindowClass::VehicleView, this->index);
@@ -2961,10 +2991,11 @@ void VehicleEnterDepot(Vehicle *v)
 		case VehicleType::Train: {
 			Train *t = Train::From(v);
 			/* Clear path reservation */
-			SetDepotReservation(t->tile, false);
-			if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(t->tile, VMDF_NOT_MAP_MODE);
-
-			UpdateSignalsOnSegment(t->tile, DiagDirection::Invalid, t->owner);
+			if (t->GetBuriedDepot() == nullptr) {
+				SetDepotReservation(t->tile, false);
+				if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(t->tile, VMDF_NOT_MAP_MODE);
+				UpdateSignalsOnSegment(t->tile, DiagDirection::Invalid, t->owner);
+			}
 			t->wait_counter = 0;
 			t->force_proceed = TFP_NONE;
 			t->First()->ConsistChanged(CCF_ARRANGE);
@@ -3703,6 +3734,11 @@ std::string Vehicle::GetActiveServiceNumber() const
 {
 	if (this->service_number_suppressed) return {};
 	if (!this->fixed_service_number.empty()) return std::string(this->fixed_service_number.c_str());
+	return this->GetActiveDispatchServiceNumber();
+}
+
+std::string Vehicle::GetActiveDispatchServiceNumber() const
+{
 	if (this->orders == nullptr) return {};
 	const LastDispatchRecord *best = nullptr;
 	uint schedule = 0;
@@ -3789,7 +3825,12 @@ void Vehicle::BeginLoading(bool timetable_arrival_booked)
 	if (this->type == VehicleType::Train) {
 #ifdef WITH_ASSERT
 		[[maybe_unused]] TileIndex station_tile = Train::From(this)->GetStationLoadingVehicle()->tile;
-		assert_tile(IsTileType(station_tile, TileType::Station), station_tile);
+		const Train *loading = Train::From(this)->GetStationLoadingVehicle();
+		const Station *deck = loading->track == TRACK_BIT_WORMHOLE ? GetBridgePlatform(TileVirtXY(loading->x_pos, loading->y_pos)) : nullptr;
+		const auto buried = _buried_tracks.find({GetUndergroundDisplayLevel(loading->z_pos), TileVirtXY(loading->x_pos, loading->y_pos)});
+		const bool below = loading->vehstatus.Test(VehState::Hidden) && buried != _buried_tracks.end() && buried->second.facility == this->last_station_visited.base();
+		assert_tile(below || IsTileType(station_tile, TileType::Station) || (deck != nullptr && deck->index == this->last_station_visited &&
+				deck->train_station.Contains(TileVirtXY(loading->x_pos, loading->y_pos))), station_tile);
 #endif
 	} else {
 		assert_tile(IsTileType(this->tile, TileType::Station) || this->type == VehicleType::Ship, this->tile);
@@ -3922,6 +3963,16 @@ void Vehicle::BeginLoading(bool timetable_arrival_booked)
 		VehicleIncreaseStats(this);
 
 		PrepareUnload(this);
+		/* A new passenger departure can serve groups on standby immediately,
+		 * without running the route search again for every individual coach. */
+		if (this->type == VehicleType::Train && _settings_game.linkgraph.passenger_ticketing) {
+			const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+			for (const Vehicle *unit = this->First(); unit != nullptr; unit = unit->Next()) {
+				if (unit->cargo_type != pax || unit->cargo_cap == 0) continue;
+				SellWaitingPassengerTickets(*Station::Get(this->last_station_visited), false);
+				break;
+			}
+		}
 	}
 
 	DirtyVehicleListWindowForVehicle(this);
@@ -4007,6 +4058,14 @@ void Vehicle::RemoveFromLoadingQueues()
  */
 void Vehicle::LeaveStation()
 {
+	if (this->type == VehicleType::Train) ReleaseMissedPassengerTickets(*this, this->last_station_visited);
+	if (this->type == VehicleType::Road && RoadVehicle::From(this)->IsBus() &&
+			_settings_game.linkgraph.passenger_ticketing && this->cur_real_order_index < this->GetNumOrders()) {
+		Order *call = this->GetOrder(this->cur_real_order_index);
+		const auto pax = GetCargoTypeByLabel(CT_PASSENGERS);
+		if (pax != INVALID_CARGO && call->IsType(OT_GOTO_STATION) && call->GetDestination().ToStationID() == this->last_station_visited &&
+				call->GetCargoLoadType(pax) != OrderLoadType::NoLoad) call->RecordBusDeparture(_scaled_tick_counter);
+	}
 	assert(this->current_order.IsAnyLoadingType());
 
 	delete this->cargo_payment;
@@ -4504,10 +4563,14 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 	/* No matter why we're headed to the depot, unbunching data is no longer valid. */
 	if (flags.Test(DoCommandFlag::Execute)) this->ResetDepotUnbunching();
 
+	const StationID buried_visit = this->current_order.IsBuriedDepotVisit() ? this->current_order.GetDestination().ToStationID() : StationID::Invalid();
+	Order depot_order = this->current_order;
+	if (buried_visit != StationID::Invalid()) depot_order.RestoreDepotVisit();
 	auto cancel_order = [&]() {
 		if (flags.Test(DoCommandFlag::Execute)) {
 			/* If the orders to 'goto depot' are in the orders list (forced servicing),
 			 * then skip to the next order; effectively cancelling this forced service */
+			if (buried_visit != StationID::Invalid()) this->current_order.RestoreDepotVisit();
 			if (this->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders)) this->IncrementRealOrderIndex();
 
 			if (this->IsGroundVehicle()) {
@@ -4530,7 +4593,7 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 	};
 
 	if (command.Test(DepotCommandFlag::Cancel)) {
-		if (this->current_order.IsType(OT_GOTO_DEPOT)) {
+		if (depot_order.IsType(OT_GOTO_DEPOT)) {
 			cancel_order();
 			return CommandCost();
 		} else {
@@ -4538,16 +4601,18 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 		}
 	}
 
-	if (this->current_order.IsType(OT_GOTO_DEPOT) && !command.Test(DepotCommandFlag::Specific)) {
-		bool halt_in_depot = (this->current_order.GetDepotActionType() & ODATFB_HALT) != 0;
-		bool sell_in_depot = (this->current_order.GetDepotActionType() & ODATFB_SELL) != 0;
+	if (depot_order.IsType(OT_GOTO_DEPOT) && !command.Test(DepotCommandFlag::Specific)) {
+		bool halt_in_depot = (depot_order.GetDepotActionType() & ODATFB_HALT) != 0;
+		bool sell_in_depot = (depot_order.GetDepotActionType() & ODATFB_SELL) != 0;
 		if (command.Test(DepotCommandFlag::Service) == halt_in_depot || command.Test(DepotCommandFlag::Sell) != sell_in_depot) {
 			/* We called with a different DepotCommandFlag::Service or DepotCommandFlag::Sell setting.
 			 * Now we change the setting to apply the new one and let the vehicle head for the same depot.
 			 * Note: the if is (true for requesting service == true for ordered to stop in depot)          */
 			if (flags.Test(DoCommandFlag::Execute)) {
+				if (buried_visit != StationID::Invalid()) this->current_order.RestoreDepotVisit();
 				if (!this->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::Breakdown)) this->current_order.SetDepotOrderType({});
 				this->current_order.SetDepotActionType(command.Test(DepotCommandFlag::Sell) ? ODATFB_HALT | ODATFB_SELL : (command.Test(DepotCommandFlag::Service) ? ODATF_SERVICE_ONLY : ODATFB_HALT));
+				if (buried_visit != StationID::Invalid()) this->current_order.RouteToBuriedDepot(buried_visit);
 				this->StopSeparation();
 				InvalidateWindowData(WindowClass::VehicleView, this->index);
 			}
@@ -4607,6 +4672,7 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 		} else if (!command.Test(DepotCommandFlag::Service)) {
 			this->current_order.SetDepotActionType(ODATFB_HALT);
 		}
+		if (closest_depot.buried) this->current_order.RouteToBuriedDepot(closest_depot.destination.ToStationID());
 		if (command.Test(DepotCommandFlag::Specific)) {
 			this->current_order.SetDepotExtraFlags({OrderDepotExtraFlag::Specific});
 		}

@@ -56,6 +56,8 @@
 #include <array>
 #include <optional>
 
+#include "underground_rail.h"
+#include "waypoint_base.h"
 #include "safeguards.h"
 
 /**
@@ -1438,19 +1440,45 @@ enum BuildVehicleHotkeys : int32_t {
 struct BuildVehicleWindowBase : Window {
 	VehicleType vehicle_type = VehicleType::Invalid;   ///< Type of vehicles shown in the window.
 	TileIndex tile = INVALID_TILE;            ///< Original tile.
+	StationID buried_depot = StationID::Invalid();
 	bool virtual_train_mode = false;          ///< Are we building a virtual train?
 	Train **virtual_train_out = nullptr;      ///< Virtual train ptr
 	bool listview_mode = false;               ///< If set, only display the available vehicles and do not show a 'build' button.
 
-	BuildVehicleWindowBase(WindowDesc &desc, TileIndex tile, VehicleType type, Train **virtual_train_out) : Window(desc)
+	BuildVehicleWindowBase(WindowDesc &desc, TileIndex tile, VehicleType type, Train **virtual_train_out, StationID depot) : Window(desc), buried_depot(depot)
 	{
 		this->vehicle_type = type;
 		this->tile = tile;
 		this->window_number = tile == INVALID_TILE ? (uint)type : tile.base();
+		if (depot != StationID::Invalid()) this->window_number = 0x80000000U | depot.base();
 		this->virtual_train_out = virtual_train_out;
 		this->virtual_train_mode = (virtual_train_out != nullptr);
 		if (this->virtual_train_mode) this->window_number = 0;
 		this->listview_mode = (tile == INVALID_TILE) && !this->virtual_train_mode;
+	}
+
+	const BuriedTrack *GetDepotTrack() const
+	{
+		if (!IsUndergroundMaintenanceDepot(this->buried_depot)) return nullptr;
+		const Waypoint *wp = Waypoint::Get(this->buried_depot);
+		if (wp->xy != this->tile) return nullptr;
+		return &_buried_tracks.at({wp->buried_level, this->tile});
+	}
+
+	RailType PurchaseRailType() const
+	{
+		if (this->buried_depot == StationID::Invalid()) return GetRailType(this->tile);
+		const auto *rail = this->GetDepotTrack();
+		return rail == nullptr ? RAILTYPE_END : GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
+	}
+
+	void BuyVehicle(EngineID engine, CargoType cargo, CommandCallback callback)
+	{
+		if (this->buried_depot == StationID::Invalid()) {
+			Command<Commands::BuildVehicle>::Post(GetCmdBuildVehMsg(this->vehicle_type), callback, this->tile, engine, true, cargo, ClientID::Invalid);
+		} else if (const auto *rail = this->GetDepotTrack()) {
+			Command<Commands::BuildBuriedRailVehicle>::Post(GetCmdBuildVehMsg(this->vehicle_type), callback, this->tile, rail->level, engine, true, cargo, ClientID::Invalid);
+		}
 	}
 
 	void AddVirtualEngine(Train *toadd)
@@ -1541,7 +1569,10 @@ struct BuildVehicleWindowBase : Window {
 			}
 		} else if (!this->listview_mode) {
 			/* Query for cost and refitted capacity */
-			CommandCost ret = Command<Commands::BuildVehicle>::Do(DoCommandFlag::QueryCost, TileIndex(this->window_number), engine, true, cargo, ClientID::Invalid);
+			const auto *rail = this->GetDepotTrack();
+			if (rail == nullptr && this->buried_depot != StationID::Invalid()) return;
+			CommandCost ret = rail != nullptr ? Command<Commands::BuildBuriedRailVehicle>::Do(DoCommandFlag::QueryCost, this->tile, rail->level, engine, true, cargo, ClientID::Invalid) :
+					Command<Commands::BuildVehicle>::Do(DoCommandFlag::QueryCost, this->tile, engine, true, cargo, ClientID::Invalid);
 			if (ret.Succeeded()) {
 				te.cost          = ret.GetCost() - e->GetCost();
 				te.capacity      = _returned_refit_capacity;
@@ -1565,7 +1596,7 @@ struct BuildVehicleWindowBase : Window {
 		if (this->virtual_train_out != nullptr) {
 			ShowTemplateTrainBuildVehicleWindow(this->virtual_train_out);
 		} else {
-			ShowBuildVehicleWindow(this->tile, this->vehicle_type);
+			ShowBuildVehicleWindow(this->tile, this->vehicle_type, this->buried_depot);
 		}
 	}
 };
@@ -1653,7 +1684,7 @@ struct BuildVehicleWindow : BuildVehicleWindowBase {
 		}
 	}
 
-	BuildVehicleWindow(WindowDesc &desc, TileIndex tile, VehicleType type, Train **virtual_train_out) : BuildVehicleWindowBase(desc, tile, type, virtual_train_out), vehicle_editbox(MAX_LENGTH_VEHICLE_NAME_CHARS * MAX_CHAR_LENGTH, MAX_LENGTH_VEHICLE_NAME_CHARS)
+	BuildVehicleWindow(WindowDesc &desc, TileIndex tile, VehicleType type, Train **virtual_train_out, StationID depot = StationID::Invalid()) : BuildVehicleWindowBase(desc, tile, type, virtual_train_out, depot), vehicle_editbox(MAX_LENGTH_VEHICLE_NAME_CHARS * MAX_CHAR_LENGTH, MAX_LENGTH_VEHICLE_NAME_CHARS)
 	{
 		this->sort_criteria         = _engine_sort_last_criteria[type];
 		this->descending_sort_order = _engine_sort_last_order[type];
@@ -1693,7 +1724,7 @@ struct BuildVehicleWindow : BuildVehicleWindowBase {
 		this->querystrings[WID_BV_FILTER] = &this->vehicle_editbox;
 		this->vehicle_editbox.cancel_button = QueryString::ACTION_CLEAR;
 
-		this->owner = (tile != INVALID_TILE) ? GetTileOwner(tile) : _local_company;
+		this->owner = this->buried_depot != StationID::Invalid() ? Waypoint::Get(this->buried_depot)->owner : (tile != INVALID_TILE ? GetTileOwner(tile) : _local_company);
 
 		this->eng_list.ForceRebuild();
 		this->GenerateBuildList(); // generate the list, since we need it in the next line
@@ -1715,7 +1746,7 @@ struct BuildVehicleWindow : BuildVehicleWindowBase {
 				if (this->listview_mode || this->virtual_train_mode) {
 					this->filter.railtype = INVALID_RAILTYPE;
 				} else {
-					this->filter.railtype = GetRailType(TileIndex(this->window_number));
+					this->filter.railtype = this->PurchaseRailType();
 				}
 				break;
 
@@ -1723,9 +1754,9 @@ struct BuildVehicleWindow : BuildVehicleWindowBase {
 				if (this->listview_mode || this->virtual_train_mode) {
 					this->filter.roadtype = INVALID_ROADTYPE;
 				} else {
-					this->filter.roadtype = GetRoadTypeRoad(TileIndex(this->window_number));
+					this->filter.roadtype = GetRoadTypeRoad(this->tile);
 					if (this->filter.roadtype == INVALID_ROADTYPE) {
-						this->filter.roadtype = GetRoadTypeTram(TileIndex(this->window_number));
+						this->filter.roadtype = GetRoadTypeTram(this->tile);
 					}
 				}
 				break;
@@ -1948,7 +1979,7 @@ struct BuildVehicleWindow : BuildVehicleWindowBase {
 
 		this->eng_list.clear();
 
-		const Station *st = this->listview_mode ? nullptr : Station::GetByTile(TileIndex(this->window_number));
+		const Station *st = this->listview_mode ? nullptr : Station::GetByTile(this->tile);
 
 		BadgeTextFilter btf(this->string_filter, GrfSpecFeature::Aircraft);
 		BadgeDropdownFilter bdf(this->badge_filter_choices);
@@ -2053,7 +2084,7 @@ struct BuildVehicleWindow : BuildVehicleWindowBase {
 		} else {
 			CommandCallback callback = (this->vehicle_type == VehicleType::Train && RailVehInfo(sel_eng)->railveh_type == RailVehicleType::Wagon)
 					? CommandCallback::BuildWagon : CommandCallback::BuildPrimaryVehicle;
-			Command<Commands::BuildVehicle>::Post(GetCmdBuildVehMsg(this->vehicle_type), callback, TileIndex(this->window_number), sel_eng, true, cargo, ClientID::Invalid);
+			this->BuyVehicle(sel_eng, cargo, callback);
 		}
 
 		/* Update last used variant in hierarchy and refresh if necessary. */
@@ -2583,7 +2614,7 @@ struct BuildVehicleWindowTrainAdvanced final : BuildVehicleWindowBase {
 		}
 	}
 
-	BuildVehicleWindowTrainAdvanced(WindowDesc &desc, TileIndex tile, Train **virtual_train_out) : BuildVehicleWindowBase(desc, tile, VehicleType::Train, virtual_train_out)
+	BuildVehicleWindowTrainAdvanced(WindowDesc &desc, TileIndex tile, Train **virtual_train_out, StationID depot = StationID::Invalid()) : BuildVehicleWindowBase(desc, tile, VehicleType::Train, virtual_train_out, depot)
 	{
 		this->invalidation_policy = WindowInvalidationPolicy::QueueSingle;
 
@@ -2597,7 +2628,7 @@ struct BuildVehicleWindowTrainAdvanced final : BuildVehicleWindowBase {
 		this->wagon.descending_sort_order = _last_sort_order_wagon;
 		this->wagon.show_hidden           = _engine_sort_show_hidden_wagons;
 
-		this->railtype = (tile == INVALID_TILE) ? RAILTYPE_END : GetRailType(tile);
+		this->railtype = (tile == INVALID_TILE) ? RAILTYPE_END : this->PurchaseRailType();
 
 		this->UpdateFilterByTile();
 
@@ -2653,7 +2684,7 @@ struct BuildVehicleWindowTrainAdvanced final : BuildVehicleWindowBase {
 		this->loco.vehicle_editbox.cancel_button = QueryString::ACTION_CLEAR;
 		this->wagon.vehicle_editbox.cancel_button = QueryString::ACTION_CLEAR;
 
-		this->owner = (tile != INVALID_TILE) ? GetTileOwner(tile) : _local_company;
+		this->owner = this->buried_depot != StationID::Invalid() ? Waypoint::Get(this->buried_depot)->owner : (tile != INVALID_TILE ? GetTileOwner(tile) : _local_company);
 
 		this->loco.eng_list.ForceRebuild();
 		this->wagon.eng_list.ForceRebuild();
@@ -2675,7 +2706,7 @@ struct BuildVehicleWindowTrainAdvanced final : BuildVehicleWindowBase {
 		if (this->listview_mode || this->virtual_train_mode) {
 			this->railtype = INVALID_RAILTYPE;
 		} else {
-			this->railtype = GetRailType(TileIndex(this->window_number));
+			this->railtype = this->PurchaseRailType();
 		}
 	}
 
@@ -2854,7 +2885,7 @@ struct BuildVehicleWindowTrainAdvanced final : BuildVehicleWindowBase {
 		/* Update filter type in case the rail type of the depot got converted */
 		this->UpdateFilterByTile();
 
-		this->railtype = (this->listview_mode || this->virtual_train_mode) ? RAILTYPE_END : GetRailType(TileIndex(this->window_number));
+		this->railtype = (this->listview_mode || this->virtual_train_mode) ? RAILTYPE_END : this->PurchaseRailType();
 
 		this->loco.eng_list.clear();
 		this->wagon.eng_list.clear();
@@ -2883,7 +2914,7 @@ struct BuildVehicleWindowTrainAdvanced final : BuildVehicleWindowBase {
 			} else {
 				CommandCallback callback = (this->vehicle_type == VehicleType::Train && RailVehInfo(selected)->railveh_type == RailVehicleType::Wagon)
 						? CommandCallback::BuildWagon : CommandCallback::BuildPrimaryVehicle;
-				Command<Commands::BuildVehicle>::Post(GetCmdBuildVehMsg(this->vehicle_type), callback, TileIndex(this->window_number), selected, true, cargo, ClientID::Invalid);
+				this->BuyVehicle(selected, cargo, callback);
 			}
 
 			/* Update last used variant in hierarchy and refresh if necessary. */
@@ -3570,22 +3601,22 @@ static WindowDesc _build_template_vehicle_desc_advanced(__FILE__, __LINE__,
 );
 
 
-void ShowBuildVehicleWindow(const TileIndex tile, const VehicleType type)
+void ShowBuildVehicleWindow(const TileIndex tile, const VehicleType type, StationID depot)
 {
 	/* We want to be able to open both Available Train as Available Ships,
 	 *  so if tile == INVALID_TILE (Available XXX Window), use 'type' as unique number.
 	 *  As it always is a low value, it won't collide with any real tile
 	 *  number. */
-	const uint num = (tile == INVALID_TILE) ? static_cast<uint>(type) : tile.base();
+	const uint num = depot != StationID::Invalid() ? (0x80000000U | depot.base()) : (tile == INVALID_TILE) ? static_cast<uint>(type) : tile.base();
 
 	assert(IsCompanyBuildableVehicleType(type));
 
 	CloseWindowById(WindowClass::BuildVehicle, num);
 
 	if (type == VehicleType::Train && _settings_client.gui.dual_pane_train_purchase_window) {
-		new BuildVehicleWindowTrainAdvanced(_build_vehicle_desc_train_advanced, tile, nullptr);
+		new BuildVehicleWindowTrainAdvanced(_build_vehicle_desc_train_advanced, tile, nullptr, depot);
 	} else {
-		new BuildVehicleWindow(_build_vehicle_desc, tile, type, nullptr);
+		new BuildVehicleWindow(_build_vehicle_desc, tile, type, nullptr, depot);
 	}
 }
 

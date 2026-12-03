@@ -33,6 +33,7 @@
 
 #include "table/strings.h"
 
+#include "underground_rail.h"
 #include "safeguards.h"
 
 extern void ChangeVehicleViewports(VehicleID from_index, VehicleID to_index);
@@ -548,8 +549,12 @@ static CommandCost BuildReplacementVehicle(const Vehicle *old_veh, Vehicle **new
 		return BuildReplacementVehicleRefitFailure(e, old_veh, flags);
 	}
 
-	/* Build the new vehicle */
-	cost = Command<Commands::BuildVehicle>::Do({DoCommandFlag::Execute, DoCommandFlag::AutoReplace}, old_veh->tile, e, false, INVALID_CARGO, ClientID::Invalid);
+	/* Build the new vehicle in the same depot as the original. */
+	const auto *buried = old_veh->type == VehicleType::Train ? Train::From(old_veh)->GetBuriedDepot() : nullptr;
+	const DoCommandFlags build_flags{DoCommandFlag::Execute, DoCommandFlag::AutoReplace};
+	cost = buried != nullptr ?
+			Command<Commands::BuildBuriedRailVehicle>::Do(build_flags, old_veh->tile, buried->level, e, false, INVALID_CARGO, ClientID::Invalid) :
+			Command<Commands::BuildVehicle>::Do(build_flags, old_veh->tile, e, false, INVALID_CARGO, ClientID::Invalid);
 	if (cost.Failed()) return cost;
 
 	auto veh_id = cost.GetResultData<VehicleID>();

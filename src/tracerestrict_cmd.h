@@ -135,7 +135,10 @@ struct TraceRestrictRestoreSignalData final : public AutoFmtTupleCmdData<TraceRe
 
 BaseCommandContainer<Commands::ProgramTracerestrictSignal> GetTraceRestrictCommandContainer(TileIndex tile, Track track, TraceRestrictDoCommandType type, uint32_t offset, uint32_t value);
 
+DEF_CMD_TUPLE(Commands::ProgramBuriedSignal, CmdProgramBuriedSignal, {}, CommandType::OtherManagement, CmdDataT<int16_t, Track, TraceRestrictDoCommandType, uint32_t, uint32_t, std::string>)
 DEF_CMD_TUPLE    (Commands::ProgramTracerestrictSignal,      CmdProgramSignalTraceRestrict,     {}, CommandType::OtherManagement, TraceRestrictProgramSignalData)
+DEF_CMD_TUPLE(Commands::ManageLayeredSignal, CmdManageLayeredSignal, {}, CommandType::OtherManagement, CmdDataT<int16_t, Track, TraceRestrictMgmtDoCommandType, TileIndex, int16_t, Track>)
+DEF_CMD_TUPLE(Commands::RestoreLayeredSignal, CmdRestoreLayeredSignal, {}, CommandType::OtherManagement, CmdDataT<int16_t, Track, uint32_t>)
 DEF_CMD_TUPLE    (Commands::ManageTracerestrictSignal,       CmdProgramSignalTraceRestrictMgmt, {}, CommandType::OtherManagement, TraceRestrictManageSignalData)
 DEF_CMD_TUPLE    (Commands::RestoreTracerestrictSignal,      CmdRestoreSignalTraceRestrict,     {}, CommandType::OtherManagement, TraceRestrictRestoreSignalData)
 DEF_CMD_DIRECT_NT(Commands::CreateTracerestrictSlot,         CmdCreateTraceRestrictSlot,        {}, CommandType::OtherManagement, TraceRestrictCreateSlotCmdData)

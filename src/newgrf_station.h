@@ -28,6 +28,8 @@
 
 /** Scope resolver for stations. */
 struct StationScopeResolver : public ScopeResolver {
+	int16_t platform_level = INT16_MIN;
+	std::optional<uint8_t> deck_layout; ///< Set when resolving a platform above the map tile.
 	TileIndex tile;                     ///< %Tile of the station.
 	struct BaseStation *st;             ///< Instance of the station.
 	const struct StationSpec *statspec; ///< Station (type) specification.
@@ -261,6 +263,9 @@ int AllocateSpecToStation(const StationSpec *statspec, BaseStation *st, bool exe
 void DeallocateSpecFromStation(BaseStation *st, uint8_t specindex);
 
 /* Draw representation of a station tile for GUI purposes. */
+struct TileInfo;
+void DrawBuriedPlatform(const TileInfo &ti, RailType rt, Axis axis, BaseStation &st, uint16_t style);
+bool DrawBridgePlatformStyle(const TileInfo &deck, RailType railtype, Axis axis, const Station &station);
 bool DrawStationTile(int x, int y, RailType railtype, Axis axis, StationClassID sclass, uint station);
 
 void AnimateStationTile(TileIndex tile);

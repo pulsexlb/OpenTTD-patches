@@ -456,8 +456,8 @@ STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_HEIGHT_HELPTEXT            :Whether to shad
 STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_BRIDGES                    :Show bridges: {STRING2}
 STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_BRIDGES_HELPTEXT           :Whether to show a dotted line for bridges, when zoomed out into map mode.
 
-STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_TUNNELS                    :Show tunnels: {STRING2}
-STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_TUNNELS_HELPTEXT           :Whether to show a dotted line for tunnels, when zoomed out into map mode.
+STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_TUNNELS                    :Show tunnels and underground rail: {STRING2}
+STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_TUNNELS_HELPTEXT           :Show tunnels and underground rail when zoomed out into map mode. Blue lines show separately laid underground tracks and non-straight tunnels.
 
 STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_SCROLLING_VP               :Show scrolling viewport: {STRING2}
 STR_CONFIG_SETTING_VIEWPORT_MAP_SHOW_SCROLLING_VP_HELPTEXT      :When scrolling a viewport which is not in map mode, show an indication of where the scrolling viewport is on any map mode viewports.
@@ -2774,6 +2774,10 @@ STR_ORDER_WAIT_COUPLE_MORE_TOOLTIP                                 :{BLACK}Furth
 STR_ORDER_WAIT_COUPLE_OPTIONS_CAPTION                              :{WHITE}Wait-for-coupling criteria
 
 STR_WAIT_COUPLE_POWER_LABEL :Approaching train power
+STR_WAIT_COUPLE_SPLIT_PARTNER :Only the other part of the last split
+STR_WAIT_COUPLE_SPLIT_PARTNER_TOOLTIP :{BLACK}Only allow the other part separated by this train's last decouple order. Without a recorded split, the train keeps waiting. All other restrictions still apply.
+STR_WAIT_COUPLE_SPLIT_PARTNER_SUFFIX : (other part of last split only)
+STR_WAIT_COUPLE_SPLIT_PARTNER_MISMATCH :This waiting train requires the other part of its last split
 STR_WAIT_COUPLE_POWER_ANY :Any
 STR_WAIT_COUPLE_POWER_GREATER :Greater than
 STR_WAIT_COUPLE_POWER_LESS :Less than
@@ -3017,3 +3021,220 @@ STR_CONFIG_EXTERNAL_ECONOMY_MODE_HELP :Only applies to new external cities. In i
 STR_CONFIG_EXTERNAL_ECONOMY_INDUSTRY :Industry supply and demand
 STR_CONFIG_EXTERNAL_ECONOMY_TRADE :Reciprocal trade
 STR_EXTERNAL_TRADE_COVERAGE :Last period: {NUM}/{NUM} types supplied; this period earns {NUM}/{NUM} credit per unit
+
+##after STR_CONFIG_SETTING_LINKGRAPH_RECALC_TIME_HELPTEXT
+STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :Fixed final destination
+STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_TITLE           :Fixed final destination: {STRING2}
+STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_HELPTEXT        :Each group has a final station and keeps it when splitting or changing vehicles.
+##end-after
+
+##after STR_STATION_BUILD_PLATFORM_LENGTH_TOOLTIP
+STR_UNDERGROUND_BRANCH_EXITS                                    :Underground junction ({NUM} reachable exits, nearest {NUM} tiles by rail)
+STR_UNDERGROUND_BRANCH_NO_EXIT                                  :Underground junction (no reachable exit)
+STR_UNDERGROUND_EXIT_ONLY                                       :Underground railway portal (exit only)
+STR_RAIL_UNDERGROUND                                            :Underground portal
+STR_RAIL_UNDERGROUND_TIP                                        :{BLACK}Place one portal on a surface slope. Trains can enter once a continuous track reaches the other portal.
+STR_ERROR_BURIED_PATH_SIGNAL                                    :Choose a path signal or a one-way path signal for underground track
+STR_ERROR_UNDERGROUND_PORTAL_SIGNAL                             :Place the signals on the approach tracks of a curved tunnel
+STR_BUILD_BRIDGE_PLATFORM                                       :{BLACK}Bridge deck platform
+STR_BUILD_BRIDGE_PLATFORM_TIP                                   :{BLACK}Drag a rectangle across parallel railway bridges at the same height to build station platforms. Nearby platforms join automatically. Hold Ctrl to choose a station or build separately. To remove, click one deck tile or drag along the same platform.
+##end-after
+
+##after STR_STATION_VIEW_CARGO_SUPPLY_RATING
+STR_PASSENGER_SERVICE_GROUP                                     :Ticket status / departing service
+STR_PASSENGER_SERVICE_NO_DESTINATION                            :{YELLOW}{CARGO_SHORT} · destination not assigned
+STR_PASSENGER_SERVICE_PENDING                                   :{YELLOW}{CARGO_SHORT} · awaiting first booking
+STR_PASSENGER_REBOOK_DEPARTED                                   :{YELLOW}{CARGO_SHORT} · awaiting rebooking (train departed)
+STR_PASSENGER_REBOOK_CHANGED                                    :{YELLOW}{CARGO_SHORT} · awaiting rebooking (service changed)
+STR_PASSENGER_REBOOK_CONNECTION                                 :{YELLOW}{CARGO_SHORT} · waiting for a connecting service
+STR_PASSENGER_SERVICE_FULL                                      :{YELLOW}{CARGO_SHORT} · waiting list (no seats for this section)
+STR_PASSENGER_SERVICE_BUS                                       :{YELLOW}{CARGO_SHORT} · waiting for bus to {STATION}
+STR_PASSENGER_PLANNED_TRAIN                                     :{BLACK} · planned train {RAW_STRING}
+STR_PASSENGER_SERVICE_TRANSFER_WAIT                             :{YELLOW}{CARGO_SHORT} · awaiting onward ticket
+STR_PASSENGER_SERVICE_COUNT                                     :{YELLOW}{CARGO_SHORT}
+STR_PASSENGER_SERVICE_SCHEDULE                                  :{LTBLUE}Schedule #{NUM}
+STR_PASSENGER_DEPARTURE_NEXT                                    :{LTBLUE}{VEHICLE}
+STR_PASSENGER_TRIP_CURRENT                                      :{LTBLUE}Current trip
+STR_PASSENGER_DEPARTURE_NAMED                                   :{LTBLUE}{VEHICLE} (#{NUM})
+STR_PASSENGER_TRIP_NEXT                                         :{LTBLUE}Next trip
+STR_PASSENGER_SERVICE_TIME_PENDING                              :{BLACK} · Departure time pending
+STR_PASSENGER_LIST_BOOKED                                       :{WHITE}Ticketed departures
+STR_PASSENGER_LIST_PENDING                                      :{YELLOW}Awaiting tickets
+STR_PASSENGER_LIST_CONNECTIONS                                  :{YELLOW}Waiting for a connection
+STR_PASSENGER_LIST_RESERVED                                     :{WHITE}Reserved for loading
+STR_PASSENGER_LIST_CONNECTION_AT                                       :{BLACK} · Change at {STATION} · onward leg not yet booked
+STR_PASSENGER_LIST_DEPARTURE                                    :{BLACK} · Dep. ~{STRING1}
+STR_PASSENGER_SERVICE_ALIGHT_PENDING                            :{YELLOW}{CARGO_SHORT} · alighting stop pending
+STR_PASSENGER_SERVICE_ALIGHT                                    :{YELLOW}{CARGO_SHORT} alight at {STATION}
+STR_PASSENGER_SERVICE_DESTINATION                               :{WHITE}{CARGO_SHORT} · Final destination: {STATION}
+STR_PASSENGER_JOURNEY_HINT                                      :  (journey details)
+STR_PASSENGER_JOURNEY_UNKNOWN                                   :Rail arrival time not yet known
+STR_PASSENGER_JOURNEY_DIRECT                                    :Take {VEHICLE} to {STATION}. Estimated arrival in {NUM} min. {STRING1}
+STR_PASSENGER_JOURNEY_CHANGE                                    :Take {VEHICLE} and change at {STATION}. Estimated arrival at destination in {NUM} min. {STRING1}
+STR_PASSENGER_JOURNEY_ONLY                                      :Only forecast available
+STR_PASSENGER_JOURNEY_EARLIER                                   :About {NUM} min earlier
+STR_PASSENGER_JOURNEY_FEWER                                     :Fewer changes for about {NUM} min extra
+STR_PASSENGER_JOURNEY_TIE                                       :Similar arrival times
+##end-after
+
+##after STR_FORMAT_BUOY_NAME_SERIAL
+STR_BURIED_MAINTENANCE_DEPOT                                    :Underground service depot #{NUM}
+##end-after
+
+##after STR_TRACE_RESTRICT_AUTO_REGISTER_TOOLTIP
+STR_PASSENGER_LEG_FARE_TOOLTIP                                  :{BLACK}{STATION} to {STATION}{}{BLACK}Estimated fare per passenger: {CURRENCY_LONG}{}{BLACK}Based on distance at a standard pace. Actual income is settled on delivery. Staying in the same carriage through a change of locomotive or service number incurs no extra fare.
+STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES :Price rail tickets by chosen itinerary: {STRING2}
+STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES_HELP :With through fares enabled, new tickets use the booked calls and waypoints. Rail sections use observed mileage when available. Changes of train preserve the fare.
+STR_PASSENGER_ROUTE_FARE_TOOLTIP :{BLACK}{STATION} to {STATION}{}{BLACK}Ride estimate at reference speed: {CURRENCY_LONG}. Expand the final destination for the locked ticket price and distance.
+STR_PASSENGER_TICKET_DISTANCE : · Ticket distance: {COMMA} tiles
+STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :Lock fares to the final passenger destination: {STRING2}
+STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :With fixed passenger destinations and automatic distribution, the first booking locks the fare to the final destination. Among journeys with the same number of changes and similar arrival times, passengers consider price. Company and train tariffs set each operator's share. Changing trains or service numbers preserves the original ticket price until delivery.
+STR_FARE_BUTTON                                                  :Passenger fares
+STR_FARE_COMPANY                                                 :Company fare table
+STR_FARE_TRAIN                                                   :Individual train fare table
+STR_FARE_EDIT                                                    :Change value
+STR_FARE_RESET                                                   :Restore inherited value
+STR_FARE_CUSTOM                                                  :Custom: {NUM}
+STR_FARE_INHERITED                                               :Inherited: {NUM}
+STR_FARE_DISTANCE                                                :Test distance: {NUM} tiles
+STR_FARE_SPEED                                                   :Test travel speed: {NUM} km/h
+STR_FARE_PREVIEW                                                 :Estimated fare per person: {CURRENCY_LONG}
+STR_FARE_INVALID_BANDS                                           :Fare bands must increase, including inherited train bands
+STR_FARE_SHORT_END                                               :Short distance ends at (tiles)
+STR_FARE_MEDIUM_END                                              :Medium distance ends at (tiles)
+STR_FARE_SHORT_PRICE                                             :Short fare per tile
+STR_FARE_MEDIUM_PRICE                                            :Medium fare per tile
+STR_FARE_LONG_PRICE                                              :Long fare per tile
+STR_FARE_ECONOMY                                                 :Economy comfort (%)
+STR_FARE_STANDARD                                                :Standard comfort (%)
+STR_FARE_COMFORT                                                 :Premium comfort (%)
+STR_FARE_SLOW_END                                                :Slow band ends at (km/h)
+STR_FARE_NORMAL_END                                              :Normal band ends at (km/h)
+STR_FARE_FAST_END                                                :Fast band ends at (km/h)
+STR_FARE_SLOW                                                    :Slow service (%)
+STR_FARE_NORMAL                                                  :Normal service (%)
+STR_FARE_FAST                                                    :Fast service (%)
+STR_FARE_EXPRESS                                                 :Express service (%)
+STR_FARE_CLASS                                                   :Seat class
+STR_FARE_TAB_DISTANCE                                            :Distance
+STR_FARE_TAB_SPEED                                               :Speed
+STR_FARE_TAB_COMFORT                                             :Comfort
+STR_FARE_RESET_GAME                                              :Use game default
+STR_FARE_RESET_COMPANY                                           :Use company fare
+STR_FARE_SEAT_VALUE                                              :Seat: {STRING}
+STR_FARE_SEAT_ECONOMY                                            :Economy
+STR_FARE_SEAT_STANDARD                                           :Standard
+STR_FARE_SEAT_COMFORT                                            :Premium
+STR_FARE_NATIVE                                                  :Existing game fare until customised
+STR_FARE_CHART_HELP                                              :Click a slider to adjust, or click a value to enter it.
+STR_FARE_TRAIN_CAPTION                                           :{VEHICLE} – passenger fares
+STR_FARE_OWN_TRAIN                                               :Train override
+STR_FARE_FROM_COMPANY                                            :Company setting
+STR_FARE_OWN_COMPANY                                             :Company rate
+STR_FARE_FROM_GAME                                               :Game default
+STR_FARE_FIELD_SOURCE                                            :{STRING} · {STRING}
+STR_FARE_RATE_VALUE                                              :£{DECIMAL}
+STR_FARE_PLAN_BUTTON                                             :Plan fares
+STR_FARE_TEMPLATE_SAVE                                           :Save as template
+STR_FARE_NAMED_TEMPLATE                                          :Fare template: {RAW_STRING}
+STR_FARE_DEFAULT_CHOICE                                          :Default fare
+STR_FARE_NEW_TEMPLATE                                            :Create fare template
+STR_FARE_RENAME_TEMPLATE                                         :Rename fare template
+STR_FARE_COPY_COMPANY_VALUE                                      :Use current company value
+STR_FARE_LEVEL_SOLD                                              :Selling class: {RAW_STRING}
+STR_FARE_LEVEL_ADD                                               :Add level
+STR_FARE_LEVEL_ENTRY                                             :{RAW_STRING} ({NUM}%)
+STR_FARE_LEVEL_RENAME                                            :Rename
+STR_FARE_LEVEL_REMOVE                                            :Remove
+STR_FARE_LEVEL_RATE                                              :Fare multiplier: {NUM}%
+STR_FARE_LEVEL_NAME                                              :Comfort level name
+STR_FARE_LEVEL_PERCENT                                           :Fare multiplier (0–500%)
+STR_FARE_REFERENCED_PLAN                                         :Target plan fares
+STR_FARE_TEMPLATE_APPLY                                          :Apply template
+STR_FARE_TEMPLATE_HELP                                           :Save or apply distance and comfort settings. The plan keeps its speed settings.
+STR_FARE_TEMPLATE_NAME                                           :Template name (reuse a name to update it)
+STR_FARE_PLAN_CAPTION                                            :{RAW_STRING} – passenger fares
+STR_FARE_OWN_PLAN                                                :Plan override
+STR_FARE_FROM_PLAN                                               :Plan setting
+STR_FARE_RESET_PLAN                                              :Use plan fare
+STR_FARE_RATE_PRECISION                                          :Enter a price with at most one decimal place
+STR_FARE_ERROR                                                   :Could not change passenger fare
+STR_PASSENGER_LOCKED_FARE                                        : · Locked through fare: {CURRENCY_LONG} per passenger
+STR_TQ_TITLE :Ticket search
+STR_TQ_FROM :From · {RAW_STRING}
+STR_TQ_TO :To · {RAW_STRING}
+STR_TQ_CHOOSE :Select station
+STR_TQ_PICK :Map
+STR_TQ_SWAP :⇄
+STR_TQ_RUN :Search
+STR_TQ_NOW :Depart from now
+STR_TQ_LATER :Depart after {NUM} min
+STR_TQ_ALL :All routes
+STR_TQ_DIRECT :Direct
+STR_TQ_CHANGE :Transfers
+STR_TQ_FAST :Earliest arrival
+STR_TQ_SEATS :Available only
+STR_TQ_EMPTY :No matching service in the current forecast
+STR_TQ_LOADING :Searching passenger services…
+STR_TQ_LIMITED :Search limit reached; some connections may not be shown
+STR_TQ_FAILED :Could not start the passenger service search
+STR_TQ_START :Select departure and arrival stations, then search
+STR_TQ_STAMP :Results as of {RAW_STRING}
+STR_TQ_SOLD :Sold out
+STR_TQ_ROOM :{COMMA} seats
+STR_TQ_ROOM_ESTIMATE :~ {COMMA} seats (cycle estimate)
+STR_TQ_BUS :Walk-up bus
+STR_TQ_UNSURE :Connection unconfirmed
+STR_TQ_TOPOLOGY_ONLY :Route exists; departure and connection times unconfirmed
+STR_TQ_LINK_GRAPH :Passenger network route
+STR_TQ_TIME :Time pending
+STR_TQ_DURATION :{NUM} min
+STR_TQ_PRICE :Pay on arrival
+STR_TQ_CHANGES :{NUM} transfers
+STR_TQ_MARGIN :Transfer at {STATION}: {RAW_STRING}
+STR_TQ_SAME :Choose two different stations
+STR_TQ_EARLIER : · {NUM} min earlier than the fastest available direct service
+STR_TQ_RENUMBER :Continues as {RAW_STRING} · stay aboard
+STR_TQ_VERIFIED :Verified itinerary
+STR_TQ_CANDIDATES :Candidate trains · times pending
+STR_TQ_CANDIDATE :Candidate train
+STR_TQ_SERVICE :Service
+STR_TQ_TIMES :Departure / Arrival
+STR_TQ_STOCK :Seats available
+STR_TQ_FARE :Fare per person
+STR_TQ_STOCK_HELP :Current remaining seats on the most crowded section. Later connections are checked again at transfer.
+STR_TQ_WALKUP :Ticket sales off
+STR_TQ_STATIONS :From / To
+STR_TQ_ELAPSED :Duration
+STR_TQ_RESULTS :{COMMA} itineraries · Updated {RAW_STRING}
+STR_TQ_ELAPSED_HOURS_MINUTES :{NUM} h {NUM} min
+STR_CONFIG_SETTING_PASSENGER_TICKETING :Enable rail ticket sales: {STRING2}
+STR_CONFIG_SETTING_PASSENGER_TICKETING_HELP :Sell seats for specific trains up to each group's alighting station. Requires automatic passenger distribution. Turning sales off releases reservations and preserves fares already agreed.
+STR_PASSENGER_LIST_WALKUP :Travelling without reservations
+STR_PASSENGER_DESTINATION_KNOWN :{YELLOW}{CARGO_SHORT} · destination assigned
+STR_RAIL_SLICE_SURFACE                                          :Surface
+STR_RAIL_SLICE_PICK_TOOLTIP :{BLACK}Click ground or a portal to open the underground view at that elevation.
+STR_RAIL_SLICE_ELEVATION :{BLACK}{NUM} m
+STR_RAIL_SLICE_HELP :{BLACK}Use the arrows to change elevation by 50 m, or click the height to enter it. Close the underground toolbar to return to the surface.
+STR_ERROR_UNDERGROUND_PORTALS :Build the portal on an inclined, clear surface tile.
+STR_ERROR_UNDERGROUND_COVER :The tunnel would break through the surface
+STR_RAIL_SLICE_INPUT :Height…
+STR_RAIL_SLICE_PROMPT :Enter elevation in metres (50 m steps)
+STR_RAIL_SLICE_INVALID :Enter a supported height in multiples of 50 metres
+STR_UNDERGROUND_GRADE_ERROR :Click the end of the straight track to raise or lower. Both levels need cover and clear track.
+STR_UNDERGROUND_CLEAR_MIXED :Select exposed ground and underground railway separately
+STR_UNDERGROUND_MIXED_TRACK :Lay surface and buried track separately, with a portal at the transition.
+STR_UNDERGROUND_BRIDGE_HEIGHT :Place both ends of the bridge on exposed ground at or below the selected level.
+STR_UNDERGROUND_GRADE_PREVIEW :{BLACK}Underground slope: {NUM} m → {NUM} m
+STR_UNDERGROUND_MODE :Underground construction
+STR_UNDERGROUND_TRACK_TYPE :Track type
+STR_UNDERGROUND_REVERSE_STRADDLING_PORTAL :Wait until the whole train has cleared the portal before reversing
+STR_ERROR_UNDERGROUND_TRACK_RESERVED :A train is occupying or has reserved the selected underground track
+STR_ERROR_UNDERGROUND_PLANNED_ROUTE :This change would alter a train's planned route beyond its reservation
+STR_ERROR_UNDERGROUND_TUNNEL_RESERVED :Wait until the train releases its reservation through this tunnel
+STR_UNDERGROUND_ROUTE_INCOMPLETE :Connect a continuous unbranched track of the selected type between both portals
+##end-after
+
+##override on
+STR_CONFIG_SETTING_DISTRIBUTION_PAX_HELPTEXT                    :"Symmetric" means that roughly the same number of passengers will go from a station A to a station B as from B to A. "Asymmetric" means that arbitrary numbers of passengers can go in either direction. "Manual" means that no automatic distribution will take place for passengers. In fixed final destination mode, groups retain their final station across transfers.
+##override off

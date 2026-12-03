@@ -96,6 +96,7 @@ TileIndex GetOtherTunnelEnd(TileIndex);
 enum IsTunnelInWayFlags {
 	ITIWF_NONE                  = 0,
 	ITIWF_IGNORE_CHUNNEL        = 1 << 0, ///< Chunnel mid-parts are ignored, used when terraforming.
+	ITIWF_IGNORE_BURIED_TRACK   = 1 << 2, ///< Editing laid track, or commissioning its tunnel.
 	ITIWF_CHUNNEL_ONLY          = 1 << 1, ///< Only check for chunnels
 };
 DECLARE_ENUM_AS_BIT_SET(IsTunnelInWayFlags)

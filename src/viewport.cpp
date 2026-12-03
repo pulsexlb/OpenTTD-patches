@@ -80,6 +80,7 @@
 #include "roadveh_transport.h"
 #include "station_base.h"
 #include "waypoint_base.h"
+#include "waypoint_func.h"
 #include "town.h"
 #include "signs_base.h"
 #include "signs_func.h"
@@ -117,6 +118,7 @@
 #include "scope_info.h"
 #include "scope.h"
 #include "blitter/32bpp_base.hpp"
+#include "blitter/common.hpp"
 #include "object_map.h"
 #include "newgrf_object.h"
 #include "infrastructure_func.h"
@@ -145,6 +147,8 @@
 #include "table/strings.h"
 #include "table/string_colours.h"
 
+#include "train.h"
+#include "underground_rail.h"
 #include "safeguards.h"
 
 Point _tile_fract_coords;
@@ -1048,6 +1052,25 @@ Point TranslateXYToTileCoord(const Viewport *vp, int x, int y, bool clamp_to_map
 		return pt;
 	}
 
+	if (_underground_rail_view && vp->zoom < ZoomLevel::DrawMap) {
+		const int sx = ScaleByZoom(x - vp->left, vp->zoom) + vp->virtual_left;
+		const int sy = ScaleByZoom(y - vp->top, vp->zoom) + vp->virtual_top;
+		/* Pick the visible face of a shaped cut, starting at the highest possible corner. */
+		if (!_underground_corners.empty()) {
+			const int plane = _rail_slice_level * int(TILE_HEIGHT);
+			for (int z = plane + int(TILE_HEIGHT); z >= plane - int(TILE_HEIGHT); --z) {
+				Point hit = InverseRemapCoords(sx, sy + z * int(ZOOM_BASE));
+				if (!IsInsideMM(hit.x, 0, Map::MaxX() * TILE_SIZE) || !IsInsideMM(hit.y, 0, Map::MaxY() * TILE_SIZE)) continue;
+				const TileIndex tile = TileVirtXY(hit.x, hit.y);
+				if (GetTileMaxZ(tile) <= _rail_slice_level) continue;
+				const auto [slope, height] = GetUndergroundGround(_rail_slice_level, tile);
+				if (height * int(TILE_HEIGHT) + int(GetPartialPixelZ(hit.x & TILE_UNIT_MASK, hit.y & TILE_UNIT_MASK, slope)) >= z) return hit;
+			}
+		}
+		Point cut = InverseRemapCoords(sx, sy + _rail_slice_level * int(TILE_HEIGHT * ZOOM_BASE));
+		if (IsInsideMM(cut.x, 0, Map::MaxX() * TILE_SIZE) && IsInsideMM(cut.y, 0, Map::MaxY() * TILE_SIZE) &&
+				GetTileMaxZ(TileVirtXY(cut.x, cut.y)) > _rail_slice_level) return cut;
+	}
 	return InverseRemapCoords2(
 			ScaleByZoom(x - vp->left, vp->zoom) + vp->virtual_left,
 			ScaleByZoom(y - vp->top, vp->zoom) + vp->virtual_top, clamp_to_map);
@@ -1067,6 +1090,27 @@ static Point GetTileFromScreenXY(int x, int y, int zoom_x, int zoom_y)
 	}
 
 	return { -1, -1 };
+}
+
+/** Pick a railway bridge deck at its displayed height, independent of the ground under the cursor. */
+TileIndex GetRailBridgeDeckBelowCursor()
+{
+	if (_underground_rail_view || IsInvisibilitySet(TransparencyOption::Bridges)) return INVALID_TILE;
+	Window *window = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
+	if (window == nullptr) return INVALID_TILE;
+	const Viewport *vp = IsPtInWindowViewport(window, _cursor.pos.x, _cursor.pos.y);
+	if (vp == nullptr || vp->zoom >= ZoomLevel::DrawMap) return INVALID_TILE;
+	const int sx = ScaleByZoom(_cursor.pos.x - vp->left, vp->zoom) + vp->virtual_left;
+	const int sy = ScaleByZoom(_cursor.pos.y - vp->top, vp->zoom) + vp->virtual_top;
+	for (int height = MAX_TILE_HEIGHT + 1; height > 0; --height) {
+		const auto p = InverseRemapCoords(sx, sy + height * int(TILE_HEIGHT * ZOOM_BASE));
+		if (!IsInsideMM(p.x, 0, Map::MaxX() * TILE_SIZE) || !IsInsideMM(p.y, 0, Map::MaxY() * TILE_SIZE)) continue;
+		const TileIndex tile = TileVirtXY(p.x, p.y);
+		if (!IsBridgeAbove(tile)) continue;
+		const TileIndex ramp = GetNorthernBridgeEnd(tile);
+		if (IsRailBridgeHeadTile(ramp) && GetBridgeHeight(ramp) == height) return tile;
+	}
+	return INVALID_TILE;
 }
 
 Point GetTileBelowCursor()
@@ -1719,6 +1763,14 @@ const Station *_viewport_highlight_station;        ///< Currently selected stati
 const Station *_viewport_highlight_station_rect;   ///< Currently selected station for rectangle highlight
 const Waypoint *_viewport_highlight_waypoint;      ///< Currently selected waypoint for coverage area highlight
 const Waypoint *_viewport_highlight_waypoint_rect; ///< Currently selected waypoint for rectangle highlight
+
+void DrawBridgeWaypointSelection(const TileInfo &deck, const Waypoint *wp)
+{
+	const bool selected = wp == _viewport_highlight_waypoint;
+	if (!selected && wp != _viewport_highlight_waypoint_rect) return;
+	AddSortableSpriteToDraw(SPR_SELECT_TILE, selected ? SPR_ZONING_INNER_HIGHLIGHT_LIGHT_BLUE : PAL_NONE,
+			deck.x, deck.y, deck.z + 1, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
+}
 const Town *_viewport_highlight_town;              ///< Currently selected town for coverage area highlight
 const TraceRestrictProgram *_viewport_highlight_tracerestrict_program; ///< Currently selected tracerestrict program for highlight
 
@@ -1730,12 +1782,23 @@ const TraceRestrictProgram *_viewport_highlight_tracerestrict_program; ///< Curr
 static TileHighlightType GetTileHighlightType(TileIndex t)
 {
 	if (IsExternalReturnHighlighted(t)) return TileHighlightType::LightBlue;
-	if (_viewport_highlight_station != nullptr) {
+	const bool cut = _underground_rail_view && GetTileMaxZ(t) > _rail_slice_level;
+	auto visible_station = [&](const BaseStation *st) {
+		if (!cut) return true;
+		if (st->buried_levels.contains(_rail_slice_level) || st->buried_levels.contains(_rail_slice_level + 1)) return true;
+		return IsTileType(t, TileType::Station) && GetStationIndex(t) == st->index && int(GetTileZ(t)) == _rail_slice_level + 1;
+	};
+	if (cut) {
+		const auto above = _buried_tracks.find({_rail_slice_level + 1, t});
+		if ((above != _buried_tracks.end() && above->second.facility != UINT16_MAX && Station::IsValidID(StationID{above->second.facility})) ||
+				(IsTileType(t, TileType::Station) && IsRailStationTile(t) && int(GetTileZ(t)) == _rail_slice_level + 1)) return TileHighlightType::LightBlue;
+	}
+	if (_viewport_highlight_station != nullptr && visible_station(_viewport_highlight_station)) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_station->index) return TileHighlightType::LightBlue;
 		if (_viewport_highlight_station->TileIsInCatchment(t)) return TileHighlightType::Blue;
 	}
 
-	if (_viewport_highlight_station_rect != nullptr) {
+	if (_viewport_highlight_station_rect != nullptr && visible_station(_viewport_highlight_station_rect)) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_station_rect->index) return TileHighlightType::White;
 		const StationRect *r = &_viewport_highlight_station_rect->rect;
 		if (r->PtInExtendedRect(TileX(t), TileY(t))) return TileHighlightType::Blue;
@@ -1745,7 +1808,7 @@ static TileHighlightType GetTileHighlightType(TileIndex t)
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_waypoint->index) return TileHighlightType::LightBlue;
 	}
 
-	if (_viewport_highlight_waypoint_rect != nullptr) {
+	if (_viewport_highlight_waypoint_rect != nullptr && _viewport_highlight_waypoint_rect->bridge_waypoint_tiles.empty()) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_waypoint_rect->index) return TileHighlightType::White;
 		const StationRect *r = &_viewport_highlight_waypoint_rect->rect;
 		if (r->PtInExtendedRect(TileX(t), TileY(t))) return TileHighlightType::Blue;
@@ -1769,8 +1832,14 @@ static TileHighlightType GetTileHighlightType(TileIndex t)
 	}
 
 	if (_viewport_highlight_tracerestrict_program != nullptr) {
-		for (TraceRestrictRefId ref : _viewport_highlight_tracerestrict_program->GetReferences()) {
-			if (GetTraceRestrictRefIdTileIndex(ref) == t) return TileHighlightType::LightBlue;
+		for (const auto &signal : _viewport_highlight_tracerestrict_program->GetReferences()) {
+			if (GetTraceRestrictRefIdTileIndex(signal.ref) != t) continue;
+			if (!signal.IsBuried()) {
+				if (!cut) return TileHighlightType::LightBlue;
+			} else if (_underground_rail_view) {
+				const auto rail = FindBuriedTile(_rail_slice_level, t);
+				if (rail != _buried_tracks.end() && rail->second.level == signal.level) return TileHighlightType::LightBlue;
+			}
 		}
 	}
 
@@ -1857,7 +1926,12 @@ static void DrawTileSelection(const TileInfo *ti)
 					/* The blueprint ghost decides for itself which tiles it marks, and says
 					 * so for the ones it leaves alone. */
 					if (DrawBlueprintPastePreview(ti)) break;
-					DrawTileSelectionRect(ti, _thd.square_palette);
+					if (_thd.bridge_selection == INVALID_TILE) {
+						DrawTileSelectionRect(ti, _thd.square_palette);
+					} else if (IsBridgeAbove(ti->tile) && GetNorthernBridgeEnd(ti->tile) == _thd.bridge_selection) {
+						AddSortableSpriteToDraw(SPR_SELECT_TILE, _thd.square_palette, ti->x, ti->y,
+								GetBridgePixelHeight(_thd.bridge_selection) + 1, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
+					}
 				} else if (_thd.outersize.x > 0 && (tht == TileHighlightType::None || tht == TileHighlightType::Red) &&
 						/* Check if it's inside the outer area? */
 						IsInsideBS(ti->x, _thd.pos.x + _thd.offs.x, _thd.size.x + _thd.outersize.x) &&
@@ -1921,6 +1995,17 @@ static int GetViewportY(Point tile)
 	return (tile.y * (int)(TILE_PIXELS / 2) + tile.x * (int)(TILE_PIXELS / 2) - TilePixelHeightOutsideMap(tile.x, tile.y)) << ZOOM_BASE_SHIFT;
 }
 
+/** A graded rail intersects both endpoint elevations, including an unfinished uphill end. */
+std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile)
+{
+	if (_buried_tracks.empty()) return {nullptr, TRACK_BIT_NONE};
+	const auto found = FindBuriedTile(level, tile);
+	if (found != _buried_tracks.end() && (found->second.level == level || found->second.bits != 0)) {
+		return {&found->second, static_cast<TrackBits>(found->second.bits)};
+	}
+	return {nullptr, TRACK_BIT_NONE};
+}
+
 /**
  * Add the landscape to the viewport, i.e. all ground tiles and buildings.
  */
@@ -1955,6 +2040,7 @@ static void ViewportAddLandscape()
 	 * Due to integer-division not rounding down for negative numbers, we need another decrement.
 	 */
 	int row = DivTowardsNegativeInf(upper_left.y + upper_left.x, (int)TILE_SIZE) - 1;
+	if (_underground_rail_view) row += std::min(0, _rail_slice_level);
 	bool last_row = false;
 	for (; !last_row; row++) {
 		last_row = true;
@@ -1981,17 +2067,21 @@ static void ViewportAddLandscape()
 				tile_type = TileType::Void;
 			}
 
-			if (tile_type != TileType::Void) {
-				/* We are inside the map => paint landscape. */
-				std::tie(_cur_ti.tileh, _cur_ti.z) = GetTilePixelSlope(_cur_ti.tile);
-			} else {
-				/* We are outside the map => paint black. */
-				std::tie(_cur_ti.tileh, _cur_ti.z) = GetTilePixelSlopeOutsideMap(tilecoord.x, tilecoord.y);
+			auto read_slope = [&]() {
+				return tile_type == TileType::Void ? GetTilePixelSlopeOutsideMap(tilecoord.x, tilecoord.y) : GetTilePixelSlope(_cur_ti.tile);
+			};
+			if (_underground_rail_view || tile_type == TileType::Void) std::tie(_cur_ti.tileh, _cur_ti.z) = read_slope();
+			const int plane = _rail_slice_level * int(TILE_HEIGHT);
+			const bool portal = _underground_rail_view && _cur_ti.z == plane && ((tile_type == TileType::TunnelBridge && IsTunnelTile(_cur_ti.tile)) || (tile_type == TileType::Object && _unfinished_portals.contains(_cur_ti.tile)));
+			const bool cut = !portal && _underground_rail_view && tile_type != TileType::Void && _cur_ti.z + GetSlopeMaxPixelZ(_cur_ti.tileh) > plane;
+			if (cut) {
+				const auto [slope, height] = GetUndergroundGround(_rail_slice_level, _cur_ti.tile);
+				_cur_ti.z = height * int(TILE_HEIGHT);
+				_cur_ti.tileh = slope;
 			}
+			int viewport_y = cut ? (tilecoord.y * int(TILE_PIXELS / 2) + tilecoord.x * int(TILE_PIXELS / 2) - _cur_ti.z) * ZOOM_BASE : GetViewportY(tilecoord);
 
-			int viewport_y = GetViewportY(tilecoord);
-
-			if (viewport_y + MAX_TILE_EXTENT_BOTTOM < _vdd->dpi.top) {
+			if (viewport_y + MAX_TILE_EXTENT_BOTTOM + (cut ? int(TILE_HEIGHT * ZOOM_BASE) : 0) < _vdd->dpi.top) {
 				/* The tile in this column is not visible yet.
 				 * Tiles in other columns may be visible, but we need more rows in any case. */
 				last_row = false;
@@ -2005,7 +2095,7 @@ static void ViewportAddLandscape()
 				/* Is tile with buildings visible? */
 				if (min_visible_height < MAX_TILE_EXTENT_TOP) tile_visible = true;
 
-				if (IsBridgeAbove(_cur_ti.tile)) {
+				if (!tile_visible && !cut && IsBridgeAbove(_cur_ti.tile)) {
 					/* Is the bridge visible? */
 					TileIndex bridge_tile = GetNorthernBridgeEnd(_cur_ti.tile);
 					int bridge_height = ZOOM_BASE * (GetBridgePixelHeight(bridge_tile) - TilePixelHeight(_cur_ti.tile));
@@ -2028,6 +2118,7 @@ static void ViewportAddLandscape()
 			}
 
 			if (tile_visible) {
+				if (!_underground_rail_view && tile_type != TileType::Void) std::tie(_cur_ti.tileh, _cur_ti.z) = read_slope();
 				last_row = false;
 				_vd.foundation_part = FoundationPart::None;
 				_vd.foundation[FoundationPart::Normal] = -1;
@@ -2036,7 +2127,42 @@ static void ViewportAddLandscape()
 				_vd.last_foundation_child[FoundationPart::Halftile] = NO_CHILD_STORE;
 
 				bool no_ground_tiles = min_visible_height > 0;
-				_tile_type_procs[tile_type]->draw_tile_proc(&_cur_ti, { min_visible_height, no_ground_tiles });
+				if (cut) {
+					const Slope slope = _cur_ti.tileh;
+					const int height = _cur_ti.z / int(TILE_HEIGHT);
+					const auto [track, pieces] = GetBuriedTrackForView(height, _cur_ti.tile);
+					/* Terraforming supplies a continuous mesh of shared corners. Drawing a flat
+					 * tile over that mesh hides the downhill face of the preceding tile. Only
+					 * a legacy rail ramp independent of the cut needs its own background. */
+					const bool separate_ramp = track != nullptr &&
+							(track->level != height || (track->uphill != DiagDirection::Invalid && InclinedSlope(track->uphill) != slope));
+					if (separate_ramp) {
+						DrawGroundSprite(SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(slope), PAL_NONE);
+					}
+					if (track != nullptr) {
+						_cur_ti.z = track->level * int(TILE_HEIGHT);
+						_cur_ti.tileh = track->uphill == DiagDirection::Invalid ? SLOPE_FLAT : InclinedSlope(track->uphill);
+					}
+					const SpriteID ground = SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(_cur_ti.tileh);
+					if (separate_ramp) {
+						/* A following tile's flat cut fill must not paint over the downhill joint. */
+						/* Keep the cut ground behind vehicles even at the downhill toe.
+						 * Its image remains at the real elevation. */
+						const SpriteBounds bounds{{0, 0, -1}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, 1}};
+						AddSortableSpriteToDraw(ground, PAL_NONE, _cur_ti, bounds);
+						_vd.foundation_part = FoundationPart::None;
+						OffsetGroundSprite(0, 0);
+					} else {
+						DrawGroundSprite(ground, PAL_NONE);
+					}
+					if (track != nullptr) DrawBuriedTrack(&_cur_ti, *track, pieces);
+				}
+				else {
+					/* The portal is drawn on a slope but its neighbours on the cut
+					 * plane are flat. Fill the footprint under its transparent edge. */
+					if (portal) DrawGroundSprite(SPR_FLAT_BARE_LAND, PAL_NONE);
+					_tile_type_procs[tile_type]->draw_tile_proc(&_cur_ti, { min_visible_height, no_ground_tiles });
+				}
 				if (_cur_ti.tile != INVALID_TILE && min_visible_height <= 0) {
 					DrawTileSelection(&_cur_ti);
 					DrawTileZoning(&_cur_ti);
@@ -2558,7 +2684,7 @@ void ViewportMapStoreTunnel(const TileIndex tile, const TileIndex tile_south, co
 	extern TypedIndexContainer<std::array<uint32_t, MAX_COMPANIES>, CompanyID> _company_to_list_pos;
 
 	/* No need to bother for hidden things */
-	if (!_settings_client.gui.show_tunnels_on_map) return;
+	if (!_settings_client.gui.show_tunnels_on_map || HasTunnelBends(tile, tile_south) || !Tunnel::GetByTile(tile)->laid_route.empty()) return;
 	const Owner o = GetTileOwner(tile);
 	if (o < MAX_COMPANIES && !_legend_land_owners[_company_to_list_pos[o]].show_on_map) return;
 
@@ -3977,6 +4103,96 @@ static void ViewportMapDrawBridgeTunnel(Viewport * const vp, const TunnelBridgeT
 	}
 }
 
+template <bool is_32bpp>
+static void ViewportMapDrawUndergroundRail(Viewport *vp, Blitter *blitter, int w, int h)
+{
+	extern LegendAndColour _legend_land_owners[NUM_NO_COMPANY_ENTRIES + MAX_COMPANIES + 1];
+	extern TypedIndexContainer<std::array<uint32_t, MAX_COMPANIES>, CompanyID> _company_to_list_pos;
+
+	auto visible = [](Owner owner) {
+		return owner >= MAX_COMPANIES || _legend_land_owners[_company_to_list_pos[owner]].show_on_map;
+	};
+	auto project = [&](int x, int y, int level) {
+		const Point p = RemapCoords(x, y, level * int(TILE_HEIGHT));
+		return Point{UnScaleByZoomLower(p.x - _vdd->dpi.left, vp->zoom), UnScaleByZoomLower(p.y - _vdd->dpi.top, vp->zoom)};
+	};
+	auto centre = [&](TileIndex tile, int level) {
+		return project(TileX(tile) * TILE_SIZE + TILE_SIZE / 2, TileY(tile) * TILE_SIZE + TILE_SIZE / 2, level);
+	};
+	const auto plot = [&](int x, int y) {
+		const int index = x + _vdd->offset_x + (y + _vdd->offset_y) * vp->width;
+		if constexpr (is_32bpp) {
+			reinterpret_cast<uint32_t *>(vp->land_pixel_cache.data())[index] = COL8TO32(PC_LIGHT_BLUE);
+		} else {
+			vp->land_pixel_cache[index] = PC_LIGHT_BLUE.p;
+		}
+	};
+	auto draw = [&](Point a, Point b) {
+		if ((a.x < 0 && b.x < 0) || (a.y < 0 && b.y < 0) || (a.x >= w && b.x >= w) || (a.y >= h && b.y >= h)) return;
+		blitter->DrawLineGeneric(a.x, a.y, b.x, b.y, w, h, 1, 0, plot);
+	};
+
+	/* Draw independently laid rails, including ramps, station tracks and lines without portals. */
+	/* The endpoints are at tile-edge midpoints. Include a full height step for ramps. */
+	const int edge_margin_x = UnScaleByZoom(TILE_SIZE * ZOOM_BASE, vp->zoom);
+	const int edge_margin_y = UnScaleByZoom((TILE_SIZE / 2 + TILE_HEIGHT) * ZOOM_BASE, vp->zoom);
+	for (const auto &[key, rail] : _buried_tracks) {
+		if (rail.bits == 0) continue;
+		if (_underground_rail_view && rail.level != _rail_slice_level &&
+				!(IsValidDiagDirection(rail.uphill) && rail.level + 1 == _rail_slice_level)) continue;
+		const Point middle = centre(rail.tile, rail.level);
+		if (middle.x < -edge_margin_x || middle.x >= w + edge_margin_x ||
+				middle.y < -edge_margin_y || middle.y >= h + edge_margin_y ||
+				!visible(static_cast<Owner>(rail.owner))) continue;
+		auto edge = [&](DiagDirection dir) {
+			const auto offset = TileIndexDiffCByDiagDir(dir);
+			return project(TileX(rail.tile) * TILE_SIZE + (1 + offset.x) * TILE_SIZE / 2,
+					TileY(rail.tile) * TILE_SIZE + (1 + offset.y) * TILE_SIZE / 2, rail.level + (dir == rail.uphill));
+		};
+		for (Track track : SetTrackBitIterator(static_cast<TrackBits>(rail.bits))) {
+			const auto td = TrackToTrackdir(track);
+			draw(edge(TrackdirToExitdir(ReverseTrackdir(td))), edge(TrackdirToExitdir(td)));
+		}
+	}
+
+	/* The normal map's tunnel cache covers straight tunnels only. The layer
+	 * selector draws rail tunnels here so it can filter both kinds by level. */
+	for (const Tunnel *tunnel : Tunnel::Iterate()) {
+		const auto north = tunnel->tile_n;
+		const auto south = tunnel->tile_s;
+		if (tunnel->laid_route.empty()) {
+			if (_underground_rail_view ? tunnel->height != _rail_slice_level : !HasTunnelBends(north, south)) continue;
+		}
+		if (!IsRailTunnelTile(north) || !visible(GetTileOwner(north))) continue;
+		Point from = centre(north, tunnel->height);
+		if (tunnel->laid_route.empty()) {
+			const UndergroundAlignment alignment(north, south);
+			for (TileIndex tile : std::span(alignment.points).subspan(1)) {
+				const Point to = centre(tile, tunnel->height);
+				draw(from, to);
+				from = to;
+			}
+		} else {
+			TileIndex previous = north;
+			int previous_level = tunnel->height;
+			for (size_t i = 0; i < tunnel->laid_route.size(); ++i) {
+				const auto tile = tunnel->laid_route[i];
+				const int level = tunnel->route_levels.empty() ? tunnel->height : tunnel->route_levels[i];
+				const auto to = project((TileX(previous) + TileX(tile) + 1) * TILE_SIZE / 2,
+						(TileY(previous) + TileY(tile) + 1) * TILE_SIZE / 2, level);
+				if (!_underground_rail_view || level == _rail_slice_level || previous_level == _rail_slice_level) draw(from, to);
+				from = to;
+				previous = tile;
+				previous_level = level;
+			}
+			const auto last_edge = project((TileX(previous) + TileX(south) + 1) * TILE_SIZE / 2,
+					(TileY(previous) + TileY(south) + 1) * TILE_SIZE / 2, tunnel->height);
+			if (!_underground_rail_view || previous_level == _rail_slice_level || tunnel->height == _rail_slice_level) draw(from, last_edge);
+			if (!_underground_rail_view || tunnel->height == _rail_slice_level) draw(last_edge, centre(south, tunnel->height));
+		}
+	}
+}
+
 /** Draw the map on a viewport. */
 template <bool is_32bpp, bool show_slope>
 void ViewportMapDraw(Viewport * const vp)
@@ -4069,16 +4285,18 @@ void ViewportMapDraw(Viewport * const vp)
 
 	if (cache_updated) {
 		/* Render tunnels */
-		if (_settings_client.gui.show_tunnels_on_map && _vd.tunnel_to_map_x.tunnels.size() != 0) {
+		if (!_underground_rail_view && _settings_client.gui.show_tunnels_on_map && !_vd.tunnel_to_map_x.tunnels.empty()) {
 			const int y_intercept_min = _vdd->dpi.top + (_vdd->dpi.left / 2);
 			const int y_intercept_max = _vdd->dpi.top + _vdd->dpi.height + ((_vdd->dpi.left + _vdd->dpi.width) / 2);
 			draw_tunnels(y_intercept_min, y_intercept_max, _vd.tunnel_to_map_x);
 		}
-		if (_settings_client.gui.show_tunnels_on_map && _vd.tunnel_to_map_y.tunnels.size() != 0) {
+		if (!_underground_rail_view && _settings_client.gui.show_tunnels_on_map && !_vd.tunnel_to_map_y.tunnels.empty()) {
 			const int y_intercept_min = _vdd->dpi.top - ((_vdd->dpi.left + _vdd->dpi.width) / 2);
 			const int y_intercept_max = _vdd->dpi.top + _vdd->dpi.height - (_vdd->dpi.left / 2);
 			draw_tunnels(y_intercept_min, y_intercept_max, _vd.tunnel_to_map_y);
 		}
+
+		if (_underground_rail_view || _settings_client.gui.show_tunnels_on_map) ViewportMapDrawUndergroundRail<is_32bpp>(vp, blitter, w, h);
 
 		/* Render bridges */
 		if (_settings_client.gui.show_bridges_on_map && _vdd->bridge_to_map_x.size() != 0) {
@@ -4290,7 +4508,7 @@ void ViewportDoDraw(Viewport *vp, int left, int top, int right, int bottom, NWid
 	} else {
 		/* Classic rendering. */
 		ViewportAddLandscape();
-		DrawExternalFlightBeacons();
+		if (!_underground_rail_view) DrawExternalFlightBeacons();
 		ViewportAddVehicles(&_vdd->dpi, vp->update_vehicles);
 
 		for (const TileSpriteToDraw &ts : _vdd->tile_sprites_to_draw) {
@@ -4426,6 +4644,49 @@ static void ViewportDoDrawPhase2(Viewport *vp, ViewportDrawerDynamic *vdd)
 	if (_settings_client.gui.show_vehicle_route_mode != 0 && _settings_client.gui.show_vehicle_route) ViewportDrawVehicleRoutePath(vp, vdd);
 }
 
+bool _underground_rail_view = false;
+int _rail_slice_level = 0;
+
+void SetUndergroundRailView(bool enabled, int level)
+{
+	if (_underground_rail_view == enabled && _rail_slice_level == level) return;
+	_underground_rail_view = enabled;
+	_rail_slice_level = level;
+	for (Viewport *vp : _viewport_window_cache) {
+		if (vp->zoom >= ZoomLevel::DrawMap) ClearViewportLandPixelCache(vp);
+	}
+	InvalidateWindowData(WindowClass::BuildToolbar, TransportType::Rail);
+	MarkWholeScreenDirty();
+}
+
+/** Draw the selected rail layer over a muted surface, in the UI thread. */
+static void DrawUndergroundRailways(Viewport *vp, DrawPixelInfo &dp)
+{
+	auto *blitter = BlitterFactory::GetCurrentBlitter();
+
+	auto project = [&](int x, int y, int z) {
+		Point p = RemapCoords(x, y, z);
+		return Point{UnScaleByZoom(p.x, vp->zoom), UnScaleByZoom(p.y, vp->zoom)};
+	};
+	for (const Tunnel *t : Tunnel::Iterate()) {
+		if ((t->route_levels.empty() && t->height != _rail_slice_level) || GetTunnelBridgeTransportType(t->tile_n) != TransportType::Rail) continue;
+		const UndergroundAlignment path(t->tile_n, t->tile_s);
+		auto centre = [&](TileIndex tile) { return project(TileX(tile) * TILE_SIZE + TILE_SIZE / 2, TileY(tile) * TILE_SIZE + TILE_SIZE / 2, t->height * TILE_HEIGHT); };
+		const Point north = centre(TileXY(std::min(TileX(t->tile_n), TileX(t->tile_s)), std::min(TileY(t->tile_n), TileY(t->tile_s))));
+		const Point south = centre(TileXY(std::max(TileX(t->tile_n), TileX(t->tile_s)), std::max(TileY(t->tile_n), TileY(t->tile_s))));
+		if (t->laid_route.empty() && (south.y + 3 < dp.top || north.y - 3 >= dp.top + dp.height)) continue;
+		Point from = centre(t->tile_n);
+		for (size_t i = 1; t->laid_route.empty() && i < path.points.size(); ++i) {
+			if (path.points[i] == path.points[i - 1]) continue;
+			Point to = centre(path.points[i]);
+			GfxDrawLine(blitter, &dp, from.x, from.y, to.x, to.y, PC_BLACK, 4, 0);
+			GfxDrawLine(blitter, &dp, from.x, from.y, to.x, to.y, PC_LIGHT_BLUE, 2, 0);
+			from = to;
+		}
+
+	}
+}
+
 /* This is run in the main thread */
 static void ViewportDoDrawPhase3(Viewport *vp)
 {
@@ -4459,6 +4720,7 @@ static void ViewportDoDrawPhase3(Viewport *vp)
 
 	{
 		DrawPixelInfo boundary_dpi = _vdd->MakeDPIForText();
+		if (_underground_rail_view && vp->zoom < ZoomLevel::DrawMap) DrawUndergroundRailways(vp, boundary_dpi);
 		DrawExternalCityBoundaries(vp, &boundary_dpi);
 	}
 
@@ -4626,9 +4888,37 @@ static void ClampSmoothScroll(uint32_t delta_ms, int64_t delta_hi, int64_t delta
  * @param w %Window owning the viewport.
  * @param delta_ms Milliseconds since the last update.
  */
+static bool _following_underground = false;
+static VehicleID _followed_underground_consist = VehicleID::Invalid();
+
+/** While the camera changes cuts, keep the other end of this same train in sight. */
+bool IsFollowedTrainPartOnAdjacentLevel(const Train *part)
+{
+	return _following_underground && part->First()->index == _followed_underground_consist &&
+			std::abs(part->z_pos - _rail_slice_level * int(TILE_HEIGHT)) <= int(TILE_HEIGHT);
+}
+static int _previous_slice_level = 0;
+static bool _previous_slice_enabled = false;
+
+static void FollowUndergroundLayer(const Vehicle *v)
+{
+	const bool inside = v != nullptr && v->type == VehicleType::Train && IsTrainInsideRailTunnel(Train::From(v));
+	if (!inside && !_following_underground) return;
+	if (inside && !_following_underground) {
+		_previous_slice_enabled = _underground_rail_view;
+		_previous_slice_level = _rail_slice_level;
+	}
+	_following_underground = inside;
+	_followed_underground_consist = inside ? v->First()->index : VehicleID::Invalid();
+	const bool show = inside || _previous_slice_enabled;
+	const int level = inside ? GetUndergroundDisplayLevel(v->z_pos) : _previous_slice_level;
+	SetUndergroundRailView(show, level);
+}
+
 void UpdateNextViewportPosition(Window *w, uint32_t delta_ms)
 {
 	const Viewport *vp = w->viewport;
+	if (w->window_class == WindowClass::MainWindow && w->viewport->follow_vehicle == VehicleID::Invalid()) FollowUndergroundLayer(nullptr);
 	/* Defensive recovery for any stale local follow reference. Deletion also
 	 * closes vehicle windows and detaches viewports before the pool ID is freed. */
 	if (w->viewport->follow_vehicle != VehicleID::Invalid() && Vehicle::GetIfValid(w->viewport->follow_vehicle) == nullptr) w->viewport->CancelFollow(*w);
@@ -4643,6 +4933,7 @@ void UpdateNextViewportPosition(Window *w, uint32_t delta_ms)
 			w->viewport->force_update_overlay_pending = false;
 			return;
 		}
+		if (w->window_class == WindowClass::MainWindow) FollowUndergroundLayer(veh);
 		Point pt = MapXYZToViewport(vp, veh->x_pos, veh->y_pos, veh->z_pos);
 
 		w->viewport->next_scrollpos_x = pt.x;
@@ -5166,6 +5457,12 @@ void ChangeFixedViewportRoutePath(VehicleID from, VehicleID to)
  */
 static void SetSelectionTilesDirty()
 {
+	if (_thd.bridge_selection != INVALID_TILE && IsRailBridgeHeadTile(_thd.bridge_selection)) {
+		const int height = GetBridgeHeight(_thd.bridge_selection);
+		const TileArea selection(TileVirtXY(_thd.pos.x, _thd.pos.y), _thd.size.x / TILE_SIZE, _thd.size.y / TILE_SIZE);
+		for (TileIndex tile : selection) MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, height - TileHeight(tile));
+		return;
+	}
 	int x_size = _thd.size.x;
 	int y_size = _thd.size.y;
 
@@ -5223,11 +5520,19 @@ static void SetSelectionTilesDirty()
 		do {
 			/* topmost dirty point */
 			TileIndex top_tile = TileVirtXY(top_x, top_y);
-			Point top = RemapCoords(top_x, top_y, conservative_mode ? _settings_game.construction.map_height_limit * TILE_HEIGHT : GetTileMaxPixelZ(top_tile));
+			int top_z = conservative_mode ? _settings_game.construction.map_height_limit * TILE_HEIGHT : GetTileMaxPixelZ(top_tile);
 
 			/* bottommost point */
 			TileIndex bottom_tile = TileVirtXY(bot_x, bot_y);
-			Point bot = RemapCoords(bot_x + TILE_SIZE, bot_y + TILE_SIZE, conservative_mode ? 0 : GetTilePixelZ(bottom_tile)); // bottommost point
+			int bottom_z = conservative_mode ? 0 : GetTilePixelZ(bottom_tile);
+			if (_underground_rail_view) {
+				/* Selections are painted on the cut plane. A visible ramp can
+				 * extend one level either side, and a portal keeps its slope. */
+				top_z = std::min(top_z, (_rail_slice_level + 1) * int(TILE_HEIGHT));
+				bottom_z = std::min(bottom_z, (_rail_slice_level - 1) * int(TILE_HEIGHT));
+			}
+			Point top = RemapCoords(top_x, top_y, top_z);
+			Point bot = RemapCoords(bot_x + TILE_SIZE, bot_y + TILE_SIZE, bottom_z);
 
 			/* the 'x' coordinate of 'top' and 'bot' is the same (and always in the same distance from tile middle),
 			 * tile height/slope affects only the 'y' on-screen coordinate! */
@@ -5237,7 +5542,7 @@ static void SetSelectionTilesDirty()
 			int r = top.x + TILE_PIXELS * ZOOM_BASE; // 'x' coordinate of right  side of the dirty rectangle
 			int b = bot.y;                           // 'y' coordinate of bottom side of the dirty rectangle
 
-			static const int OVERLAY_WIDTH = conservative_mode ? 2 << to_underlying(ZoomLevel::End) : 4 * ZOOM_BASE; // part of selection sprites is drawn outside the selected area (in particular: terraforming)
+			const int OVERLAY_WIDTH = conservative_mode ? 2 << to_underlying(ZoomLevel::End) : 4 * ZOOM_BASE; // part of selection sprites is drawn outside the selected area (in particular: terraforming)
 
 			/* For halftile foundations on SLOPE_STEEP_S the sprite extents some more towards the top */
 			ViewportMarkDirtyFlags mode = (_thd.place_mode & HT_MAP) ? VMDF_NOT_LANDSCAPE : VMDF_NOT_MAP_MODE;
@@ -5270,7 +5575,10 @@ static void SetSelectionTilesDirty()
 				uint y = (_thd.pos.y + (a - b) / 2) / TILE_SIZE;
 
 				if (x < Map::MaxX() && y < Map::MaxY()) {
-					MarkTileDirtyByTile(TileXY(x, y), VMDF_NOT_MAP_MODE);
+					TileIndex tile = TileXY(x, y);
+					int height = TileHeight(tile);
+					if (_underground_rail_view) height = std::min(height, _rail_slice_level);
+					MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, height);
 				}
 			}
 		}
@@ -5505,12 +5813,33 @@ void RebuildViewportKdtree()
 
 static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 {
+	const TileIndex deck = GetRailBridgeDeckBelowCursor();
+	if (deck != INVALID_TILE) {
+		if (const auto *wp = GetBridgeWaypoint(deck); wp != nullptr) {
+			ShowWaypointWindow(wp);
+			return true;
+		}
+	}
 	Point pt = TranslateXYToTileCoord(vp, x, y);
 
 	_tile_fract_coords.x = pt.x & TILE_UNIT_MASK;
 	_tile_fract_coords.y = pt.y & TILE_UNIT_MASK;
 
-	if (pt.x != -1) return ClickTile(TileVirtXY(pt.x, pt.y));
+	if (pt.x != -1) {
+		const TileIndex tile = TileVirtXY(pt.x, pt.y);
+		if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX) {
+				const StationID id{rail->second.facility};
+				if (rail->second.IsMaintenanceDepot()) ShowBuriedDepotStockWindow(id);
+				else if (Waypoint::IsValidID(id)) ShowWaypointWindow(Waypoint::Get(id));
+				else ShowStationViewWindow(id);
+				return true;
+			}
+			return false; // The surface facility is hidden above this cut.
+		}
+		return ClickTile(tile);
+	}
 	return true;
 }
 
@@ -5734,6 +6063,7 @@ void TileHighlightData::Reset()
 	this->pos.y = 0;
 	this->new_pos.x = 0;
 	this->new_pos.y = 0;
+	this->bridge_selection = this->bridge_drag = INVALID_TILE;
 }
 
 /**
@@ -5804,10 +6134,12 @@ void UpdateTileSelection()
 
 	HighLightStyle new_drawstyle = HT_NONE;
 	bool new_diagonal = false;
+	TileIndex new_bridge = INVALID_TILE;
 
 	if ((_thd.place_mode & HT_DRAG_MASK) == HT_SPECIAL) {
 		x1 = _thd.selend.x;
 		y1 = _thd.selend.y;
+		new_bridge = _thd.bridge_drag;
 		if (x1 != -1) {
 			int x2 = _thd.selstart.x & ~TILE_UNIT_MASK;
 			int y2 = _thd.selstart.y & ~TILE_UNIT_MASK;
@@ -5832,6 +6164,13 @@ void UpdateTileSelection()
 		}
 	} else if ((_thd.place_mode & HT_DRAG_MASK) != HT_NONE) {
 		Point pt = GetTileBelowCursor();
+		if (_thd.prefer_bridge_deck && (_thd.place_mode & HT_DRAG_MASK) == HT_RECT) {
+			const TileIndex tile = GetRailBridgeDeckBelowCursor();
+			if (tile != INVALID_TILE) {
+				new_bridge = GetNorthernBridgeEnd(tile);
+				pt = {int(TileX(tile) * TILE_SIZE), int(TileY(tile) * TILE_SIZE)};
+			}
+		}
 		x1 = pt.x;
 		y1 = pt.y;
 		if (x1 != -1) {
@@ -5925,7 +6264,7 @@ void UpdateTileSelection()
 	if (new_drawstyle & HT_LINE) CalcNewPolylineOutersize();
 
 	/* redraw selection */
-	if (_thd.drawstyle != new_drawstyle ||
+	if (_thd.drawstyle != new_drawstyle || _thd.bridge_selection != new_bridge ||
 			_thd.pos.x != _thd.new_pos.x || _thd.pos.y != _thd.new_pos.y ||
 			_thd.size.x != _thd.new_size.x || _thd.size.y != _thd.new_size.y ||
 			_thd.offs.x != _thd.new_offs.x || _thd.offs.y != _thd.new_offs.y ||
@@ -5936,6 +6275,7 @@ void UpdateTileSelection()
 		if ((_thd.drawstyle & HT_DRAG_MASK) != HT_NONE) SetSelectionTilesDirty();
 
 		_thd.drawstyle = new_drawstyle;
+		_thd.bridge_selection = new_bridge;
 		_thd.pos = _thd.new_pos;
 		_thd.size = _thd.new_size;
 		_thd.offs = _thd.new_offs;
@@ -5970,8 +6310,9 @@ static void HideMeasurementTooltips()
  * @param method The method/limits for what area can be selected.
  * @param process Unique identifier of the thing to do after the dragging is done.
  */
-void VpStartPlaceSizing(TileIndex tile, ViewportPlaceMethod method, ViewportDragDropSelectionProcess process)
+void VpStartPlaceSizing(TileIndex tile, ViewportPlaceMethod method, ViewportDragDropSelectionProcess process, TileIndex bridge_ramp)
 {
+	_thd.bridge_drag = bridge_ramp;
 	_thd.select_method = method;
 	_thd.select_proc   = process;
 	_thd.selend.x = TileX(tile) * TILE_SIZE;
@@ -7006,6 +7347,8 @@ void SetObjectToPlace(CursorID icon, PaletteID pal, HighLightStyle mode, WindowC
 
 	SetTileSelectSize(1, 1);
 
+	_thd.prefer_bridge_deck = false;
+	_thd.bridge_drag = INVALID_TILE;
 	_thd.square_palette = PAL_NONE;
 
 	if (mode == HT_DRAG) { // HT_DRAG is for dragdropping trains in the depot window
@@ -7205,6 +7548,12 @@ static void MarkCatchmentTilesDirty()
 			MarkWholeNonMapViewportsDirty();
 			_viewport_highlight_station = nullptr;
 		} else {
+			/* Coverage is painted on the displayed terrain. Surface-height dirty
+			 * rectangles miss the old overlay when the cut is far below ground. */
+			if (_underground_rail_view) {
+				MarkWholeNonMapViewportsDirty();
+				return;
+			}
 			BitmapTileIterator it(_viewport_highlight_station->catchment_tiles);
 			for (TileIndex tile = it; tile != INVALID_TILE; tile = ++it) {
 				MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
@@ -7482,6 +7831,7 @@ void ViewportData::CancelFollow(const Window &viewport_window)
 	if (this->follow_vehicle == VehicleID::Invalid()) return;
 
 	if (viewport_window.window_class == WindowClass::MainWindow) {
+		FollowUndergroundLayer(nullptr);
 		/* We're cancelling follow in the main viewport, so we need to check for a vehicle view window
 		 * to raise the location follow widget. */
 		Window *vehicle_window = FindWindowById(WindowClass::VehicleView, this->follow_vehicle);

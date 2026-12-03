@@ -94,6 +94,7 @@
 #include "debug_desync.h"
 #include "event_logs.h"
 #include "worker_thread.h"
+#include "passenger_query.h"
 #include "scope_info.h"
 #include "network/network_survey.h"
 #include "time_chrono.h"
@@ -411,6 +412,7 @@ static void ShutdownGame()
 	DriverFactoryBase::ShutdownDrivers();
 
 	UnInitWindowSystem();
+	StopPassengerQueries();
 
 	/* stop the scripts */
 	AI::Uninitialize(false);

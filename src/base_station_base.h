@@ -10,6 +10,7 @@
 #ifndef BASE_STATION_BASE_H
 #define BASE_STATION_BASE_H
 
+#include <set>
 #include "core/pool_type.hpp"
 #include "command_type_fwd_declare.h"
 #include "viewport_type.h"
@@ -90,6 +91,8 @@ struct BaseStation : StationPool::PoolItem<&_station_pool> {
 	CargoTypes cached_cargo_triggers{};                     ///< NOSAVE: Combined cargo trigger bitmask
 	CargoTypes cached_roadstop_cargo_triggers{};            ///< NOSAVE: Combined cargo trigger bitmask for road stops
 
+	std::set<int16_t> buried_levels; ///< Rebuilt from the owned rail tiles after loading.
+	int16_t buried_level = INT16_MIN; ///< Level of an underground railway facility.
 	TileArea train_station{INVALID_TILE, 0, 0}; ///< Tile area the train 'station' part covers
 	StationRect rect{}; ///< NOSAVE: Station spread out rectangle maintained by StationRect::xxx() functions
 

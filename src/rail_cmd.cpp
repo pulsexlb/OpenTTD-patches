@@ -8,6 +8,9 @@
 /** @file rail_cmd.cpp Handling of rail tiles. */
 
 #include "stdafx.h"
+#include "object_base.h"
+#include "newgrf_station.h"
+#include "base_station_base.h"
 #include "blueprint.h"
 #include "viewport_func.h"
 #include "command_func.h"
@@ -56,6 +59,12 @@
 
 #include <vector>
 
+#include "station_base.h"
+#include "underground_rail.h"
+#include "underground_reservation.h"
+#include <set>
+#include "object_base.h"
+#include "tunnelbridge_cmd.h"
 #include "safeguards.h"
 
 /** Helper type for lists/vectors of trains */
@@ -1402,6 +1411,286 @@ static CommandCost CmdRailTrackHelper(DoCommandFlags flags, TileIndex tile, Tile
  * @return The cost of this operation or an error.
  * @see CmdRailTrackHelper
  */
+/** Classify exactly the pieces placed by the normal drag tools, including alternating diagonals. */
+int ClassifyUndergroundRailDrag(TileIndex start, TileIndex end, Track track, int level)
+{
+	Trackdir td = TrackToTrackdir(track);
+	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return -1;
+	const bool exposed = GetTileMaxZ(start) <= level;
+	for (TileIndex tile = start; ; ) {
+		if (!IsValidTile(tile) || (GetTileMaxZ(tile) <= level) != exposed) return -1;
+		if (tile == end) return exposed ? 1 : 0;
+		tile += ToTileIndexDiff(_trackdelta[td]);
+		if (!IsDiagonalTrackdir(td)) td = GetOtherTrackdir(td);
+	}
+}
+
+/** Drag from the start tile towards the high (raise) or low (lower) end. */
+CommandCost CmdUndergroundGrade(DoCommandFlags flags, TileIndex tile, TileIndex towards, int16_t level, int8_t step)
+{
+	if (!Company::IsValidID(_current_company) || !IsValidTile(tile) || !IsValidTile(towards) || step < -1 || step > 1) return CMD_ERROR;
+	auto it = FindBuriedTile(level, tile);
+	const bool flatten = step == 0;
+	if (flatten && (it == _buried_tracks.end() || it->second.uphill == DiagDirection::Invalid)) return CMD_ERROR;
+	const int low = flatten ? it->second.level : std::min<int>(level, level + step);
+	if (low < -16 || low + 1 > _settings_game.construction.map_height_limit || GetTileZ(tile) <= low + 1 ||
+			IsTunnelInWay(tile, low, ITIWF_IGNORE_BURIED_TRACK) || IsTunnelInWay(tile, low + 1, ITIWF_IGNORE_BURIED_TRACK)) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+	DiagDirection dir = DiagDirection::Invalid;
+	if (!flatten) {
+		if (DistanceManhattan(tile, towards) != 1) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+		dir = DiagdirBetweenTiles(tile, towards);
+		if (step < 0) dir = ReverseDiagDir(dir);
+	}
+	for (int z : {low, low + 1}) {
+		auto adjacent = FindBuriedTile(z, tile);
+		if (adjacent != _buried_tracks.end() && adjacent != it) return CMD_ERROR;
+	}
+	BuriedTrack track{tile, static_cast<int16_t>(low), 0, 0, static_cast<uint8_t>(_current_company.base()), dir};
+	if (it != _buried_tracks.end()) {
+		if (it->second.facility != UINT16_MAX || it->second.signals != 0) return CMD_ERROR;
+		if (it->second.owner != _current_company.base() || (!flatten && it->second.uphill != DiagDirection::Invalid)) return CMD_ERROR;
+		track.label = it->second.label;
+		track.bits = it->second.bits;
+		if (!flatten && track.bits != TrackToTrackBits(DiagDirToDiagTrack(dir))) return CMD_ERROR;
+	}
+	const int target_level = flatten ? level : low;
+	const bool creates_new_tile = FindBuriedTile(target_level, tile) == _buried_tracks.end();
+	if (flags.Test(DoCommandFlag::Execute)) {
+		if (it != _buried_tracks.end()) _buried_tracks.erase(it);
+		if (flatten) track.level = level;
+		if (!flatten || track.bits != 0) _buried_tracks.emplace(std::make_pair(track.level, tile), track);
+		ConnectLaidPortals();
+		MarkAllViewportMapLandscapesDirty();
+		MarkWholeScreenDirty();
+	}
+	CommandCost cost(ExpensesType::Construction, _price[Price::Terraform]);
+	if (creates_new_tile) cost.AddCost(_price[Price::BuildTunnel]);
+	return cost;
+}
+
+CommandCost CmdBuriedSignal(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level, uint8_t piece, uint8_t type, uint8_t variant, uint8_t spacing, bool remove, uint8_t style, bool convert, SignalDragFlags drag_flags)
+{
+	const Track track = static_cast<Track>(piece);
+	if (!IsValidTile(start) || !IsValidTile(end) || !IsValidTrack(track) || level < -16 || level > _settings_game.construction.map_height_limit ||
+			style > _num_new_signal_styles || (style && !HasBit(_enabled_new_signal_styles_mask, style)) || spacing == 0 || spacing > MAX_SIGNAL_DRAG_DISTANCE || variant > 1 || (type != to_underlying(SignalType::Path) && type != to_underlying(SignalType::PathOneWay))) return CMD_ERROR;
+	if (!remove && style != 0) {
+		const auto &signal = _new_signal_styles[style - 1];
+		if (!(variant == to_underlying(SignalVariant::Semaphore) ? signal.semaphore_mask : signal.electric_mask).Test(static_cast<SignalType>(type))) return CMD_ERROR;
+	}
+	Trackdir td = TrackToTrackdir(track);
+	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return CMD_ERROR;
+	std::vector<std::pair<BuriedTrack *, Trackdir>> changes;
+	std::set<TileIndex> converted;
+	uint distance = 0, next_signal = 0;
+	const bool autofill = start != end && HasFlag(drag_flags, SignalDragFlags::Autofill);
+	std::set<std::pair<TileIndex, int>> visited;
+	for (TileIndex tile = start; ;) {
+		if (!IsValidTile(tile)) return CMD_ERROR;
+		if (autofill && !visited.emplace(tile, level).second) break;
+		const auto it = FindBuriedTile(level, tile);
+		if (it == _buried_tracks.end() || !HasBit(it->second.bits, TrackdirToTrack(td))) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+		auto &rail = it->second;
+		if (auto cost = CheckOwnership(static_cast<Owner>(rail.owner)); cost.Failed()) return cost;
+		if (IsTunnelInWay(tile, rail.level, ITIWF_IGNORE_BURIED_TRACK)) {
+			const auto portal = FindLaidTunnelAt(tile,rail.level);
+			if (portal == INVALID_TILE) return CommandCost(STR_ERROR_UNDERGROUND_PORTAL_SIGNAL);
+			converted.insert(portal);
+		}
+		const bool skip = rail.facility != UINT16_MAX;
+		if (skip && (start == end || !HasFlag(drag_flags, SignalDragFlags::SkipOverStations))) break;
+		if (!skip && (remove || (HasFlag(drag_flags, SignalDragFlags::MinimiseGaps) ? distance >= next_signal : distance % (2u * spacing) == 0))) {
+			next_signal = distance + 2u * spacing;
+			for (const auto &[id, claim] : _underground_reservations.Claims()) {
+				if (std::any_of(claim.route.begin() + claim.first, claim.route.end(), [&](const auto &step) {
+					return step.tile == tile && std::min(step.entry_level, step.exit_level) == rail.level;
+				})) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+			}
+			const Trackdir opp = ReverseTrackdir(td);
+			if ((!remove && !convert) || HasBit(rail.signals, td) || HasBit(rail.signals, opp)) changes.emplace_back(&rail, td);
+		}
+		if (!autofill && tile == end) break;
+		if (autofill) {
+			const auto exit = TrackdirToExitdir(td);
+			const auto next = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(exit));
+			if (!IsValidTile(next)) break;
+			if (rail.uphill != DiagDirection::Invalid) level = rail.level + (rail.uphill == exit);
+			const auto neighbor = FindBuriedTile(level, next);
+			if (neighbor == _buried_tracks.end() || neighbor->second.owner != rail.owner) break;
+			const TrackBits options = static_cast<TrackBits>(neighbor->second.bits & DiagdirReachesTracks(exit));
+			if (!HasExactlyOneBit(options)) break;
+			distance += IsDiagonalTrackdir(td) ? 2 : 1;
+			td = TrackEnterdirToTrackdir(FindFirstTrack(options), exit);
+			if (!remove && neighbor->second.signals != 0) break;
+			tile = next;
+			continue;
+		}
+		distance += IsDiagonalTrackdir(td) ? 2 : 1;
+		const auto next = tile + ToTileIndexDiff(_trackdelta[td]);
+		if (!IsDiagonalTrackdir(td)) td = GetOtherTrackdir(td);
+		tile = next;
+	}
+	if (changes.empty()) return CommandCost(STR_ERROR_THERE_ARE_NO_SIGNALS);
+	for (TileIndex portal : converted) {
+		auto cost = OpenLaidTunnelForSignals({}, portal);
+		if (cost.Failed()) return cost;
+	}
+	if (!converted.empty() && !Object::CanAllocateItem(2 * converted.size())) return CMD_ERROR;
+	if (flags.Test(DoCommandFlag::Execute)) {
+		for (TileIndex portal : converted) OpenLaidTunnelForSignals(flags, portal);
+		for (const auto &[rail, dir] : changes) {
+			const Trackdir reverse = ReverseTrackdir(dir);
+			const bool flip = convert ? HasBit(rail->signals, reverse) : start == end && HasBit(rail->signals, dir);
+			if (remove) RemoveBuriedSignalProgram(*rail, TrackdirToTrack(dir));
+			rail->signal_styles[TrackdirToTrack(dir)] = remove ? 0 : style;
+			ClrBit(rail->signals, dir);
+			ClrBit(rail->signals, reverse);
+			if (!remove) SetBit(rail->signals, flip ? reverse : dir);
+			AssignBit(rail->one_way, TrackdirToTrack(dir), !remove && type == to_underlying(SignalType::PathOneWay));
+			AssignBit(rail->semaphore, TrackdirToTrack(dir), !remove && variant == to_underlying(SignalVariant::Semaphore));
+		}
+		if (remove) ConnectLaidPortals();
+		InvalidateAutoYieldAreas();
+		YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
+		MarkWholeScreenDirty();
+	}
+	return CommandCost(ExpensesType::Construction, _price[remove ? Price::ClearSignals : Price::BuildSignals] * static_cast<int>(changes.size()));
+}
+
+CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start, uint8_t type, uint8_t piece, int16_t level, bool remove)
+{
+	const RailType rt = static_cast<RailType>(type);
+	const Track track = static_cast<Track>(piece);
+	if (!IsValidTile(start) || !IsValidTile(end) || !IsValidTrack(track) || !ValParamRailType(rt) ||
+			level < -16 || level > _settings_game.construction.map_height_limit || !Company::IsValidID(_current_company)) return CMD_ERROR;
+	Trackdir td = TrackToTrackdir(track);
+	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return CMD_ERROR;
+	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
+	std::vector<std::tuple<TileIndex, uint8_t, Track>> changes;
+	uint new_tiles = 0;
+	uint removed_tiles = 0;
+	for (TileIndex t = start;;) {
+		const Track added_track = TrackdirToTrack(td);
+		const uint8_t bit = TrackToTrackBits(added_track);
+		if (!IsValidTile(t)) return CMD_ERROR;
+		const auto [slope, z] = GetUndergroundGround(level, t);
+		const auto dir = GetInclinedSlopeDirection(slope);
+		if (!remove && slope != SLOPE_FLAT && (dir == DiagDirection::Invalid || track != DiagDirToDiagTrack(dir))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+		auto it = FindBuriedTile(z, t);
+		if (!remove && int(GetTileZ(t)) <= z + GetSlopeMaxZ(slope)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
+		if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+		if (it != _buried_tracks.end()) {
+			auto owner = CheckOwnership(static_cast<Owner>(it->second.owner));
+			if (owner.Failed()) return owner;
+			if (it->second.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+			if (it->second.uphill != DiagDirection::Invalid && bit != TrackToTrackBits(DiagDirToDiagTrack(it->second.uphill))) return CMD_ERROR;
+			if (!remove && it->second.bits != 0 && it->second.label != label) return CMD_ERROR;
+		}
+		const uint8_t old = it == _buried_tracks.end() ? 0 : it->second.bits;
+		if (it != _buried_tracks.end() && remove && (it->second.signals & (bit | (uint16_t(bit) << 8)))) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
+		const uint8_t updated = remove ? old & ~bit : old | bit;
+		if (old != updated) {
+			changes.emplace_back(t, updated, added_track);
+			if (!remove && it == _buried_tracks.end()) new_tiles++;
+			if (remove && updated == 0 && it != _buried_tracks.end() &&
+					(it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == dir))) removed_tiles++;
+		}
+		if (t == end) break;
+		t += ToTileIndexDiff(_trackdelta[td]);
+		if (!IsDiagonalTrackdir(td)) td = GetOtherTrackdir(td);
+	}
+	if (changes.empty()) return CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
+	if (flags.Test(DoCommandFlag::Execute)) {
+		for (auto [t, bits, added_track] : changes) {
+			const auto [slope, z] = GetUndergroundGround(level, t);
+			const auto uphill = GetInclinedSlopeDirection(slope);
+			auto it = FindBuriedTile(z, t);
+			if (it == _buried_tracks.end()) {
+				_buried_tracks[{z, t}] = {t, static_cast<int16_t>(z), label, bits, static_cast<uint8_t>(_current_company.base()), uphill};
+			} else if (bits == 0 && (it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == uphill))) {
+				_buried_tracks.erase(it);
+			} else {
+				it->second.bits = bits;
+				if (bits == 0) it->second.portal_mouth = false;
+				else it->second.label = label;
+			}
+			if (!remove && HasBit(bits, added_track)) {
+				SetBlueprintUndoGroupLevel(level);
+				RecordBlueprintUndoRailTrack(t, added_track, rt);
+			}
+		}
+		ConnectLaidPortals();
+		InvalidateAutoYieldAreas();
+		MarkAllViewportMapLandscapesDirty();
+		MarkWholeScreenDirty();
+	}
+	CommandCost cost(ExpensesType::Construction, (remove ? _price[Price::ClearRail] : RailBuildCost(rt)) * static_cast<int>(changes.size()));
+	if (remove) {
+		cost.AddCost(_price[Price::ClearTunnel] * static_cast<int>(removed_tiles));
+	} else {
+		cost.AddCost(TunnelExcavationCost(new_tiles));
+	}
+	return cost;
+}
+
+/** Convert the selected underground tracks without touching other levels or station facilities. */
+CommandCost CmdConvertBuriedRail(DoCommandFlags flags, TileIndex end, TileIndex start, uint8_t type, int16_t level, Track track, bool diagonal)
+{
+	const RailType rt = static_cast<RailType>(type);
+	if (!IsValidTile(start) || !IsValidTile(end) || !ValParamRailType(rt) || !Company::IsValidID(_current_company) ||
+			level < -16 || level > _settings_game.construction.map_height_limit || (track != INVALID_TRACK && !IsValidTrack(track))) return CMD_ERROR;
+	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
+	std::vector<BuriedTrack *> changes;
+	std::set<TileIndex> portals;
+	CommandCost cost(ExpensesType::Construction);
+	auto collect = [&](TileIndex t, TrackBits mask) -> CommandCost {
+		if (GetTileMaxZ(t) <= level) return CommandCost();
+		const auto [slope, z] = GetUndergroundGround(level, t);
+		auto it = FindBuriedTile(z, t);
+		if (it == _buried_tracks.end() || !(it->second.bits & mask) || it->second.label == label) return CommandCost();
+		auto &rail = it->second;
+		if (auto ret = CheckOwnership(static_cast<Owner>(rail.owner)); ret.Failed()) return ret;
+		const auto prior = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
+		if (prior == INVALID_RAILTYPE) return CMD_ERROR;
+		for (const auto &[id, claim] : _underground_reservations.Claims()) {
+			if (std::any_of(claim.route.begin() + claim.first, claim.route.end(), [&](const auto &step) {
+				return step.tile == t && std::min(step.entry_level, step.exit_level) == rail.level;
+			})) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+		}
+		if (auto portal = FindLaidTunnelAt(t, rail.level); portal != INVALID_TILE) portals.insert(portal);
+		cost.AddCost(RailConvertCost(prior, rt) * CountBits(rail.bits));
+		changes.push_back(&rail);
+		return CommandCost();
+	};
+	if (track == INVALID_TRACK) {
+		for (OrthogonalOrDiagonalTileIterator iter(start, end, diagonal); *iter != INVALID_TILE; ++iter) {
+			if (auto ret = collect(*iter, TRACK_BIT_ALL); ret.Failed()) return ret;
+		}
+	} else {
+		Trackdir td = TrackToTrackdir(track);
+		if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return CMD_ERROR;
+		for (TileIndex t = start;;) {
+			if (auto ret = collect(t, TrackToTrackBits(TrackdirToTrack(td))); ret.Failed()) return ret;
+			if (t == end) break;
+			t += ToTileIndexDiff(_trackdelta[td]);
+			if (!IsDiagonalTrackdir(td)) td = GetOtherTrackdir(td);
+		}
+	}
+	if (changes.empty()) return CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
+	for (TileIndex portal : portals) {
+		if (auto ret = OpenLaidTunnelForSignals({}, portal); ret.Failed()) return ret;
+	}
+	if (!portals.empty() && !Object::CanAllocateItem(2 * portals.size())) return CMD_ERROR;
+	if (flags.Test(DoCommandFlag::Execute)) {
+		for (TileIndex portal : portals) OpenLaidTunnelForSignals(flags, portal);
+		for (auto *rail : changes) {
+			rail->label = label;
+			for (Track piece : SetTrackBitIterator(static_cast<TrackBits>(rail->bits))) YapfNotifyTrackLayoutChange(rail->tile, piece);
+			MarkTileDirtyByTile(rail->tile);
+		}
+	}
+	return cost;
+}
+
 CommandCost CmdBuildRailroadTrack(DoCommandFlags flags, TileIndex end_tile, TileIndex start_tile, RailType railtype, Track track, BuildRailTrackFlags build_flags, bool fail_on_obstacle)
 {
 	return CmdRailTrackHelper(flags, start_tile, end_tile, railtype, track, false, build_flags, fail_on_obstacle);
@@ -1617,6 +1906,8 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 
 	if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC && IsSignalTypeUnsuitableForRealisticBraking(sigtype)) return CMD_ERROR;
 
+	if (IsTunnelTile(tile) && (!Tunnel::GetByTile(tile)->laid_route.empty() || HasTunnelBends(tile, GetOtherTunnelEnd(tile)))) return CommandCost(STR_ERROR_UNDERGROUND_PORTAL_SIGNAL);
+
 	/* You can only build signals on plain rail tiles or tunnel/bridges, and the selected track must exist */
 	if (IsTileType(tile, TileType::TunnelBridge)) {
 		if (GetTunnelBridgeTransportType(tile) != TransportType::Rail) return CMD_ERROR;
@@ -1649,17 +1940,13 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 
 		const TileIndex tile_exit = GetOtherTunnelBridgeEnd(tile);
 
-		auto get_entrance_signal_count = [&]() -> uint {
-			uint spacing;
-			if (IsTunnelBridgeWithSignalSimulation(tile)) {
-				spacing = GetTunnelBridgeSignalSimulationSpacing(tile);
-			} else {
-				spacing = GetBestTunnelBridgeSignalSimulationSpacing(tile, tile_exit, signal_spacing);
-			}
-			return 1 + (GetTunnelBridgeLength(tile, tile_exit) / spacing);
+		const uint spacing = IsTunnelBridgeWithSignalSimulation(tile) ? GetTunnelBridgeSignalSimulationSpacing(tile) :
+				GetBestTunnelBridgeSignalSimulationSpacing(tile, tile_exit, signal_spacing);
+		auto get_entrance_signal_count = [&](TileIndex entrance) -> uint {
+			return 1 + CountTunnelBridgeMiddleSignals(entrance, entrance == tile ? tile_exit : tile, spacing);
 		};
-		auto get_one_way_signal_count = [&]() -> uint {
-			return get_entrance_signal_count() + 1;
+		auto get_one_way_signal_count = [&](TileIndex entrance) -> uint {
+			return get_entrance_signal_count(entrance) + 1;
 		};
 
 		if (TracksOverlap(GetTunnelBridgeTrackBits(tile)) || TracksOverlap(GetTunnelBridgeTrackBits(tile_exit))) return CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
@@ -1682,7 +1969,9 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 			/* Previously unsignalled tunnel/bridge */
 			change_both_ends = true;
 			if (convert_signal) return CommandCost(STR_ERROR_THERE_ARE_NO_SIGNALS);
-			cost = CommandCost(ExpensesType::Construction, _price[Price::BuildSignals] * get_one_way_signal_count() * (bidirectional ? 2 : 1)); // minimal 1
+			const uint count = bidirectional ? get_one_way_signal_count(tile) + get_one_way_signal_count(tile_exit) :
+					get_one_way_signal_count(p2_signal_out ? tile_exit : tile);
+			cost = CommandCost(ExpensesType::Construction, _price[Price::BuildSignals] * count);
 			if (bidirectional) {
 				if (HasBit(_signal_style_masks.no_tunnel_bridge_entrance | _signal_style_masks.no_tunnel_bridge_exit, signal_style)) {
 					/* Bidirectional: both ends must be the same style */
@@ -1777,19 +2066,19 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 				CommandCost subcost = CommandCost(ExpensesType::Construction, 0);
 				if ((is_semaphore != will_be_semaphore) || (will_be_style != is_style)) {
 					uint signal_count = 0;
-					if (IsTunnelBridgeSignalSimulationEntrance(t)) signal_count += get_entrance_signal_count();
+					if (IsTunnelBridgeSignalSimulationEntrance(t)) signal_count += get_entrance_signal_count(t);
 					if (IsTunnelBridgeSignalSimulationExit(t)) signal_count += 1;
 
 					subcost.AddCost(_price[Price::ClearSignals] * signal_count);
 
 					if (will_be_bidi) {
-						signal_count = get_one_way_signal_count();
+						signal_count = get_one_way_signal_count(t);
 					}
 
 					subcost.AddCost(_price[Price::BuildSignals] * signal_count);
 				} else if (is_bidi != will_be_bidi) {
 					if (will_be_bidi != IsTunnelBridgeSignalSimulationEntrance(t)) {
-						subcost.AddCost(_price[will_be_bidi ? Price::BuildSignals : Price::ClearSignals] * get_one_way_signal_count());
+						subcost.AddCost(_price[will_be_bidi ? Price::BuildSignals : Price::ClearSignals] * get_one_way_signal_count(t));
 					}
 				}
 				if (!is_style_usable(will_be_semaphore ? SignalVariant::Semaphore : SignalVariant::Electric, will_be_style, SignalTypeMask{will_be_bidi ? SignalType::Path : (will_be_pbs ? SignalType::PathOneWay : SignalType::Block)})) {
@@ -3766,12 +4055,12 @@ static RailGroundType GetRailOrBridgeGroundType(TileInfo *ti) {
 	}
 }
 
-static void DrawTrackBitsOverlay(TileInfo *ti, TrackBits track, const RailTypeInfo *rti, RailGroundType rgt,  bool is_bridge, Corner halftile_corner, Corner draw_half_tile)
+static void DrawTrackBitsOverlay(TileInfo *ti, TrackBits track, const RailTypeInfo *rti, RailGroundType rgt,  bool is_bridge, Corner halftile_corner, Corner draw_half_tile, bool buried = false)
 {
 	if (halftile_corner != Corner::Invalid) track &= ~CornerToTrackBits(halftile_corner);
 
-	if (halftile_corner != Corner::Invalid || draw_half_tile == Corner::Invalid) {
-		/* Draw ground */
+	if (!buried && (halftile_corner != Corner::Invalid || draw_half_tile == Corner::Invalid)) {
+		/* The underground viewport has already placed its ground at the physical track elevation. */
 		if (rgt == RailGroundType::HalfTileWater) {
 			if (track != TRACK_BIT_NONE || IsSteepSlope(ti->tileh)) {
 				/* three-corner-raised slope or steep slope with track on upper part */
@@ -3802,7 +4091,7 @@ static void DrawTrackBitsOverlay(TileInfo *ti, TrackBits track, const RailTypeIn
 	SpriteID ground = GetCustomRailSprite(rti, ti->tile, no_combine ? RailSpriteType::GroundComplete : RailSpriteType::Ground);
 	TrackBits pbs = TRACK_BIT_NONE;
 	if (_settings_client.gui.show_track_reservation) {
-		pbs = (is_bridge ? GetTunnelBridgeReservationTrackBits(ti->tile) : GetRailReservationTrackBits(ti->tile)) & track;
+		pbs = (buried ? _underground_reservations.GetReservedTracks(ti->tile, ti->z / int(TILE_HEIGHT)) : is_bridge ? GetTunnelBridgeReservationTrackBits(ti->tile) : GetRailReservationTrackBits(ti->tile)) & track;
 	}
 
 	const SubSprite *sub = nullptr;
@@ -5073,3 +5362,54 @@ extern const TileTypeProcs _tile_type_rail_procs = {
 	.get_foundation_proc = GetFoundation_Rail,
 	.terraform_tile_proc = TerraformTile_Rail,
 };
+
+void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
+{
+	if (pieces == TRACK_BIT_NONE) return;
+	if (track.portal_mouth) {
+		DrawUnfinishedPortal(ti, track.label);
+		return;
+	}
+	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track.label));
+	if (rt == INVALID_RAILTYPE) return;
+	const RailTypeInfo *rti = GetRailTypeInfo(rt);
+	const auto &base = rti->base_sprites;
+	if (track.facility != UINT16_MAX) {
+		if (track.IsMaintenanceDepot()) {
+			const auto dir = static_cast<DiagDirection>((track.style >> 1) & 3);
+			const int custom = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Depot);
+			const int offset = custom ? custom - SPR_RAIL_DEPOT_SE_1 : rti->GetRailtypeSpriteOffset();
+			DrawRailTileSeq(ti, &_depot_gfx_table[dir], TransparencyOption::Buildings, offset, 0, GetCompanyPalette(static_cast<Owner>(track.owner)));
+		} else if (auto *st = BaseStation::GetIfValid(StationID{track.facility})) DrawBuriedPlatform(*ti, rt, pieces == TRACK_BIT_X ? Axis::X : Axis::Y, *st, track.style);
+	}
+	if (track.signals != 0) {
+		static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,
+				SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,SIGNAL_TO_NORTHEAST,SIGNAL_TO_NORTHWEST,SIGNAL_TO_EAST,SIGNAL_TO_EAST,SIGNAL_TO_SOUTH,SIGNAL_TO_SOUTH};
+		for (Trackdir td : SetTrackdirBitIterator(static_cast<TrackdirBits>(track.signals))) {
+			const Track tr = TrackdirToTrack(td);
+			if (!HasTrack(pieces, tr)) continue;
+			const uint8_t aspect = _underground_reservations.GetSignalAspect(track.tile, track.level, td);
+			const bool green = aspect != 0;
+			const auto type = HasBit(track.one_way,tr) ? SignalType::PathOneWay : SignalType::Path;
+			const SignalVariant variant = HasBit(track.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric;
+			const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z).sprite;
+			const SpriteID sprite = custom.sprite != 0 ? custom.sprite + images[td] : SPR_SIGNALS_BASE - 16 + to_underlying(type) * 16 + HasBit(track.semaphore,tr) * 64 + images[td] * 2 + green + 64;
+			uint x,y;
+			GetSignalXYByTrackdir(track.tile, td, false, x, y);
+			AddSortableSpriteToDraw(sprite, custom.sprite != 0 ? custom.pal : PAL_NONE, x, y, ti->z + GetPartialPixelZ(x & 15,y & 15,ti->tileh), {{},{1,1,10},{}});
+		}
+	}
+	if (rti->UsesOverlay()) {
+		DrawTrackBitsOverlay(ti, pieces, rti, RailGroundType::Barren, false, Corner::Invalid, Corner::Invalid, true);
+		return;
+	}
+	const TrackBits reserved = _settings_client.gui.show_track_reservation ? _underground_reservations.GetReservedTracks(track.tile, track.level) & pieces : TRACK_BIT_NONE;
+	if (track.uphill != DiagDirection::Invalid) {
+		DrawGroundSprite(base.single_sloped + _track_sloped_sprites[ti->tileh] - 20, reserved != TRACK_BIT_NONE ? PALETTE_CRASH : PAL_NONE);
+		return;
+	}
+	const SpriteID sprites[] = {base.single_x, base.single_y, base.single_n, base.single_s, base.single_w, base.single_e};
+	for (uint i = 0; i < 6; ++i) {
+		if (HasBit(pieces, i)) DrawGroundSprite(sprites[i], HasBit(reserved, i) ? PALETTE_CRASH : PAL_NONE);
+	}
+}

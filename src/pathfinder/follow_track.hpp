@@ -20,6 +20,7 @@
 #include "../infrastructure_func.h"
 #include "../air_map.h"
 #include "../air.h"
+#include "../underground_rail.h"
 #include "pathfinder_func.h"
 
 /**
@@ -135,6 +136,15 @@ struct CFollowTrackT {
 		this->old_tile = old_tile;
 		this->old_td = old_td;
 		this->err = ErrorCode::None;
+		if constexpr (Ttr_type_ == TransportType::Rail) {
+			if (IsTileType(old_tile, TileType::Object) && this->veh != nullptr && this->veh->Primary()->lookahead &&
+					this->veh->Primary()->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) && _unfinished_portals.contains(old_tile) &&
+					old_td == DiagDirToDiagTrackdir(ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(old_tile))))) {
+				this->is_bridge = this->is_tunnel = false;
+				this->tiles_skipped = 0;
+				return this->FollowFromUndergroundExit(old_tile, TrackdirToExitdir(old_td));
+			}
+		}
 
 		dbg_assert_tile([&]() {
 			if (this->IsTram() && GetSingleTramBit(this->old_tile) != DiagDirection::Invalid) return true; // Skip the check for single tram bits
@@ -178,6 +188,34 @@ struct CFollowTrackT {
 				return false;
 			}
 		}
+		return true;
+	}
+
+	/** Resume on ordinary surface track after a directed underground arc. */
+	inline bool FollowFromUndergroundExit(TileIndex portal, DiagDirection outward)
+	{
+		this->old_tile = portal;
+		this->old_td = DiagDirToDiagTrackdir(outward);
+		this->exitdir = outward;
+		this->new_tile = AddTileIndexDiffCWrap(portal, TileIndexDiffCByDiagDir(outward));
+		if (!IsValidTile(this->new_tile)) return false;
+		this->is_station = HasStationTileRail(this->new_tile);
+		if (!this->QueryNewTileTrackStatus()) return false;
+		this->new_td_bits &= DiagdirReachesTrackdirs(outward);
+		return this->new_td_bits != TRACKDIR_BIT_NONE && this->CanEnterNewTile();
+	}
+
+	/** Follow a booked surface path through the actual exit selected by its owner. */
+	inline bool FollowReservationStep(TileIndex tile, Trackdir td, const Train *owner, uint *buried_length = nullptr)
+	{
+		if (this->Follow(tile, td)) return true;
+		uint length = 0;
+		const TileIndex exit = GetReservedUndergroundExit(tile, td, owner, length);
+		if (exit == INVALID_TILE) return false;
+		this->is_bridge = this->is_tunnel = false;
+		this->tiles_skipped = 0;
+		if (!this->FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) return false;
+		if (buried_length != nullptr) *buried_length = length;
 		return true;
 	}
 

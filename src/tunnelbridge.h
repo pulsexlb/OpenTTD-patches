@@ -14,7 +14,11 @@
 #include "tile_map.h"
 
 uint GetBestTunnelBridgeSignalSimulationSpacing(TileIndex begin, TileIndex end, int target);
+bool IsTunnelBridgeMiddleSignalPosition(TileIndex entrance, uint offset);
+uint CountTunnelBridgeMiddleSignals(TileIndex entrance, TileIndex exit, uint spacing);
 uint GetTunnelBridgeSignalSimulationSignalCount(TileIndex begin, TileIndex end);
+void ClearBridgeMiddleSignalsAtPlatform(TileIndex ramp, TileIndex tile);
+void UpdateBridgeSignalsAfterPlatformChange(TileIndex ramp, TileIndex end, uint previous_count);
 
 void MarkTunnelBridgeSignalDirty(TileIndex tile, bool exit);
 int GetTunnelBridgeSignalZ(TileIndex tile, bool exit);
@@ -25,14 +29,21 @@ int GetTunnelBridgeSignalZ(TileIndex tile, bool exit);
  * @param end   The end of the tunnel or bridge.
  * @return length of bridge/tunnel middle
  */
+extern bool _has_laid_tunnels;
+uint GetLaidTunnelLength(TileIndex begin, TileIndex end);
+
 inline uint GetTunnelBridgeLength(TileIndex begin, TileIndex end)
 {
+	if (_has_laid_tunnels) {
+		const uint length = GetLaidTunnelLength(begin, end);
+		if (length != 0) return length;
+	}
 	int x1 = TileX(begin);
 	int y1 = TileY(begin);
 	int x2 = TileX(end);
 	int y2 = TileY(end);
 
-	return abs(x2 + y2 - x1 - y1) - 1;
+	return (abs(x2 - x1) + abs(y2 - y1)) - 1;
 }
 
 /**

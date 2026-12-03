@@ -21,6 +21,7 @@
 #include "direction_func.h"
 #include "landscape_cmd.h"
 #include "newgrf_airport.h"
+#include "newgrf.h"
 #include "newgrf_airporttiles.h"
 #include "newgrf_roadstop.h"
 #include "newgrf_station.h"
@@ -29,6 +30,7 @@
 #include "object_base.h"
 #include "object_map.h"
 #include "object_cmd.h"
+#include "rail.h"
 #include "rail_cmd.h"
 #include "rail_map.h"
 #include "road_cmd.h"
@@ -49,10 +51,12 @@
 #include "tunnel_map.h"
 #include "tunnelbridge_cmd.h"
 #include "tunnelbridge_map.h"
+#include "underground_rail.h"
 #include "water_cmd.h"
 #include "water_map.h"
 #include "window_type.h"
 #include "window_func.h"
+#include "waypoint_base.h"
 #include "waypoint_cmd.h"
 #include "table/strings.h"
 
@@ -471,6 +475,48 @@ static TileIndexDiffC ShrinkBlueprintToContents(Blueprint &blueprint)
 	return {static_cast<int16_t>(min_x), static_cast<int16_t>(min_y)};
 }
 
+/** Copy the surface infrastructure of one tile using the normal blueprint rules. */
+static void CopySurfaceTileToBlueprint(TileArea area, TileIndex tile, TileIndexDiffC offset, Blueprint &blueprint)
+{
+	switch (GetTileType(tile)) {
+		case TileType::Railway:
+			if (GetTileOwner(tile) != _local_company) break;
+			CopyRailTile(blueprint, tile, offset);
+			break;
+
+		case TileType::Road:
+			CopyRoadTile(blueprint, tile, offset);
+			break;
+
+		case TileType::TunnelBridge:
+			CopyTunnelBridgeTile(blueprint, area, tile);
+			break;
+
+		case TileType::Water:
+			CopyWaterTile(blueprint, tile, offset);
+			break;
+
+		case TileType::Station:
+			CopyStationTile(blueprint, tile, offset);
+			break;
+
+		case TileType::Object: {
+			if (GetTileOwner(tile) != _local_company && GetTileOwner(tile) != OWNER_NONE) break;
+			const Object *object = Object::GetByTile(tile);
+			const ObjectSpec *spec = ObjectSpec::Get(object->type);
+			if (object->location.tile != tile || spec->grf_prop.grfid == GrfID{}) break;
+			if (TileX(tile) + object->location.w > TileX(area.tile) + area.w ||
+					TileY(tile) + object->location.h > TileY(area.tile) + area.h) break;
+			blueprint.objects.push_back({offset, {spec->grf_prop.grfid, spec->grf_prop.local_id},
+					object->view, spec->views, static_cast<uint8_t>(object->location.w), static_cast<uint8_t>(object->location.h)});
+			break;
+		}
+
+		default: // Terrain, houses, industries, ... are not copyable.
+			break;
+	}
+}
+
 /**
  * Copy all infrastructure of the local company in an area into a blueprint.
  * The blueprint is shrunk to the smallest rectangle containing the copied
@@ -489,43 +535,52 @@ uint CopyAreaToBlueprint(TileArea area, Blueprint &blueprint)
 	for (TileIndex tile : area) {
 		TileIndexDiffC offset = BlueprintOffset(tile, area.tile);
 
-		switch (GetTileType(tile)) {
-			case TileType::Railway:
-				if (GetTileOwner(tile) != _local_company) break;
-				CopyRailTile(blueprint, tile, offset);
-				break;
+		/* Surface infrastructure on the viewed level is copied normally. */
+		if (!_underground_rail_view || GetTileMaxZ(tile) <= _rail_slice_level) {
+			CopySurfaceTileToBlueprint(area, tile, offset, blueprint);
+		}
 
-			case TileType::Road:
-				CopyRoadTile(blueprint, tile, offset);
-				break;
+		if (!_underground_rail_view || GetTileMaxZ(tile) <= _rail_slice_level) continue;
+		auto it = FindBuriedTile(_rail_slice_level, tile);
+		if (it == _buried_tracks.end() || it->second.owner != _local_company.base()) continue;
+		const BuriedTrack &rail = it->second;
+		const RailType railtype = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
+		if (railtype == INVALID_RAILTYPE) continue;
 
-			case TileType::TunnelBridge:
-				CopyTunnelBridgeTile(blueprint, area, tile);
-				break;
-
-			case TileType::Water:
-				CopyWaterTile(blueprint, tile, offset);
-				break;
-
-			case TileType::Station:
-				CopyStationTile(blueprint, tile, offset);
-				break;
-
-			case TileType::Object: {
-				if (GetTileOwner(tile) != _local_company && GetTileOwner(tile) != OWNER_NONE) break;
-				const Object *object = Object::GetByTile(tile);
-				const ObjectSpec *spec = ObjectSpec::Get(object->type);
-				/* Copy a complete object once; built-in HQ/statue commands have special side effects. */
-				if (object->location.tile != tile || spec->grf_prop.grfid == GrfID{}) break;
-				if (TileX(tile) + object->location.w > TileX(area.tile) + area.w ||
-						TileY(tile) + object->location.h > TileY(area.tile) + area.h) break;
-				blueprint.objects.push_back({offset, {spec->grf_prop.grfid, spec->grf_prop.local_id},
-						object->view, spec->views, static_cast<uint8_t>(object->location.w), static_cast<uint8_t>(object->location.h)});
-				break;
+		if (rail.facility != UINT16_MAX) {
+			const StationID facility{rail.facility};
+			if (rail.IsMaintenanceDepot()) {
+				blueprint.rail_depots.push_back({offset, static_cast<DiagDirection>((rail.style >> 1) & 3), railtype});
+			} else {
+				const bool waypoint = Waypoint::GetIfValid(facility) != nullptr;
+				BlueprintSpecRef spec{};
+				if (!waypoint) {
+					const Station *st = Station::GetIfValid(facility);
+					const uint index = rail.style >> 8;
+					if (st != nullptr && index > 0 && index < st->speclist.size() && st->speclist[index].spec != nullptr) {
+						spec = {st->speclist[index].grfid, st->speclist[index].localidx};
+					}
+				}
+				Axis axis = (rail.bits & TRACK_BIT_X) ? Axis::X : Axis::Y;
+				blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, spec});
 			}
+		} else {
+			for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
+				if (!HasBit(rail.bits, track)) continue;
+				blueprint.rail_tracks.push_back({offset, track, railtype});
+			}
+		}
 
-			default: // Terrain, houses, industries, ... are not copyable.
-				break;
+		if (rail.signals != 0) {
+			for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
+				const Trackdir td = TrackToTrackdir(track);
+				const bool along = rail.signals & (1U << td);
+				const bool against = rail.signals & (1U << ReverseTrackdir(td));
+				if (!along && !against) continue;
+				const SignalType type = HasBit(rail.one_way, track) ? SignalType::PathOneWay : SignalType::Path;
+				const SignalVariant variant = HasBit(rail.semaphore, track) ? SignalVariant::Semaphore : SignalVariant::Electric;
+				blueprint.signals.push_back({offset, track, type, variant, along, against});
+			}
 		}
 	}
 
@@ -1095,6 +1150,7 @@ BlueprintPasteData PrepareBlueprintPaste(const Blueprint &blueprint, const Bluep
 	BlueprintPasteData data;
 	data.terraform_mode = options.terraform_mode;
 	data.height_offset = options.height_offset;
+	data.underground_level = _underground_rail_view ? static_cast<int16_t>(_rail_slice_level) : INT16_MIN;
 
 	Blueprint &bp = data.blueprint;
 	bp = TransformBlueprint(blueprint, options.rotation, options.reflected);
@@ -1265,6 +1321,7 @@ static void PushBlueprintUndoRecord(BlueprintUndoRecord &&record)
  */
 static Blueprint _undo_group;
 static bool _undo_group_open = false;
+static int16_t _undo_group_underground_level = INT16_MIN;
 
 /**
  * Corners this action has moved, and the height each had before it did.
@@ -1273,13 +1330,22 @@ static bool _undo_group_open = false;
  * grid over its whole area, which cannot be laid out until the area is known.
  */
 static std::map<TileIndex, uint8_t> _undo_group_terraform;
+static std::vector<BlueprintPortalUndo> _undo_group_portals;
 
 /** Start collecting what a top-level command builds. */
 void BeginBlueprintUndoGroup()
 {
 	_undo_group.Clear();
 	_undo_group_terraform.clear();
+	_undo_group_portals.clear();
+	_undo_group_underground_level = INT16_MIN;
 	_undo_group_open = true;
+}
+
+/** Remember that this action builds on an underground slice rather than the surface. */
+void SetBlueprintUndoGroupLevel(int16_t level)
+{
+	_undo_group_underground_level = level;
 }
 
 /**
@@ -1292,6 +1358,8 @@ void AbandonBlueprintUndoGroup()
 {
 	_undo_group.Clear();
 	_undo_group_terraform.clear();
+	_undo_group_portals.clear();
+	_undo_group_underground_level = INT16_MIN;
 	_undo_group_open = false;
 }
 
@@ -1304,9 +1372,11 @@ void EndBlueprintUndoGroup(bool success)
 	if (!_undo_group_open) return;
 	_undo_group_open = false;
 
-	if (!success || (_undo_group.IsEmpty() && _undo_group_terraform.empty())) {
+	if (!success || (_undo_group.IsEmpty() && _undo_group_terraform.empty() && _undo_group_portals.empty())) {
 		_undo_group.Clear();
 		_undo_group_terraform.clear();
+		_undo_group_portals.clear();
+		_undo_group_underground_level = INT16_MIN;
 		return;
 	}
 
@@ -1348,6 +1418,7 @@ void EndBlueprintUndoGroup(bool success)
 	for (const auto &[corner, height] : _undo_group_terraform) {
 		extend({static_cast<int16_t>(TileX(corner)), static_cast<int16_t>(TileY(corner))});
 	}
+	for (const BlueprintPortalUndo &v : _undo_group_portals) extend(v.offset);
 
 	uint width = static_cast<uint>(max_x - min_x + 1);
 	uint height = static_cast<uint>(max_y - min_y + 1);
@@ -1359,6 +1430,8 @@ void EndBlueprintUndoGroup(bool success)
 	if (width > MAX_BLUEPRINT_DIMENSION || height > MAX_BLUEPRINT_DIMENSION) {
 		_undo_group.Clear();
 		_undo_group_terraform.clear();
+		_undo_group_portals.clear();
+		_undo_group_underground_level = INT16_MIN;
 		return;
 	}
 
@@ -1387,6 +1460,7 @@ void EndBlueprintUndoGroup(bool success)
 	}
 	for (BlueprintStationTile &v : _undo_group.station_tiles) rebase(v.offset);
 	for (BlueprintRoadStop &v : _undo_group.road_stops) rebase(v.offset);
+	for (BlueprintPortalUndo &v : _undo_group_portals) rebase(v.offset);
 
 	/* Lay the moved corners out as the dense grid the record stores: a corner
 	 * this action did not touch keeps the height it has now, so restoring it is
@@ -1406,12 +1480,17 @@ void EndBlueprintUndoGroup(bool success)
 	_undo_group_terraform.clear();
 
 	BlueprintUndoRecord record;
+
 	record.origin = TileXY(min_x, min_y);
 	record.built = std::move(_undo_group);
 	record.built.width = static_cast<uint16_t>(width);
 	record.built.height = static_cast<uint16_t>(height);
+	record.underground_level = _undo_group_underground_level;
+	record.portals = std::move(_undo_group_portals);
 
 	_undo_group.Clear();
+	_undo_group_portals.clear();
+	_undo_group_underground_level = INT16_MIN;
 	PushBlueprintUndoRecord(std::move(record));
 }
 
@@ -1431,6 +1510,13 @@ void RecordBlueprintUndoRailTrack(TileIndex tile, Track track, RailType railtype
 {
 	if (!_undo_group_open) return;
 	_undo_group.rail_tracks.push_back({UndoGroupPos(tile), track, railtype});
+}
+
+/** Record an underground portal that was just created. */
+void RecordBlueprintUndoPortal(TileIndex tile, int16_t level)
+{
+	if (!_undo_group_open) return;
+	_undo_group_portals.push_back({UndoGroupPos(tile), level});
 }
 
 /**
@@ -1724,6 +1810,7 @@ void CollectBlueprintUndoTiles(const BlueprintUndoRecord &record, const Blueprin
 	 * tiles marked on the map are the tiles an undo would actually touch. */
 	if (filters.rail) {
 		for (const BlueprintRailTrack &v : bp.rail_tracks) add(v.offset);
+		for (const BlueprintPortalUndo &v : record.portals) add(v.offset);
 		for (const BlueprintSignal &v : bp.signals) add(v.offset);
 		for (const BlueprintRailDepot &v : bp.rail_depots) add(v.offset);
 		for (const BlueprintStationTile &v : bp.station_tiles) add(v.offset);
@@ -1870,7 +1957,19 @@ static void TrimBlueprintUndoRecord(BlueprintUndoRecord &record)
 	std::erase_if(bp.rail_tracks, [&](const BlueprintRailTrack &v) {
 		if (!on_map(v.offset)) return true;
 		TileIndex t = target(v.offset);
+		if (record.underground_level != INT16_MIN && GetTileMaxZ(t) > record.underground_level) {
+			auto it = FindBuriedTile(record.underground_level, t);
+			return it == _buried_tracks.end() || it->second.owner != _local_company.base() ||
+					!HasBit(it->second.bits, v.track);
+		}
 		return !(IsPlainRailTile(t) && ours(t) && HasTrack(t, v.track));
+	});
+	std::erase_if(record.portals, [&](const BlueprintPortalUndo &v) {
+		if (!on_map(v.offset)) return true;
+		TileIndex t = target(v.offset);
+		if (v.level == INT16_MIN) return !_unfinished_portals.contains(t) || !ours(t);
+		auto it = FindBuriedTile(v.level, t);
+		return it == _buried_tracks.end() || it->second.owner != _local_company.base() || !it->second.portal_mouth;
 	});
 	std::erase_if(bp.signals, [&](const BlueprintSignal &v) {
 		if (!on_map(v.offset)) return true;
@@ -2087,6 +2186,7 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	if (bp.width < 1 || bp.height < 1 || bp.width > MAX_BLUEPRINT_DIMENSION || bp.height > MAX_BLUEPRINT_DIMENSION) return CMD_ERROR;
 	if (bp.IsEmpty()) return CMD_ERROR;
 	if (data.height_offset < -MAX_BLUEPRINT_HEIGHT_OFFSET || data.height_offset > MAX_BLUEPRINT_HEIGHT_OFFSET) return CMD_ERROR;
+	if (data.underground_level != INT16_MIN && (data.underground_level < -16 || data.underground_level > _settings_game.construction.map_height_limit)) return CMD_ERROR;
 	if (data.terraform_mode != BlueprintTerraformMode::None && data.terraform_mode != BlueprintTerraformMode::Minimal && data.terraform_mode != BlueprintTerraformMode::Full) return CMD_ERROR;
 	if (data.terraform_mode != BlueprintTerraformMode::None && bp.corner_heights.size() != static_cast<size_t>(bp.width + 1) * (bp.height + 1)) return CMD_ERROR;
 	if (!BlueprintOffsetsValid(bp)) return CMD_ERROR;
@@ -2122,6 +2222,7 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	std::vector<BlueprintStationRect> station_rects = GroupStationTiles(bp);
 
 	BlueprintCommandState state{GetAvailableMoneyForCommand()};
+	SetBlueprintUndoGroupLevel(data.underground_level);
 
 	/* Is the tile at this offset (still) on the map? */
 	auto tile_valid = [&](TileIndexDiffC offset) {
@@ -2129,6 +2230,11 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	};
 	auto target_tile = [&](TileIndexDiffC offset) {
 		return TileAddXY(origin, offset.x, offset.y);
+	};
+	/* In an underground view only tiles actually covered by terrain are pasted
+	 * into the viewed slice; same-level surface tiles stay surface commands. */
+	auto buried_target = [&](TileIndex tile) {
+		return data.underground_level != INT16_MIN && GetTileMaxZ(tile) > data.underground_level;
 	};
 
 	/* What actually goes in, so that this paste can be undone later. Filled on
@@ -2238,7 +2344,12 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 
 	for (const BlueprintRailTrack &rt : bp.rail_tracks) {
 		if (!tile_valid(rt.offset)) continue;
-		BlueprintDoCommand<CMD_BUILD_SINGLE_RAIL>(state, flags, target_tile(rt.offset), rt.railtype, rt.track, BuildRailTrackFlags{});
+		TileIndex tile = target_tile(rt.offset);
+		if (buried_target(tile)) {
+			BlueprintDoCommand<Commands::BuriedTrack>(state, flags, tile, tile, rt.railtype, rt.track, data.underground_level, false);
+		} else {
+			BlueprintDoCommand<CMD_BUILD_SINGLE_RAIL>(state, flags, tile, rt.railtype, rt.track, BuildRailTrackFlags{});
+		}
 	}
 	std::vector<const BlueprintSignal *> built_signals;
 	for (const BlueprintSignal &sig : bp.signals) {
@@ -2248,6 +2359,11 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		if (signals_copy == 0) continue;
 
 		TileIndex signal_tile = target_tile(sig.offset);
+		if (buried_target(signal_tile)) {
+			BlueprintDoCommand<Commands::BuriedSignal>(state, flags, signal_tile, signal_tile, data.underground_level, sig.track,
+					to_underlying(sig.type), to_underlying(sig.variant), 1, false, *ResolveBlueprintSignalStyle(sig.spec), false, SignalDragFlags{});
+			continue;
+		}
 		/* No Convert flag: the paste lays the track first, so there is never an
 		 * existing signal to convert and Convert would be rejected as "no signals". */
 		if (BlueprintDoCommand<CMD_BUILD_SINGLE_SIGNAL>(state, flags, signal_tile, sig.track, sig.type, sig.variant,
@@ -2255,7 +2371,12 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	}
 	for (const BlueprintRailDepot &depot : bp.rail_depots) {
 		if (!tile_valid(depot.offset)) continue;
-		BlueprintDoCommand<CMD_BUILD_TRAIN_DEPOT>(state, flags, target_tile(depot.offset), depot.railtype, depot.dir);
+		TileIndex tile = target_tile(depot.offset);
+		if (buried_target(tile)) {
+			BlueprintDoCommand<Commands::BuriedRailDepot>(state, flags, tile, data.underground_level, depot.dir, depot.railtype);
+		} else {
+			BlueprintDoCommand<CMD_BUILD_TRAIN_DEPOT>(state, flags, tile, depot.railtype, depot.dir);
+		}
 	}
 
 	for (const BlueprintTunnelBridge &tb : bp.tunnel_bridges) {
@@ -2300,6 +2421,11 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	auto register_new_station = [&](StationID original, TileIndexDiffC offset) {
 		if (!flags.Test(DoCommandFlag::Execute) || new_station_ids.contains(original)) return;
 		TileIndex tile = target_tile(offset);
+		if (buried_target(tile)) {
+			auto it = FindBuriedTile(data.underground_level, tile);
+			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) new_station_ids[original] = StationID{it->second.facility};
+			return;
+		}
 		if (IsTileType(tile, TileType::Station)) new_station_ids[original] = GetStationIndex(tile);
 	};
 
@@ -2312,6 +2438,21 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 			if (spec == nullptr) continue; // Missing GRF: never substitute a different station.
 			station_class = spec->class_index;
 			station_type = spec->index;
+		}
+		if (buried_target(target_tile(rect.offset))) {
+			TileIndexDiffC last = {static_cast<int16_t>(rect.offset.x + rect.w - 1), static_cast<int16_t>(rect.offset.y + rect.h - 1)};
+			if (!tile_valid(last)) continue;
+			TileIndex tile = target_tile(rect.offset);
+			TileIndex end = target_tile(last);
+			StationID join = join_target(rect.station);
+			bool built = BlueprintDoCommand<Commands::BuriedFacility>(state, flags, tile, end, data.underground_level,
+					rect.axis, station_class, station_type, rect.railtype, join, true);
+			if (!built && join != NEW_STATION) {
+				built = BlueprintDoCommand<Commands::BuriedFacility>(state, flags, tile, end, data.underground_level,
+						rect.axis, station_class, station_type, rect.railtype, NEW_STATION, true);
+			}
+			if (built) register_new_station(rect.station, rect.offset);
+			continue;
 		}
 		if (rect.is_waypoint) {
 			/* Waypoints can only be placed on existing straight tracks; lay those first. */
@@ -2613,8 +2754,13 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 
 	if (origin >= Map::Size()) return CMD_ERROR;
 	if (bp.width < 1 || bp.height < 1 || bp.width > MAX_BLUEPRINT_DIMENSION || bp.height > MAX_BLUEPRINT_DIMENSION) return CMD_ERROR;
+	if (data.underground_level != INT16_MIN && (data.underground_level < -16 || data.underground_level > _settings_game.construction.map_height_limit)) return CMD_ERROR;
 	if (!bp.corner_heights.empty() && bp.corner_heights.size() != static_cast<size_t>(bp.width + 1) * (bp.height + 1)) return CMD_ERROR;
 	if (!BlueprintOffsetsValid(bp)) return CMD_ERROR;
+	for (const BlueprintPortalUndo &portal : data.portals) {
+		if (portal.offset.x < 0 || portal.offset.y < 0 || portal.offset.x >= bp.width || portal.offset.y >= bp.height) return CMD_ERROR;
+		if (portal.level != INT16_MIN && (portal.level < -16 || portal.level > _settings_game.construction.map_height_limit)) return CMD_ERROR;
+	}
 
 	/* Undoing is not itself an action to be undone. Without this the terraforming
 	 * below reports into the open group and every land undo pushes a fresh record
@@ -2630,6 +2776,32 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	auto target_tile = [&](TileIndexDiffC offset) {
 		return TileAddXY(origin, offset.x, offset.y);
 	};
+	auto buried_target = [&](TileIndex tile) {
+		return data.underground_level != INT16_MIN && GetTileMaxZ(tile) > data.underground_level;
+	};
+
+	/* Portals come before the objects/rails that carry them. */
+	for (const BlueprintPortalUndo &portal : data.portals) {
+		if (!tile_valid(portal.offset)) continue;
+		TileIndex tile = target_tile(portal.offset);
+		if (portal.level == INT16_MIN) {
+			if (!_unfinished_portals.contains(tile) || !IsTileOwner(tile, _current_company)) continue;
+			BlueprintDoCommand<CMD_LANDSCAPE_CLEAR>(state, flags, tile);
+			continue;
+		}
+		auto it = FindBuriedTile(portal.level, tile);
+		if (it == _buried_tracks.end() || !it->second.portal_mouth) continue;
+		if (CheckOwnership(static_cast<Owner>(it->second.owner)).Failed()) continue;
+		if (flags.Test(DoCommandFlag::Execute)) {
+			it->second.portal_mouth = false;
+			ConnectLaidPortals();
+			MarkTileDirtyByTile(tile);
+			MarkWholeScreenDirty();
+		}
+		if (!state.any_success) state.any_success = true;
+		state.total.AddCost(_price[Price::ClearTunnel]);
+		state.money -= _price[Price::ClearTunnel];
+	}
 
 	/* Reverse of the build order in #CmdPasteBlueprint, so that nothing is taken
 	 * out from under something still standing on it: stations before the track
@@ -2758,9 +2930,16 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintRailTrack &rt : bp.rail_tracks) {
 		if (!tile_valid(rt.offset)) continue;
 		TileIndex tile = target_tile(rt.offset);
-		if (!IsPlainRailTile(tile) || !IsTileOwner(tile, _current_company)) continue;
-		if (!HasTrack(tile, rt.track)) continue;
-		BlueprintDoCommand<CMD_REMOVE_SINGLE_RAIL>(state, flags, tile, rt.track);
+		if (buried_target(tile)) {
+			auto it = FindBuriedTile(data.underground_level, tile);
+			if (it == _buried_tracks.end() || it->second.owner != _current_company.base()) continue;
+			if (!HasBit(it->second.bits, rt.track)) continue;
+			BlueprintDoCommand<Commands::BuriedTrack>(state, flags, tile, tile, rt.railtype, rt.track, data.underground_level, true);
+		} else {
+			if (!IsPlainRailTile(tile) || !IsTileOwner(tile, _current_company)) continue;
+			if (!HasTrack(tile, rt.track)) continue;
+			BlueprintDoCommand<CMD_REMOVE_SINGLE_RAIL>(state, flags, tile, rt.track);
+		}
 	}
 
 	for (const BlueprintShipDepot &depot : bp.ship_depots) {

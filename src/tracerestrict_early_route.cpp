@@ -623,6 +623,7 @@ bool AutoYieldNativeStopNeedsApproach(const Train *v, uint16_t slot, TileIndex t
 
 void AutoYieldInvalidateNativeRoutes(TileIndex tile)
 {
+	AutoYieldTrackLayoutChanged();
 	if (!IsValidTile(tile)) return;
 	/* Only trains with plans incur work on an actual layout command. A nearby
 	 * new connector can improve a valid old route too, so invalidate the local

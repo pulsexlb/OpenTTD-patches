@@ -801,8 +801,30 @@ struct IndustryCompare {
 
 typedef btree::btree_set<IndustryListEntry, IndustryCompare> IndustryList;
 
+/** A recently chosen timed itinerary. Contains no seat reservations. */
+struct PassengerRouteHint {
+	StationID destination;
+	uint64_t tick;
+	uint8_t legs;
+	VehicleID vehicle[2];
+	OrderListID schedule[2];
+	VehicleOrderID cursor[2], board[2], leave[2];
+};
+
 /** Station data structure */
+Station *GetBridgePlatform(TileIndex tile);
+Station *GetBridgePlatformByRamp(TileIndex ramp);
+TileArea GetBridgePlatformArea(TileIndex tile, const Station *st);
+void RemoveRailBridgePlatform(Station *st, const TileArea &area);
+
 struct Station final : SpecializedStation<Station, false> {
+	TileIndex platform_bridge = INVALID_TILE; ///< Representative ramp, also used to import older single-platform saves.
+	std::vector<uint16_t> bridge_platform_styles; ///< Parallel deck tiles: station spec index in high byte and layout in low byte.
+	std::vector<TileIndex> bridge_platform_tiles; ///< Sorted occupied deck tiles; ground facilities can share these coordinates.
+	void IndexBridgePlatform(bool add);
+
+	std::map<StationID, PassengerRouteHint> passenger_routes;
+	uint64_t next_passenger_sale = 0; ///< Due time of the next background sale, for fair service across stations.
 public:
 	RoadStop *GetPrimaryRoadStop(RoadStopType type) const
 	{

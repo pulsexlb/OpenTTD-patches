@@ -797,6 +797,29 @@ enum class Commands : uint16_t {
 	BuildExternalRoadConnection,             ///< Confirm a road entrance at the actual map boundary.
 	SetAirportTileGfx,                       ///< Set the NewGRF appearance of one custom airport tile.
 
+	SetPassengerTariff,                     ///< Edit a company or individual train tariff.
+	SetScheduleTariff,                      ///< Edit the fare of a specific shared order list.
+	ManageFareTemplate,                     ///< Save a company's fare template or apply it to an order list.
+	EditFareSeat,                           ///< Edit the comfort levels offered by an order list.
+	CompanyFareTemplate,                    ///< Manage a company's named fare templates.
+	SelectTrainFareTemplate,                ///< Select the fare template used for future ticket sales.
+	BridgePlatform,                         ///< Build or remove a platform on an existing railway bridge.
+	UndergroundRail,                        ///< Build a railway underneath the surface.
+	BuriedTrack,                            ///< Lay or remove track on a selected underground level.
+	UndergroundGrade,                       ///< Shape a tile between two neighbouring underground levels.
+	UndergroundPortal,                      ///< Build one entrance on a surface slope.
+	LevelUnderground,                       ///< Terraform corners on a cut plane.
+	BuriedSignal,                           ///< Build or remove signals on hand-laid underground track.
+	BuriedFacility,                         ///< Place a station or waypoint on underground railway.
+	RemoveBuriedFacility,                   ///< Remove the selected underground railway facility.
+	BuriedRailDepot,                        ///< Build a through-track underground maintenance depot.
+	ConvertBuriedRail,                      ///< Convert tracks in a selected underground layer.
+	ClearBuriedArea,                        ///< Clear railway facilities on one selected underground layer.
+	ProgramBuriedSignal,                    ///< Edit one restriction program on a specific underground layer.
+	BuildBuriedRailVehicle,                 ///< Buy rail stock in a depot on a specified underground level.
+	CloneBuriedRailVehicle,                 ///< Clone a train into a depot on a specified underground level.
+	ManageLayeredSignal,                    ///< Manage signal programs across height layers.
+	RestoreLayeredSignal,                   ///< Restore a signal program on a selected layer.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 
@@ -847,6 +870,7 @@ enum class CommandCallback : uint8_t {
 	RailDepot,
 	Station,
 	BuildRailTunnel,
+	BuildUndergroundPortal,
 
 	/* road_gui.cpp */
 	PlaySound_CONSTRUCTION_OTHER,

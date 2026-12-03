@@ -55,6 +55,9 @@ struct TileHighlightData {
 	bool diagonal;       ///< Whether the dragged area is a 45 degrees rotated rectangle.
 
 	bool freeze;         ///< Freeze highlight in place.
+	bool prefer_bridge_deck = false; ///< The waypoint tool can select a rail bridge deck.
+	TileIndex bridge_selection = INVALID_TILE; ///< Northern ramp of the drawn selection.
+	TileIndex bridge_drag = INVALID_TILE; ///< Northern ramp picked when starting a drag.
 
 	Point new_pos;       ///< New value for \a pos; used to determine whether to redraw the selection.
 	Point new_size;      ///< New value for \a size; used to determine whether to redraw the selection.
