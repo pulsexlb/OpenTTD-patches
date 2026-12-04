@@ -52,6 +52,7 @@
 #include "../external_city_cmd.h"
 #include "../industrytype.h"
 #include "../economy_func.h"
+#include "../economy_type.h"
 #include "../roadveh_transport.h"
 #include "../scope.h"
 #include "../gfx_type.h"
@@ -1007,41 +1008,47 @@ TEST_CASE("External rail travel uses the shared clock rate even when clients ove
 	CHECK(Vehicle::ExternalTravelTicks(100, 100) == 2048);
 }
 
-TEST_CASE("Passenger fares - distance tiers, travel speed, comfort and individual overrides")
+TEST_CASE("Passenger fares - a single per-tile rate uses the carrying vehicle's aging period")
 {
-	using T = PassengerTariff;
-	T company, train;
-	CHECK(train.Price(50, 140, company) == 6000);
-	CHECK(train.Price(51, 140, company) == 6100);
-	CHECK(train.Price(300, 140, company) == 29000);
-	company.values[T::Class] = 3; // Premium
-	CHECK(train.Price(100, 140, company) == 12650);
-	train.values[T::Comfort] = 121;
-	CHECK(train.Price(100, 140, company) == 13200);
-	CHECK(train.Price(100, 200, company) == 14520);
-	CHECK(train.Price(100, 0, company) == 13200);
-	company.values[T::ShortPrice] = 21;
-	CHECK(train.Price(100, 140, company) == 18000);
-	train.values[T::ShortPrice] = 1; // Explicitly free, distinct from inheritance.
-	CHECK(train.Price(100, 140, company) == 6000);
+	extern CargoType _cargo_id_passengers;
+	const CargoType cargo{0};
+	AutoRestoreBackup passenger_id(_cargo_id_passengers, cargo);
+	AutoRestoreBackup spec(*CargoSpec::Get(cargo), CargoSpec{});
+	CargoSpec::Get(cargo)->bitnum = 0;
+	CargoSpec::Get(cargo)->transit_periods[0] = 10;
+	CargoSpec::Get(cargo)->transit_periods[1] = 10;
+	AutoRestoreBackup inflation(_economy.inflation_payment, uint64_t{65536});
+	AutoRestoreBackup aging(_settings_game.economy.cargo_aging_rate, decltype(_settings_game.economy.cargo_aging_rate){100});
+	AutoRestoreBackup payment(_settings_game.economy.payment_algorithm, CPA_TRADITIONAL);
+
+	PassengerTariff company, train;
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 3800);
+	company.values[PassengerTariff::PerTile] = 101;
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 9900);
+	CHECK(train.Price(100, 20, company) == 4800);
+	CHECK(train.Price(0, CARGO_AGING_TICKS, company) == 0);
+	train.values[PassengerTariff::PerTile] = 1;
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 0);
 }
 
-TEST_CASE("Passenger fares - plan inheritance is per field and explicit zero is a fare")
+TEST_CASE("Passenger fares - one rate inherits and explicit zero is a fare")
 {
 	using T = PassengerTariff;
-	T company, plan, other, train;
-	company.values[T::ShortPrice] = 13;
-	plan.values[T::ShortPrice] = 16;
-	other.values[T::ShortPrice] = 26;
-	CHECK(train.Price(32, 140, company, &plan) == 4800);
-	CHECK(train.Price(32, 140, company, &other) == 8000);
-	company.values[T::Normal] = 111;
-	CHECK(train.Price(32, 140, company, &plan) == 5280);
-	train.values[T::ShortPrice] = 1;
-	CHECK(train.Price(32, 140, company, &plan) == 0);
-	train.values[T::ShortPrice] = 0;
-	plan.values[T::ShortPrice] = 0;
-	CHECK(train.Price(32, 140, company, &plan) == train.Price(32, 140, company));
+	T company, plan, train;
+	CHECK(train.Get(T::PerTile, company, &plan) == 39);
+	company.values[T::PerTile] = 51;
+	CHECK(train.Get(T::PerTile, company, &plan) == 50);
+	plan.values[T::PerTile] = 61;
+	CHECK(train.Get(T::PerTile, company, &plan) == 60);
+	train.values[T::PerTile] = 71;
+	CHECK(train.Get(T::PerTile, company, &plan) == 70);
+	train.values[T::PerTile] = 1;
+	CHECK(train.Get(T::PerTile, company, &plan) == 0);
+	FareTemplate rates;
+	rates.Capture(train, company);
+	T other;
+	rates.ApplyRates(other);
+	CHECK(other.Get(T::PerTile, company, &plan) == 0);
 }
 
 TEST_CASE("Rail route fares - learned mileage belongs to one directed order section")
@@ -1064,6 +1071,7 @@ TEST_CASE("Passenger through fares - a partial transfer preserves the quote and 
 	auto cleanup_group = scope_guard([&]{ delete group; });
 	group->through_fare = 148;
 	group->through_distance = 180;
+	group->fare_shares = {2, 48, 3, 100};
 	group->fare_interchange = TileIndex{20};
 	group->fare_mileage = {24, 0, 0, 0, 15};
 	group->passenger_destination = StationID{3};
@@ -1078,6 +1086,7 @@ TEST_CASE("Passenger through fares - a partial transfer preserves the quote and 
 	part->SetPassengerTicket({});
 	CHECK(part->through_fare == 148);
 	CHECK(part->through_distance == 180);
+	CHECK(part->fare_shares == group->fare_shares);
 	part->through_distance = 100;
 	CHECK_FALSE(part->SameThroughFare(*group));
 	part->through_distance = group->through_distance;
