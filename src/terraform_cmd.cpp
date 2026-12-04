@@ -443,7 +443,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 		for (int z = std::min({int(level), low, old_ground.second}); z <= std::max({int(level), high, old_ground.second + int(GetSlopeMaxZ(old_ground.first))}); ++z) {
 			if (IsTunnelInWay(tile, z, ITIWF_IGNORE_BURIED_TRACK)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 			auto other = FindBuriedTile(z, tile);
-			if (other != _buried_tracks.end() && other != old) return CMD_ERROR;
+			if (other != _buried_tracks.end() && other != old) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 		}
 		if (old == _buried_tracks.end()) continue;
 		const BuriedTrack &from = old->second;
