@@ -389,22 +389,36 @@ uint FareDistance(const Snapshot::Terminal &a, const Snapshot::Terminal &b)
 	return a.external_distance + b.external_distance + std::max(a.x, b.x) - std::min(a.x, b.x) + std::max(a.y, b.y) - std::min(a.y, b.y);
 }
 
-int32_t QuoteRoute(const Snapshot &snapshot, const std::vector<Forecast> &forecasts, const std::vector<Leg> &legs)
+std::vector<std::pair<size_t, uint>> CaptureRouteFare(const Snapshot &snapshot, const std::vector<Forecast> &forecasts, const std::vector<Leg> &legs)
 {
-	if (snapshot.reference_fare < 0) return -1;
-	const uint journey = FareDistance(snapshot.terminals.at(snapshot.from), snapshot.terminals.at(snapshot.to));
-	uint64_t total = 0, distance = 0;
+	std::vector<std::pair<size_t, uint>> segments;
+	segments.reserve(legs.size());
 	for (const Leg &leg : legs) {
 		const auto &carrier = snapshot.carriers[leg.start.carrier];
 		const auto &plan = snapshot.plans[carrier.plan];
-		const auto &company = snapshot.tariffs[carrier.company_tariff];
 		const auto &calls = forecasts[leg.start.carrier].calls;
 		const Call &from = calls[leg.start.call], &to = calls[leg.end];
-		if (snapshot.price_routes && from.jumps != to.jumps) return -1;
+		if (snapshot.price_routes && from.jumps != to.jumps) return {};
 		const uint length = snapshot.price_routes ? ClampTo<uint>((to.order < from.order ? plan.mileage.back() : 0) + plan.mileage[to.order] - plan.mileage[from.order]) :
 				std::max(1U, FareDistance(snapshot.terminals.at(from.station), snapshot.terminals.at(to.station)));
+		segments.emplace_back(leg.start.carrier, length);
+	}
+	return segments;
+}
+
+/** The fare function reads the live economy and can run a NewGRF callback. */
+int32_t QuoteRoute(const Snapshot &snapshot, const std::vector<std::pair<size_t, uint>> &segments)
+{
+	if (snapshot.reference_fare < 0 || segments.empty()) return -1;
+	const uint journey = FareDistance(snapshot.terminals.at(snapshot.from), snapshot.terminals.at(snapshot.to));
+	uint64_t total = 0, distance = 0;
+	for (const auto &[carrier_index, length] : segments) {
+		const auto &carrier = snapshot.carriers[carrier_index];
+		const auto &plan = snapshot.plans[carrier.plan];
+		const auto &company = snapshot.tariffs[carrier.company_tariff];
 		auto rate = [&](uint value) {
-			return carrier.tariff.Price(value, CARGO_AGING_TICKS, company, &plan.tariff);
+			const auto &tariff = carrier.uses_fare_template ? carrier.tariff : plan.tariff;
+			return tariff.Price(value, carrier.fare_aging_period, company, &plan.tariff);
 		};
 		if (snapshot.price_routes) {
 			if (distance + length > UINT_MAX) return snapshot.reference_fare;
@@ -462,7 +476,8 @@ PassengerQueryLeg MakeQueryLeg(const Snapshot &snapshot, const std::vector<Forec
 
 PassengerQueryRoute MakeRoute(const Snapshot &snapshot, const std::vector<Forecast> &forecasts, const std::vector<Leg> &legs)
 {
-	PassengerQueryRoute route{{}, QuoteRoute(snapshot, forecasts, legs)};
+	PassengerQueryRoute route;
+	route.fare_segments = CaptureRouteFare(snapshot, forecasts, legs);
 	for (const Leg &leg : legs) route.legs.push_back(MakeQueryLeg(snapshot, forecasts, leg, true));
 	return route;
 }
@@ -997,7 +1012,14 @@ void CancelPassengerQuery(std::shared_ptr<PassengerQueryJob> &job)
 std::optional<PassengerQueryResult> TakePassengerQueryResult(const std::shared_ptr<PassengerQueryJob> &job)
 {
 	if (job == nullptr || !job->done.load(std::memory_order_acquire) || job->cancelled.load(std::memory_order_relaxed)) return std::nullopt;
-	return std::move(job->result);
+	auto result = std::move(job->result);
+	for (auto &group : result.groups) {
+		for (auto &route : group.routes) {
+			route.fare = QuoteRoute(job->snapshot, route.fare_segments);
+			route.fare_segments.clear();
+		}
+	}
+	return result;
 }
 
 void StopPassengerQueries()

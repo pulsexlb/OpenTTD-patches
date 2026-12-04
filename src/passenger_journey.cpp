@@ -1292,6 +1292,7 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 		carrier.dispatch_number = v->GetActiveDispatchServiceNumber();
 		carrier.suppress_number = v->service_number_suppressed;
 		carrier.tariff = v->passenger_tariff;
+		carrier.fare_aging_period = PassengerFareAgingPeriod(v);
 		if (const auto *table = company->FareTemplateByID(carrier.tariff.template_id)) {
 			carrier.uses_fare_template = true;
 			table->ApplyRates(carrier.tariff);

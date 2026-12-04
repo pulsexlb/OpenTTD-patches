@@ -75,7 +75,9 @@ struct PassengerQueryLeg {
 
 struct PassengerQueryRoute {
 	std::vector<PassengerQueryLeg> legs;
-	int32_t fare;
+	int32_t fare = -1;
+	/** Carrier index and distance for each leg, priced on the game thread. */
+	std::vector<std::pair<size_t, uint>> fare_segments{};
 };
 
 class PassengerServices {
