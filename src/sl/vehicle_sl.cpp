@@ -1568,7 +1568,9 @@ NamedSaveLoadTable GetVehicleDescription(VehicleType vt)
 
 		NSL("next",                           SLE_REF(Vehicle, next,                      REF_VEHICLE_OLD)),
 		NSL("service_number_suppressed", SLE_CONDVAR_X(Vehicle, service_number_suppressed, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_FIXED_SERVICE_NUMBER, 2))),
-		NSL("passenger_tariff", SLE_CONDARR_X(Vehicle, passenger_tariff.values, SLE_UINT16, PassengerTariff::Fields, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9))),
+		NSL("passenger_tariff", SLE_CONDARR_X(Vehicle, legacy_passenger_tariff, SLE_UINT16, std::tuple_size_v<LegacyPassengerTariff>, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9, 14))),
+		NSL("passenger_tariff", SLE_CONDARR_X(Vehicle, passenger_tariff.values, SLE_UINT16, PassengerTariff::Fields, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 15))),
+		NSL("legacy_passenger_tariff", SLE_CONDARR_X(Vehicle, legacy_passenger_tariff, SLE_UINT16, std::tuple_size_v<LegacyPassengerTariff>, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 16))),
 		NSL("fare_template_id", SLE_CONDVAR_X(Vehicle, passenger_tariff.template_id, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 12))),
 		NSL("fixed_service_number", SLE_CONDSTR_X(Vehicle, fixed_service_number, SLE_STR, 0, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_FIXED_SERVICE_NUMBER))),
 		NSL("name",                       SLE_CONDVAR(Vehicle, name,                      SLE_CNAME,                  SL_MIN_VERSION, SLV_84)),
@@ -2316,6 +2318,7 @@ void Save_VENC()
 			SlWriteByte(t->tcache.user_def_data);
 			SlWriteUint16((uint16_t)t->tcache.cached_curve_speed_mod);
 			SlWriteUint16(t->tcache.cached_max_curve_speed);
+			SlWriteUint16(t->gcache.last_speed);
 		}
 
 		/* road vehicle */
@@ -2379,6 +2382,7 @@ void Load_VENC()
 		venc.user_def_data = SlReadByte();
 		venc.cached_curve_speed_mod = (int16_t)SlReadUint16();
 		venc.cached_max_curve_speed = SlReadUint16();
+		if (SlXvIsFeaturePresent(XSLFI_VENC_CHUNK, 2)) venc.gvcache.last_speed = SlReadUint16();
 	}
 
 	_roadvehicle_vencs.resize(SlReadUint32LengthField());
@@ -2465,6 +2469,9 @@ void SlProcessVENC()
 		Train *t = Train::GetIfValid(venc.id);
 		if (t == nullptr) continue;
 		check_gv_cache(t->gcache, venc.gvcache, t);
+		/* Displayed speed is sampled independently of both movement steps.
+		 * A joining client must start with the same sample as the server. */
+		if (SlXvIsFeaturePresent(XSLFI_VENC_CHUNK, 2)) t->gcache.last_speed = venc.gvcache.last_speed;
 		CheckVehicleVENCProp(t->tcache.cached_curve_speed_mod, venc.cached_curve_speed_mod, t, "cached_curve_speed_mod");
 		CheckVehicleVENCProp(t->tcache.cached_tflags, (TrainCacheFlags)venc.cached_tflags, t, "cached_tflags");
 		CheckVehicleVENCProp(t->tcache.cached_num_engines, venc.cached_num_engines, t, "cached_num_engines");

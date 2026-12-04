@@ -37,7 +37,7 @@ struct PassengerQuerySnapshot {
 		std::vector<Step> orders;
 		std::vector<DispatchSchedule> dispatch;
 		std::vector<uint64_t> mileage;
-		ScheduleTariff tariff;
+		PassengerTariff tariff;
 	};
 
 	struct ExecutedPlan {
@@ -59,7 +59,7 @@ struct PassengerQuerySnapshot {
 		bool loading_here, waiting_here;
 		std::vector<uint32_t> seats; ///< Remaining places per order section, captured on the game thread.
 		PassengerTariff tariff;
-		std::optional<uint> template_seat;
+		uint fare_aging_period = CARGO_AGING_TICKS;
 		bool uses_fare_template = false, suppress_number = false;
 		std::string fixed_number, dispatch_number;
 	};

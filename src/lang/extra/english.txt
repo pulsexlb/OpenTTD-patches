@@ -3218,6 +3218,7 @@ STR_RAIL_SLICE_ELEVATION :{BLACK}{NUM} m
 STR_RAIL_SLICE_HELP :{BLACK}Use the arrows to change elevation by 50 m, or click the height to enter it. Close the underground toolbar to return to the surface.
 STR_ERROR_UNDERGROUND_PORTALS :Build the portal on an inclined, clear surface tile.
 STR_ERROR_UNDERGROUND_COVER :The tunnel would break through the surface
+STR_ERROR_UNDERGROUND_NO_CLEARANCE :The level above has been dug down into this level, leaving no room for track here
 STR_RAIL_SLICE_INPUT :Height…
 STR_RAIL_SLICE_PROMPT :Enter elevation in metres (50 m steps)
 STR_RAIL_SLICE_INVALID :Enter a supported height in multiples of 50 metres

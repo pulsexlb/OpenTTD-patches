@@ -75,7 +75,9 @@ struct PassengerQueryLeg {
 
 struct PassengerQueryRoute {
 	std::vector<PassengerQueryLeg> legs;
-	int32_t fare;
+	int32_t fare = -1;
+	/** Carrier index and distance for each leg, priced on the game thread. */
+	std::vector<std::pair<size_t, uint>> fare_segments{};
 };
 
 class PassengerServices {
@@ -230,6 +232,7 @@ void RefreshEditedDepartureTickets(OrderListID schedule, VehicleOrderID call, co
 void FollowPassengerSchedule(VehicleID previous, const Train *successor);
 bool IsPassengerTerminal(const Station &station);
 uint PassengerFareDistance(const Station &from, const Station &to);
+uint PassengerFareAgingPeriod(const Vehicle *v);
 std::optional<uint32_t> PassengerBookedDistance(const Vehicle &v, VehicleOrderID call, StationID from, StationID to);
 std::optional<Money> EstimatePassengerLegFare(const Vehicle &train, VehicleOrderID call, const Station &from, const Station &to);
 bool IsPassengerBoardingAt(const Vehicle &vehicle, StationID station);

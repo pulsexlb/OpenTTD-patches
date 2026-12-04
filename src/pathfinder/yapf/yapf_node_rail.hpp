@@ -135,6 +135,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 
 	TileIndex underground_entrance, underground_exit;
 	uint underground_distance;
+	uint64_t underground_penalty;
 	CYapfRailSegment  *segment;
 	uint16_t          num_signals_passed;
 	union {
@@ -151,6 +152,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 	SignalType        last_signal_type;
 	Trackdir          last_non_reserve_through_signal_td;
 	TileIndex         last_non_reserve_through_signal_tile;
+	int16_t           last_non_reserve_through_signal_level;
 
 	inline void Set(CYapfRailNodeT *parent, TileIndex tile, Trackdir td, bool is_choice)
 	{
@@ -161,10 +163,12 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 		this->segment = nullptr;
 		this->underground_entrance = this->underground_exit = INVALID_TILE;
 		this->underground_distance = 0;
+		this->underground_penalty = 0;
 		if (parent == nullptr) {
 			this->num_signals_passed                   = 0;
 			this->last_non_reserve_through_signal_tile = INVALID_TILE;
 			this->last_non_reserve_through_signal_td   = INVALID_TRACKDIR;
+			this->last_non_reserve_through_signal_level = INT16_MIN;
 			this->flags_u.inherited_flags              = 0;
 			this->last_red_signal_type                 = SignalType::Block;
 			/* We use PBS as initial signal type because if we are in
@@ -182,6 +186,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 			this->num_signals_passed                   = parent->num_signals_passed;
 			this->last_non_reserve_through_signal_tile = parent->last_non_reserve_through_signal_tile;
 			this->last_non_reserve_through_signal_td   = parent->last_non_reserve_through_signal_td;
+			this->last_non_reserve_through_signal_level = parent->last_non_reserve_through_signal_level;
 			this->flags_u.inherited_flags              = parent->flags_u.inherited_flags;
 			this->last_red_signal_type                 = parent->last_red_signal_type;
 			this->last_signal_type                     = parent->last_signal_type;

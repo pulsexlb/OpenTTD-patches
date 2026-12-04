@@ -161,6 +161,7 @@ struct YapfRailRoute {
 	uint nodes = 0;
 	int cost = -1;
 	std::vector<YapfRailRouteStep> path;
+	int destination_cost = -1; ///< Native best cost when the destination was reached, even if a reversal prevents directed path export.
 };
 
 using YapfRailRouteFilter = std::function<bool(TileIndex, Trackdir)>;

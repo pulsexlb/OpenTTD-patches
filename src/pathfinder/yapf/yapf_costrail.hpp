@@ -273,20 +273,23 @@ private:
 	 * This is called to retrieve the previous signal, as required
 	 * This is not run all the time as it is somewhat expensive and most restrictions will not test for the previous signal
 	 */
-	static TileIndex TraceRestrictPreviousSignalCallback(const Train *v, const void *node_ptr, TraceRestrictPBSEntrySignalAuxField mode)
+	static TraceRestrictPreviousSignal TraceRestrictPreviousSignalCallback(const Train *v, const void *node_ptr, TraceRestrictPBSEntrySignalAuxField mode)
 	{
-		if (mode == TRPESAF_RES_END_TILE) return INVALID_TILE;
+		if (mode == TRPESAF_RES_END_TILE) return {};
 
 		const Node *node = static_cast<const Node *>(node_ptr);
 		for (;;) {
 			TileIndex last_signal_tile = node->last_non_reserve_through_signal_tile;
 			if (last_signal_tile != INVALID_TILE) {
 				Trackdir last_signal_trackdir = node->last_non_reserve_through_signal_td;
+				if (node->last_non_reserve_through_signal_level != INT16_MIN) {
+					return {last_signal_tile, last_signal_trackdir, node->last_non_reserve_through_signal_level};
+				}
 				if (HasPbsSignalOnTrackdir(last_signal_tile, last_signal_trackdir) ||
 						(IsTileType(last_signal_tile, TileType::TunnelBridge) && IsTunnelBridgeSignalSimulationExit(last_signal_tile) && IsTunnelBridgeEffectivelyPBS(last_signal_tile) && TrackdirExitsTunnelBridge(last_signal_tile, last_signal_trackdir))) {
-					return last_signal_tile;
+					return {last_signal_tile, last_signal_trackdir};
 				} else {
-					return INVALID_TILE;
+					return {};
 				}
 			}
 
@@ -306,7 +309,7 @@ private:
 				TileIndex origin_tile = node->GetTile();
 				Trackdir origin_trackdir = node->GetTrackdir();
 
-				TileIndex candidate_tile = INVALID_TILE;
+				TraceRestrictPreviousSignal candidate;
 
 				TileIndex tile;
 				Trackdir  trackdir;
@@ -317,9 +320,9 @@ private:
 					tile = v->tile;
 					trackdir = v->GetVehicleTrackdir();
 					if (IsRailDepotTile(v->tile)) {
-						candidate_tile = v->tile;
+						candidate = {v->tile};
 					} else if (v->track & TRACK_BIT_WORMHOLE && IsTileType(v->tile, TileType::TunnelBridge) && IsTunnelBridgeSignalSimulationExit(v->tile) && IsTunnelBridgeEffectivelyPBS(v->tile)) {
-						candidate_tile = v->tile;
+						candidate = {v->tile, GetTunnelBridgeExitTrackdir(v->tile)};
 					}
 				}
 
@@ -329,37 +332,39 @@ private:
 					if (IsTileType(tile, TileType::Railway) && HasSignalOnTrackdir(tile, trackdir)) {
 						if (HasPbsSignalOnTrackdir(tile, trackdir)) {
 							// found PBS signal
-							candidate_tile = tile;
+							candidate = {tile, trackdir};
 						} else {
 							// wrong type of signal
-							candidate_tile = INVALID_TILE;
+							candidate = {};
 						}
 					}
 
 					if (IsTileType(tile, TileType::TunnelBridge) && IsTunnelBridgeSignalSimulationExit(tile) && TrackdirExitsTunnelBridge(tile, trackdir)) {
 						if (IsTunnelBridgeEffectivelyPBS(tile)) {
 							// found PBS signal
-							candidate_tile = tile;
+							candidate = {tile, trackdir};
 						} else {
 							// wrong type of signal
-							candidate_tile = INVALID_TILE;
+							candidate = {};
 						}
 					}
 
 					if (tile == origin_tile && trackdir == origin_trackdir) {
 						// reached pathfinder origin
-						return candidate_tile;
+						return candidate;
 					}
 
 					// advance to next tile
 					if (!ft.Follow(tile, trackdir)) {
-						// ran out of track
-						return INVALID_TILE;
+						if (IsTrainOnBuriedRail(v->GetMovingFront()) || GetUndergroundApproach(tile, trackdir) != INVALID_TILE) {
+							return VehiclePosTraceRestrictPreviousSignalCallback(v, nullptr, mode);
+						}
+						return {};
 					}
 
 					if (KillFirstBit(ft.new_td_bits) != TRACKDIR_BIT_NONE) {
 						// reached a junction tile
-						return INVALID_TILE;
+						return {};
 					}
 
 					tile = ft.new_tile;
@@ -524,6 +529,7 @@ public:
 					}
 					if (!is_reserve_through) {
 						n.last_non_reserve_through_signal_tile = tile;
+						n.last_non_reserve_through_signal_level = INT16_MIN;
 						n.last_non_reserve_through_signal_td = trackdir;
 						if (n.flags_u.flags_s.reverse_pending) {
 							n.segment->end_segment_reason.Set(EndSegmentReason::SafeTile);
@@ -577,6 +583,7 @@ public:
 			if (IsTunnelBridgeSignalSimulationExit(tile) && IsTunnelBridgeEffectivelyPBS(tile) && exiting) {
 				/* Exiting a PBS signalled tunnel/bridge, record the last non-reserve through signal */
 				n.last_non_reserve_through_signal_tile = tile;
+				n.last_non_reserve_through_signal_level = INT16_MIN;
 				n.last_non_reserve_through_signal_td = trackdir;
 			}
 			if (ShouldCheckTunnelBridgeTraceRestrict(n, tile)) {
@@ -662,7 +669,7 @@ public:
 		 * and last), and the 'Transition cost' between its tiles. The first transition
 		 * cost of segment entry (move from the 'parent' node) is not included!
 		 */
-		int segment_entry_cost = 0;
+		int64_t segment_entry_cost = 0;
 		int segment_cost = 0;
 
 		const Train *v = Yapf().GetVehicle();
@@ -683,7 +690,7 @@ public:
 			/* Skip the first transition cost calculation. */
 			goto no_entry_cost;
 		} else if (n.underground_entrance != INVALID_TILE) {
-			segment_entry_cost = n.underground_distance * YAPF_TILE_LENGTH;
+			segment_entry_cost = int64_t{n.underground_distance} * YAPF_TILE_LENGTH + static_cast<int64_t>(n.underground_penalty);
 			goto no_entry_cost;
 		} else if (n.flags_u.flags_s.teleport) {
 			goto no_entry_cost;
@@ -1043,13 +1050,21 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 		}
 
 		/* total node cost */
-		n.cost = parent_cost + segment_entry_cost + segment_cost + extra_cost;
+		const int64_t cost = parent_cost + segment_entry_cost + segment_cost + extra_cost;
+		if (!std::in_range<int>(cost)) return false;
+		n.cost = static_cast<int>(cost);
 
 		return true;
 	}
 
-	inline bool CanUseGlobalCache(Node &n) const
+	inline bool CanUseGlobalCache(Node &n)
 	{
+		/* A segment may start on plain rail and finish at a buried mouth.
+		 * Orders that cannot expand it see a dead end there. Never share that
+		 * local answer with station, waypoint or depot searches. */
+		if constexpr (requires { Yapf().CanExpandUnderground(); }) {
+			if (!_unfinished_portals.empty() && !Yapf().CanExpandUnderground()) return false;
+		}
 		return !this->disable_cache && !this->rail_route_filter && this->rail_route_target == INVALID_TILE && this->rail_route_required_point == INVALID_TILE
 			&& (n.parent != nullptr)
 			&& (n.parent->num_signals_passed >= this->sig_look_ahead_costs.size())

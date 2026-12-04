@@ -2,6 +2,7 @@
 #ifndef UNDERGROUND_RESERVATION_H
 #define UNDERGROUND_RESERVATION_H
 
+#include <optional>
 #include <set>
 #include <span>
 
@@ -9,6 +10,8 @@
 #include "vehicle_type.h"
 
 bool ReserveBuriedSignalProgram(VehicleID train, const UndergroundRouteStep &step);
+void AnnounceBuriedPortalReservation(const Train *train, const UndergroundRouteStep &entry);
+void RecoverDetachedPortalPrefix(const Train *train);
 void ReleaseBuriedSignalAtTail(VehicleID train, const UndergroundRouteStep &step);
 void MarkUndergroundReservationDirty(const UndergroundRouteStep &piece);
 void MarkPreviousBuriedSignalsDirty(const std::vector<UndergroundRouteStep> &route, size_t first, size_t end);
@@ -20,6 +23,31 @@ class UndergroundReservations {
 		std::vector<UndergroundRouteStep> route;
 		size_t first = 0;
 		size_t end = 0; ///< First piece beyond the last reserved block.
+		TileIndex joined_exit = INVALID_TILE; ///< Most recently joined native PBS continuation.
+		std::vector<TileIndex> earlier_exits{};
+		std::vector<TileIndex> announced_entries{}; ///< Detector actions already executed at committed portal entries.
+		bool HasJoinedExit(TileIndex tile) const
+		{
+			return tile != INVALID_TILE && (tile == joined_exit || std::ranges::find(earlier_exits, tile) != earlier_exits.end());
+		}
+		void ForgetExit(TileIndex tile)
+		{
+			std::erase(earlier_exits, tile);
+			if (tile != joined_exit) return;
+			joined_exit = earlier_exits.empty() ? INVALID_TILE : earlier_exits.back();
+			if (!earlier_exits.empty()) earlier_exits.pop_back();
+		}
+		void ForgetPortal(const UndergroundRouteStep &step)
+		{
+			/* Releasing a different level at the same coordinates does not
+			 * release the portal or its detector. */
+			if (!IsBuriedPortal(step)) return;
+			if (IsBuriedPortalExit(step)) {
+				this->ForgetExit(step.tile);
+			} else {
+				std::erase(this->announced_entries, step.tile);
+			}
+		}
 	};
 	struct Occupant {
 		VehicleID owner;
@@ -30,13 +58,22 @@ class UndergroundReservations {
 
 	static size_t NextSignal(const std::vector<UndergroundRouteStep> &route, size_t from)
 	{
-		for (size_t i = from + 1; i + 1 < route.size(); ++i) {
+		for (size_t i = from + 1; i < route.size(); ++i) {
 			const auto &step = route[i];
+			if (i + 1 == route.size() && !IsBuriedPortalExit(step)) break;
 			auto rail = FindBuriedTile(std::min(step.entry_level, step.exit_level), step.tile);
 			if (rail != _buried_tracks.end() && HasBit(rail->second.signals, step.direction)) return i;
 		}
 		return route.size();
 	}
+
+	struct BlockPlan {
+		size_t end;
+		bool requires_surface;
+	};
+	std::optional<BlockPlan> PlanBlock(VehicleID owner, const std::vector<UndergroundRouteStep> &route, size_t from);
+	bool JoinRequiredOutlet(VehicleID owner, size_t outlet);
+	void RollbackBlock(VehicleID owner, Claim &path, size_t previous_end);
 
 	bool Free(std::span<const UndergroundRouteStep> route, size_t first, size_t end) const
 	{
@@ -62,6 +99,24 @@ class UndergroundReservations {
 
 public:
 	const auto &Claims() const { return this->claims; }
+
+	void MarkEntryAnnounced(VehicleID owner, TileIndex entry)
+	{
+		this->claims.at(owner).announced_entries.push_back(entry);
+	}
+
+	void SetJoinedExit(VehicleID owner, TileIndex exit)
+	{
+		auto &claim = this->claims.at(owner);
+		if (exit == INVALID_TILE || claim.HasJoinedExit(exit)) return;
+		if (claim.joined_exit != INVALID_TILE) claim.earlier_exits.push_back(claim.joined_exit);
+		claim.joined_exit = exit;
+	}
+
+	void ForgetJoinedExit(VehicleID owner, TileIndex exit)
+	{
+		this->claims.at(owner).ForgetExit(exit);
+	}
 
 	bool IsFree(std::span<const UndergroundRouteStep> route) const { return this->Free(route, 0, route.size()); }
 	uint8_t GetSignalAspect(TileIndex tile, int level, Trackdir td) const;
@@ -98,21 +153,7 @@ public:
 		});
 	}
 
-	bool TryReserve(VehicleID owner, const std::vector<UndergroundRouteStep> &route)
-	{
-		const size_t end = NextSignal(route, 0);
-		/* Do not admit opposing trains into successive blocks of a single track. */
-		for (const auto &[other, claim] : this->claims) {
-			if (claim.end == claim.route.size() && end == route.size()) continue;
-			for (size_t i = claim.first; i < claim.route.size(); ++i) {
-				const auto &piece = claim.route[i];
-				if (std::any_of(route.begin(), route.end(), [&](const auto &step) {
-					return step.direction == ReverseTrackdir(piece.direction) && step.ConflictsWith(piece);
-				})) return false;
-			}
-		}
-		return this->Restore(owner, route, 0, end);
-	}
+	bool TryReserve(VehicleID owner, const std::vector<UndergroundRouteStep> &route, TileIndex *required_outlet = nullptr);
 
 	/** The cleared prefix remains part of the driven route but may already be
 	 * reserved by a following train when restoring a game. */
@@ -153,15 +194,16 @@ public:
 
 	/** Reserve the next entrance while the tail still owns the preceding exit.
 	 * The gap is surface railway and remains managed by native PBS. */
-	bool TryReserveFollowingPortal(VehicleID owner, const std::vector<UndergroundRouteStep> &route)
+	bool TryReserveFollowingPortal(VehicleID owner, const std::vector<UndergroundRouteStep> &route, TileIndex *required_outlet = nullptr);
+
+	/** Undo a following portal appended by a native PBS transaction that failed. */
+	void RollbackFollowingPortal(VehicleID owner, size_t appended)
 	{
-		if (route.empty() || !Free(route, 0, NextSignal(route, 0))) return false;
-		if (!this->Append(owner, route)) return false;
-		/* An independent entrance, like the first portal of TryReserve, has
-		 * no track signal of its own. Signals inside the new block still divide it. */
-		auto &claim = this->claims.at(owner);
-		this->CommitBlock(owner, claim, NextSignal(claim.route, claim.end));
-		return true;
+		auto &path = this->claims.at(owner);
+		const size_t previous_end = path.route.size() - appended;
+		assert(previous_end > path.first && previous_end <= path.end);
+		this->RollbackBlock(owner, path, previous_end);
+		path.route.resize(previous_end);
 	}
 
 	bool Append(VehicleID owner, const std::vector<UndergroundRouteStep> &suffix)
@@ -236,22 +278,30 @@ public:
 		this->ReleaseThrough(owner, saved.route.size());
 		const bool held = this->Restore(owner, footprint, saved.first);
 		assert(held);
+		const auto retained = std::span(footprint).subspan(saved.first);
+		const auto has_portal = [&](TileIndex tile, bool exit) {
+			return std::ranges::any_of(retained, [=](const auto &step) {
+				return step.tile == tile && IsBuriedPortal(step) && IsBuriedPortalExit(step) == exit;
+			});
+		};
+		for (TileIndex exit : saved.earlier_exits) {
+			if (has_portal(exit, true)) this->SetJoinedExit(owner, exit);
+		}
+		if (has_portal(saved.joined_exit, true)) this->SetJoinedExit(owner, saved.joined_exit);
+		for (TileIndex entrance : saved.announced_entries) {
+			if (has_portal(entrance, false)) this->MarkEntryAnnounced(owner, entrance);
+		}
 		if (this->Append(owner, suffix) && this->ExtendAtSignal(owner)) return true;
 		this->ReleaseThrough(owner, this->claims.at(owner).route.size());
 		const bool restored = this->Restore(owner, saved.route, saved.first, saved.end);
 		assert(restored);
+		this->claims.at(owner).earlier_exits = saved.earlier_exits;
+		this->claims.at(owner).joined_exit = saved.joined_exit;
+		this->claims.at(owner).announced_entries = saved.announced_entries;
 		return false;
 	}
 
-	bool ExtendAtSignal(VehicleID owner)
-	{
-		auto &claim = this->claims.at(owner);
-		if (claim.end >= claim.route.size()) return true;
-		const size_t end = NextSignal(claim.route, claim.end);
-		if (!Free(claim.route, claim.end, end) || !ReserveBuriedSignalProgram(owner, claim.route[claim.end])) return false;
-		this->CommitBlock(owner, claim, end);
-		return true;
-	}
+	bool ExtendAtSignal(VehicleID owner);
 
 	/** Observe the centre of the rear vehicle. Its trailing edge has to cross
 	 * the boundary before the previous piece can be offered to another train.
@@ -286,6 +336,7 @@ public:
 				return entry.second.owner == owner && entry.second.step == path.first;
 			});
 			assert(it != end);
+			path.ForgetPortal(path.route[path.first]);
 			this->occupied.erase(it);
 			MarkUndergroundReservationDirty(path.route[path.first]);
 			++path.first;

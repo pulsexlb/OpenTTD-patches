@@ -1459,7 +1459,7 @@ CommandCost CmdUndergroundGrade(DoCommandFlags flags, TileIndex tile, TileIndex 
 		if (it != _buried_tracks.end()) _buried_tracks.erase(it);
 		if (flatten) track.level = level;
 		if (!flatten || track.bits != 0) _buried_tracks.emplace(std::make_pair(track.level, tile), track);
-		ConnectLaidPortals();
+		NotifyBuriedTrackLayoutChange();
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();
 	}
@@ -1548,9 +1548,12 @@ CommandCost CmdBuriedSignal(DoCommandFlags flags, TileIndex end, TileIndex start
 			AssignBit(rail->one_way, TrackdirToTrack(dir), !remove && type == to_underlying(SignalType::PathOneWay));
 			AssignBit(rail->semaphore, TrackdirToTrack(dir), !remove && variant == to_underlying(SignalVariant::Semaphore));
 		}
-		if (remove) ConnectLaidPortals();
+		if (remove) {
+			NotifyBuriedTrackLayoutChange();
+		} else {
+			YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
+		}
 		InvalidateAutoYieldAreas();
-		YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
 		MarkWholeScreenDirty();
 	}
 	return CommandCost(ExpensesType::Construction, _price[remove ? Price::ClearSignals : Price::BuildSignals] * static_cast<int>(changes.size()));
@@ -1575,6 +1578,14 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		const auto [slope, z] = GetUndergroundGround(level, t);
 		const auto dir = GetInclinedSlopeDirection(slope);
 		if (!remove && slope != SLOPE_FLAT && (dir == DiagDirection::Invalid || track != DiagDirToDiagTrack(dir))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+		/* A flat track needs the level above to keep clear of this level. A slope
+		 * in the level above that reaches down to us means its floor has been dug
+		 * into our space, so there is no room here: the transition has to be made
+		 * with a buried grade from the level above instead. */
+		if (!remove && slope == SLOPE_FLAT) {
+			const auto [above_slope, above] = GetUndergroundGround(level + 1, t);
+			if (above < level || (above == level && above_slope != SLOPE_FLAT)) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+		}
 		auto it = FindBuriedTile(z, t);
 		if (!remove && int(GetTileZ(t)) <= z + GetSlopeMaxZ(slope)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 		if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
@@ -1618,7 +1629,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 				RecordBlueprintUndoRailTrack(t, added_track, rt);
 			}
 		}
-		ConnectLaidPortals();
+		NotifyBuriedTrackLayoutChange();
 		InvalidateAutoYieldAreas();
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();

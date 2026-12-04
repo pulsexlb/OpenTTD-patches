@@ -22,6 +22,7 @@ enum TraceRestrictDoCommandType : uint8_t {
 	TRDCT_MOVE_ITEM,                         ///< move instruction or block at offset field
 	TRDCT_DUPLICATE_ITEM,                    ///< duplicate instruction/block at offset field
 	TRDCT_SET_TEXT,                          ///< set text for label instruction
+	TRDCT_SET_PREVIOUS_SIGNAL,               ///< set both the tile and directed rail of a previous signal
 };
 
 const char *GetTraceRestrictDoCommandTypeName(TraceRestrictDoCommandType type);

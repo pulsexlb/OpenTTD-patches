@@ -101,7 +101,8 @@ enum IsTunnelInWayFlags {
 };
 DECLARE_ENUM_AS_BIT_SET(IsTunnelInWayFlags)
 
-bool IsTunnelInWay(TileIndex, int z, IsTunnelInWayFlags flags = ITIWF_NONE);
+struct Tunnel;
+bool IsTunnelInWay(TileIndex, int z, IsTunnelInWayFlags flags = ITIWF_NONE, const Tunnel *except = nullptr);
 
 /**
  * Set the index of tunnel tile.
