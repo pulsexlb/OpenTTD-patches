@@ -1032,8 +1032,8 @@ static void UpdateSignalsAroundSegment(SigInfo info)
 }
 
 
-/** Reset all sets after one set overflowed */
-static inline void ResetSets()
+/** Discard queued block updates, including entries left after an overflow. */
+void ResetSignalUpdateSets()
 {
 	_tbuset.Reset();
 	_tbpset.Reset();
@@ -1139,7 +1139,7 @@ static SigSegState UpdateSignalsInBuffer(Owner owner)
 
 		/* do not do anything when some buffer was full */
 		if (info.flags & SF_FULL) {
-			ResetSets(); // free all sets
+			ResetSignalUpdateSets();
 			break;
 		}
 

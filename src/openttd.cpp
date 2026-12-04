@@ -1633,7 +1633,6 @@ void StateGameLoop()
 			CallLandscapeTick();
 			OnTick_Companies(true);
 		}
-		if (_game_mode == GameMode::Normal) MigrateLegacyRailTunnels(false);
 		OnTick_LinkGraph();
 		WeatherTick();
 		TimerManager<TimerGameTick>::Elapsed(1);

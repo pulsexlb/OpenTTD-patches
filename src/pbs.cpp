@@ -16,7 +16,6 @@
 #include "pbs.h"
 #include "underground_rail.h"
 #include "underground_reservation.h"
-#include "legacy_tunnel_migration.h"
 #include "viewport_func.h"
 #include "vehicle_func.h"
 #include "newgrf_station.h"
@@ -81,10 +80,8 @@ void SetRailStationPlatformReservation(TileIndex start, DiagDirection dir, bool 
 	assert_tile(GetRailStationAxis(start) == DiagDirToAxis(dir), start);
 
 	do {
-		const bool released = !b && HasStationReservation(tile);
 		if (!b) PortalExitReservationAttempt::Forget(tile, DiagDirToDiagTrack(dir));
 		SetRailStationReservation(tile, b);
-		if (released) QueueLegacyTunnelMigrationOnRailRelease(tile);
 		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 		tile = TileAdd(tile, diff);
 	} while (IsCompatibleTrainStationTile(tile, start));
@@ -305,8 +302,6 @@ void UnreserveRailTrackdir(TileIndex tile, Trackdir td)
 void UnreserveRailTrack(TileIndex tile, Track t)
 {
 	assert_msg_tile(TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0)) & TrackToTrackBits(t), tile, "track: {:X}", t);
-	const auto tracks = TrackToTrackBits(t);
-	const bool was_reserved = HasReservedTracks(tile, tracks);
 	PortalExitReservationAttempt::Forget(tile, t);
 
 	switch (GetTileType(tile)) {
@@ -359,7 +354,6 @@ void UnreserveRailTrack(TileIndex tile, Track t)
 		default:
 			break;
 	}
-	if (was_reserved && !HasReservedTracks(tile, tracks)) QueueLegacyTunnelMigrationOnRailRelease(tile);
 }
 
 /** Release an unsignalled crossing as a unit, ignoring only a vehicle that is leaving it. */
@@ -374,7 +368,6 @@ bool TryClearUnsignalledRailTunnelBridgeReservation(TileIndex tile, const Train 
 
 	UnreserveAcrossRailTunnelBridge(tile);
 	UnreserveAcrossRailTunnelBridge(end);
-	QueueLegacyTunnelMigrationOnRailRelease(tile);
 	MarkBridgeOrTunnelDirtyOnReservationChange(tile, VMDF_NOT_MAP_MODE);
 	MarkBridgeOrTunnelDirtyOnReservationChange(end, VMDF_NOT_MAP_MODE);
 	return true;

@@ -30,8 +30,7 @@ enum RailToolbarWidgets : WidgetID {
 	WID_RAT_BUILD_TUNNEL,   ///< Build a tunnel.
 	WID_RAT_REMOVE,         ///< Bulldozer to remove rail.
 	WID_RAT_CONVERT_RAIL,   ///< Convert other rail to this type.
-	WID_RAT_UNDERGROUND,    ///< View and build underground railways.
-	WID_RAT_SLICE_UP,
+	WID_RAT_SLICE_UP = WID_RAT_CONVERT_RAIL + 2, ///< Preserve the IDs after the removed duplicate tunnel tool.
 	WID_RAT_SLICE_DOWN,
 	WID_RAT_SLICE_INPUT, WID_RAT_SLICE_TYPE, WID_RAT_SLICE_GROUP, WID_RAT_SURFACE_GROUP, WID_RAT_CONVERT_GROUP,
 	WID_RAT_CONVERT_RAIL_TRACK, ///< Convert other rail to this type (track).

@@ -5105,7 +5105,7 @@ bool AfterLoadGame()
 		if (SlXvIsFeatureMissing(XSLFI_UNDERGROUND_RAIL, 15)) RestoreLegacyPortalExitRecords();
 		ReconcileLoadedPortalExitReservations();
 	}
-	if ((!_networking || _network_server) && SlXvIsFeatureMissing(XSLFI_RAIL_TUNNEL_MIGRATION_STARTED)) MigrateLegacyRailTunnels();
+	/* Existing native tunnels stay native. Loading a save does not authorize migration. */
 
 	/* This needs to be done after conversion. */
 	RebuildViewportKdtree();
