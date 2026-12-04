@@ -38,6 +38,11 @@ protected:
 
 	void CleanupPaths(NodeID source, PathVector &paths);
 
+	bool EliminateCycles();
+	bool EliminateCycles(PathVector &path, NodeID origin_id, NodeID next_id);
+	void EliminateCycle(PathVector &path, Path *cycle_begin, uint flow);
+	uint FindCycleFlow(const PathVector &path, const Path *cycle_begin);
+
 	LinkGraphJob &job;   ///< Job we're working with.
 	uint max_saturation; ///< Maximum saturation for edges.
 };
@@ -58,11 +63,6 @@ protected:
  *   times without creating lags.
  */
 class MCF1stPass : public MultiCommodityFlow {
-private:
-	bool EliminateCycles();
-	bool EliminateCycles(PathVector &path, NodeID origin_id, NodeID next_id);
-	void EliminateCycle(PathVector &path, Path *cycle_begin, uint flow);
-	uint FindCycleFlow(const PathVector &path, const Path *cycle_begin);
 public:
 	MCF1stPass(LinkGraphJob &job);
 };

@@ -17,6 +17,9 @@ add_files(
     linkgraphschedule.h
     mcf.cpp
     mcf.h
+    mcf_incremental.cpp
+    mcf_incremental.h
+    mcf_incremental_math.h
     refresh.cpp
     refresh.h
 )
