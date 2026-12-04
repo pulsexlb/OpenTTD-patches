@@ -285,3 +285,126 @@ TEST_CASE_METHOD(LinkGraphTestFixture, "Incremental MCF - bit-for-bit determinis
 	MCFIncrementalPass fb_pass(*job_fb, tiny_budget);
 	CHECK(fb_pass.FellBackToMCF1());
 }
+
+TEST_CASE_METHOD(LinkGraphTestFixture, "Incremental MCF - single-thread vs 4-thread bit-for-bit determinism on cyclic sparse graph", "[linkgraph]")
+{
+	/* Build a 64-station sparse cyclic network with deterministic pseudo-random topology and bottlenecks. */
+	constexpr uint N = 64;
+	std::vector<Station *> stations;
+	stations.reserve(N);
+	LinkGraph *lg = LinkGraph::Create(pax_cargo);
+	REQUIRE(lg != nullptr);
+
+	uint64_t seed = 20261204ULL;
+	auto next_u32 = [&]() -> uint32_t {
+		seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+		return static_cast<uint32_t>(seed >> 32);
+	};
+
+	std::vector<NodeID> nodes(N);
+	for (uint i = 0; i < N; ++i) {
+		uint x = 4 + (i % 8) * 7;
+		uint y = 4 + (i / 8) * 7;
+		Station *st = CreateStation(x, y, pax_cargo);
+		stations.push_back(st);
+		nodes[i] = AddStationToGraph(lg, st, 40 + (next_u32() % 120));
+	}
+
+	/* Connect ring + local chords + cross-network express bottlenecks. */
+	for (uint i = 0; i < N; ++i) {
+		AddBidirectionalLink(lg, nodes[i], nodes[(i + 1) % N], 40 + (next_u32() % 80), 40 + (next_u32() % 60));
+		AddBidirectionalLink(lg, nodes[i], nodes[(i + 5) % N], 30 + (next_u32() % 60), 60 + (next_u32() % 80));
+		if (i % 4 == 0) {
+			AddBidirectionalLink(lg, nodes[i], nodes[(i + 17) % N], 25 + (next_u32() % 45), 35 + (next_u32() % 40));
+		}
+	}
+
+	/* Run 1: Forced single-threaded (Opt 2 only). */
+	MCFIncrementalConfig cfg_1t{};
+	cfg_1t.num_batches = 8;
+	cfg_1t.default_queue_delay_scale = 25;
+	cfg_1t.max_threads = 1;
+	cfg_1t.parallel_min_sources = 2;
+	SetIncrementalMCFEnabled(true, cfg_1t);
+
+	std::unique_ptr<LinkGraphJob> job_1t(LinkGraphJob::Create(*lg, 1));
+	LinkGraphSchedule::Run(job_1t.get());
+	job_1t->FinaliseJob();
+	FlowSnapshot snap_1t = CaptureFlows(stations, pax_cargo);
+	REQUIRE_FALSE(snap_1t.empty());
+
+	/* Run 2: Forced 4-threaded intra-batch parallel Dijkstra (Opt 1 + Opt 2). */
+	MCFIncrementalConfig cfg_4t = cfg_1t;
+	cfg_4t.max_threads = 4;
+	SetIncrementalMCFEnabled(true, cfg_4t);
+
+	std::unique_ptr<LinkGraphJob> job_4t(LinkGraphJob::Create(*lg, 1));
+	LinkGraphSchedule::Run(job_4t.get());
+	job_4t->FinaliseJob();
+	FlowSnapshot snap_4t = CaptureFlows(stations, pax_cargo);
+
+	/* 1-thread and 4-thread runs must produce bit-for-bit identical FlowStatMaps. */
+	CHECK(snap_1t == snap_4t);
+
+	/* Every station must have a valid unrestricted next-hop for its own origin. */
+	for (const Station *st : stations) {
+		CHECK(Station::IsValidID(st->goods[pax_cargo].GetVia(st->index)));
+	}
+}
+
+TEST_CASE_METHOD(LinkGraphTestFixture, "Incremental MCF - concurrent bottleneck contention respects hard capacity and freight isolation", "[linkgraph]")
+{
+	/* 6 origins (0..5) all compete for a single tight bridge edge (6 -> 7, cap 50) under 4 threads. */
+	std::vector<Station *> stations;
+	LinkGraph *lg = LinkGraph::Create(pax_cargo);
+	REQUIRE(lg != nullptr);
+
+	std::vector<NodeID> nodes;
+	for (uint i = 0; i < 8; ++i) {
+		Station *st = CreateStation(5 + i * 6, 20, pax_cargo);
+		stations.push_back(st);
+		uint supply = (i < 6) ? 60U : (i == 7 ? 360U : 0U);
+		nodes.push_back(AddStationToGraph(lg, st, supply));
+	}
+	for (uint i = 0; i < 6; ++i) {
+		AddBidirectionalLink(lg, nodes[i], nodes[6], 200, 40);
+	}
+	/* Tight shared bottleneck 6 <-> 7 (cap 50) + slower bypass 6 <-> 0 -> ... actually direct bypass 6 <-> 7 not possible, add node 8 bypass. */
+	Station *st_bypass = CreateStation(40, 35, pax_cargo);
+	stations.push_back(st_bypass);
+	NodeID bypass = AddStationToGraph(lg, st_bypass, 0);
+	AddBidirectionalLink(lg, nodes[6], nodes[7], 50, 30);
+	AddBidirectionalLink(lg, nodes[6], bypass, 500, 90);
+	AddBidirectionalLink(lg, bypass, nodes[7], 500, 90);
+
+	std::unique_ptr<LinkGraphJob> job(LinkGraphJob::Create(*lg, 1));
+	InitHandler{}.Run(*job);
+	DemandHandler{}.Run(*job);
+
+	MCFIncrementalConfig cfg{};
+	cfg.num_batches = 8;
+	cfg.default_queue_delay_scale = 20;
+	cfg.max_threads = 4;
+	cfg.parallel_min_sources = 2;
+	MCFIncrementalPass pass(*job, cfg);
+	REQUIRE_FALSE(pass.FellBackToMCF1());
+
+	/* Hard capacity on the contested bottleneck must NEVER be exceeded despite 4 concurrent Dijkstra workers. */
+	CHECK((*job)[nodes[6]].GetEdgeTo(nodes[7]).Flow() <= 50);
+	CHECK((*job)[nodes[6]].GetEdgeTo(bypass).Flow() > 0);
+
+	/* Verify freight cargo defaults to queue_delay_scale == 0 (per-cargo isolation). */
+	CargoType coal_cargo = GetCargoTypeByLabel(CT_COAL);
+	if (coal_cargo != INVALID_CARGO) {
+		Station *f1 = CreateStation(10, 50, coal_cargo);
+		Station *f2 = CreateStation(20, 50, coal_cargo);
+		LinkGraph *lg_coal = LinkGraph::Create(coal_cargo);
+		NodeID n1 = AddStationToGraph(lg_coal, f1, 100);
+		NodeID n2 = AddStationToGraph(lg_coal, f2, 0);
+		lg_coal->UpdateEdge(n1, n2, 100, 0, 80, {EdgeUpdateMode::Increase, EdgeUpdateMode::Unrestricted});
+
+		std::unique_ptr<LinkGraphJob> job_coal(LinkGraphJob::Create(*lg_coal, 1));
+		InitHandler{}.Run(*job_coal);
+		CHECK(EffectiveCapacityModel::GetQueueDelayScale(*job_coal, (*job_coal)[n1].GetEdgeTo(n2), cfg) == 0);
+	}
+}
