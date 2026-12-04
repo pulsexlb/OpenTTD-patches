@@ -25,6 +25,8 @@ DECLARE_ENUM_AS_BIT_SET(BuildBridgeFlags)
 DEF_CMD_TUPLE(Commands::BuildBridge, CmdBuildBridge, CMD_DEITY | CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, TransportType, BridgeType, uint8_t, BuildBridgeFlags>)
 DEF_CMD_TUPLE(Commands::BuildTunnel, CmdBuildTunnel,                CMD_DEITY | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TransportType, uint8_t>)
 
+DEF_CMD_TUPLE(Commands::BuildLegacyRailTunnel, CmdBuildLegacyRailTunnel, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t>)
+
 DEF_CMD_TUPLE(Commands::ConvertBuriedRail, CmdConvertBuriedRail, {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, uint8_t, int16_t, Track, bool>)
 DEF_CMD_TUPLE(Commands::BuriedTrack, CmdBuriedTrack, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, uint8_t, uint8_t, int16_t, bool>)
 DEF_CMD_TUPLE(Commands::UndergroundGrade, CmdUndergroundGrade, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, int8_t>)

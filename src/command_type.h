@@ -819,6 +819,7 @@ enum class Commands : uint16_t {
 	CloneBuriedRailVehicle,                 ///< Clone a train into a depot on a specified underground level.
 	ManageLayeredSignal,                    ///< Manage signal programs across height layers.
 	RestoreLayeredSignal,                   ///< Restore a signal program on a selected layer.
+	BuildLegacyRailTunnel,                  ///< Explicitly build a native rail tunnel.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 

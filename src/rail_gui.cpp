@@ -1165,8 +1165,8 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_TUNNEL:
-				if (!_underground_rail_view) {
-					Command<Commands::BuildTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRailTunnel, tile, TransportType::Rail, _cur_railtype);
+				if (this->UseLegacyTunnelPlacement()) {
+					Command<Commands::BuildLegacyRailTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRailTunnel, tile, _cur_railtype);
 					break;
 				}
 				[[fallthrough]];
@@ -1370,20 +1370,29 @@ struct BuildRailToolbarWindow : Window {
 		CloseWindowByClass(WindowClass::BuildBridge);
 	}
 
+	bool UseLegacyTunnelPlacement() const
+	{
+		return !_underground_rail_view && _settings_game.construction.allow_legacy_rail_tunnels && !_ctrl_pressed;
+	}
+
 	void OnPlacePresize([[maybe_unused]] Point pt, TileIndex tile) override
 	{
-		if (this->IsWidgetLowered(WID_RAT_UNDERGROUND) || (_underground_rail_view && this->IsWidgetLowered(WID_RAT_BUILD_TUNNEL))) {
-			const bool valid = IsValidTile(tile) &&
-					Command<Commands::UndergroundPortal>::Do(DoCommandFlag::Auto, tile, _cur_railtype, _underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN).Succeeded();
-			/* A hover preview belongs to the placement tool, not to an error window. */
-			const PaletteID palette = valid ? PAL_NONE : PALETTE_SEL_TILE_RED;
-			if (_thd.square_palette != palette) SetSelectionPalette(palette);
-			VpSetPresizeRange(tile, tile);
-			return;
+		const bool tunnel_tool = this->IsWidgetLowered(WID_RAT_BUILD_TUNNEL);
+		if (!tunnel_tool && !this->IsWidgetLowered(WID_RAT_UNDERGROUND)) return;
+		TileIndex preview_end = tile;
+		bool valid = false;
+		if (IsValidTile(tile)) {
+			if (tunnel_tool && this->UseLegacyTunnelPlacement()) {
+				valid = Command<Commands::BuildLegacyRailTunnel>::Do(DoCommandFlag::Auto, tile, _cur_railtype).Succeeded();
+				if (_build_tunnel_endtile != INVALID_TILE) preview_end = _build_tunnel_endtile;
+			} else {
+				valid = Command<Commands::UndergroundPortal>::Do(DoCommandFlag::Auto, tile, _cur_railtype, _underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN).Succeeded();
+			}
 		}
-		if (_thd.square_palette == PALETTE_SEL_TILE_RED) SetSelectionRed(false);
-		Command<Commands::BuildTunnel>::Do(DoCommandFlag::Auto, tile, TransportType::Rail, _cur_railtype);
-		VpSetPresizeRange(tile, _build_tunnel_endtile == INVALID_TILE ? tile : _build_tunnel_endtile);
+		/* A hover preview belongs to the placement tool, not to an error window. */
+		const PaletteID palette = valid ? PAL_NONE : PALETTE_SEL_TILE_RED;
+		if (_thd.square_palette != palette) SetSelectionPalette(palette);
+		VpSetPresizeRange(tile, preview_end);
 	}
 
 	EventState OnCTRLStateChange() override
