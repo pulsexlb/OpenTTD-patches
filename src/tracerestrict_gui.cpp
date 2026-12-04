@@ -3413,32 +3413,48 @@ public:
 	 */
 	void OnPlaceObjectSignalTileValue(Point pt, TileIndex tile, WidgetID widget, StringID error_message)
 	{
-		TraceRestrictInstructionItem item = this->GetSelected().instruction;
-		TraceRestrictValueType val_type = GetTraceRestrictTypeProperties(item).value_type;
-		if (val_type != TRVT_TILE_INDEX && val_type != TRVT_TILE_INDEX_THROUGH) return;
-
-		if (!IsInfraTileUsageAllowed(VehicleType::Train, _local_company, tile)) {
+		const auto item = this->GetSelected().instruction;
+		if (item.GetType() != TRIT_COND_PBS_ENTRY_SIGNAL || item.GetAuxField() == TRPESAF_RES_END_TILE) return;
+		const auto buried = _underground_rail_view ? FindBuriedTile(_rail_slice_level, tile) : _buried_tracks.end();
+		const bool surface = buried == _buried_tracks.end();
+		if ((surface && !IsInfraTileUsageAllowed(VehicleType::Train, _local_company, tile)) ||
+				(!surface && Owner{buried->second.owner} != _local_company)) {
 			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_AREA_IS_OWNED_BY_ANOTHER), WarningLevel::Info);
 			return;
 		}
 
-		if (IsRailDepotTile(tile)) {
-			/* OK */
-		} else if (IsTileType(tile, TileType::TunnelBridge) && IsTunnelBridgeWithSignalSimulation(tile)) {
-			/* OK */
-		} else {
-			if (!IsPlainRailTile(tile)) {
-				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
-				return;
-			}
+		if (surface && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) return;
+		if (surface && IsRailDepotTile(tile)) {
+			this->PostInstructionCommand(TRDCT_MODIFY_DUAL_ITEM, tile.base(), error_message);
+			return;
+		}
 
-			if (GetPresentSignals(tile) == 0) {
-				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
-				return;
+		Trackdir selected = INVALID_TRACKDIR;
+		int best_distance = INT_MAX;
+		if (surface && IsRailTunnelBridgeTile(tile) && IsTunnelBridgeSignalSimulationExit(tile) && IsTunnelBridgeEffectivelyPBS(tile)) {
+			selected = GetTunnelBridgeExitTrackdir(tile);
+		} else if (!surface || IsPlainRailTile(tile)) {
+			for (Trackdir direction : SetTrackdirBitIterator(surface ?
+					GetTileTrackdirBits(tile, TransportType::Rail, 0) : TrackdirBits{buried->second.signals})) {
+				if (surface && !HasPbsSignalOnTrackdir(tile, direction)) continue;
+				const auto track = TrackdirToTrack(direction);
+				const auto style = surface ? GetSignalStyle(tile, track) : buried->second.signal_styles[track];
+				uint x, y, z;
+				GetSignalXYZByTrackdir(tile, direction, HasBit(_signal_style_masks.signal_opposite_side, style), x, y, z);
+				const int distance = abs(int(x) - pt.x) + abs(int(y) - pt.y);
+				if (distance < best_distance) {
+					best_distance = distance;
+					selected = direction;
+				}
 			}
 		}
 
-		this->PostInstructionCommand(TRDCT_MODIFY_DUAL_ITEM, tile.base(), STR_TRACE_RESTRICT_ERROR_CAN_T_MODIFY_ITEM);
+		if (selected == INVALID_TRACKDIR) {
+			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
+			return;
+		}
+		const auto value = EncodeTraceRestrictPreviousSignal(selected, surface ? INT16_MIN : buried->second.level);
+		this->PostInstructionCommand(TRDCT_SET_PREVIOUS_SIGNAL, tile.base(), error_message, std::to_string(value));
 	}
 
 	/**

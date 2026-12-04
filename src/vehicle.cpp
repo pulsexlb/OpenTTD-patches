@@ -85,6 +85,8 @@
 
 #include "passenger_journey.h"
 #include "underground_rail.h"
+#include "underground_reservation.h"
+#include "underground_detector.h"
 #include "safeguards.h"
 
 /** @{
@@ -1210,7 +1212,16 @@ void Vehicle::HandlePathfindingResult(bool path_found)
 void Vehicle::PreDestructor()
 {
 	if (CleaningPool()) return;
-	if (this->type == VehicleType::Train) Train::From(this)->ClearSplitPartner();
+	if (this->type == VehicleType::Train) {
+		Train::From(this)->ClearSplitPartner();
+		_underground_detector_approaches.erase(this->index);
+		/* The vehicle ID is immediately reusable after deletion. Release only
+		 * this train's layered claim before another vehicle obtains the ID. */
+		const auto claim = _underground_reservations.Claims().find(this->index);
+		if (claim != _underground_reservations.Claims().end()) {
+			_underground_reservations.ReleaseThrough(this->index, claim->second.route.size());
+		}
+	}
 
 	if (this->type == VehicleType::Train && this->IsPrimaryVehicle()) {
 		for (CargoPacket *packet : CargoPacket::Iterate()) {

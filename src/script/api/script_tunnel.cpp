@@ -13,6 +13,7 @@
 #include "../script_instance.hpp"
 #include "../../landscape_cmd.h"
 #include "../../tunnel_map.h"
+#include "../../underground_rail.h"
 #include "../../tunnelbridge_cmd.h"
 #include "../../road_cmd.h"
 
@@ -21,7 +22,7 @@
 /* static */ bool ScriptTunnel::IsTunnelTile(TileIndex tile)
 {
 	if (!::IsValidTile(tile)) return false;
-	return ::IsTunnelTile(tile);
+	return ::IsTunnelTile(tile) || _unfinished_portals.contains(tile);
 }
 
 /* static */ TileIndex ScriptTunnel::GetOtherTunnelEnd(TileIndex tile)
@@ -29,7 +30,11 @@
 	if (!::IsValidTile(tile)) return INVALID_TILE;
 
 	/* If it's a tunnel already, take the easy way out! */
-	if (IsTunnelTile(tile)) return ::GetOtherTunnelEnd(tile);
+	if (::IsTunnelTile(tile)) return ::GetOtherTunnelEnd(tile);
+	if (_unfinished_portals.contains(tile)) {
+		const auto links = FindUndergroundConnections(tile);
+		return links.exits.size() == 1 ? links.exits.begin()->first : INVALID_TILE;
+	}
 
 	auto [start_tileh, start_z] = ::GetTileSlopeZ(tile);
 	DiagDirection direction = ::GetInclinedSlopeDirection(start_tileh);

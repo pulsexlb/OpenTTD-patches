@@ -1459,7 +1459,7 @@ CommandCost CmdUndergroundGrade(DoCommandFlags flags, TileIndex tile, TileIndex 
 		if (it != _buried_tracks.end()) _buried_tracks.erase(it);
 		if (flatten) track.level = level;
 		if (!flatten || track.bits != 0) _buried_tracks.emplace(std::make_pair(track.level, tile), track);
-		ConnectLaidPortals();
+		NotifyBuriedTrackLayoutChange();
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();
 	}
@@ -1548,9 +1548,12 @@ CommandCost CmdBuriedSignal(DoCommandFlags flags, TileIndex end, TileIndex start
 			AssignBit(rail->one_way, TrackdirToTrack(dir), !remove && type == to_underlying(SignalType::PathOneWay));
 			AssignBit(rail->semaphore, TrackdirToTrack(dir), !remove && variant == to_underlying(SignalVariant::Semaphore));
 		}
-		if (remove) ConnectLaidPortals();
+		if (remove) {
+			NotifyBuriedTrackLayoutChange();
+		} else {
+			YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
+		}
 		InvalidateAutoYieldAreas();
-		YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
 		MarkWholeScreenDirty();
 	}
 	return CommandCost(ExpensesType::Construction, _price[remove ? Price::ClearSignals : Price::BuildSignals] * static_cast<int>(changes.size()));
@@ -1626,7 +1629,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 				RecordBlueprintUndoRailTrack(t, added_track, rt);
 			}
 		}
-		ConnectLaidPortals();
+		NotifyBuriedTrackLayoutChange();
 		InvalidateAutoYieldAreas();
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();

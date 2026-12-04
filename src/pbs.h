@@ -10,6 +10,7 @@
 #ifndef PBS_H
 #define PBS_H
 
+#include <vector>
 #include "tile_type.h"
 #include "direction_type.h"
 #include "track_type.h"
@@ -18,11 +19,30 @@
 
 TrackBits GetReservedTrackbits(TileIndex t);
 
+/** Track new native acquisitions made while extending out of a layered mouth.
+ * The caller may discover that a later leg cannot reach a safe stopping point. */
+struct PortalExitReservationAttempt {
+	explicit PortalExitReservationAttempt(const Train *owner);
+	~PortalExitReservationAttempt();
+	PortalExitReservationAttempt(const PortalExitReservationAttempt &) = delete;
+	void Commit() { this->committed = true; }
+	static void Record(const Train *owner, TileIndex tile, Trackdir td);
+	static void Forget(TileIndex tile, Track track);
+
+private:
+	static PortalExitReservationAttempt *current;
+	PortalExitReservationAttempt *previous;
+	const Train *owner;
+	std::vector<std::pair<TileIndex, Trackdir>> acquired;
+	bool committed = false;
+};
+
 void SetRailStationPlatformReservation(TileIndex start, DiagDirection dir, bool b);
 bool IsRailStationPlatformFree(const Train *v, TileIndex start, DiagDirection dir);
 
 bool TryReserveRailTrack(TileIndex tile, Track t, bool trigger_stations = true);
 bool TryReserveRailTrackdir(const Train *v, TileIndex tile, Trackdir td, bool trigger_stations = true);
+bool IsApproachToReservedUndergroundExit(TileIndex tile, Trackdir td);
 void UnreserveRailTrack(TileIndex tile, Track t);
 void UnreserveRailTrackdir(TileIndex tile, Trackdir td);
 
@@ -182,11 +202,21 @@ int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_positi
 int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);
 uint16_t GetSignalLookAheadFlags(uint8_t style);
 void SetTrainReservationLookaheadEnd(Train *v);
+int AddBookedUndergroundLookAhead(TrainReservationLookAhead &ahead, const Train *train, TileIndex tile, Trackdir td, uint length);
 void FillTrainReservationLookAhead(Train *v);
 bool TrainReservationPassesThroughTile(const Train *v, TileIndex search_tile, Track search_track = INVALID_TRACK);
+void RestoreLegacyPortalExitRecords();
+void ReconcileLoadedPortalExitReservations();
 bool TrainReservationPassesThroughTrackdir(const Train *v, TileIndex search_tile, Trackdir search_trackdir);
+/** Check the committed surface path of a train that has not yet left a physical portal. */
+bool BuriedExitReservationPassesThroughTrackdir(const Train *v, TileIndex search_tile, Trackdir search_trackdir, TileIndex outlet = INVALID_TILE);
+bool BuriedReservationReachesLookAhead(const Train *v, TileIndex outlet);
 /** Read a bounded continuous owned prefix; failure never returns a partial path. */
-bool GetTrainReservationPathTo(const Train *v, TileIndex tile, Trackdir td, size_t max_steps, std::vector<std::pair<TileIndex, Trackdir>> &path);
+bool GetTrainReservationPathTo(const Train *v, TileIndex tile, Trackdir td, size_t max_steps,
+		std::vector<std::pair<TileIndex, Trackdir>> &path);
+/** For a train inside a native tunnel, the caller may start at its owned exit. */
+bool GetTrainReservationPathTo(const Train *v, TileIndex tile, Trackdir td, size_t max_steps,
+		std::vector<std::pair<TileIndex, Trackdir>> &path, bool from_native_tunnel_exit);
 bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bool include_line_end, bool forbid_90deg = false);
 
 struct TraceRestrictProgram;
@@ -199,6 +229,9 @@ struct PBSWaitingPositionRestrictedSignalState {
 	Trackdir bridge_lane_direction = INVALID_TRACKDIR;
 	bool defer_test_if_slot_conditional = false;
 	bool deferred_test = false;
+	int16_t buried_level = INT16_MIN;
+
+	bool IsEndRuleSatisfied(const Train *v) const;
 
 	bool TryAcquireBridgeLane(const Train *v) const;
 
@@ -211,7 +244,7 @@ private:
 	void TraceRestrictExecuteResEndSlotIntl(const Train *v);
 };
 
-bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bool forbid_90deg = false, PBSWaitingPositionRestrictedSignalState *restricted_signal_state = nullptr);
+bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bool forbid_90deg = false, PBSWaitingPositionRestrictedSignalState *restricted_signal_state = nullptr, bool extend_from_own_track = false);
 bool IsWaitingPositionFreeTraceRestrictExecute(const TraceRestrictProgram *prog, const Train *v, TileIndex tile, Trackdir trackdir);
 
 bool IsCouplePartnerVehicleTile(const Train *v, TileIndex tile);

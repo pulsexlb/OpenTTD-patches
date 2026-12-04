@@ -64,6 +64,7 @@
 #include "engine_override.h"
 #include "core/random_func.hpp"
 #include "rail_gui.h"
+#include "underground_rail.h"
 #include "road_gui.h"
 #include "core/backup_type.hpp"
 #include "hotkeys.h"
@@ -1632,6 +1633,7 @@ void StateGameLoop()
 			CallLandscapeTick();
 			OnTick_Companies(true);
 		}
+		if (_game_mode == GameMode::Normal) MigrateLegacyRailTunnels(false);
 		OnTick_LinkGraph();
 		WeatherTick();
 		TimerManager<TimerGameTick>::Elapsed(1);

@@ -473,7 +473,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 			_buried_tracks.erase({from.level, from.tile});
 			if (to.bits || to.uphill != DiagDirection::Invalid) _buried_tracks[{to.level, to.tile}] = to;
 		}
-		if (!moves.empty()) ConnectLaidPortals();
+		if (!moves.empty()) NotifyBuriedTrackLayoutChange();
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();
 	}

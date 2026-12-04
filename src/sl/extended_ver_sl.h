@@ -249,6 +249,7 @@ enum SlXvFeatureIndex {
 	XSLFI_BRIDGE_PLATFORMS,
 	XSLFI_UNDERGROUND_RAIL,
 	XSLFI_AIRPORT_GRF_TILES,                      ///< Custom airport materials: v1 station-wide source IDs, v2 per-tile identities, v3 saved fallback state.
+	XSLFI_RAIL_TUNNEL_MIGRATION_STARTED,           ///< Remaining native tunnels are on the simulation's migration retry schedule.
 	XSLFI_SIZE,                                   ///< Total count of features, including null feature
 };
 

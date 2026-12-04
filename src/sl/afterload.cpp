@@ -75,6 +75,7 @@
 #include "../ship.h"
 #include "../tracerestrict.h"
 #include "../tunnel_map.h"
+#include "../underground_rail.h"
 #include "../bridge_signal_map.h"
 #include "../water.h"
 #include "../settings_func.h"
@@ -5096,6 +5097,16 @@ bool AfterLoadGame()
 	 */
 	if (IsSavegameVersionBefore(SLV_164)) FixupTrainLengths();
 
+	/* Joining clients receive the authoritative map. Restarting a converted
+	 * save must also preserve the simulation tick at which each remaining
+	 * tunnel will next be considered, including its current PBS protection. */
+	AfterLoadTraceRestrictProgramReferences();
+	if (!_networking || _network_server) {
+		if (SlXvIsFeatureMissing(XSLFI_UNDERGROUND_RAIL, 15)) RestoreLegacyPortalExitRecords();
+		ReconcileLoadedPortalExitReservations();
+	}
+	if ((!_networking || _network_server) && SlXvIsFeatureMissing(XSLFI_RAIL_TUNNEL_MIGRATION_STARTED)) MigrateLegacyRailTunnels();
+
 	/* This needs to be done after conversion. */
 	RebuildViewportKdtree();
 	ViewportMapBuildTunnelCache();
@@ -5161,7 +5172,7 @@ bool AfterLoadGame()
 
 	AfterLoadLinkGraphs();
 
-	AfterLoadTraceRestrict();
+	AfterLoadTraceRestrict(true);
 	AfterLoadTemplateVehiclesUpdate();
 	if (SlXvIsFeaturePresent(XSLFI_TEMPLATE_REPLACEMENT, 1, 7)) {
 		AfterLoadTemplateVehiclesUpdateProperties();
