@@ -679,6 +679,7 @@ void OrderList::PostDestructor(size_t index)
 void OrderList::CopyOrderListContents(const OrderList &other)
 {
 	this->passenger_tariff = other.passenger_tariff;
+	this->legacy_schedule_fare = other.legacy_schedule_fare;
 	this->orders = other.orders;
 	this->route_overlay_colour = other.route_overlay_colour;
 	this->num_manual_orders = other.num_manual_orders;
@@ -5105,6 +5106,7 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 				/* Snapshot before deleting destination orders: its old list may be the source's home. */
 				const bool reset_order_indices = ShouldResetOrderIndicesOnOrderCopy(src_orders, dst);
 				const PassengerTariff tariff = src_orders ? src_orders->passenger_tariff : PassengerTariff{};
+			LegacyScheduleFare legacy_fare = src_orders ? src_orders->legacy_schedule_fare : LegacyScheduleFare{};
 				std::vector<Order> dst_orders;
 				std::vector<DispatchSchedule> dispatch_schedules;
 				if (src_orders != nullptr) {
@@ -5132,6 +5134,7 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 
 				/* Copy over scheduled dispatch data */
 				dst->orders->passenger_tariff = tariff;
+				dst->orders->legacy_schedule_fare = std::move(legacy_fare);
 				dst->orders->GetScheduledDispatchScheduleSet() = std::move(dispatch_schedules);
 				for (DispatchSchedule &ds : dst->orders->GetScheduledDispatchScheduleSet()) {
 					ds.ResetStateAfterClone();

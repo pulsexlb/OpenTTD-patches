@@ -11,6 +11,7 @@
 #define COMPANY_BASE_H
 
 #include "passenger_fare.h"
+#include "legacy_passenger_fare.h"
 #include "road_type.h"
 #include "livery.h"
 #include "autoreplace_type.h"
@@ -87,6 +88,8 @@ struct FareTemplate {
 	static constexpr uint MAX_COUNT = 256;
 	static constexpr uint NAME_CHARS = 48;
 	std::string name;
+	LegacyFareTemplateRates legacy_rates{};
+	std::vector<LegacyFareSeat> legacy_seats;
 	uint16_t rate = 0; ///< Stored as the rate plus one; zero leaves the template's fare empty.
 	void ApplyRates(PassengerTariff &target) const
 	{
@@ -101,6 +104,7 @@ struct FareTemplate {
 /** Statically loadable part of Company pool item */
 struct CompanyProperties {
 	PassengerTariff passenger_tariff{};
+	LegacyPassengerTariff legacy_passenger_tariff{};
 	std::vector<FareTemplate> fare_templates;
 	const FareTemplate *FareTemplateByID(uint16_t id) const
 	{

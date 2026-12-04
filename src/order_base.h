@@ -11,6 +11,7 @@
 #define ORDER_BASE_H
 
 #include "passenger_fare.h"
+#include "legacy_passenger_fare.h"
 #include "order_type.h"
 #include "core/pool_type.hpp"
 #include "core/bitmath_func.hpp"
@@ -1841,6 +1842,7 @@ public:
 	~OrderList() {}
 
 	PassengerTariff passenger_tariff{}; ///< Shared by services sold against this specific plan.
+	LegacyScheduleFare legacy_schedule_fare;
 	static void PostDestructor(size_t index);
 
 	void CopyOrderListContents(const OrderList &other);

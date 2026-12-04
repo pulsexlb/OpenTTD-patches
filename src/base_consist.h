@@ -11,6 +11,7 @@
 #define BASE_CONSIST_H
 
 #include "passenger_fare.h"
+#include "legacy_passenger_fare.h"
 #include "core/enum_type.hpp"
 #include "order_type.h"
 #include "date_type.h"
@@ -62,6 +63,7 @@ using VehicleFlags = EnumBitSet<VehicleFlag, uint32_t>;
 struct BaseConsist {
 	bool service_number_suppressed = false;      ///< No inherited identity on an engine-only decoupled part.
 	PassengerTariff passenger_tariff{};
+	LegacyPassengerTariff legacy_passenger_tariff{};
 	TinyString fixed_service_number{};           ///< Fixed service number; empty selects scheduled-dispatch numbering.
 	TinyString name{};                            ///< Name of vehicle
 

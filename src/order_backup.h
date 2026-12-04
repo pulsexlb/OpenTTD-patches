@@ -60,6 +60,7 @@ private:
 	std::vector<Order> orders;            ///< The actual orders if the vehicle was not a clone.
 
 	PassengerTariff schedule_tariff{};
+	LegacyScheduleFare legacy_schedule_fare;
 	std::vector<DispatchSchedule> dispatch_schedules; ///< Scheduled dispatch schedules
 
 	static uint update_counter;
