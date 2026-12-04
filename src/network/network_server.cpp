@@ -371,6 +371,10 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::CloseConnection(NetworkRecvSta
 /* static */ void ServerNetworkGameSocketHandler::Send()
 {
 	for (NetworkClientSocket *cs : NetworkClientSocket::Iterate()) {
+		/* A join timeout can close a client earlier in this tick. Its socket is
+		 * still present until deferred deletion, but its map writer is gone. */
+		if (cs->IsPendingDeletion()) continue;
+
 		if (cs->writable) {
 			if (cs->status == ClientStatus::ClosePending) {
 				SendPacketsState send_state = cs->SendPackets(true);

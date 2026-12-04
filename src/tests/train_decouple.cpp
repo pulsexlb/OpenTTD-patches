@@ -8588,6 +8588,66 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Underground route geometry - a portal o
 	CHECK_FALSE(IsBuriedPortalExit({exit, TRACKDIR_X_SW, -1, -1}));
 }
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "Rail tunnel construction requires explicit permission for native structures")
+{
+	const auto entrance = TileXY(10, 18), exit = TileXY(20, 18);
+	const auto native_in = TileXY(10, 24), native_out = TileXY(20, 24);
+	for (uint x = 11; x <= 20; ++x) {
+		for (uint y : {18u, 19u, 24u, 25u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	Town::Create()->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto cleanup = scope_guard([] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Company::Get(_current_company)->clear_limit = 20u << 16;
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup allowed(_settings_game.construction.allow_legacy_rail_tunnels, false);
+	AutoRestoreBackup tunnel_limit(_settings_game.construction.max_tunnel_length, uint16_t{20});
+	const auto exec = DoCommandFlag::Execute;
+	CHECK(CmdBuildLegacyRailTunnel({}, native_in, RAILTYPE_RAIL).Failed());
+	CHECK(CmdBuildLegacyRailTunnel(exec, native_in, RAILTYPE_RAIL).Failed());
+	CHECK(Tunnel::GetNumItems() == 0);
+	CHECK(_unfinished_portals.empty());
+	CHECK(_buried_tracks.empty());
+
+	_settings_game.construction.allow_legacy_rail_tunnels = true;
+	REQUIRE(CmdBuildLegacyRailTunnel({}, native_in, RAILTYPE_RAIL).Succeeded());
+	CHECK(Tunnel::GetNumItems() == 0);
+	REQUIRE(CmdBuildLegacyRailTunnel(exec, native_in, RAILTYPE_RAIL).Succeeded());
+	REQUIRE(IsRailTunnelTile(native_in));
+	CHECK(GetOtherTunnelEnd(native_in) == native_out);
+	CHECK(_buried_tracks.empty());
+	CHECK(_unfinished_portals.empty());
+
+	const CommandCost preview = CmdBuildTunnel({}, entrance, TransportType::Rail, RAILTYPE_RAIL);
+	REQUIRE(preview.Succeeded());
+	CHECK(_buried_tracks.empty());
+	CHECK(_unfinished_portals.empty());
+	const CommandCost built = CmdBuildTunnel(exec, entrance, TransportType::Rail, RAILTYPE_RAIL);
+	REQUIRE(built.Succeeded());
+	CHECK(built.GetCost() == preview.GetCost());
+	CHECK(Tunnel::GetNumItems() == 1);
+	CHECK(IsRailTunnelTile(native_in));
+	REQUIRE(FindUndergroundConnections(entrance).exits.contains(exit));
+	REQUIRE(_buried_tracks.size() == 9);
+	CHECK(_unfinished_portals.size() == 2);
+
+	/* Disabling the tool preserves the native tunnel already built. */
+	_settings_game.construction.allow_legacy_rail_tunnels = false;
+	CHECK(CmdBuildLegacyRailTunnel({}, native_in, RAILTYPE_RAIL).Failed());
+	CHECK(Tunnel::GetByTile(native_in)->keep_native);
+	MigrateLegacyRailTunnels();
+	REQUIRE(IsRailTunnelTile(native_in));
+	CHECK(GetOtherTunnelEnd(native_in) == native_out);
+	CHECK(FindUndergroundConnections(entrance).exits.contains(exit));
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "A tunnel release retries migration between periodic passes")
 {
 	const auto entrance = TileXY(10, 18), exit = TileXY(14, 18);

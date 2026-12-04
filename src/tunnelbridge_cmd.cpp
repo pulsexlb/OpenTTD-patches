@@ -1136,6 +1136,52 @@ static inline CommandCost CanBuildChunnel(TileIndex tile, DiagDirection directio
 	return CommandCost();
 }
 
+static CommandCost BuildStraightUndergroundRail(DoCommandFlags flags, TileIndex start, TileIndex end, uint8_t rail_type)
+{
+	const RailType rt = static_cast<RailType>(rail_type);
+	if (!IsValidTile(start) || !IsValidTile(end) || !ValParamRailType(rt) || !Company::IsValidID(_current_company)) return CMD_ERROR;
+	if (start == end || HasTunnelBends(start, end)) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
+	const uint distance = DistanceManhattan(start, end);
+	if (distance < 2) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
+	if (distance - 1 > _settings_game.construction.max_tunnel_length) return CommandCost(STR_ERROR_TUNNEL_TOO_LONG);
+	const auto direction = DiagdirBetweenTiles(start, end);
+	const auto level = static_cast<int16_t>(GetTileZ(start));
+	if (GetTileZ(end) != level || GetInclinedSlopeDirection(GetTileSlope(start)) != direction ||
+			GetInclinedSlopeDirection(GetTileSlope(end)) != ReverseDiagDir(direction)) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
+	if (!Object::CanAllocateItem(2)) return CMD_ERROR;
+	if (!flags.Any({DoCommandFlag::Auto, DoCommandFlag::Bankrupt}) && GB(Company::Get(_current_company)->clear_limit, 16, 16) < 2) {
+		return CommandCost(STR_ERROR_CLEARING_LIMIT_REACHED);
+	}
+
+	for (auto tile = TileAddByDiagDir(start, direction); tile != end; tile = TileAddByDiagDir(tile, direction)) {
+		if (GetTileZ(tile) <= level || GetUndergroundGround(level, tile) != std::pair{SLOPE_FLAT, int(level)}) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
+		if (IsTunnelInWay(tile, level)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+	}
+	CommandCost cost(ExpensesType::Construction, TunnelExcavationCost(distance - 1) + (distance - 1) * RailBuildCost(rt));
+	const auto test_flags = DoCommandFlags{flags}.Reset(DoCommandFlag::Execute);
+	for (const auto tile : {start, end}) {
+		auto portal = CmdUndergroundPortal(test_flags, tile, rail_type, INT16_MIN);
+		if (portal.Failed()) return portal;
+		cost.AddCost(portal.GetCost());
+	}
+	if (flags.Test(DoCommandFlag::Execute)) {
+		for (const auto tile : {start, end}) {
+			auto portal = CmdUndergroundPortal(flags, tile, rail_type, INT16_MIN);
+			assert(portal.Succeeded());
+		}
+		const auto bits = static_cast<uint8_t>(TrackToTrackBits(DiagDirToDiagTrack(direction)));
+		const auto label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
+		for (auto tile = TileAddByDiagDir(start, direction); tile != end; tile = TileAddByDiagDir(tile, direction)) {
+			_buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, bits, _current_company.base()});
+			MarkTileDirtyByTile(tile);
+		}
+		NotifyBuriedTrackLayoutChange();
+	}
+	return cost;
+}
+
+static CommandCost BuildNativeTunnel(DoCommandFlags flags, TileIndex start_tile, TransportType transport_type, uint8_t road_rail_type);
+
 /**
  * Calculate the excavation cost of a run of buried tunnel tiles.
  * Uses the same increasing-cost scheme as the vanilla tunnel builder. The
@@ -1170,14 +1216,50 @@ Money TunnelExcavationCost(uint tiles)
  */
 CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, TransportType transport_type, uint8_t road_rail_type)
 {
-	CompanyID company = _current_company;
+	/* Preserve start-tile construction for scripts and blueprints. The rail
+	 * toolbar uses explicit portal or native tunnel commands. */
+	if (transport_type == TransportType::Rail) {
+		_build_tunnel_endtile = INVALID_TILE;
+		if (!IsValidTile(start_tile)) return CMD_ERROR;
+		const auto [slope, level] = GetTileSlopeZ(start_tile);
+		const auto direction = GetInclinedSlopeDirection(slope);
+		if (direction == DiagDirection::Invalid) return CommandCost(STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL);
+		for (auto end = TileAddByDiagDir(start_tile, direction); IsValidTile(end); end = TileAddByDiagDir(end, direction)) {
+			if (GetTileZ(end) < level) break;
+			if (GetTileZ(end) == level) {
+				_build_tunnel_endtile = end;
+				return BuildStraightUndergroundRail(flags, start_tile, end, road_rail_type);
+			}
+		}
+		return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
+	}
 
+	return BuildNativeTunnel(flags, start_tile, transport_type, road_rail_type);
+}
+
+/** Native rail construction requires a distinct command and an enabled server setting. */
+CommandCost CmdBuildLegacyRailTunnel(DoCommandFlags flags, TileIndex tile, uint8_t rail_type)
+{
+	_build_tunnel_endtile = INVALID_TILE;
+	if (!_settings_game.construction.allow_legacy_rail_tunnels) return CommandCost(STR_ERROR_LEGACY_RAIL_TUNNEL_DISABLED);
+	if (!Company::IsValidID(_current_company)) return CMD_ERROR;
+	return BuildNativeTunnel(flags, tile, TransportType::Rail, rail_type);
+}
+
+/** Native tunnel construction, shared with the road tunnel tool. */
+static CommandCost BuildNativeTunnel(DoCommandFlags flags, TileIndex start_tile, TransportType transport_type, uint8_t road_rail_type)
+{
+	CompanyID company = _current_company;
+	const bool rail = transport_type == TransportType::Rail;
 	RailType railtype = INVALID_RAILTYPE;
 	RoadType roadtype = INVALID_ROADTYPE;
 	_build_tunnel_endtile = INVALID_TILE;
+	if (!IsValidTile(start_tile)) return CMD_ERROR;
+	if (!Tunnel::CanAllocateItem()) return CommandCost(STR_ERROR_TUNNEL_TOO_MANY);
+	if (rail && (_unfinished_portals.contains(start_tile) || IsTileType(start_tile, TileType::TunnelBridge))) return CommandCost(STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL);
 	switch (transport_type) {
 		case TransportType::Rail:
-			railtype = (RailType)road_rail_type;
+			railtype = static_cast<RailType>(road_rail_type);
 			if (!ValParamRailType(railtype)) return CMD_ERROR;
 			break;
 
@@ -1249,7 +1331,8 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 				break;
 			}
 		}
-		if (!_cheats.crossing_tunnels.value && IsTunnelInWay(end_tile, start_z)) {
+		if ((rail && FindBuriedTile(start_z, end_tile) != _buried_tracks.end()) ||
+				(!_cheats.crossing_tunnels.value && IsTunnelInWay(end_tile, start_z))) {
 			_build_tunnel_endtile = end_tile;
 			return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 		}
@@ -1268,6 +1351,10 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 	if (tiles > _settings_game.construction.max_tunnel_length) return CommandCost(STR_ERROR_TUNNEL_TOO_LONG);
 
 	if (HasTileWaterGround(end_tile)) return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
+	if (rail && (_unfinished_portals.contains(end_tile) || IsTileType(end_tile, TileType::TunnelBridge) ||
+			FindBuriedTile(start_z, start_tile) != _buried_tracks.end() || FindBuriedTile(start_z, end_tile) != _buried_tracks.end())) {
+		return CommandCost(STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL);
+	}
 
 	/* Clear the tile in any case */
 	ret = Command<Commands::LandscapeClear>::Do(flags, end_tile);
@@ -1309,12 +1396,7 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 	}
 	cost.AddCost(_price[Price::BuildTunnel]);
 
-	/* Pay for the rail/road in the tunnel including entrances */
-	switch (transport_type) {
-		case TransportType::Road: cost.AddCost((tiles + 2) * RoadBuildCost(roadtype) * 2); break;
-		case TransportType::Rail: cost.AddCost((tiles + 2) * RailBuildCost(railtype)); break;
-		default: NOT_REACHED();
-	}
+	cost.AddCost((tiles + 2) * (rail ? RailBuildCost(railtype) : RoadBuildCost(roadtype) * 2));
 
 	if (is_chunnel) cost.MultiplyCost(2);
 
@@ -1327,16 +1409,18 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 		TileIndex ts = end_tile;
 		if(start_tile > end_tile) std::swap(tn, ts);
 
-		if (!Tunnel::CanAllocateItem()) return CommandCost(STR_ERROR_TUNNEL_TOO_MANY);
 		const int height = TileHeight(tn);
-		const Tunnel *t = Tunnel::Create(tn, ts, height, is_chunnel);
+		Tunnel *t = Tunnel::Create(tn, ts, height, is_chunnel);
 
-		if (transport_type == TransportType::Rail) {
-			if (!IsTunnelTile(start_tile) && c != nullptr) c->infrastructure.rail[railtype] += num_pieces;
-			MakeRailTunnel(start_tile, company, t->index, direction,                 railtype);
-			MakeRailTunnel(end_tile,   company, t->index, ReverseDiagDir(direction), railtype);
+		if (rail) {
+			t->keep_native = true;
+			if (c != nullptr) c->infrastructure.rail[railtype] += num_pieces;
+			MakeRailTunnel(start_tile, company, t->index, direction, railtype);
+			MakeRailTunnel(end_tile, company, t->index, ReverseDiagDir(direction), railtype);
 			AddSideToSignalBuffer(start_tile, DiagDirection::Invalid, company);
+			AddSideToSignalBuffer(end_tile, DiagDirection::Invalid, company);
 			YapfNotifyTrackLayoutChange(start_tile, DiagDirToDiagTrack(direction));
+			YapfNotifyTrackLayoutChange(end_tile, DiagDirToDiagTrack(direction));
 		} else {
 			if (c != nullptr) c->infrastructure.road[roadtype] += num_pieces * 2; // A full diagonal road has two road bits.
 			if (RoadLayoutChangeNotificationEnabled(true)) NotifyRoadLayoutChangedIfSimpleTunnelBridgeNonLeaf(start_tile, end_tile, direction, GetRoadTramType(roadtype));
@@ -1635,10 +1719,10 @@ std::set<TunnelID> _legacy_tunnel_migration_retries;
 void QueueLegacyTunnelMigrationOnRailRelease(TileIndex tile)
 {
 	if (Tunnel::GetNumItems() == 0) return;
-	if (IsRailTunnelTile(tile)) _legacy_tunnel_migration_retries.insert(GetTunnelIndex(tile));
+	if (IsRailTunnelTile(tile) && !Tunnel::GetByTile(tile)->keep_native) _legacy_tunnel_migration_retries.insert(GetTunnelIndex(tile));
 	for (DiagDirection direction : EnumRange(DiagDirection::End)) {
 		const TileIndex mouth = TileAddByDiagDir(tile, direction);
-		if (IsValidTile(mouth) && IsRailTunnelTile(mouth) && GetTunnelBridgeDirection(mouth) == direction) {
+		if (IsValidTile(mouth) && IsRailTunnelTile(mouth) && GetTunnelBridgeDirection(mouth) == direction && !Tunnel::GetByTile(mouth)->keep_native) {
 			_legacy_tunnel_migration_retries.insert(GetTunnelIndex(mouth));
 		}
 	}
@@ -1670,6 +1754,7 @@ void MigrateLegacyRailTunnels(bool during_load)
 	std::set<TileIndex> candidate_mouths;
 	if (during_load || periodic) {
 		for (const auto *span : Tunnel::Iterate()) {
+			if (span->keep_native) continue;
 			const auto start = span->tile_n, end = span->tile_s;
 			if (!IsValidTile(start) || !IsRailTunnelTile(start)) continue;
 			if (!during_load) {
@@ -1707,7 +1792,7 @@ void MigrateLegacyRailTunnels(bool during_load)
 	uint delayed = 0;
 	for (const auto id : candidates) {
 		auto *span = Tunnel::GetIfValid(id);
-		if (span == nullptr) continue;
+		if (span == nullptr || span->keep_native) continue;
 		const TileIndex start = span->tile_n, end = span->tile_s;
 		const auto skip = [&](std::string_view reason, bool retry = false) {
 			++retained;
