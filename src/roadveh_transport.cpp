@@ -173,6 +173,94 @@ bool RVTransportEngineMayBeRefitToVehicles(const Engine *e)
 	return false;
 }
 
+/* Reverse index: host part -> tonnes of road vehicles it holds.
+ *
+ * GroundVehicle::CargoChanged() asks for the carried weight of every consist it
+ * recomputes, and ConsistChanged() runs on every railtype change of a moving
+ * train, so without this index each query was a full vehicle-pool scan (O(V) per
+ * consist). With a large save that is O(V^2) per tick: measured at 15% of the
+ * whole simulation tick, ~46k pool slots scanned per call.
+ *
+ * Keyed by the host part rather than the carrier front: a later consist
+ * rearrangement (merge, split, reverse) changes the front but not the part a
+ * carried vehicle sits on, so a front-keyed index would silently go stale.
+ *
+ * The vehicles' own transmitted_host_part/transported_weight stay the source of
+ * truth; this map is only their projection. Every mutation goes through
+ * RVTransportLinkCarried()/RVTransportUnlinkCarried(), which read the old values
+ * from the vehicle and apply the delta, so the two cannot drift apart. */
+static bool _carried_weight_index_ready = false;
+static std::map<VehicleID, uint32_t> _carried_weight_by_host;
+
+/** Drop one vehicle's contribution to the index (its own fields still hold it). */
+static void RVTransportDropCarriedContribution(const Vehicle *v)
+{
+	if (v->transported_host_part == VehicleID::Invalid() || v->transported_weight == 0) return;
+	auto it = _carried_weight_by_host.find(v->transported_host_part);
+	if (it == _carried_weight_by_host.end()) return;
+	it->second = (it->second > v->transported_weight) ? it->second - v->transported_weight : 0;
+	if (it->second == 0) _carried_weight_by_host.erase(it);
+}
+
+/** Rebuild the index from the vehicle pool. Called once per savegame load. */
+void RVTransportRebuildWeightIndex()
+{
+	_carried_weight_by_host.clear();
+	for (const Vehicle *v : Vehicle::Iterate()) {
+		if ((v->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) == 0) continue;
+		if (v->transported_host_part == VehicleID::Invalid() || v->transported_weight == 0) continue;
+		_carried_weight_by_host[v->transported_host_part] += v->transported_weight;
+	}
+	_carried_weight_index_ready = true;
+}
+
+/**
+ * Drop the index and go back to scanning. Only for tests and debug code that
+ * injects carried-vehicle state behind the transport code's back.
+ */
+void RVTransportResetWeightIndex()
+{
+	_carried_weight_by_host.clear();
+	_carried_weight_index_ready = false;
+}
+
+/** Build the index on first use when no savegame load has done it (new games). */
+void RVTransportRebuildWeightIndexIfNeeded()
+{
+	if (!_carried_weight_index_ready) RVTransportRebuildWeightIndex();
+}
+
+/**
+ * Attach a carried vehicle to a host part (or, with an invalid host or a zero
+ * weight, detach it). The vehicle's recorded host/weight are read as the old
+ * value and replaced by the given one, and the index follows the delta.
+ */void RVTransportLinkCarried(Vehicle *v, VehicleID host, uint16_t weight)
+{
+	if (v == nullptr) return;
+	RVTransportDropCarriedContribution(v);
+	v->transported_host_part = host;
+	v->transported_weight = weight;
+	if (host != VehicleID::Invalid() && weight != 0) _carried_weight_by_host[host] += weight;
+}
+
+/** Detach a carried vehicle from whatever it sits on. */
+void RVTransportUnlinkCarried(Vehicle *v)
+{
+	RVTransportLinkCarried(v, VehicleID::Invalid(), 0);
+}
+
+/** Debug/tests: the index must equal a fresh scan of the pool. */
+bool RVTransportValidateWeightIndex()
+{
+	std::map<VehicleID, uint32_t> expected;
+	for (const Vehicle *v : Vehicle::Iterate()) {
+		if ((v->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) == 0) continue;
+		if (v->transported_host_part == VehicleID::Invalid() || v->transported_weight == 0) continue;
+		expected[v->transported_host_part] += v->transported_weight;
+	}
+	return expected == _carried_weight_by_host;
+}
+
 /** Transport capacity of a carrier part in tonnes, derived from its cargo capacity. */
 uint32_t RVTransportGetPartCapacityTonnes(const Vehicle *part)
 {
@@ -186,6 +274,10 @@ uint32_t RVTransportGetPartCapacityTonnes(const Vehicle *part)
 uint32_t RVTransportGetPartCarriedTonnes(const Vehicle *part)
 {
 	if (part == nullptr) return 0;
+	if (_carried_weight_index_ready) {
+		auto it = _carried_weight_by_host.find(part->index);
+		return it == _carried_weight_by_host.end() ? 0 : it->second;
+	}
 	uint32_t carried = 0;
 	for (const Vehicle *v : Vehicle::Iterate()) {
 		if ((v->rv_transport_flags & RVTF_TRANSPORTED) == 0) continue;
@@ -223,11 +315,20 @@ uint16_t RVTransportGetPartCargoAmount(const Vehicle *part)
 	return part == nullptr ? 0 : RVTransportCargoAmountFromTonnes(part, RVTransportGetPartCarriedTonnes(part));
 }
 
-/** One read-only global scan for the whole physical chain, with no persistent cache. */
+/** Cargo amount over the whole physical chain, from the reverse index when it is ready. */
 uint32_t RVTransportGetConsistCargoAmount(const Vehicle *front, std::optional<CargoType> cargo)
 {
 	if (front == nullptr) return 0;
 	const Vehicle *head = front->First();
+	if (_carried_weight_index_ready) {
+		uint32_t total = 0;
+		for (const Vehicle *part = head; part != nullptr; part = part->Next()) {
+			if (cargo && part->cargo_type != *cargo) continue;
+			auto it = _carried_weight_by_host.find(part->index);
+			total += RVTransportCargoAmountFromTonnes(part, it == _carried_weight_by_host.end() ? 0 : it->second);
+		}
+		return total;
+	}
 	std::map<uint32_t, uint32_t> carried;
 	for (const Vehicle *v : Vehicle::Iterate()) {
 		if ((v->rv_transport_flags & RVTF_TRANSPORTED) == 0 || v->transported_weight == 0) continue;
@@ -249,6 +350,7 @@ void RVTransportGetPartCarriedVehicles(const Vehicle *part, std::vector<const Ve
 {
 	out.clear();
 	if (part == nullptr) return;
+	if (_carried_weight_index_ready && _carried_weight_by_host.find(part->index) == _carried_weight_by_host.end()) return;
 	for (const Vehicle *v : Vehicle::Iterate()) {
 		if ((v->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) == 0) continue;
 		if (v->transported_host_part != part->index) continue;
@@ -321,6 +423,15 @@ void RVTransportGetCarriedVehicles(const Vehicle *carrier, std::vector<const Veh
 uint32_t RVTransportGetCarriedWeightTonnes(const Vehicle *carrier)
 {
 	if (carrier == nullptr) return 0;
+	if (_carried_weight_index_ready) {
+		uint32_t weight = 0;
+		for (const Vehicle *part = carrier->First(); part != nullptr; part = part->Next()) {
+			auto it = _carried_weight_by_host.find(part->index);
+			if (it != _carried_weight_by_host.end()) weight += it->second;
+		}
+		return weight;
+	}
+	/* Before the post-load rebuild: one pool scan. This window is load-only. */
 	uint32_t weight = 0;
 	for (const Vehicle *v : Vehicle::Iterate()) {
 		if ((v->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) == 0) continue;
@@ -337,6 +448,7 @@ uint32_t RVTransportGetCarriedWeightTonnes(const Vehicle *carrier)
 bool RVTransportPartHoldsRoadVehicles(const Vehicle *part)
 {
 	if (part == nullptr) return false;
+	if (_carried_weight_index_ready) return _carried_weight_by_host.find(part->index) != _carried_weight_by_host.end();
 	for (const Vehicle *v : Vehicle::Iterate()) {
 		if ((v->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) == 0) continue;
 		if (v->transported_host_part != part->index) continue;
@@ -856,19 +968,19 @@ bool RVTransportAttach(Vehicle *carrier, Vehicle *part, Vehicle *rv, bool force)
 			const Vehicle *host = distributed ? carriage_hosts[i] : part;
 			u->rv_transport_flags |= RVTF_TRANSPORTED;
 			u->transported_by = carrier->index;
-			u->transported_host_part = host->index;
 			/* The station it is loaded at: the vehicle transport fee is charged on the direct distance
 			 * from there to the station it is put down at again. A waiting vehicle is always at the
 			 * station it waits at. */
 			u->transported_from = rv->last_station_visited;
 			/* Weight on the host part: a distributed train puts every carriage's weight on its first
 			 * vehicle; everything else keeps the whole weight on the state holder. */
-			u->transported_weight = 0;
+			uint16_t part_weight = 0;
 			if (distributed) {
-				u->transported_weight = static_cast<uint16_t>(std::min<uint32_t>(carriage_weights[i], UINT16_MAX));
+				part_weight = static_cast<uint16_t>(std::min<uint32_t>(carriage_weights[i], UINT16_MAX));
 			} else if (u == rv) {
-				u->transported_weight = static_cast<uint16_t>(std::min<uint32_t>(weight, UINT16_MAX));
+				part_weight = static_cast<uint16_t>(std::min<uint32_t>(weight, UINT16_MAX));
 			}
+			RVTransportLinkCarried(u, host->index, part_weight);
 
 			u->vehstatus.Set(VehState::Stopped);
 			u->vehstatus.Set(VehState::Hidden);
@@ -1374,8 +1486,7 @@ static bool RVTransportPlaceTrainOnPlatform(Train *tr, TileIndex exit_end, DiagD
 		u->rv_transport_flags &= ~RVTF_TRANSPORTED;
 		u->rv_transport_flags &= ~RVTF_WAITING;
 		u->transported_by = VehicleID::Invalid();
-		u->transported_host_part = VehicleID::Invalid();
-		u->transported_weight = 0;
+		RVTransportUnlinkCarried(u);
 		u->transported_from = StationID::Invalid();
 		u->transport_wait_tick = 0;
 
@@ -1764,8 +1875,7 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 				for (Vehicle *u = v->First(); u != nullptr; u = u->Next(), i++) {
 					u->rv_transport_flags |= RVTF_TRANSPORTED;
 					u->transported_by = carrier->index;
-					u->transported_host_part = snap_hosts[i];
-					u->transported_weight = snap_weights[i];
+					RVTransportLinkCarried(u, snap_hosts[i], snap_weights[i]);
 					u->transported_from = transported_from;
 					u->vehicle_flags.Reset(VehicleFlag::DrivingBackwards); // the layout attempt may have set it
 					u->vehstatus.Set(VehState::Stopped);
@@ -1819,8 +1929,7 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 		for (Vehicle *u = v->First(); u != nullptr; u = u->Next()) {
 			u->rv_transport_flags &= ~(RVTF_TRANSPORTED | RVTF_PLACED_HELD);
 			u->transported_by = VehicleID::Invalid();
-			u->transported_host_part = VehicleID::Invalid();
-			u->transported_weight = 0;
+			RVTransportUnlinkCarried(u);
 			u->transported_from = StationID::Invalid();
 			u->transport_wait_tick = 0;
 
@@ -1861,8 +1970,7 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 				u->rv_transport_flags &= ~(RVTF_TRANSPORTED | RVTF_PLACED_HELD);
 				u->rv_transport_flags |= RVTF_TRANSPORTED;
 				u->transported_by = carrier->index;
-				u->transported_host_part = host_part;
-				u->transported_weight = carried_weight;
+				RVTransportLinkCarried(u, host_part, carried_weight);
 				u->transported_from = transported_from;
 				u->vehstatus.Set(VehState::Stopped);
 				u->vehstatus.Set(VehState::Hidden);
@@ -2170,8 +2278,7 @@ void RVTransportValidateAfterLoad()
 
 				v->rv_transport_flags &= ~Vehicle::RV_TRANSPORT_CARRIED;
 				v->transported_by = VehicleID::Invalid();
-				v->transported_host_part = VehicleID::Invalid();
-				v->transported_weight = 0;
+				RVTransportUnlinkCarried(v);
 				if (was_carried) {
 					v->vehstatus.Reset(VehState::Hidden);
 					/* The initial load-time hash rebuild skipped this carried part.
@@ -2185,8 +2292,7 @@ void RVTransportValidateAfterLoad()
 		if ((v->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) == 0) {
 			/* Not carried: drop any stale carrier reference left behind. */
 			v->transported_by = VehicleID::Invalid();
-			v->transported_host_part = VehicleID::Invalid();
-			v->transported_weight = 0;
+			RVTransportUnlinkCarried(v);
 			v->transported_from = StationID::Invalid();
 			continue;
 		}
@@ -2209,7 +2315,7 @@ void RVTransportValidateAfterLoad()
 
 		Debug(misc, 0, "RoRo: road vehicle #{} was carried by missing part #{}", v->index.base(), v->transported_host_part.base());
 		v->transported_by = VehicleID::Invalid();
-		v->transported_host_part = VehicleID::Invalid();
+		RVTransportUnlinkCarried(v);
 		const bool can_put_down = (v->type == VehicleType::Train)
 				? RVTransportTrainCanPutDownHere(Train::From(v), v->tile)
 				: RVTransportCanPutDownHere(RoadVehicle::From(v), v->tile);
@@ -2236,8 +2342,9 @@ void RVTransportValidateAfterLoad()
 			Debug(misc, 0, "RoRo: removing road vehicle #{} which was carried and has no valid tile", u->index.base());
 			u->rv_transport_flags &= ~Vehicle::RV_TRANSPORT_CARRIED;
 			u->transported_by = VehicleID::Invalid();
-			u->transported_host_part = VehicleID::Invalid();
-			u->transported_weight = 0;
+			/* Must unlink before the pool slot is freed: a stale index key would be inherited
+			 * by whatever vehicle reuses this id. */
+			RVTransportUnlinkCarried(u);
 			if (u->Previous() != nullptr) {
 				Vehicle *head = u->First();
 				u->Previous()->SetNext(nullptr);
@@ -2265,8 +2372,7 @@ void RVTransportForceRelease(Vehicle *rv)
 	for (Vehicle *u = rv->First(); u != nullptr; u = u->Next()) {
 		u->rv_transport_flags &= ~Vehicle::RV_TRANSPORT_CARRIED;
 		u->transported_by = VehicleID::Invalid();
-		u->transported_host_part = VehicleID::Invalid();
-		u->transported_weight = 0;
+		RVTransportUnlinkCarried(u);
 		u->vehstatus.Reset(VehState::Hidden);
 		u->vehstatus.Reset(VehState::Stopped);
 		u->cur_speed = 0;
@@ -2350,11 +2456,11 @@ void RVTransportDestroyCarriedVehicles(Vehicle *carrier)
 		for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
 			Vehicle *u = Vehicle::GetIfValid(*it);
 			if (u == nullptr) continue;
-			/* Detach first, so that nothing refers to a vehicle which is about to disappear. */
+			/* Detach first, so that nothing refers to a vehicle which is about to disappear.
+			 * Unlinking also drops the index entry before the id can be reused. */
 			u->rv_transport_flags &= ~Vehicle::RV_TRANSPORT_CARRIED;
 			u->transported_by = VehicleID::Invalid();
-			u->transported_host_part = VehicleID::Invalid();
-			u->transported_weight = 0;
+			RVTransportUnlinkCarried(u);
 			if (u->Previous() != nullptr) {
 				Vehicle *head = u->First();
 				u->Previous()->SetNext(nullptr);

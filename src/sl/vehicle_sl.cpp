@@ -44,6 +44,20 @@ extern btree::btree_multimap<VehicleID, PendingSpeedRestrictionChange> _pending_
 
 extern SaveLoadStructHandlerFactory MakeOrderExtraDataStructHandler();
 
+/* Defined in roadveh_transport.cpp. Declared locally instead of in a public
+ * header so touching this never forces a full rebuild. */
+void RVTransportRebuildWeightIndex();
+
+namespace {
+struct RVTransportLoadWeightIndexScope {
+	RVTransportLoadWeightIndexScope() { RVTransportRebuildWeightIndex(); }
+
+	RVTransportLoadWeightIndexScope(const RVTransportLoadWeightIndexScope &) = delete;
+	RVTransportLoadWeightIndexScope &operator=(const RVTransportLoadWeightIndexScope &) = delete;
+};
+
+}
+
 /**
  * Link front and rear multiheaded engines to each other
  * This is done when loading a savegame
@@ -305,6 +319,40 @@ void RebuildTrainUnitMains()
 					main->other_multiheaded_part = u;
 				}
 			}
+			/* Every articulated member lies in one consecutive segment next to its
+			 * base; cross-unit same-chain refs are not a valid v4 encoding.
+			 *
+			 * Build a pointer -> chain-index map and group the parts by main once.
+			 * The old check walked the whole chain and then the whole segment for
+			 * every part, which was O(L^2) per consist. */
+			std::map<const Train *, size_t> chain_index;
+			for (size_t i = 0; i < chain.size(); i++) chain_index.emplace(chain[i], i);
+
+			std::map<const Train *, std::vector<size_t>> parts_by_main;
+			for (size_t i = 0; i < chain.size(); i++) {
+				Train *u = chain[i];
+				if (!u->IsArticulatedPart() || !u->HasUnitMain()) continue;
+				parts_by_main[Train::From(u->GetUnitMain())].push_back(i);
+			}
+
+			struct MainCheck {
+				size_t main_index;
+				size_t left_start;
+				size_t right_end;
+				std::vector<size_t> indices;
+			};
+			std::map<const Train *, MainCheck> checks;
+			for (const auto &[main, indices] : parts_by_main) {
+				auto found = chain_index.find(main);
+				if (found == chain_index.end()) continue;
+				const size_t m = found->second;
+				size_t left_start = m;
+				while (left_start > 0 && std::binary_search(indices.begin(), indices.end(), left_start - 1)) --left_start;
+				size_t right_end = m;
+				while (right_end + 1 < chain.size() && std::binary_search(indices.begin(), indices.end(), right_end + 1)) ++right_end;
+				checks.emplace(main, MainCheck{m, left_start, right_end, indices});
+			}
+
 			for (size_t i = 0; i < chain.size(); i++) {
 				Train *u = chain[i];
 				if (u->IsMultiheaded() && u->other_multiheaded_part == nullptr &&
@@ -313,20 +361,28 @@ void RebuildTrainUnitMains()
 				}
 				if (!u->IsArticulatedPart() || !u->HasUnitMain()) continue;
 				Train *main = Train::From(u->GetUnitMain());
-				/* Every articulated member lies in one consecutive segment next to
-				 * its base; cross-unit same-chain refs are not a valid v4 encoding. */
-				int direction = 0;
-				for (size_t j = 0; j < chain.size(); j++) {
-					if (chain[j] == main) { direction = j < i ? -1 : 1; break; }
-				}
-				for (Train *p = u; p != main; p = direction < 0 ? p->Previous() : p->Next()) {
-					if (p == nullptr || !p->IsArticulatedPart() || !p->HasUnitMain() || p->GetUnitMain() != main) {
-						SlErrorCorrupt("Non-contiguous train articulated unit");
+				auto check_it = checks.find(main);
+				if (check_it == checks.end()) SlErrorCorrupt("Non-contiguous train articulated unit");
+				const MainCheck &check = check_it->second;
+				/* Keep the original order of checks: contiguity on this part's
+				 * side first, then the neighbour on the opposite side. */
+				if (i < check.main_index) {
+					if (i < check.left_start) SlErrorCorrupt("Non-contiguous train articulated unit");
+					const size_t other = check.main_index + 1;
+					if (other < chain.size() && std::binary_search(check.indices.begin(), check.indices.end(), other)) {
+						SlErrorCorrupt("Train unit base lies inside articulated run");
 					}
+				} else if (i > check.main_index) {
+					if (i > check.right_end) SlErrorCorrupt("Non-contiguous train articulated unit");
+					if (check.main_index > 0) {
+						const size_t other = check.main_index - 1;
+						if (std::binary_search(check.indices.begin(), check.indices.end(), other)) {
+							SlErrorCorrupt("Train unit base lies inside articulated run");
+						}
+					}
+				} else {
+					SlErrorCorrupt("Non-contiguous train articulated unit");
 				}
-				const Train *other_side = direction < 0 ? main->Previous() : main->Next();
-				if (other_side != nullptr && other_side->IsArticulatedPart() && other_side->HasUnitMain() &&
-						other_side->GetUnitMain() == main) SlErrorCorrupt("Train unit base lies inside articulated run");
 			}
 			continue;
 		}
@@ -837,6 +893,10 @@ void AfterLoadVehiclesPhase2(bool part_of_load)
 {
 	const Vehicle *si_v = nullptr;
 	SCOPE_INFO_FMT([&si_v], "AfterLoadVehiclesPhase2: {}", VehicleInfoDumper(si_v));
+	/* ConsistChanged() recomputes the carried RoRo weight for every chain.
+	 * Build one reverse index up front instead of scanning the whole vehicle
+	 * pool once per chain. */
+	RVTransportLoadWeightIndexScope carried_weight_index;
 	for (Vehicle *v : Vehicle::IterateFrontOnly()) {
 		si_v = v;
 		assert(v->First() != nullptr);

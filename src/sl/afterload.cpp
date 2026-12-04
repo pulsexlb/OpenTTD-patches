@@ -100,6 +100,23 @@
 
 #include "../safeguards.h"
 
+/* Defined in roadveh_transport.cpp. Declared locally to avoid touching a
+ * public header. */
+void RVTransportRebuildWeightIndex();
+
+namespace {
+
+/** Rebuild the reverse carried-weight index from the loaded vehicle pool. It
+ * stays resident afterwards and is maintained by the transport code itself. */
+struct RoRoLoadIndexScope {
+	RoRoLoadIndexScope() { RVTransportRebuildWeightIndex(); }
+
+	RoRoLoadIndexScope(const RoRoLoadIndexScope &) = delete;
+	RoRoLoadIndexScope &operator=(const RoRoLoadIndexScope &) = delete;
+};
+
+}
+
 extern bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev);
 
 /**
@@ -317,8 +334,13 @@ static void InitializeWindowsAndCaches()
 			it->tile = t->xy;
 		}
 	}
-	for (RoadVehicle *rv : RoadVehicle::IterateFrontOnly()) {
-		rv->CargoChanged();
+	{
+		/* This loop also calls GroundVehicle::CargoChanged(), which asks for
+		 * carried RoRo weight. Keep the reverse index alive here as well. */
+		RoRoLoadIndexScope roro_index;
+		for (RoadVehicle *rv : RoadVehicle::IterateFrontOnly()) {
+			rv->CargoChanged();
+		}
 	}
 
 	/* RoRo: make sure no road vehicle is left carried by a carrier which is not there any more. */

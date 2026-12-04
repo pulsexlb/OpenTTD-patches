@@ -111,6 +111,13 @@ TEST_CASE("Aircraft - state transitions refresh callback caches even when stoppe
 
 extern bool CheckTrainCollision(Train *moving_front);
 
+/* Defined in roadveh_transport.cpp; declared locally like the production code does. */
+void RVTransportRebuildWeightIndex();
+void RVTransportResetWeightIndex();
+void RVTransportLinkCarried(Vehicle *v, VehicleID host, uint16_t weight);
+void RVTransportUnlinkCarried(Vehicle *v);
+bool RVTransportValidateWeightIndex();
+
 class TrainDecoupleFixture {
 protected:
 	Engine *engine;
@@ -1166,6 +1173,16 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Transport - batch fill preserves per-par
 	CHECK(RVTransportGetConsistCargoAmount(head) == RVTransportGetPartCargoAmount(head) + RVTransportGetPartCargoAmount(tail));
 	CHECK(CalcPercentVehicleFilled(head,nullptr) == CeilDiv((expected_head + 4) * 100, 30));
 	CHECK(CalcPercentVehicleFilledOfCargo(tail,CargoType{0}) == expected_head * 10);
+
+	/* The reverse index must answer exactly like the fallback pool scan. */
+	RVTransportRebuildWeightIndex();
+	CHECK(RVTransportValidateWeightIndex());
+	CHECK(RVTransportGetConsistCargoAmount(head) == expected_head + 4);
+	CHECK(RVTransportGetPartCarriedTonnes(head) == std::min<uint32_t>(tonnes + 1, UINT16_MAX));
+	CHECK(RVTransportGetPartCarriedTonnes(tail) == 3);
+	CHECK(RVTransportPartHoldsRoadVehicles(head));
+	RVTransportResetWeightIndex();
+
 	a->rv_transport_flags = b->rv_transport_flags = 0;
 	CHECK(RVTransportGetConsistCargoAmount(head) == 7);
 	CHECK(CalcPercentVehicleFilledOfCargo(head,CargoType{0}) == 30);
@@ -1178,6 +1195,53 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Transport - batch fill preserves per-par
 	CHECK(RVTransportGetConsistCargoAmount(head,INVALID_CARGO) == 3);
 	CHECK(random_checker.Check());
 	for (Train *v : {a,b,c,unrelated}) v->rv_transport_flags = 0;
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Transport - carried weight index tracks link, relink and unlink")
+{
+	/* The index is a projection of the per-vehicle fields, maintained by
+	 * RVTransportLinkCarried()/RVTransportUnlinkCarried(). It must answer the
+	 * same as the fallback pool scan in every state. */
+
+	struct IndexScope {
+		IndexScope() { RVTransportRebuildWeightIndex(); }
+		~IndexScope() { RVTransportResetWeightIndex(); }
+	} index_scope;
+
+	Train *part_a = MakeTrain(), *part_b = MakeTrain();
+	Train *carried = MakeTrain(), *second = MakeTrain();
+
+	/* Not carried yet: nothing is on either part. */
+	CHECK(RVTransportGetPartCarriedTonnes(part_a) == 0);
+	CHECK(!RVTransportPartHoldsRoadVehicles(part_a));
+
+	carried->rv_transport_flags |= RVTF_TRANSPORTED;
+	RVTransportLinkCarried(carried, part_a->index, 7);
+	second->rv_transport_flags |= RVTF_TRANSPORTED;
+	RVTransportLinkCarried(second, part_a->index, 5);
+
+	CHECK(RVTransportGetPartCarriedTonnes(part_a) == 12);
+	CHECK(RVTransportGetPartCarriedTonnes(part_b) == 0);
+	CHECK(RVTransportPartHoldsRoadVehicles(part_a));
+	CHECK(RVTransportValidateWeightIndex());
+
+	/* Relink moves the contribution instead of duplicating it. */
+	RVTransportLinkCarried(second, part_b->index, 5);
+	CHECK(RVTransportGetPartCarriedTonnes(part_a) == 7);
+	CHECK(RVTransportGetPartCarriedTonnes(part_b) == 5);
+	CHECK(RVTransportValidateWeightIndex());
+
+	/* Re-linking with a new weight replaces the old one. */
+	RVTransportLinkCarried(carried, part_a->index, 3);
+	CHECK(RVTransportGetPartCarriedTonnes(part_a) == 3);
+	CHECK(RVTransportValidateWeightIndex());
+
+	RVTransportUnlinkCarried(carried);
+	RVTransportUnlinkCarried(second);
+	CHECK(RVTransportGetPartCarriedTonnes(part_a) == 0);
+	CHECK(RVTransportGetPartCarriedTonnes(part_b) == 0);
+	CHECK(!RVTransportPartHoldsRoadVehicles(part_a));
+	CHECK(RVTransportValidateWeightIndex());
 }
 
 TEST_CASE("Couple - early checkpoint survives order copy without changing coupling station")

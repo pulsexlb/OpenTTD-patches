@@ -1316,6 +1316,13 @@ Vehicle::~Vehicle()
 
 	if (this->index == VehicleID::Invalid()) return; // Temporary instances which were never added to the pool
 
+	/* RoRo: drop this vehicle's contribution to the carried-weight reverse index before the
+	 * pool id can be handed to another vehicle, otherwise that one would inherit its weight. */
+	{
+		extern void RVTransportUnlinkCarried(Vehicle *v);
+		RVTransportUnlinkCarried(this);
+	}
+
 	if (this->type != VehicleType::Effect) InvalidateVehicleTickCaches();
 
 	if (this->type == VehicleType::Disaster) RemoveFromOtherVehicleTickCache(this);
@@ -1684,6 +1691,14 @@ void VehicleTickMotion(Vehicle *v, Vehicle *front)
 
 void CallVehicleTicks()
 {
+	/* RoRo: the carried-weight reverse index is built by the savegame load path.
+	 * A new game never goes through it, so make sure it exists before the first
+	 * consist is recomputed. One branch per tick once it is built. */
+	{
+		extern void RVTransportRebuildWeightIndexIfNeeded();
+		RVTransportRebuildWeightIndexIfNeeded();
+	}
+
 	_vehicles_to_autoreplace.clear();
 	_vehicles_to_templatereplace.clear();
 	_vehicles_to_pay_repair.clear();
