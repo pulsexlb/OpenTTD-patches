@@ -17,7 +17,7 @@
  * Configuration for the incremental M/D/1 marginal-cost solver.
  */
 struct MCFIncrementalConfig {
-	uint32_t num_batches = 8;                     ///< Number of incremental batches k (controls intra-period accuracy).
+	uint32_t num_batches = 4;                     ///< Number of incremental batches k (Pareto optimum from engine benchmarks).
 	uint32_t default_queue_delay_scale = 0;       ///< Fallback half-headway scale a_e in ticks when timetable headway is unavailable.
 	uint64_t max_relaxation_budget = 128'000'000; ///< Deterministic workload cap; falls back to MCF1stPass if exceeded.
 	uint32_t max_threads = 0;                     ///< Intra-batch worker cap: 0 = auto (up to 4), 1 = force single-threaded.
