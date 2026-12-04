@@ -8406,7 +8406,7 @@ TEST_CASE_METHOD(TrainStatisticsFixture, "Underground track - a lower track and 
 {
 	const TileIndex tile = TileXY(30, 30);
 	company->avail_railtypes.Set(RAILTYPE_RAIL);
-	for (uint x = 29; x <= 31; ++x) {
+	for (uint x = 28; x <= 33; ++x) {
 		for (uint y = 29; y <= 31; ++y) SetTileHeight(TileXY(x, y), 3);
 	}
 	AutoRestoreBackup terraform_limit(company->terraform_limit, uint32_t{10} << 16);
@@ -8423,9 +8423,17 @@ TEST_CASE_METHOD(TrainStatisticsFixture, "Underground track - a lower track and 
 	CHECK(build({}).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 	CHECK(build(DoCommandFlag::Execute).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 	CHECK(_buried_tracks.empty());
-
+	const TileIndex start = TileXY(28, 30), end = TileXY(32, 30);
+	const auto drag = [&](DoCommandFlags flags) {
+		return CmdBuriedTrack(flags, end, start, RAILTYPE_RAIL, TRACK_X, -1, false);
+	};
+	CHECK(drag({}).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(drag(DoCommandFlag::Execute).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(_buried_tracks.empty());
 	_underground_corners.clear();
-	REQUIRE(build(DoCommandFlag::Execute).Succeeded());
+	REQUIRE(drag({}).Succeeded());
+	REQUIRE(drag(DoCommandFlag::Execute).Succeeded());
+	CHECK(_buried_tracks.size() == 5);
 	REQUIRE(FindBuriedTile(-1, tile) != _buried_tracks.end());
 	const auto lower = CmdLevelUnderground(DoCommandFlag::Execute, tile, tile, false, LevelMode::Lower, 0);
 	CHECK(lower.GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
