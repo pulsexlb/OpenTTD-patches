@@ -204,59 +204,66 @@ uint PushIncrementalPathFromParent(LinkGraphJob &job, NodeID source, NodeID dest
 }
 
 /**
- * Fallback unconstrained shortest-path push for demands that received zero flow across all batches
- * (mirrors MCF1stPass exception so FlowMapper creates flow edges for MCF2ndPass overflow routing).
+ * Compute unconstrained shortest-path tree once per source for seeding demands that received
+ * zero flow across all batches (mirrors MCF1stPass exception so FlowMapper creates flow edges
+ * for MCF2ndPass overflow routing).
  */
-uint PushUnconstrainedFallbackPath(LinkGraphJob &job, NodeID source, NodeID dest, uint amount)
+void RunUnconstrainedDijkstra(const ReadOnlyCostGraph &graph, NodeID source, std::vector<NodeID> &out_parent,
+		std::vector<uint64_t> &dist, std::vector<MarginalQueueItem> &heap)
 {
-	const uint16_t size = job.Size();
-	if (amount == 0 || source == dest) return 0;
-
-	std::vector<uint64_t> dist(size, INF_COST);
-	std::vector<NodeID> parent(size, INVALID_NODE);
-	std::vector<MarginalQueueItem> heap;
-	heap.reserve(size * 2);
+	std::fill(dist.begin(), dist.end(), INF_COST);
+	std::fill(out_parent.begin(), out_parent.end(), INVALID_NODE);
 	auto heap_comp = [](const MarginalQueueItem &a, const MarginalQueueItem &b) { return a > b; };
 
 	dist[source] = 0;
+	heap.clear();
 	heap.push_back({0, source});
+
+	const uint32_t *row_offset = graph.row_offset.data();
+	const NodeID *edge_to = graph.edge_to.data();
+	const uint32_t *edge_base = graph.edge_base_time.data();
+	const uint32_t *edge_cap = graph.edge_eff_cap.data();
+
 	while (!heap.empty()) {
 		std::pop_heap(heap.begin(), heap.end(), heap_comp);
 		const MarginalQueueItem top = heap.back();
 		heap.pop_back();
 		const NodeID u = top.node_id;
 		if (top.cost > dist[u]) continue;
-		if (u == dest) break;
 
-		for (const LinkGraphJob::Edge &edge : job[u].GetEdges()) {
-			const NodeID v = edge.To();
-			if (v == u || edge.Capacity() == 0) continue;
-			const uint64_t next_cost = top.cost + edge.DistanceAnno();
+		for (uint32_t ei = row_offset[u], ee = row_offset[u + 1]; ei < ee; ++ei) {
+			if (edge_cap[ei] == 0) continue;
+			const NodeID v = edge_to[ei];
+			const uint64_t next_cost = top.cost + edge_base[ei];
 			if (next_cost < dist[v]) {
 				dist[v] = next_cost;
-				parent[v] = u;
+				out_parent[v] = u;
 				heap.push_back({next_cost, v});
 				std::push_heap(heap.begin(), heap.end(), heap_comp);
 			}
 		}
 	}
+}
 
-	if (parent[dest] == INVALID_NODE) return 0;
+uint PushUnconstrainedFromParent(LinkGraphJob &job, NodeID source, NodeID dest, const std::vector<NodeID> &parent,
+		uint amount, std::vector<NodeID> &chain_scratch)
+{
+	if (amount == 0 || source == dest || parent[dest] == INVALID_NODE) return 0;
 
-	std::vector<NodeID> chain;
+	chain_scratch.clear();
 	for (NodeID cur = dest; cur != source; cur = parent[cur]) {
 		if (cur == INVALID_NODE) return 0;
-		chain.push_back(cur);
+		chain_scratch.push_back(cur);
 	}
-	chain.push_back(source);
-	std::reverse(chain.begin(), chain.end());
+	chain_scratch.push_back(source);
+	std::reverse(chain_scratch.begin(), chain_scratch.end());
 
 	job.path_allocator.SetParameters(sizeof(Path), (8192 - 32) / sizeof(Path));
 	Path *root = new (job.path_allocator.Allocate()) Path(source, true);
 	Path *prev = root;
-	for (size_t i = 1; i < chain.size(); ++i) {
-		NodeID u = chain[i - 1];
-		NodeID v = chain[i];
+	for (size_t i = 1; i < chain_scratch.size(); ++i) {
+		NodeID u = chain_scratch[i - 1];
+		NodeID v = chain_scratch[i];
 		LinkGraphJob::Edge &edge = job[u].GetEdgeTo(v);
 		Path *node_path = new (job.path_allocator.Allocate()) Path(v, false);
 		node_path->Fork(prev, edge.Capacity(), static_cast<int>(edge.Capacity()) - static_cast<int>(edge.Flow()), edge.DistanceAnno());
@@ -429,13 +436,25 @@ MCFIncrementalPass::MCFIncrementalPass(LinkGraphJob &job, MCFIncrementalConfig c
 	}
 
 	/* Ensure demands that received zero flow across all batches still seed one path
-	 * so FlowMapper creates flow edges for MCF2ndPass overflow distribution. */
+	 * so FlowMapper creates flow edges for MCF2ndPass overflow distribution.
+	 * Runs at most one unconstrained SSSP per source that actually has zero-flow demands. */
 	if (!job.IsJobAborted()) {
+		std::vector<NodeID> fb_parent(size);
 		for (NodeID source = 0; source < size; ++source) {
+			bool need_seed = false;
+			for (const LinkGraphJob::DemandAnnotation &anno : job[source].GetDemandAnnotations()) {
+				if (anno.unsatisfied_demand == anno.demand && anno.demand > 0) {
+					need_seed = true;
+					break;
+				}
+			}
+			if (!need_seed) continue;
+
+			RunUnconstrainedDijkstra(graph, source, fb_parent, main_dist, main_heap);
 			for (LinkGraphJob::DemandAnnotation &anno : job[source].GetDemandAnnotations()) {
 				if (anno.unsatisfied_demand == anno.demand && anno.demand > 0) {
 					const uint seed_amount = std::max<uint>(1, anno.demand / num_batches);
-					const uint pushed = PushUnconstrainedFallbackPath(job, source, anno.dest, seed_amount);
+					const uint pushed = PushUnconstrainedFromParent(job, source, anno.dest, fb_parent, seed_amount, chain_scratch);
 					if (pushed > 0) {
 						dbg_assert(pushed <= anno.unsatisfied_demand);
 						anno.unsatisfied_demand -= pushed;
