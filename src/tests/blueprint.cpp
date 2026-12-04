@@ -1283,7 +1283,10 @@ TEST_CASE_METHOD(BlueprintRestrictionFixture, "Blueprint - restriction programs 
 	CHECK(signal.restriction_items.empty());
 	CHECK(signal.restriction_labels.empty());
 	CHECK(signal.restriction_tiles.empty());
-	CHECK(data.blueprint.width == 2);
+	/* The copied area is two tiles wide, but nothing records the second tile any
+	 * more: a restriction tile reference used to extend the blueprint bounds, and
+	 * those are no longer copied. */
+	CHECK(data.blueprint.width == 1);
 	TraceRestrictRemoveProgramMapping(MakeTraceRestrictRefId(source, TRACK_X));
 	std::vector<uint8_t> bytes;
 	data.Serialise(BufferSerialisationRef(bytes));

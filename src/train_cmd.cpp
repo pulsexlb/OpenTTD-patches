@@ -5010,6 +5010,20 @@ static void UnreserveBridgeTunnelTile(TileIndex tile)
 }
 
 /**
+ * Whether any train other than \a v currently stands on the platform \a tile
+ * belongs to.
+ *
+ * \a v itself is ignored because it is leaving the platform at exactly this
+ * point and is still indexed on it. Carried (hidden) vehicles and wrecks are
+ * ignored too: they are not on the rail network and must not keep a platform
+ * marked as occupied.
+ *
+ * Defined further down; declared here because clearing a platform reservation
+ * has to re-derive it from occupancy.
+ */
+static bool IsRailStationPlatformOccupiedByOther(const Train *v, TileIndex tile);
+
+/**
  * Clear the reservation of \a tile that was just left by a wagon on \a track_dir.
  * @param v %Train owning the reservation.
  * @param tile Tile with reservation to clear.
@@ -5048,9 +5062,20 @@ static void ClearPathReservation(const Train *v, TileIndex tile, Trackdir track_
 		/* If the new tile is not a further tile of the same station, we
 		 * clear the reservation for the whole platform. */
 		if (!IsCompatibleTrainStationTile(new_tile, tile)) {
-			if (IsRailStationPlatformFree(v, tile, ReverseDiagDir(dir))) {
-				SetRailStationPlatformReservation(tile, ReverseDiagDir(dir), false);
-			}
+			/* Whether the platform stays reserved must follow whether another
+			 * train is actually standing on it. Skipping the update while
+			 * another consist occupies the platform used to leave the bit set
+			 * forever when that consist never ran this branch itself (it
+			 * reversed, was decoupled or was removed on the platform), which
+			 * then blocked every follower permanently.
+			 *
+			 * This still ignores this consist itself -- it is leaving right now
+			 * and is still indexed on the platform -- as well as carried
+			 * (hidden) vehicles and wrecks, exactly like the occupancy test
+			 * used before. Re-deriving it from occupancy is deterministic, so
+			 * all network peers agree. */
+			const bool occupied = IsRailStationPlatformOccupiedByOther(v, tile);
+			SetRailStationPlatformReservation(tile, ReverseDiagDir(dir), occupied);
 		}
 	} else {
 		/* Any other tile */
@@ -5072,6 +5097,13 @@ static void ClearPathReservation(const Train *v, TileIndex tile, Trackdir track_
  * only dropped when nothing occupies the platform and no train's reserved path
  * can reach it, and the caller then retries the waiting position once.
  *
+ * The reachability test walks outward from the platform along reserved track
+ * instead of scanning every train, so its cost is bounded by the length of the
+ * reserved run in front of the platform rather than by the size of the map. The
+ * walk is deliberately conservative: anything it cannot decide -- an unexpected
+ * tile type, a track it cannot follow, or a run longer than the bound -- makes
+ * it keep the reservation.
+ *
  * @param tile A station tile whose reservation blocks the waiting position.
  * @return true if a stale reservation was cleared.
  */
@@ -5090,46 +5122,61 @@ bool TryClearOrphanedStationPlatform(TileIndex tile)
 		}
 	}
 
-	/* Reachability: every tile on some train's reserved path. Following a track
-	 * needs that train's compatible rail types, so each queue entry carries the
-	 * train it was reached from. */
-	std::unordered_set<uint32_t> reachable;
+	/* Walk the reserved run outward from the platform, in both directions, and
+	 * look for a train it belongs to. A reservation is only orphaned when the
+	 * whole connected reserved run ends without reaching any vehicle. */
+	static constexpr uint RESERVED_RUN_LIMIT = 4096;
+
+	std::unordered_set<uint32_t> seen;
 	std::vector<TileIndex> queue;
-	std::vector<const Train *> queue_train;
 
-	auto seed = [&](const Train *t, TileIndex t2) {
-		if (!IsValidTile(t2)) return;
-		if (!reachable.insert(t2.base()).second) return;
-		queue.push_back(t2);
-		queue_train.push_back(t);
+	/* Seed with the platform itself plus the tiles just outside both of its ends,
+	 * which is where a train reserving the platform would come from. */
+	auto seed = [&](TileIndex t) {
+		if (!IsValidTile(t)) return;
+		if (!seen.insert(t.base()).second) return;
+		queue.push_back(t);
 	};
-
-	for (const Train *t : Train::Iterate()) {
-		if (!IsValidTile(t->tile)) continue;
-		seed(t, t->tile);
-		const Trackdir td = t->GetVehicleTrackdir();
-		if (!IsValidTrackdir(td)) continue;
-		CFollowTrackRail front_ft(t, t->GetIndirectCompatibleRailTypes());
-		if (front_ft.Follow(t->tile, td)) seed(t, front_ft.new_tile);
+	seed(tile);
+	for (DiagDirection d : {dir, ReverseDiagDir(dir)}) {
+		TileIndex edge = tile;
+		while (IsCompatibleTrainStationTile(TileAddByDiagDir(edge, d), tile)) edge = TileAddByDiagDir(edge, d);
+		seed(TileAddByDiagDir(edge, d));
 	}
 
 	for (size_t i = 0; i < queue.size(); i++) {
-		if (reachable.size() > 200000) break;
+		if (seen.size() > RESERVED_RUN_LIMIT) return false; // too large to decide: keep the reservation
+
 		const TileIndex t = queue[i];
-		const Train *from = queue_train[i];
-		TrackBits bits = GetReservedTrackbits(t);
-		while (bits != TRACK_BIT_NONE) {
-			const Track track = RemoveFirstTrack(&bits);
+		if (t != tile && !IsCompatibleTrainStationTile(t, tile)) {
+			for (const Train *u : VehiclesOnTile<VehicleType::Train>(t)) {
+				if (!u->vehstatus.Test(VehState::Hidden)) return false; // a train owns this run
+			}
+		}
+
+		const TrackBits bits = GetReservedTrackbits(t);
+		if (bits == TRACK_BIT_NONE) continue;
+
+		/* Following a track needs compatible rail types. Use the rail type of the
+		 * tile being left, so the walk stays valid for whatever train reserved it;
+		 * if that cannot be determined the walk stops and the reservation is kept. */
+		const RailType rail_type = GetTileRailTypeByTrackBit(t, bits);
+		if (rail_type == INVALID_RAILTYPE) continue;
+		const RailTypes compatible = GetAllCompatibleRailTypes(RailTypes{rail_type});
+
+		TrackBits remaining = bits;
+		while (remaining != TRACK_BIT_NONE) {
+			const Track track = RemoveFirstTrack(&remaining);
 			for (Trackdir td : {TrackToTrackdir(track), ReverseTrackdir(TrackToTrackdir(track))}) {
-				CFollowTrackRail ft(from, from->GetIndirectCompatibleRailTypes());
+				CFollowTrackRail ft(GetTileOwner(t), compatible);
 				if (!ft.Follow(t, td)) continue;
 				if (!HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits))) continue;
-				seed(from, ft.new_tile);
+				seed(ft.new_tile);
 			}
 		}
 	}
 
-	if (reachable.find(tile.base()) != reachable.end()) return false;
+	if (seen.size() > RESERVED_RUN_LIMIT) return false;
 
 	SetRailStationPlatformReservation(tile, dir, false);
 	SetRailStationPlatformReservation(tile, ReverseDiagDir(dir), false);
@@ -11187,6 +11234,38 @@ static bool IsRailStationPlatformOccupied(TileIndex tile)
 	}
 	for (TileIndex t = tile + delta; IsCompatibleTrainStationTile(t, tile); t += delta) {
 		if (GetFirstVehicleOnTile(t, VehicleType::Train) != nullptr) return true;
+	}
+
+	return false;
+}
+
+/**
+ * Whether a train other than \a v stands on the platform \a tile belongs to.
+ *
+ * Same walk as IsRailStationPlatformOccupied(), but it ignores \a v's own
+ * consist, carried (hidden) vehicles and wrecks, so a leaving train does not
+ * see itself as occupying the platform it is leaving.
+ */
+static bool IsRailStationPlatformOccupiedByOther(const Train *v, TileIndex tile)
+{
+	TileIndexDiff delta = TileOffsByAxis(GetRailStationAxis(tile));
+	const VehicleID self = v->Primary()->index;
+
+	auto occupied = [&](TileIndex t) {
+		for (const Train *u : VehiclesOnTile<VehicleType::Train>(t)) {
+			if (u->vehstatus.Test(VehState::Crashed)) continue;
+			if (u->vehstatus.Test(VehState::Hidden)) continue;
+			if (u->Primary()->index == self) continue;
+			return true;
+		}
+		return false;
+	};
+
+	for (TileIndex t = tile; IsCompatibleTrainStationTile(t, tile); t -= delta) {
+		if (occupied(t)) return true;
+	}
+	for (TileIndex t = tile + delta; IsCompatibleTrainStationTile(t, tile); t += delta) {
+		if (occupied(t)) return true;
 	}
 
 	return false;
