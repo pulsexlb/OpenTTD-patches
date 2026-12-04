@@ -291,7 +291,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_AIRCRAFT_LANDING_BRAKE, XSCF_NULL, 1, 1, "aircraft_landing_brake", nullptr, nullptr, nullptr },
 	{ XSLFI_UNDERGROUND_RAIL, XSCF_NULL, 12, 14, "underground_rail", nullptr, nullptr, nullptr },
 	{ XSLFI_BRIDGE_PLATFORMS, XSCF_NULL, 7, 7, "bridge_platforms", nullptr, nullptr, nullptr },
-	{ XSLFI_PASSENGER_DESTINATIONS, XSCF_NULL, 14, 14, "passenger_destinations", nullptr, nullptr, nullptr },
+	{ XSLFI_PASSENGER_DESTINATIONS, XSCF_NULL, 15, 15, "passenger_destinations", nullptr, nullptr, nullptr },
 	{ XSLFI_AIRPORT_GRF_TILES, XSCF_NULL, 3, 3, "airport_grf_tiles", nullptr, nullptr, nullptr },
 };
 

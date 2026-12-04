@@ -27,7 +27,6 @@
 
 #include "saveload.h"
 #include "saveload_buffer.h"
-#include "fare_seats_sl.h"
 
 #include "table/strings.h"
 
@@ -462,13 +461,11 @@ public:
 };
 
 struct CompanyFareTemplatesHandler final : public TypedSaveLoadStructHandler<CompanyFareTemplatesHandler, CompanyProperties> {
-	using Seats = FareSeatsHandler<FareTemplate, [](FareTemplate &item) -> FareSeating & { return item.seating; }>;
 	NamedSaveLoadTable GetDescription() const override
 	{
 		static const NamedSaveLoad description[] = {
 			NSLT("name", SLE_SSTR(FareTemplate, name, SLE_STR)),
-			NSLT("rates", SLE_ARR(FareTemplate, rates, SLE_UINT16, std::size(FareTemplate::fields))),
-			NSLT_STRUCTLIST<Seats>("comfort_levels", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 12)),
+			NSLT("rate", SLE_VAR(FareTemplate, rate, SLE_UINT16)),
 		};
 		return description;
 	}

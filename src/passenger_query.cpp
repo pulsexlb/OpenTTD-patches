@@ -403,10 +403,8 @@ int32_t QuoteRoute(const Snapshot &snapshot, const std::vector<Forecast> &foreca
 		if (snapshot.price_routes && from.jumps != to.jumps) return -1;
 		const uint length = snapshot.price_routes ? ClampTo<uint>((to.order < from.order ? plan.mileage.back() : 0) + plan.mileage[to.order] - plan.mileage[from.order]) :
 				std::max(1U, FareDistance(snapshot.terminals.at(from.station), snapshot.terminals.at(to.station)));
-		const uint speed = from.timed && to.timed && to.arrival > from.departure ? ClampTo<uint>(uint64_t(length) * 2048 / (to.arrival - from.departure)) : 0;
 		auto rate = [&](uint value) {
-			if (carrier.uses_fare_template) return carrier.tariff.Price(value, speed, company, &plan.tariff, carrier.template_seat);
-			return plan.tariff.Quote(value, speed, company, carrier.tariff);
+			return carrier.tariff.Price(value, CARGO_AGING_TICKS, company, &plan.tariff);
 		};
 		if (snapshot.price_routes) {
 			if (distance + length > UINT_MAX) return snapshot.reference_fare;

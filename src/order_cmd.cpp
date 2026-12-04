@@ -5104,7 +5104,7 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 			if (flags.Test(DoCommandFlag::Execute)) {
 				/* Snapshot before deleting destination orders: its old list may be the source's home. */
 				const bool reset_order_indices = ShouldResetOrderIndicesOnOrderCopy(src_orders, dst);
-				const ScheduleTariff tariff = src_orders ? src_orders->passenger_tariff : ScheduleTariff{};
+				const PassengerTariff tariff = src_orders ? src_orders->passenger_tariff : PassengerTariff{};
 				std::vector<Order> dst_orders;
 				std::vector<DispatchSchedule> dispatch_schedules;
 				if (src_orders != nullptr) {

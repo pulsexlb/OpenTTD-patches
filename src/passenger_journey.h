@@ -230,6 +230,7 @@ void RefreshEditedDepartureTickets(OrderListID schedule, VehicleOrderID call, co
 void FollowPassengerSchedule(VehicleID previous, const Train *successor);
 bool IsPassengerTerminal(const Station &station);
 uint PassengerFareDistance(const Station &from, const Station &to);
+uint PassengerFareAgingPeriod(const Vehicle *v);
 std::optional<uint32_t> PassengerBookedDistance(const Vehicle &v, VehicleOrderID call, StationID from, StationID to);
 std::optional<Money> EstimatePassengerLegFare(const Vehicle &train, VehicleOrderID call, const Station &from, const Station &to);
 bool IsPassengerBoardingAt(const Vehicle &vehicle, StationID station);

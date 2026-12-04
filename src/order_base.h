@@ -1840,7 +1840,7 @@ public:
 	/** Destructor. Invalidates OrderList for re-usage by the pool. */
 	~OrderList() {}
 
-	ScheduleTariff passenger_tariff{}; ///< Shared by services sold against this specific plan.
+	PassengerTariff passenger_tariff{}; ///< Shared by services sold against this specific plan.
 	static void PostDestructor(size_t index);
 
 	void CopyOrderListContents(const OrderList &other);

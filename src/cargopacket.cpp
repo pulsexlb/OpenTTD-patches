@@ -362,6 +362,7 @@ void CargoPacket::LockThroughFare(const Station &from, const Vehicle *carrier, S
 	 * even if a connecting service has not yet chosen a particular gateway. */
 	const uint distance = PassengerFareDistance(from, *to);
 	if (!carrier) carrier = Vehicle::GetIfValid(this->ticket.train);
+	const uint aging = PassengerFareAgingPeriod(carrier);
 	if (_settings_game.linkgraph.passenger_route_fares && carrier) {
 		/* A walk-up may know only its first ride. Lock that ride and the
 		 * remaining station distance now, without inventing a later itinerary. */
@@ -376,8 +377,8 @@ void CargoPacket::LockThroughFare(const Station &from, const Vehicle *carrier, S
 		if (!known && rest == 0) first = distance;
 		this->through_distance = ClampTo<uint32_t>(uint64_t(first) + rest);
 		const PassengerTariff defaults;
-		const uint64_t initial = Company::Get(carrier->owner)->QuotePassengerFare(first, 0, carrier->passenger_tariff, carrier->orders ? &carrier->orders->passenger_tariff : nullptr);
-		const uint64_t remainder = defaults.Price(this->through_distance, 0, defaults) - defaults.Price(first, 0, defaults);
+		const uint64_t initial = Company::Get(carrier->owner)->QuotePassengerFare(first, aging, carrier->passenger_tariff, carrier->orders ? &carrier->orders->passenger_tariff : nullptr);
+		const uint64_t remainder = defaults.Price(this->through_distance, aging, defaults) - defaults.Price(first, aging, defaults);
 		this->through_fare = ClampTo<int32_t>((initial + remainder + 50) / 100);
 		if (rest && change) {
 			const auto share = std::min<uint32_t>(this->through_fare, ClampTo<uint32_t>((initial + 50) / 100));
@@ -385,7 +386,11 @@ void CargoPacket::LockThroughFare(const Station &from, const Vehicle *carrier, S
 		}
 		return;
 	}
-	const Money price = GetTransportedGoodsIncome(1, distance, ClampTo<uint16_t>(distance * 16 / CARGO_AGING_TICKS), GetCargoTypeByLabel(CT_PASSENGERS));
+	/* No itinerary yet: price the whole distance at the operator's own rate, or at
+	 * the default rate when the passenger has not boarded anything we know of. */
+	const PassengerTariff default_rates;
+	const PassengerTariff &company_rates = carrier != nullptr ? Company::Get(carrier->owner)->passenger_tariff : default_rates;
+	const Money price = Money(ClampTo<int32_t>((PassengerTariff{}.Price(distance, aging, company_rates) + 50) / 100));
 	this->through_fare = ClampTo<int32_t>(std::max<int64_t>(0, price.base()));
 	/* A walk-up or a CargoDist first hop can lack a complete bookable itinerary.
 	 * Quote the known operator's portion and use the ordinary fare for the rest. */
@@ -398,7 +403,7 @@ void CargoPacket::LockThroughFare(const Station &from, const Vehicle *carrier, S
 	if (alight == StationID::Invalid() && CanContinuePassengerLeg(*carrier, to->index, GetCargoTypeByLabel(CT_PASSENGERS))) alight = to->index;
 	const Station *change = Station::GetIfValid(alight);
 	if (change == nullptr || change == &from) return;
-	const uint64_t rate = Company::Get(carrier->owner)->QuotePassengerFare(distance, 0, carrier->passenger_tariff, plan ? &plan->passenger_tariff : nullptr);
+	const uint64_t rate = Company::Get(carrier->owner)->QuotePassengerFare(distance, aging, carrier->passenger_tariff, plan ? &plan->passenger_tariff : nullptr);
 	const uint64_t first = std::max(1U, DistanceManhattan(from.xy, change->xy));
 	const uint64_t rest = (change == to) ? 0 : std::max(1U, DistanceManhattan(change->xy, to->xy));
 	const uint64_t divisor = (first + rest) * 100;

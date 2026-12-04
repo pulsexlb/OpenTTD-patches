@@ -800,7 +800,6 @@ enum class Commands : uint16_t {
 	SetPassengerTariff,                     ///< Edit a company or individual train tariff.
 	SetScheduleTariff,                      ///< Edit the fare of a specific shared order list.
 	ManageFareTemplate,                     ///< Save a company's fare template or apply it to an order list.
-	EditFareSeat,                           ///< Edit the comfort levels offered by an order list.
 	CompanyFareTemplate,                    ///< Manage a company's named fare templates.
 	SelectTrainFareTemplate,                ///< Select the fare template used for future ticket sales.
 	BridgePlatform,                         ///< Build or remove a platform on an existing railway bridge.

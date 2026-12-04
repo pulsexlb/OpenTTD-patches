@@ -37,7 +37,7 @@ struct PassengerQuerySnapshot {
 		std::vector<Step> orders;
 		std::vector<DispatchSchedule> dispatch;
 		std::vector<uint64_t> mileage;
-		ScheduleTariff tariff;
+		PassengerTariff tariff;
 	};
 
 	struct ExecutedPlan {
