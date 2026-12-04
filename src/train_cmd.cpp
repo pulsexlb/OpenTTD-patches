@@ -7200,7 +7200,19 @@ static bool IsReservationLookAheadLongEnough(const Train *v, const ChooseTrainTr
 
 	if (v->lookahead->lookahead_end_position <= v->lookahead->reservation_end_position && _settings_game.vehicle.realistic_braking_aspect_limited == TRBALM_ON &&
 			v->lookahead->reservation_end_position > v->lookahead->current_position + 24) {
-		return true;
+		/* The bridge may be clear to its far ramp, with a visible green exit,
+		 * while the actual PBS reservation ends inside the bridge. Once the
+		 * train needs braking room, let the normal exit transaction try to
+		 * extend it. The signal sighting limit still governs the new path. */
+		const auto &ahead = *v->lookahead;
+		const Train *front = v->GetMovingFront();
+		if (ahead.lookahead_end_position != ahead.reservation_end_position || front->track != TRACK_BIT_WORMHOLE ||
+				front->tile != ahead.reservation_end_tile || !IsBridgeTile(front->tile) ||
+				!ahead.flags.Test(TrainReservationLookAheadFlag::TunnelBridgeExitFree)) return true;
+		const TileIndex exit = GetOtherBridgeEnd(front->tile);
+		if (!IsTunnelBridgeSignalSimulationExit(exit) || !IsTunnelBridgeEffectivelyPBS(exit) ||
+				HasAcrossTunnelBridgeReservation(exit) || GetTunnelBridgeExitSignalState(exit) != SignalState::Green ||
+				HasReservationBrakingRoom(v, ReservationRetryMargin(v))) return true;
 	}
 
 	TrainDecelerationStats stats(v, v->lookahead->cached_zpos);

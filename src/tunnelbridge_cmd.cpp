@@ -1449,6 +1449,19 @@ static void PlaceSurfaceRailPortal(TileIndex tile, CompanyID owner, uint32_t rai
 	_unfinished_portals.emplace(tile, rail_label);
 }
 
+/** Check the deck and supports above the surface opening of an underground railway. */
+static bool HasUndergroundPortalBridgeClearance(TileIndex tile, DiagDirection uphill)
+{
+	if (!IsBridgeAbove(tile)) return true;
+	const auto bridge = GetBridgeAboveInfo(tile);
+	if (bridge.height <= GetTileMaxZ(tile)) return false;
+
+	/* As for an uncovered rail platform, supports across the two track ends
+	 * obstruct the railway. Supports at the corners leave the opening clear. */
+	const auto track_ends = DiagDirToAxis(uphill) == Axis::X ? BPPF_EDGE_NE | BPPF_EDGE_SW : BPPF_EDGE_NW | BPPF_EDGE_SE;
+	return (GetBridgeTilePillarFlags(tile, bridge) & track_ends) == 0;
+}
+
 /** An isolated entrance occupies its slope, but offers no train path until rails reach another entrance. */
 CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t type, int16_t level)
 {
@@ -1488,7 +1501,8 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 		}
 		return cost;
 	}
-	if (GetInclinedSlopeDirection(GetTileSlope(tile)) == DiagDirection::Invalid || HasTileWaterGround(tile) || IsBridgeAbove(tile) ||
+	const auto uphill = GetInclinedSlopeDirection(GetTileSlope(tile));
+	if (uphill == DiagDirection::Invalid || HasTileWaterGround(tile) || !HasUndergroundPortalBridgeClearance(tile, uphill) ||
 			_unfinished_portals.contains(tile) || IsTileType(tile, TileType::TunnelBridge) || IsTunnelInWay(tile, GetTileZ(tile))) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
 	auto clear = Command<Commands::LandscapeClear>::Do(flags, tile);
 	if (clear.Failed()) return clear;
@@ -2180,7 +2194,8 @@ CommandCost CmdUndergroundRail(DoCommandFlags flags, TileIndex start, TileIndex 
 			if (!IsTileOwner(tile, _current_company) || !IsTileType(tile, TileType::Object)) return CMD_ERROR;
 			continue;
 		}
-		if (HasTileWaterGround(tile) || IsBridgeAbove(tile) || IsTileType(tile, TileType::TunnelBridge)) return CMD_ERROR;
+		if (HasTileWaterGround(tile) || IsTileType(tile, TileType::TunnelBridge) ||
+				!HasUndergroundPortalBridgeClearance(tile, GetInclinedSlopeDirection(GetTileSlope(tile)))) return CMD_ERROR;
 		CommandCost clear = Command<Commands::LandscapeClear>::Do(flags, tile);
 		if (clear.Failed()) return clear;
 		cost.AddCost(clear.GetCost());

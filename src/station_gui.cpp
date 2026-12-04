@@ -3624,7 +3624,7 @@ static constexpr NWidgetPart ticket_query_widgets[] = {
 	EndContainer(),
 	NWidget(WWT_PANEL, Colours::Grey), NWidget(WWT_TEXT, Colours::Grey, TQ_STAMP), SetStringTip(STR_EMPTY), SetFill(1, 0), SetResize(1, 0), EndContainer(),
 	NWidget(NWID_HORIZONTAL),
-		NWidget(WWT_PANEL, Colours::Grey, TQ_LIST), SetMinimalSize(500, 130), SetResize(1, 1), EndContainer(),
+		NWidget(WWT_PANEL, Colours::Grey, TQ_LIST), SetMinimalSize(500, 130), SetResize(1, 1), SetScrollbar(TQ_SCROLL), EndContainer(),
 		NWidget(NWID_VSCROLLBAR, Colours::Grey, TQ_SCROLL),
 	EndContainer(),
 	NWidget(NWID_HORIZONTAL), NWidget(WWT_PANEL, Colours::Grey), SetFill(1, 0), SetResize(1, 0), EndContainer(), NWidget(WWT_RESIZEBOX, Colours::Grey), EndContainer(),
