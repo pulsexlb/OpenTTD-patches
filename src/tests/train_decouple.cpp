@@ -47,6 +47,7 @@
 #include "../terraform_cmd.h"
 #include "../signal_func.h"
 #include "../bridge_map.h"
+#include "../bridge.h"
 #include "../tunnel_base.h"
 #include "../tunnelbridge_cmd.h"
 #include "../tunnelbridge.h"
@@ -8646,6 +8647,72 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Rail tunnel construction requires expli
 	REQUIRE(IsRailTunnelTile(native_in));
 	CHECK(GetOtherTunnelEnd(native_in) == native_out);
 	CHECK(FindUndergroundConnections(entrance).exits.contains(exit));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground portals respect overhead bridge clearance")
+{
+	const Axis tunnel_axis = GENERATE(Axis::X, Axis::Y);
+	const auto along_tunnel = [tunnel_axis](uint along, uint across) {
+		return tunnel_axis == Axis::X ? TileXY(along, across) : TileXY(across, along);
+	};
+	const TileIndex entrance = along_tunnel(10, 18), exit = along_tunnel(20, 18);
+	for (uint along = 11; along <= 20; ++along) {
+		for (uint across : {18u, 19u}) SetTileHeight(along_tunnel(along, across), 1);
+	}
+	const Axis bridge_axis = tunnel_axis == Axis::X ? Axis::Y : Axis::X;
+	const TileIndex north = along_tunnel(10, 15), south = along_tunnel(10, 22);
+	const auto bridge_dir = AxisToDiagDir(bridge_axis);
+	MakeRailBridgeRamp(north, _current_company, 0, bridge_dir, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(south, _current_company, 0, ReverseDiagDir(bridge_dir), RAILTYPE_RAIL, false);
+	for (uint across = 16; across < 22; ++across) SetBridgeMiddle(along_tunnel(10, across), bridge_axis);
+	AutoRestoreBackup bridge_spec(_bridge[0], _bridge[0]);
+	_bridge[0].ctrl_flags = 0;
+	std::ranges::fill(_bridge[0].pillar_flags, 0);
+	Town::Create()->xy = along_tunnel(8, 24);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto cleanup = scope_guard([] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Company::Get(_current_company)->clear_limit = 20u << 16;
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup tunnel_limit(_settings_game.construction.max_tunnel_length, uint16_t{20});
+	const auto exec = DoCommandFlag::Execute;
+	CHECK(CmdUndergroundPortal({}, entrance, RAILTYPE_RAIL, INT16_MIN).Failed());
+	CHECK(CmdUndergroundPortal(exec, entrance, RAILTYPE_RAIL, INT16_MIN).Failed());
+	CHECK(CmdUndergroundRail({}, entrance, exit, RAILTYPE_RAIL).Failed());
+	CHECK(_unfinished_portals.empty());
+	CHECK(_buried_tracks.empty());
+
+	const auto raise_ramp = [&](uint across, uint height) {
+		for (uint a : {10u, 11u}) for (uint b : {across, across + 1}) SetTileHeight(along_tunnel(a, b), height);
+	};
+	for (uint height : {1u, 3u}) {
+		raise_ramp(15, height);
+		raise_ramp(22, height);
+		CHECK(CmdUndergroundPortal({}, entrance, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+		CHECK(CmdUndergroundRail({}, entrance, exit, RAILTYPE_RAIL).Succeeded());
+		CHECK(_unfinished_portals.empty());
+	}
+	std::ranges::fill(_bridge[0].pillar_flags, tunnel_axis == Axis::X ? BPPF_EDGE_NE : BPPF_EDGE_NW);
+	CHECK(CmdUndergroundPortal(exec, entrance, RAILTYPE_RAIL, INT16_MIN).Failed());
+	CHECK(_unfinished_portals.empty());
+	std::ranges::fill(_bridge[0].pillar_flags, BPPF_CORNER_N);
+	REQUIRE(CmdUndergroundPortal(exec, entrance, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+	REQUIRE(CmdUndergroundPortal(exec, exit, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+	const Track track = tunnel_axis == Axis::X ? TRACK_X : TRACK_Y;
+	REQUIRE(CmdBuriedTrack(exec, along_tunnel(19, 18), along_tunnel(11, 18), RAILTYPE_RAIL, track, 0, false).Succeeded());
+	CHECK(FindUndergroundConnections(entrance).exits.contains(exit));
+	CHECK(FindUndergroundConnections(exit).exits.contains(entrance));
+	REQUIRE(CmdUndergroundRail(exec, entrance, exit, RAILTYPE_RAIL).Succeeded());
+	CHECK(IsRailTunnelTile(entrance));
+	CHECK(GetOtherTunnelEnd(entrance) == exit);
+	CHECK(IsBridgeAbove(entrance));
+	CHECK(GetOtherBridgeEnd(north) == south);
 }
 
 TEST_CASE_METHOD(AutomaticYieldFixture, "A tunnel release retries migration between periodic passes")
