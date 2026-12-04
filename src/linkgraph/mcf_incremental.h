@@ -19,7 +19,9 @@
 struct MCFIncrementalConfig {
 	uint32_t num_batches = 8;                     ///< Number of incremental batches k (controls intra-period accuracy).
 	uint32_t default_queue_delay_scale = 0;       ///< Fallback half-headway scale a_e in ticks when timetable headway is unavailable.
-	uint64_t max_relaxation_budget = 64'000'000;  ///< Deterministic workload cap; falls back to MCF1stPass if exceeded.
+	uint64_t max_relaxation_budget = 128'000'000; ///< Deterministic workload cap; falls back to MCF1stPass if exceeded.
+	uint32_t max_threads = 0;                     ///< Intra-batch worker cap: 0 = auto (up to 4), 1 = force single-threaded.
+	uint32_t parallel_min_sources = 128;          ///< Minimum active source count per batch before spawning worker threads.
 	bool enable_for_freight = false;              ///< Apply queueing delay to non-express freight cargoes.
 };
 
@@ -55,7 +57,9 @@ struct EffectiveCapacityModel {
 
 /**
  * First-pass MCF replacement using deterministic k-batch incremental assignment
- * with fixed-point M/D/1 queueing marginal social costs and per-batch hard capacity truncation.
+ * with fixed-point M/D/1 queueing marginal social costs, double-buffered read-only
+ * CSR cost snapshots, optional intra-batch parallel Dijkstra, and per-batch serial
+ * NodeID-ordered hard capacity truncation.
  *
  * Unsatisfied overflow demand (when total demand exceeds feasible network capacity)
  * is left untouched for MCF2ndPass to distribute proportionally across active paths.
