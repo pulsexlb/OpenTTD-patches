@@ -12,6 +12,7 @@
 #include "init.h"
 #include "demands.h"
 #include "mcf.h"
+#include "mcf_incremental.h"
 #include "flowmapper.h"
 #include "../framerate_type.h"
 #include "../command_func.h"
@@ -213,7 +214,7 @@ LinkGraphSchedule::LinkGraphSchedule()
 {
 	this->handlers[0] = std::make_unique<InitHandler>();
 	this->handlers[1] = std::make_unique<DemandHandler>();
-	this->handlers[2] = std::make_unique<MCFHandler<MCF1stPass>>();
+	this->handlers[2] = std::make_unique<MCFFirstPassSelector>();
 	this->handlers[3] = std::make_unique<FlowMapper>(false);
 	this->handlers[4] = std::make_unique<MCFHandler<MCF2ndPass>>();
 	this->handlers[5] = std::make_unique<FlowMapper>(true);
