@@ -77,7 +77,6 @@ static bool RespaceVehicleTo(Train *v, const Train *target, int offset, bool tri
 static Train *GetClaimedCoupleTarget(const Train *moving);
 
 #include "underground_reservation.h"
-#include "legacy_tunnel_migration.h"
 #include "underground_detector.h"
 #include "safeguards.h"
 
@@ -6204,7 +6203,6 @@ static void ClearPathReservation(const Train *v, TileIndex tile, Trackdir track_
 {
 	if (IsTileType(tile, TileType::TunnelBridge)) {
 		if (IsTrackAcrossTunnelBridge(tile, TrackdirToTrack(track_dir))) {
-			if (tunbridge_clear_unsignaled_other_end) QueueLegacyTunnelMigrationOnRailRelease(tile);
 			if (!IsTunnelBridgeWithSignalSimulation(tile)) {
 				if (tunbridge_clear_unsignaled_other_end) TryClearUnsignalledRailTunnelBridgeReservation(tile, v);
 				return;
@@ -13577,7 +13575,6 @@ static void DeleteLastWagon(Train *v)
 
 	delete v;
 	v = nullptr; // make sure nobody will try to read 'v' anymore
-	if (IsRailTunnelTile(tile)) QueueLegacyTunnelMigrationOnRailRelease(tile);
 
 	const Track track = trackbits == TRACK_BIT_NONE ? INVALID_TRACK : TrackBitsToTrack(trackbits);
 	if (across_unsignalled) {

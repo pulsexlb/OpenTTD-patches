@@ -2930,6 +2930,9 @@ protected:
 		REQUIRE(Company::GetNumItems() == 0);
 		REQUIRE(TraceRestrictSlot::GetNumItems() == 0);
 		REQUIRE(_tracerestrictprogram_mapping.empty());
+		/* A different test map must never inherit tile IDs queued for signal updates. */
+		extern void ResetSignalUpdateSets();
+		ResetSignalUpdateSets();
 		ResetVehicleHash();
 		AllocateMap(map_width, 64);
 		_current_company = Company::Create()->index;
@@ -8755,11 +8758,14 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A tunnel release retries migration betw
 	CHECK(HasTunnelReservation(exit));
 	REQUIRE(TryReserveRailTrack(approach, TRACK_X));
 	UnreserveRailTrack(exit, TRACK_X);
+	CHECK(_legacy_tunnel_migration_retries.empty());
+	QueueLegacyTunnelMigrationOnRailRelease(exit);
 	MigrateLegacyRailTunnels(false);
 	REQUIRE(Tunnel::IsValidID(id));
 	CHECK(HasReservedTracks(approach, TRACK_BIT_X));
 
 	UnreserveRailTrack(approach, TRACK_X);
+	CHECK(_legacy_tunnel_migration_retries.empty());
 	QueueLegacyTunnelMigrationOnRailRelease(exit);
 	REQUIRE(_legacy_tunnel_migration_retries.size() == 1);
 	{
