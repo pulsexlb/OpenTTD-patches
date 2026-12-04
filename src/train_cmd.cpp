@@ -11,6 +11,7 @@
 #include "depot_base.h"
 #include <map>
 #include <set>
+#include <unordered_set>
 #include "error.h"
 #include "articulated_vehicles.h"
 #include "command_func.h"
@@ -5055,6 +5056,86 @@ static void ClearPathReservation(const Train *v, TileIndex tile, Trackdir track_
 		/* Any other tile */
 		UnreserveRailTrack(tile, TrackdirToTrack(track_dir));
 	}
+}
+
+/**
+ * Drop a station platform reservation that no train can reach any more.
+ *
+ * A train releases its platform reservation when it leaves through the platform
+ * end. If it reverses, is decoupled or is removed while on the platform, nobody
+ * runs that release and the platform stays marked reserved with no vehicle on
+ * it. A train whose safe waiting position then lands directly in front of that
+ * platform is refused by IsWaitingPositionFree() on every retry, frees its own
+ * path and is marked stuck, so it never moves again.
+ *
+ * This is called from the pathfinder at exactly that point: the reservation is
+ * only dropped when nothing occupies the platform and no train's reserved path
+ * can reach it, and the caller then retries the waiting position once.
+ *
+ * @param tile A station tile whose reservation blocks the waiting position.
+ * @return true if a stale reservation was cleared.
+ */
+bool TryClearOrphanedStationPlatform(TileIndex tile)
+{
+	if (!IsValidTile(tile) || !IsRailStationTile(tile) || !HasStationReservation(tile)) return false;
+
+	const DiagDirection dir = AxisToDiagDir(GetRailStationAxis(tile));
+
+	/* A train standing anywhere on the platform still owns this reservation. */
+	for (DiagDirection d : {dir, ReverseDiagDir(dir)}) {
+		for (TileIndex t = tile; IsCompatibleTrainStationTile(t, tile); t = TileAddByDiagDir(t, d)) {
+			for (const Train *u : VehiclesOnTile<VehicleType::Train>(t)) {
+				if (!u->vehstatus.Test(VehState::Hidden)) return false;
+			}
+		}
+	}
+
+	/* Reachability: every tile on some train's reserved path. Following a track
+	 * needs that train's compatible rail types, so each queue entry carries the
+	 * train it was reached from. */
+	std::unordered_set<uint32_t> reachable;
+	std::vector<TileIndex> queue;
+	std::vector<const Train *> queue_train;
+
+	auto seed = [&](const Train *t, TileIndex t2) {
+		if (!IsValidTile(t2)) return;
+		if (!reachable.insert(t2.base()).second) return;
+		queue.push_back(t2);
+		queue_train.push_back(t);
+	};
+
+	for (const Train *t : Train::Iterate()) {
+		if (!IsValidTile(t->tile)) continue;
+		seed(t, t->tile);
+		const Trackdir td = t->GetVehicleTrackdir();
+		if (!IsValidTrackdir(td)) continue;
+		CFollowTrackRail front_ft(t, t->GetIndirectCompatibleRailTypes());
+		if (front_ft.Follow(t->tile, td)) seed(t, front_ft.new_tile);
+	}
+
+	for (size_t i = 0; i < queue.size(); i++) {
+		if (reachable.size() > 200000) break;
+		const TileIndex t = queue[i];
+		const Train *from = queue_train[i];
+		TrackBits bits = GetReservedTrackbits(t);
+		while (bits != TRACK_BIT_NONE) {
+			const Track track = RemoveFirstTrack(&bits);
+			for (Trackdir td : {TrackToTrackdir(track), ReverseTrackdir(TrackToTrackdir(track))}) {
+				CFollowTrackRail ft(from, from->GetIndirectCompatibleRailTypes());
+				if (!ft.Follow(t, td)) continue;
+				if (!HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits))) continue;
+				seed(from, ft.new_tile);
+			}
+		}
+	}
+
+	if (reachable.find(tile.base()) != reachable.end()) return false;
+
+	SetRailStationPlatformReservation(tile, dir, false);
+	SetRailStationPlatformReservation(tile, ReverseDiagDir(dir), false);
+	MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+	Debug(misc, 0, "Cleared orphaned platform reservation at {} ({},{})", tile.base(), TileX(tile), TileY(tile));
+	return true;
 }
 
 /** Resolve both reserved endpoints before modifying an unsignalled crossing. */

@@ -22,6 +22,9 @@
 
 #include "../../safeguards.h"
 
+/* Station platform reservation repair, defined in train_cmd.cpp. */
+bool TryClearOrphanedStationPlatform(TileIndex tile);
+
 #if defined(UNIX) && defined(__GLIBC__)
 #include <unistd.h>
 #endif
@@ -378,7 +381,13 @@ public:
 		PBSWaitingPositionRestrictedSignalState restricted_signal_state;
 		restricted_signal_state.defer_test_if_slot_conditional = true;
 		if (!unsafe_pos && !IsWaitingPositionFree(Yapf().GetVehicle(), this->res_dest_tile, this->res_dest_td, false, &restricted_signal_state)) {
-			return false;
+			/* The tile in front of the waiting position is reserved. If that is a
+			 * station platform whose reservation no train can reach any more - the
+			 * train holding it left without passing the platform end - release it
+			 * and test the position again instead of dropping the whole path. */
+			const TileIndex ahead = TileAddByDiagDir(this->res_dest_tile, TrackdirToExitdir(this->res_dest_td));
+			if (!TryClearOrphanedStationPlatform(ahead)) return false;
+			if (!IsWaitingPositionFree(Yapf().GetVehicle(), this->res_dest_tile, this->res_dest_td, false, &restricted_signal_state)) return false;
 		}
 
 		/* The temporary slot state only needs to be pushed to the stack (i.e. activated) on first use */
