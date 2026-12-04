@@ -8,6 +8,7 @@
 /** @file passenger_journey.cpp Rail journey forecasts for passengers with a known destination. */
 #include "stdafx.h"
 #include "passenger_journey.h"
+#include "cargopacket_fare.h"
 #include "train.h"
 #include "roadveh.h"
 #include "station_base.h"
@@ -132,12 +133,15 @@ struct ItineraryFare {
 		if (shares != nullptr) {
 			uint64_t cumulative = 0;
 			uint32_t assigned = 0;
+			bool wrapped = false;
 			for (auto [stop, weight] : weights) {
 				cumulative += weight;
 				const uint32_t upto = std::min<uint64_t>(total, (cumulative + divisor / 2) / divisor);
+				wrapped |= upto < assigned;
 				shares->insert(shares->end(), {stop.base(), upto - assigned});
 				assigned = upto;
 			}
+			if (wrapped) RepairWrappedPassengerFareShares(*shares, total);
 		}
 		return total;
 	}

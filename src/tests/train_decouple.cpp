@@ -12,6 +12,7 @@
 #include "../debug.h"
 #include "../direction_func.h"
 #include "../cargotype.h"
+#include "../cargopacket_fare.h"
 #include "../tracerestrict_overtaking.h"
 #include "../tracerestrict_cmd.h"
 #include "../date_func.h"
@@ -53,6 +54,7 @@
 #include "../external_city_cmd.h"
 #include "../industrytype.h"
 #include "../economy_func.h"
+#include "../economy_base.h"
 #include "../economy_type.h"
 #include "../roadveh_transport.h"
 #include "../scope.h"
@@ -1097,6 +1099,52 @@ TEST_CASE("Passenger through fares - a partial transfer preserves the quote and 
 	part->fare_mileage = group->fare_mileage;
 	part->through_fare = 147;
 	CHECK_FALSE(part->SameThroughFare(*group));
+}
+
+TEST_CASE("Passenger through fares - wrapped leg shares preserve the locked total")
+{
+	std::vector<uint32_t> shares{113, 89, 1004, 373, 221, 679, 200, UINT32_MAX, 201, 1};
+	REQUIRE(RepairWrappedPassengerFareShares(shares, 1141));
+	CHECK(shares == std::vector<uint32_t>{113, 89, 1004, 373, 221, 678, 200, 0, 201, 1});
+	CHECK_FALSE(RepairWrappedPassengerFareShares(shares, 1141));
+
+	std::vector<uint32_t> inconsistent{1, 10, 2, UINT32_MAX};
+	CHECK_FALSE(RepairWrappedPassengerFareShares(inconsistent, 10));
+	CHECK(inconsistent == std::vector<uint32_t>{1, 10, 2, UINT32_MAX});
+}
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Passenger through fares - accepted passengers credit each company's accounts")
+{
+	Company *second = Company::Create();
+	Company *last = Company::Create();
+	Train *first_train = MakeDepotTrain();
+	Train *second_train = MakeDepotTrain();
+	Train *last_train = MakeDepotTrain();
+	second_train->owner = second->index;
+	last_train->owner = last->index;
+
+	auto *packet = CargoPacket::Create(uint16_t{7}, uint16_t{0}, StationID{1}, depot, Money{0});
+	auto cleanup_packet = scope_guard([&]{ delete packet; });
+	packet->through_fare = 1141;
+	packet->fare_interchange = depot;
+	packet->fare_shares = {113, 89, 1004, 373, 221, 679, 200, UINT32_MAX, 201, 1};
+	REQUIRE(RepairWrappedPassengerFareShares(packet->fare_shares, packet->through_fare));
+	packet->RecordFareTransfer(*first_train, depot, StationID{113});
+	packet->RecordFareTransfer(*first_train, depot, StationID{1004});
+	packet->RecordFareTransfer(*second_train, depot, StationID{200});
+
+	auto *payment = CargoPayment::Create(last_train);
+	payment->route_profit = packet->SettleThroughFare(3, *last_train, depot);
+	payment->visual_profit = payment->route_profit;
+	delete payment;
+
+	CHECK(company->money == Money{1386});
+	CHECK(second->money == Money{2034});
+	CHECK(last->money == Money{3});
+	CHECK(company->cur_economy.income == company->money);
+	CHECK(second->cur_economy.income == second->money);
+	CHECK(last->cur_economy.income == last->money);
+	CHECK(company->money + second->money + last->money == Money{3423});
 }
 
 TEST_CASE("External routes - native tile speed conversion and partial cargo sales preserve packet accounting")

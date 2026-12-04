@@ -18,6 +18,7 @@
 #include "economy_base.h"
 #include "economy_func.h"
 #include "cargoaction.h"
+#include "cargopacket_fare.h"
 #include "passenger_journey.h"
 #include "vehicle_base.h"
 #include "cargotype.h"
@@ -33,6 +34,7 @@
 
 #include "table/strings.h"
 
+#include <bit>
 #include <vector>
 #include <set>
 #include "3rdparty/cpp-btree/btree_set.h"
@@ -91,6 +93,31 @@ void ClearCargoPacketDeferredPayments() {
 
 /** Keys below this value are planned alighting stations; larger keys identify completed carrier shares. */
 static constexpr uint32_t FARE_OPERATOR = 1U << 16;
+
+bool RepairWrappedPassengerFareShares(std::vector<uint32_t> &shares, int32_t fare)
+{
+	if (fare < 0 || shares.size() % 2 != 0) return false;
+
+	int64_t total = 0;
+	bool wrapped = false;
+	for (size_t i = 1; i < shares.size(); i += 2) {
+		const auto amount = std::bit_cast<int32_t>(shares[i]);
+		wrapped |= amount < 0;
+		total += amount;
+	}
+	if (!wrapped || total != fare) return false;
+
+	/* A falling cumulative quote reduces prior allocations. Walking backwards
+	 * keeps the resulting cumulative amounts monotone and the final fare fixed. */
+	int64_t allocated = fare;
+	for (size_t i = shares.size(); i != 0; i -= 2) {
+		total -= std::bit_cast<int32_t>(shares[i - 1]);
+		const int64_t previous = std::clamp<int64_t>(total, 0, allocated);
+		shares[i - 1] = static_cast<uint32_t>(allocated - previous);
+		allocated = previous;
+	}
+	return true;
+}
 
 void ChangeOwnershipOfCargoPacketDeferredPayments(Owner old_owner, Owner new_owner)
 {
