@@ -578,7 +578,11 @@ static void DrawTile_Object(TileInfo *ti, DrawTileProcParams params)
 {
 	if (!_unfinished_portals.empty()) {
 		auto it = _unfinished_portals.find(ti->tile);
-		if (it != _unfinished_portals.end()) { DrawUnfinishedPortal(ti, it->second); return; }
+		if (it != _unfinished_portals.end()) {
+			DrawUnfinishedPortal(ti, it->second);
+			DrawBridgeMiddle(ti);
+			return;
+		}
 	}
 	const Object *obj = Object::GetByTile(ti->tile);
 	ObjectType type = obj->type;
