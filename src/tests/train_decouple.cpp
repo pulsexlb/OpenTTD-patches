@@ -42,6 +42,7 @@
 #include "../station_map.h"
 #include "../rail_map.h"
 #include "../rail_cmd.h"
+#include "../terraform_cmd.h"
 #include "../signal_func.h"
 #include "../bridge_map.h"
 #include "../tunnel_base.h"
@@ -8351,6 +8352,37 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Underground signal programs - a buried 
 	input.buried_signal_owner = INVALID_OWNER;
 	clear->Execute(slow, input, result);
 	CHECK_FALSE(membership->IsOccupant(slow->index));
+}
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Underground track - a lower track and a descending upper floor cannot overlap")
+{
+	const TileIndex tile = TileXY(30, 30);
+	company->avail_railtypes.Set(RAILTYPE_RAIL);
+	for (uint x = 29; x <= 31; ++x) {
+		for (uint y = 29; y <= 31; ++y) SetTileHeight(TileXY(x, y), 3);
+	}
+	AutoRestoreBackup terraform_limit(company->terraform_limit, uint32_t{10} << 16);
+	auto cleanup = scope_guard([] {
+		_buried_tracks.clear();
+		_underground_corners.clear();
+	});
+	const auto build = [&](DoCommandFlags flags) {
+		return CmdBuriedTrack(flags, tile, tile, RAILTYPE_RAIL, TRACK_X, -1, false);
+	};
+
+	REQUIRE(build({}).Succeeded());
+	_underground_corners[{0, tile}] = -1;
+	CHECK(build({}).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(build(DoCommandFlag::Execute).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(_buried_tracks.empty());
+
+	_underground_corners.clear();
+	REQUIRE(build(DoCommandFlag::Execute).Succeeded());
+	REQUIRE(FindBuriedTile(-1, tile) != _buried_tracks.end());
+	const auto lower = CmdLevelUnderground(DoCommandFlag::Execute, tile, tile, false, LevelMode::Lower, 0);
+	CHECK(lower.GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(_underground_corners.empty());
+	CHECK(FindBuriedTile(-1, tile) != _buried_tracks.end());
 }
 
 TEST_CASE_METHOD(AutomaticYieldFixture, "Underground route geometry - a portal on a different level does not interrupt the railway below")
