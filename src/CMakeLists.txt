@@ -109,6 +109,7 @@ add_files(
     cargoaction.h
     cargomonitor.cpp
     cargomonitor.h
+    passenger_forecast.cpp
     passenger_journey.cpp
     passenger_query.cpp
     passenger_query.h

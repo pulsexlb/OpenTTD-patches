@@ -1217,6 +1217,9 @@ void Vehicle::PreDestructor()
 			if (packet->ticket.train == this->index) packet->SetPassengerTicket({});
 		}
 	}
+	/* The tick's forecast snapshot names vehicles by pool id. Drop it so a later
+	 * sale cannot reuse a schedule built around a departure that no longer exists. */
+	if (this->IsPrimaryVehicle()) PassengerServices::ClearTickTimetable();
 
 	SCOPE_INFO_FMT([this], "Vehicle::PreDestructor: {}", VehicleInfoDumper(this));
 

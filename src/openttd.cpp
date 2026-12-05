@@ -126,6 +126,10 @@
 
 #include "safeguards.h"
 
+/* PXPROF: tick-level denominator, defined in passenger_journey.cpp. */
+extern uint64_t PxProfClock();
+extern void PxProfEndTick(uint64_t start_ns);
+
 void CallLandscapeTick();
 void IncreaseDate();
 void IncreaseCalendarDate();
@@ -1600,6 +1604,7 @@ void StateGameLoop()
 		 *  for multiplayer compatibility */
 		AutoRestoreBackup cur_company(_current_company, OWNER_NONE);
 
+		const uint64_t pxprof_tick_start = PxProfClock();
 		BasePersistentStorageArray::SwitchMode(PSM_ENTER_GAMELOOP);
 		DateDetail::_tick_skip_counter++;
 		_scaled_tick_counter++;
@@ -1684,6 +1689,7 @@ void StateGameLoop()
 				UpdateStateChecksum(c->infrastructure.airport);
 			}
 		}
+		PxProfEndTick(pxprof_tick_start);
 	}
 	if (_extra_aspects > 0) FlushDeferredAspectUpdates();
 

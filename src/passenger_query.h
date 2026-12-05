@@ -10,59 +10,18 @@
 
 #include "date_type.h"
 #include "order_base.h"
+#include "passenger_forecast.h"
 #include "passenger_journey.h"
 
 struct PassengerQuerySnapshot {
-	enum class Action : uint8_t { Skip, Move, Branch, Execute, Stop };
+	/* One plan/order/carrier representation for every passenger forecast. */
+	using Action = PassengerForecastStep::Action;
+	using Step = PassengerForecastStep;
+	using Plan = PassengerForecastPlan;
+	using ExecutedPlan = PassengerForecastExecutedPlan;
+	using Carrier = PassengerForecastCarrier;
 
-	struct Step {
-		Action action = Action::Stop;
-		OrderType type = OT_NOTHING;
-		StationID station = StationID::Invalid();
-		OrderListID execute_plan = OrderListID::Invalid(); ///< Target of an execute-schedule order.
-		int64_t travel = 0, wait = 0;
-		int dispatch = -1;
-		uint branch = UINT_MAX; ///< Raw jump target for conditional orders.
-		uint8_t branch_parts = 0; ///< Which split parts take a DecouplePart branch (0 is joined).
-		bool unconditional = false;
-		uint32_t headway = 0;
-		bool travel_known = false, wait_timetabled = false, external = false;
-		bool board = false, alight = false, must_leave = false, deliver = false, full_load = false;
-		uint8_t number_mode = 0;
-		std::string number;
-	};
-
-	struct Plan {
-		OrderListID id;
-		std::vector<Step> orders;
-		std::vector<DispatchSchedule> dispatch;
-		std::vector<uint64_t> mileage;
-		ScheduleTariff tariff;
-	};
-
-	struct ExecutedPlan {
-		std::vector<Step> orders;
-		std::vector<DispatchSchedule> dispatch;
-		CompanyID owner;
-		bool is_public, dispatch_enabled;
-	};
-
-	struct Carrier {
-		VehicleID id;
-		size_t plan, company_tariff;
-		CompanyID owner;
-		uint current, timetable_start_order = UINT_MAX;
-		uint8_t decouple_part = 0;
-		int64_t elapsed, late, timetable_start = 0;
-		int64_t external_arrival = -1, external_departure = -1;
-		bool bus, dispatch, returns_home, stays_at_station, allow_current_boarding;
-		bool loading_here, waiting_here;
-		std::vector<uint32_t> seats; ///< Remaining places per order section, captured on the game thread.
-		PassengerTariff tariff;
-		std::optional<uint> template_seat;
-		bool uses_fare_template = false, suppress_number = false;
-		std::string fixed_number, dispatch_number;
-	};
+	PassengerForecastContext Context() const { return {this->clock, this->limited, &this->plans, &this->executed_plans}; }
 
 	struct Terminal {
 		uint x, y, external_distance;

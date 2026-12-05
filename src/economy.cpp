@@ -79,6 +79,17 @@
 #include "passenger_journey.h"
 #include "safeguards.h"
 
+/* PXPROF: local copy of the timer defined in passenger_journey.cpp. */
+extern uint64_t PxProfClock();
+extern void PxProfAdd(int slot, uint64_t ns);
+struct PxProfScope {
+	uint64_t start;
+	int slot;
+	explicit PxProfScope(int s) : start(PxProfClock()), slot(s) {}
+	~PxProfScope() { PxProfAdd(this->slot, PxProfClock() - this->start); }
+};
+static constexpr int PXP_LOAD_STATION = 10;
+
 
 /* Initialize the cargo payment-pool */
 CargoPaymentPool _cargo_payment_pool("CargoPayment");
@@ -2672,6 +2683,7 @@ static void DropStrandedLoadingVehicles(Station *st)
  */
 void LoadUnloadStation(Station *st, bool passenger_sale)
 {
+	PxProfScope pxprof(PXP_LOAD_STATION);
 	if (_settings_game.linkgraph.AssignPassengerDestinations() && ((_scaled_tick_counter + st->index.base()) & 255) == 0) {
 		const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
 		if (cargo != INVALID_CARGO && st->goods[cargo].data && _settings_game.linkgraph.GetDistributionType(cargo) != DistributionType::Manual) {

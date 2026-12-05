@@ -40,6 +40,24 @@
 
 #include "safeguards.h"
 
+/* PXPROF: local copy of the timer defined in passenger_journey.cpp. */
+extern uint64_t PxProfClock();
+extern void PxProfAdd(int slot, uint64_t ns);
+extern void PxProfCount(int idx, uint64_t add);
+struct PxProfScope {
+	uint64_t start;
+	int slot;
+	explicit PxProfScope(int s) : start(PxProfClock()), slot(s) {}
+	~PxProfScope() { PxProfAdd(this->slot, PxProfClock() - this->start); }
+};
+static constexpr int PXP_SEATS_SCAN = 3;
+static constexpr int PXP_BOARDING = 8;
+static constexpr int PXP_SELL_REVIEW = 13;
+static constexpr int PXP_SELL_SORT = 14;
+static constexpr int PXP_SELL_ISSUE = 15;
+static constexpr int PXC_PACKETS = 0;
+static constexpr int PXC_DESTINATIONS = 1;
+
 /* Initialize the cargopacket-pool */
 CargoPacketPool _cargopacket_pool("CargoPacket");
 INSTANTIATE_POOL_METHODS(CargoPacket)
@@ -1521,6 +1539,7 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
  * already include every traveller, so append directly to the same via bucket. */
 void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 {
+	PxProfScope pxprof(PXP_SEATS_SCAN);
 	struct Request {
 		CargoPacket *packet;
 		CargoPacketList *bucket;
@@ -1529,9 +1548,12 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 	};
 	std::vector<Request> requests, rebookings;
 	const TileIndex from = Station::Get(sale.station)->xy;
+	{
+	PxProfScope pxprof(PXP_SELL_REVIEW);
 	for (auto &[via, bucket] : this->packets) {
 		for (size_t i = 0; i < bucket.size(); ++i) {
 			CargoPacket *packet = bucket[i];
+			PxProfCount(PXC_PACKETS, 1);
 			const bool had_ticket = packet->ticket.train != VehicleID::Invalid();
 			if (had_ticket) {
 				if (CargoPacket *rest = sale.CheckTicket(*packet, true); rest != nullptr) bucket.push_back(rest);
@@ -1550,23 +1572,19 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 			requests.push_back({rest, request.bucket, request.priority});
 		}
 	}
+	}
 	if (requests.size() > 1) {
-		/* Prioritise the rail leg being bought. An onward bus ride or a circuitous
-		 * train path does not make this rail leg longer. Bound the head start so
+		PxProfScope pxprof(PXP_SELL_SORT);
+		PxProfCount(PXC_DESTINATIONS, requests.size());
+		/* Prioritise the rail leg being bought. The CargoDist next hop is already
+		 * the assigned direction of this waiting group, so its distance is an O(1)
+		 * proxy for the booked leg. Running a full itinerary search here only to
+		 * rank the queue cost more than the sale itself. Bound the head start so
 		 * earlier short-distance travellers can still buy seats. */
-		/* No seats change hands during this sorting pass. Groups with identical
-		 * routing inputs can reuse the priority distance until actual sales begin. */
-		robin_hood::unordered_flat_map<uint64_t, uint> distances;
 		for (Request &request : requests) {
 			const CargoPacket &p = *request.packet;
-			const uint64_t key = (uint64_t{p.GetFirstStation().base()} << 18) | (uint64_t{p.passenger_destination.base()} << 2) |
-					(uint64_t{p.through_fare >= 0} << 1) | (p.ticket.rebooking != PassengerRebooking::None);
-			auto [entry, fresh] = distances.try_emplace(key, 0);
-			if (fresh) {
-				const auto &leg = sale.NextLeg(p);
-				if (leg.train != VehicleID::Invalid()) entry->second = DistanceManhattan(from, Station::Get(leg.alight)->xy);
-			}
-			request.rail_distance = entry->second;
+			const Station *via = Station::GetIfValid(p.GetNextHop());
+			request.rail_distance = via != nullptr ? DistanceManhattan(from, via->xy) : 0;
 			const uint near = std::min(128U, request.rail_distance);
 			const uint bonus = near + std::min(128U, (request.rail_distance - near) / 4);
 			request.priority += 256 - bonus;
@@ -1576,6 +1594,8 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 			return a.rail_distance > b.rail_distance;
 		});
 	}
+	{
+	PxProfScope pxprof(PXP_SELL_ISSUE);
 	for (size_t i = 0; i < requests.size(); ++i) {
 		const Request request = requests[i];
 		if (CargoPacket *rest = sale.CheckTicket(*request.packet); rest != nullptr) {
@@ -1583,12 +1603,14 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 			requests.push_back({rest, request.bucket, request.priority});
 		}
 	}
+	}
 }
 
 /** Compare services for each fixed destination, including passengers waiting under a different next-hop key. */
 template <class Taction>
 uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> next, const Vehicle *vehicle, PassengerBoarding *boarding)
 {
+	PxProfScope pxprof(PXP_BOARDING);
 	if (boarding == nullptr || vehicle == nullptr || !_settings_game.linkgraph.passenger_ticketing ||
 			vehicle->cargo_type != GetCargoTypeByLabel(CT_PASSENGERS) ||
 			_settings_game.linkgraph.GetDistributionType(vehicle->cargo_type) == DistributionType::Manual) return this->ShiftCargo(action, next, true);
@@ -1626,8 +1648,32 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 			const auto &leg = boarding->NextLeg(*packet);
 			onward_offer = leg.train == front->index && leg.visit == 0 && leg.call == front->cur_real_order_index;
 		}
-		if (onward_offer || bus_offer || !packet->ticket.reviewed || packet->ticket.train != VehicleID::Invalid()) {
-			if (CargoPacket *rest = boarding->CheckTicket(*packet); rest != nullptr) splits.emplace_back(it.GetKey(), rest);
+		/* Do not plan a ticket for a vehicle that cannot even reach this
+		 * group's assigned next hop. The old order called CheckTicket first,
+		 * then threw the freshly chosen ticket away in the direction check. */
+		const bool serves_next_hop = it.GetKey() == StationID::Invalid() || std::ranges::find(next, it.GetKey()) != next.end();
+		const bool serves_destination = Station::IsValidID(packet->passenger_destination) &&
+				std::ranges::find(next, packet->passenger_destination) != next.end();
+		if (packet->ticket.train == VehicleID::Invalid() && !onward_offer && !bus_offer && !serves_next_hop && !serves_destination) {
+			++it;
+			continue;
+		}
+		/* Several coaches of the same consist run this pass with the same
+		 * waiting packet. Reuse a review that changed neither the ticket nor
+		 * the seat inventory; any sale or cancellation bumps the revision and
+		 * forces a fresh check. */
+		const uint64_t noop_key = packet->index.base();
+		const uint64_t noop_stamp = (uint64_t{front->index.base()} << 32) | static_cast<uint32_t>(boarding->inventory.Revision());
+		const auto noop_found = boarding->checked_noop.find(noop_key);
+		const bool noop_valid = noop_found != boarding->checked_noop.end() && noop_found->second == noop_stamp;
+		if (!noop_valid && (onward_offer || bus_offer || !packet->ticket.reviewed || packet->ticket.train != VehicleID::Invalid())) {
+			const PassengerTicket before = packet->ticket;
+			const uint64_t revision = boarding->inventory.Revision();
+			if (CargoPacket *rest = boarding->CheckTicket(*packet); rest != nullptr) {
+				splits.emplace_back(it.GetKey(), rest);
+			} else if (revision == boarding->inventory.Revision() && before == packet->ticket) {
+				boarding->checked_noop[noop_key] = noop_stamp;
+			}
 		}
 		const PassengerTicket &ticket = packet->ticket;
 		/* A missed ticket needs a new verified rail leg before boarding another train.
