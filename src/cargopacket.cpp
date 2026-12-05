@@ -1630,7 +1630,7 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 		 * boarding if this departure serves its next hop. The ordinary planner
 		 * must still prefer this exact train and call over all alternatives. */
 		bool onward_offer = false;
-		if (front->type == VehicleType::Train && packet->ticket.reviewed && packet->ticket.rebooking == PassengerRebooking::Connection &&
+		if (front->type != VehicleType::Road && packet->ticket.reviewed && packet->ticket.rebooking == PassengerRebooking::Connection &&
 				Station::IsValidID(packet->passenger_destination) && PassengerLoadingOpen(*front) &&
 				(std::ranges::find(next, it.GetKey()) != next.end() || std::ranges::find(next, packet->passenger_destination) != next.end())) {
 			const auto &leg = boarding->NextLeg(*packet);
@@ -1677,7 +1677,7 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 			/* A pending group can only use a vehicle going to its assigned next hop.
 			 * Check that before looking up seats. A through ticket already has a
 			 * locked fare, just as when NextLeg checks the same connection. */
-			if (front->type == VehicleType::Train || it.GetKey() == StationID::Invalid() ||
+			if (front->type != VehicleType::Road || it.GetKey() == StationID::Invalid() ||
 					std::ranges::find(next, it.GetKey()) == next.end() ||
 					(front->type == VehicleType::Road && (ticket.rebooking == PassengerRebooking::Full ||
 					(Station::IsValidID(packet->passenger_destination) &&
@@ -1697,7 +1697,7 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 			action.alight = ticket.alight;
 		}
 		if (action.alight == StationID::Invalid() && it.GetKey() != StationID::Invalid() && std::ranges::find(next, it.GetKey()) == next.end()) { ++it; continue; }
-		if (ticket.train == VehicleID::Invalid() && front->type == VehicleType::Train &&
+		if (ticket.train == VehicleID::Invalid() && front->type != VehicleType::Road &&
 				front->cur_real_order_index < front->GetNumOrders()) {
 			/* A walk-up may use space left after all sold tickets, including downstream boardings. */
 			const StationID stop = it.GetKey();
@@ -1713,7 +1713,7 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 			boarding->inventory.Use(front->index, front->cur_real_order_index, 0, alight, std::min(take, room));
 		}
 		action.walkup_carrier = front;
-		action.fare_hop = action.alight != StationID::Invalid() || front->type == VehicleType::Train ? action.alight : it.GetKey();
+		action.fare_hop = action.alight != StationID::Invalid() || front->type != VehicleType::Road ? action.alight : it.GetKey();
 		action.walkup_station = ticket.train == VehicleID::Invalid() && _settings_game.linkgraph.passenger_through_fares ? boarding->station : StationID::Invalid();
 		if (action(*it)) it = this->packets.erase(it);
 		else break;

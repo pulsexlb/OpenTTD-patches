@@ -2712,7 +2712,9 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 		const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
 		if (pax != INVALID_CARGO && st->goods[pax].ConstCargoList().AvailableCount() > 0) {
 			for (const Vehicle *v : st->loading_vehicles) {
-				if (v->load_unload_ticks != 0 || v->type != VehicleType::Train || !PassengerLoadingOpen(*v) ||
+				if (v->load_unload_ticks != 0 ||
+						(v->type != VehicleType::Train && v->type != VehicleType::Aircraft && v->type != VehicleType::Ship) ||
+						!PassengerLoadingOpen(*v) ||
 						v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || !v->current_order.IsType(OT_LOADING) ||
 						v->current_order.GetCargoLoadType(pax) == OrderLoadType::NoLoad) continue;
 				const Vehicle *part = v->First();

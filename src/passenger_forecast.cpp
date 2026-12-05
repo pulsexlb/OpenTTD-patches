@@ -494,7 +494,7 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	carrier.allow_current_boarding = boarding_space && PassengerLoadingOpen(vehicle);
 	const OrderList *home = vehicle.IsExecutingSchedule() ? vehicle.GetPrimaryOrderList() : nullptr;
 	carrier.returns_home = home != nullptr && home != vehicle.orders && home->GetNumOrders() != 0;
-	if (vehicle.type == VehicleType::Train && vehicle.timetable_start != 0 && !vehicle.IsExecutingSchedule()) {
+	if (vehicle.type != VehicleType::Road && vehicle.timetable_start != 0 && !vehicle.IsExecutingSchedule()) {
 		carrier.timetable_start = (vehicle.timetable_start - _state_ticks).base();
 		uint index = 0;
 		for (const Order *order : vehicle.Orders()) {

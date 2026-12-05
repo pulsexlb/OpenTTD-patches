@@ -212,7 +212,7 @@ public:
 	explicit PassengerServices(PassengerSeatInventory *inventory = nullptr);
 	PassengerServices(PassengerSeatInventory &inventory, const PassengerServices &forecast) : inventory(&inventory), timetable(forecast.timetable) {}
 	static void ClearTickTimetable(); ///< Drop the per-tick forecast snapshot after an order/timetable edit.
-	static std::optional<int64_t> DepartureDelay(const Train *train, StationID station, VehicleOrderID order, uint8_t visit);
+	static std::optional<int64_t> DepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit);
 	bool SelectedRouteIsFull(StationID from, StationID to, bool interchange, PassengerSeatInventory &seats, bool held = false) const;
 	void ClearConnections() const { this->connections.clear(); this->prepaid_alternatives.clear(); this->fare_offers.clear(); this->fare_quotes.clear(); this->ride_sections.clear(); this->one_ride.clear(); this->connection_revision.clear(); }
 

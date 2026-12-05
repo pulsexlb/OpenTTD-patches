@@ -1880,7 +1880,7 @@ struct StationViewWindow : public Window {
 				const ServiceRow &service = this->service_rows[item->second];
 				if (service.section != TicketSection::Booked || BookedTrainDepth(service.path) != 3) return false;
 				const ServiceKey &booking = service.path[service.path.size() - 2];
-				const auto *train = Train::GetIfValid(booking.train);
+				const auto *train = Vehicle::GetIfValid(booking.train);
 				const auto *stop = Station::GetIfValid(StationID{static_cast<uint16_t>(service.path.back().id)});
 				const Station *from = Station::Get(this->window_number);
 				if (train == nullptr || train->orders == nullptr || train->orders->index.base() != booking.id || stop == nullptr) return false;
@@ -2430,7 +2430,7 @@ struct StationViewWindow : public Window {
 						std::string label = row.label;
 						if (departure && row.count != 0) {
 							const auto &key = row.path.back();
-							auto delay = row.untimed ? std::nullopt : PassengerServices::DepartureDelay(Train::GetIfValid(key.train), StationID{static_cast<uint16_t>(this->window_number)}, key.call, key.visit);
+							auto delay = row.untimed ? std::nullopt : PassengerServices::DepartureDelay(Vehicle::GetIfValid(key.train), StationID{static_cast<uint16_t>(this->window_number)}, key.call, key.visit);
 							label += delay ? GetString(STR_PASSENGER_LIST_DEPARTURE, STR_JUST_TT_TIME, _state_ticks + *delay) : GetString(STR_PASSENGER_SERVICE_TIME_PENDING);
 						}
 						if (name.left <= name.right) DrawString(name.left, name.right, y + text_y_offset, label);
@@ -2558,7 +2558,9 @@ struct StationViewWindow : public Window {
 			} else if (booked && train_depth == 1 && (click_x < marker.left || click_x > marker.right)) {
 				const auto &key = service.path.back();
 				const Vehicle *v = Vehicle::GetIfValid(key.train);
-				if (v != nullptr && v->type == VehicleType::Train && v->orders != nullptr && v->orders->index.base() == key.id) ShowVehicleViewWindow(v);
+				/* A booked leg names a rail, air or water vehicle; a bus ticket only
+				 * names a direction and has no single working to open. */
+				if (v != nullptr && v->type != VehicleType::Road && v->orders != nullptr && v->orders->index.base() == key.id) ShowVehicleViewWindow(v);
 			} else if (_ctrl_pressed && (booked ? train_depth > 2 : service.path.size() > 1) && service.path.back().id >= 0) {
 				StationID id{static_cast<uint16_t>(service.path.back().id)};
 				if (Station::IsValidID(id)) ScrollMainWindowToTile(Station::Get(id)->xy);

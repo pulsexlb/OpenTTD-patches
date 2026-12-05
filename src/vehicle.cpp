@@ -3967,8 +3967,11 @@ void Vehicle::BeginLoading(bool timetable_arrival_booked)
 
 		PrepareUnload(this);
 		/* A new passenger departure can serve groups on standby immediately,
-		 * without running the route search again for every individual coach. */
-		if (this->type == VehicleType::Train && _settings_game.linkgraph.passenger_ticketing) {
+		 * without running the route search again for every individual coach.
+		 * Air and water services open their stop the same way; buses keep their
+		 * own arrival-offer path. */
+		if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) &&
+				_settings_game.linkgraph.passenger_ticketing) {
 			const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
 			for (const Vehicle *unit = this->First(); unit != nullptr; unit = unit->Next()) {
 				if (unit->cargo_type != pax || unit->cargo_cap == 0) continue;

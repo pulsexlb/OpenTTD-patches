@@ -185,7 +185,10 @@ bool IsPassengerAdministrativeOrder(const Order &order)
 
 bool IsPassengerTerminal(const Station &station)
 {
-	return station.external_city != UINT16_MAX || station.facilities.Any({StationFacility::Train, StationFacility::BusStop});
+	/* Rail, bus, air and water stops all sell reserved seats now. A station may
+	 * combine several facilities, so any one of them qualifies. */
+	return station.external_city != UINT16_MAX || station.facilities.Any({StationFacility::Train, StationFacility::BusStop,
+			StationFacility::Airport, StationFacility::Dock});
 }
 
 /** Prefix distance is built in the existing forecast pass. Pricing a ride never walks the track network. */
@@ -272,6 +275,24 @@ std::optional<uint32_t> PassengerBookedDistance(const Vehicle &v, VehicleOrderID
 	return {};
 }
 
+/** Vehicles the ticket system sells seats on. Trains, aircraft and ships run one
+ * primary unit; buses qualify by their subtype. Trucks carry no passengers, so
+ * their order plans never produce a bookable departure. */
+static bool IsPassengerCarrier(const Vehicle &v)
+{
+	if (!v.IsPrimaryVehicle() || v.orders == nullptr) return false;
+	switch (v.type) {
+		case VehicleType::Train:
+		case VehicleType::Aircraft:
+		case VehicleType::Ship:
+			return true;
+		case VehicleType::Road:
+			return RoadVehicle::From(&v)->IsBus();
+		default:
+			return false;
+	}
+}
+
 /** Quote one booked rail leg. External markets use the booked gateway, since their map label is only an anchor. */
 std::optional<Money> EstimatePassengerLegFare(const Vehicle &train, VehicleOrderID call, const Station &from, const Station &to)
 {
@@ -329,6 +350,16 @@ bool IsPassengerBoardingAt(const Vehicle &v, StationID station)
 bool PassengerLoadingOpen(const Vehicle &v)
 {
 	if (v.IsInExternalTrip()) return v.GetExternalTripPhase() == ExternalTripPhase::Stopped;
+	if (v.type == VehicleType::Aircraft || v.type == VehicleType::Ship) {
+		/* No platform tile to inspect, so the order state carries the answer: the
+		 * stop is sellable while the vehicle is still loading there and another
+		 * native loading round fits before the timetabled departure. */
+		if (v.vehicle_flags.Test(VehicleFlag::StopLoading)) return false;
+		if (!v.vehicle_flags.Test(VehicleFlag::LoadingFinished)) return true;
+		return v.current_order.IsType(OT_LOADING) &&
+				v.current_order.GetLeaveType() != OLT_LEAVE_EARLY &&
+				int64_t(v.current_order_time) + v.load_unload_ticks < int64_t(v.current_order.GetTimetabledWait()) - v.lateness_counter;
+	}
 	if (v.type != VehicleType::Train) return !v.vehicle_flags.Test(VehicleFlag::LoadingFinished);
 	if (v.vehicle_flags.Test(VehicleFlag::StopLoading)) return false;
 	if (!v.vehicle_flags.Test(VehicleFlag::LoadingFinished)) return true;
@@ -731,8 +762,7 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 	constexpr size_t OrderStepLimit = 3'000'000;
 	constexpr size_t SeatSectionLimit = 750'000;
 	for (const Vehicle *v : Vehicle::Iterate()) {
-		const bool bus = v->type == VehicleType::Road && v->IsPrimaryVehicle() && RoadVehicle::From(v)->IsBus();
-		if ((!bus && v->type != VehicleType::Train) || !v->IsPrimaryVehicle() || !v->orders || v->cur_real_order_index >= v->GetNumOrders() ||
+		if (!IsPassengerCarrier(*v) || v->cur_real_order_index >= v->GetNumOrders() ||
 				v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || !Company::IsValidID(v->owner)) continue;
 		uint32_t capacity = 0;
 		bool boarding_space = false;
@@ -751,7 +781,11 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 			plan.id = v->orders->index;
 			plan.tariff = v->orders->passenger_tariff;
 			plan.dispatch = v->orders->GetScheduledDispatchScheduleSet();
-			const bool depot_stops_train = !bus && _settings_game.vehicle.train_no_depot_temporary_stop;
+			/* A hangar or dock visit is a real dwell, so it always produces a
+			 * stop. A rail depot only does when the game setting says so, and a
+			 * bus never does. */
+			const bool depot_stops_train = v->type == VehicleType::Aircraft || v->type == VehicleType::Ship ||
+					(v->type == VehicleType::Train && _settings_game.vehicle.train_no_depot_temporary_stop);
 			for (const Order *order : v->Orders()) plan.orders.push_back(CapturePassengerForecastStep(*order, cargo, snapshot.ticks_per_minute, depot_stops_train));
 			/* A branch that cannot resolve anywhere is not a decision point. */
 			for (uint i = 0; i < plan.orders.size(); ++i) {
@@ -786,10 +820,12 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 		carrier.current = v->cur_real_order_index;
 		carrier.elapsed = v->current_order_time;
 		carrier.late = v->lateness_counter;
-		carrier.bus = bus;
-		if (!bus) carrier.decouple_part = Train::From(v)->decouple_part;
-		carrier.dispatch = !bus && v->vehicle_flags.Test(VehicleFlag::ScheduledDispatch);
-		carrier.stays_at_station = !bus && company->settings.remain_if_next_order_same_station;
+		carrier.bus = v->type == VehicleType::Road && RoadVehicle::From(v)->IsBus();
+		/* Only rail vehicles carry a split state. Aircraft and ships have no
+		 * decouple part, so reading one through Train::From would be wrong. */
+		if (v->type == VehicleType::Train) carrier.decouple_part = Train::From(v)->decouple_part;
+		carrier.dispatch = v->type != VehicleType::Road && v->vehicle_flags.Test(VehicleFlag::ScheduledDispatch);
+		carrier.stays_at_station = v->type != VehicleType::Road && company->settings.remain_if_next_order_same_station;
 		carrier.allow_current_boarding = boarding_space && PassengerLoadingOpen(*v);
 		carrier.waiting_here = v->current_order.IsType(OT_WAITING);
 		const auto &plan = snapshot.plans[carrier.plan];
@@ -797,7 +833,9 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 		carrier.loading_here = here != StationID::Invalid() && IsPassengerBoardingAt(*v, here);
 		const OrderList *home = v->IsExecutingSchedule() ? v->GetPrimaryOrderList() : nullptr;
 		carrier.returns_home = home != nullptr && home != v->orders && home->GetNumOrders() != 0;
-		if (!bus && v->timetable_start != 0 && !v->IsExecutingSchedule()) {
+		/* Clocked services carry a timetable start. A bus is sold on arrival and
+		 * never anchors its forecast to one. */
+		if (v->type != VehicleType::Road && v->timetable_start != 0 && !v->IsExecutingSchedule()) {
 			carrier.timetable_start = (v->timetable_start - snapshot.clock).base();
 			uint idx = 0;
 			for (const Order *order : v->Orders()) {
@@ -854,7 +892,7 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 }
 
 /** Expected departure for this ticket only; never borrow a time from another visit. */
-std::optional<int64_t> PassengerServices::DepartureDelay(const Train *train, StationID station, VehicleOrderID order, uint8_t visit)
+std::optional<int64_t> PassengerServices::DepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit)
 {
 	const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
 	if (train == nullptr || cargo == INVALID_CARGO || order >= train->GetNumOrders()) return std::nullopt;
@@ -916,7 +954,8 @@ static const PassengerPlanStops &PlanStops()
 		if (list == nullptr) continue;
 		const Vehicle *front = list->GetFirstSharedVehicle();
 		if (front == nullptr) continue;
-		if (front->type == VehicleType::Train || front->type == VehicleType::Road) _plan_stops.serves_stations[plan] = true;
+		if (front->type == VehicleType::Train || front->type == VehicleType::Road ||
+				front->type == VehicleType::Aircraft || front->type == VehicleType::Ship) _plan_stops.serves_stations[plan] = true;
 		if (cargo != INVALID_CARGO) {
 			uint capacity = 0;
 			for (const Vehicle *unit = front->First(); unit != nullptr; unit = unit->Next()) {
@@ -1030,7 +1069,7 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 		if (front == nullptr || front->orders == nullptr || front->orders->index != id) continue;
 		this->expanded[id.base()] = true;
 		for (const Vehicle *v = front; v; v = v->NextShared()) {
-			if (v->type == VehicleType::Road && (!v->IsPrimaryVehicle() || !RoadVehicle::From(v)->IsBus())) continue;
+			if (!v->IsPrimaryVehicle() || (v->type == VehicleType::Road && !RoadVehicle::From(v)->IsBus())) continue;
 			Service service = ForecastService(v, cargo);
 			service.priced = _settings_game.linkgraph.passenger_through_fares && (UseRouteFares() || v->passenger_tariff.Active() || v->orders->passenger_tariff.Active() || Company::Get(v->owner)->passenger_tariff.Active());
 			if (service.calls.size() < 2) continue;
@@ -1073,7 +1112,9 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 			dropped = true;
 			continue;
 		}
-		if (!call.timed || v->type != VehicleType::Train ||
+		/* Scheduled departures are capped per service number. Buses are sold on
+		 * arrival instead, so their calls are never collapsed here. */
+		if (!call.timed || v->type == VehicleType::Road ||
 				(v->orders->GetTimetableDurationIncomplete() == 0 && !v->vehicle_flags.Test(VehicleFlag::ScheduledDispatch))) continue;
 		if (call.exclusive_slot_tick >= 0 && v->orders->GetNumVehicles() > 1) {
 			auto [it, inserted] = exclusive.try_emplace({call.schedule, call.order, call.dispatch_schedule, call.exclusive_slot_tick}, i);
@@ -1811,7 +1852,7 @@ const PassengerServices::Service &PassengerServices::ReplayCache::GetService(con
  * A dispatch-slot ticket keeps its sold number until the usual validity check. */
 std::string_view PassengerServices::ReplayCache::BookedNumber(const PassengerTicket &ticket, StationID station)
 {
-	const Train *v = Train::GetIfValid(ticket.train);
+	const Vehicle *v = Vehicle::GetIfValid(ticket.train);
 	if (v == nullptr || v->orders == nullptr || v->orders->index != ticket.schedule || ticket.call >= v->GetNumOrders()) return ticket.number;
 	const Order *order = v->GetOrder(ticket.call);
 	if (order->GetServiceNumberMode() != 0 || PassengerStop(*order) != station) return ticket.number;
@@ -1827,7 +1868,10 @@ std::string_view PassengerServices::ReplayCache::BookedNumber(const PassengerTic
  * Recheck the rolling sale window when reusing a previously suggested journey. */
 bool PassengerServices::ReplayCache::CanSellSharedDeparture(const Vehicle &vehicle, const Call &board)
 {
-	if (vehicle.type != VehicleType::Train || vehicle.orders->GetNumVehicles() <= 1 ||
+	/* Aircraft and ships reserve seats like trains; a bus ticket still only
+	 * carries a direction, but all of them are identified by vehicle id. */
+	if (vehicle.type != VehicleType::Train && vehicle.type != VehicleType::Aircraft && vehicle.type != VehicleType::Ship) return true;
+	if (vehicle.orders->GetNumVehicles() <= 1 ||
 			(vehicle.orders->GetTimetableDurationIncomplete() == 0 && !vehicle.vehicle_flags.Test(VehicleFlag::ScheduledDispatch))) return true;
 	auto [it, inserted] = this->shared_departures.try_emplace({vehicle.index, board.order}, true);
 	if (!inserted) return it->second;
@@ -1869,7 +1913,7 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 	for (uint leg = 0; leg < hint.legs; ++leg) {
 		const Vehicle *v = Vehicle::GetIfValid(hint.vehicle[leg]);
 		if (!v || !v->orders || v->orders->index != hint.schedule[leg] || v->cur_real_order_index != hint.cursor[leg] ||
-				(v->type != VehicleType::Train && (v->type != VehicleType::Road || !RoadVehicle::From(v)->IsBus()))) return {};
+				!IsPassengerCarrier(*v)) return {};
 		/* Several destinations can reuse the same live timetable during one sale.
 		 * Rebuild during boarding, where the space on the vehicle can change. */
 		const Service &service = this->GetService(*v, !station_sale);
@@ -1893,7 +1937,9 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 			first.boarding_now = board->boarding_now;
 			if (v->type == VehicleType::Road) first.bus_via = (board + 1)->station;
 		}
-		if (v->type == VehicleType::Train && (leg == 0 || first.bus_via != StationID::Invalid())) number = PublicNumber(*v, *board);
+		/* A bus ticket is identified by its direction, so the public number only
+		 * comes from clocked services: rail, air and water. */
+		if (v->type != VehicleType::Road && (leg == 0 || first.bus_via != StationID::Invalid())) number = PublicNumber(*v, *board);
 		const int64_t wait = board->boarding_now ? 0 : std::max<int64_t>(0, ready + board->headway / 2 - board->departure);
 		first.arrival = end->arrival + wait;
 		if (route_fares) {
@@ -1913,8 +1959,8 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 bool PassengerBoarding::IsTicketValid(const PassengerTicket &ticket, StationID destination)
 {
 	const StationID station = this->station;
-	const Train *train = Train::GetIfValid(ticket.train);
-	if (train == nullptr || !train->IsPrimaryVehicle() || train->vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
+	const Vehicle *train = Vehicle::GetIfValid(ticket.train);
+	if (train == nullptr || !IsPassengerCarrier(*train) || train->vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
 			train->orders == nullptr || train->orders->index != ticket.schedule) return false;
 
 	/* A ticket reserves a call and a seat interval. Updating measured travel or dwell
@@ -2009,7 +2055,7 @@ const PassengerTicket &PassengerBoarding::TicketFor(StationID stop, bool interch
 			ticket.alight = choice.alight;
 			ticket.rebooking = PassengerRebooking::Bus;
 			ticket.reviewed = true;
-		} else if (const Train *train = Train::GetIfValid(choice.train); train != nullptr) {
+		} else if (const Vehicle *train = Vehicle::GetIfValid(choice.train); train != nullptr) {
 			ticket.train = train->index;
 			ticket.schedule = choice.schedule;
 			ticket.call = choice.board_order;
@@ -2152,8 +2198,8 @@ uint PassengerBoarding::OnwardDistance(StationID from, StationID to, uint max_ho
 PassengerBoarding::LaterStop PassengerBoarding::BetterInterchange(const PassengerTicket &ticket, StationID destination, uint &start)
 {
 	LaterStop best{ticket.alight, 0, false};
-	const Train *train = Train::GetIfValid(ticket.train);
-	if (!train || !train->orders || ticket.call >= train->GetNumOrders() || destination == ticket.alight) return best;
+	const Vehicle *train = Vehicle::GetIfValid(ticket.train);
+	if (!train || !IsPassengerCarrier(*train) || ticket.call >= train->GetNumOrders() || destination == ticket.alight) return best;
 	auto [it, fresh] = this->later_stops.try_emplace(std::tuple{ticket.train, ticket.call, ticket.alight});
 	auto &stops = it->second;
 	if (fresh) {
@@ -2237,7 +2283,7 @@ CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_onl
 	const StationID dest = packet.passenger_destination;
 	if (!Station::IsValidID(dest) || dest == this->station) return nullptr;
 	if (packet.ticket.train != VehicleID::Invalid()) {
-		const Train *train = Train::GetIfValid(packet.ticket.train);
+		const Vehicle *train = Vehicle::GetIfValid(packet.ticket.train);
 		if (this->station_sale) {
 			const auto number = this->replays.BookedNumber(packet.ticket, this->station);
 			if (number != packet.ticket.number) packet.ticket.number = number;
@@ -2364,7 +2410,11 @@ Station *NextPassengerSale()
 	const uint64_t now = _scaled_tick_counter;
 	Station *oldest = nullptr;
 	for (Station *st : Station::Iterate()) {
-		if (!st->facilities.Any({StationFacility::Train, StationFacility::BusStop}) || st->goods[cargo].ConstCargoList().AvailableCount() == 0) continue;
+		/* A station needs a stop where a passenger vehicle can actually call.
+		 * An external market anchor has no facility of its own and is never
+		 * scheduled on its own, so it stays out of the rotation. */
+		if (!st->facilities.Any({StationFacility::Train, StationFacility::BusStop, StationFacility::Airport, StationFacility::Dock}) ||
+				st->goods[cargo].ConstCargoList().AvailableCount() == 0) continue;
 		if (st->next_passenger_sale == 0) st->next_passenger_sale = now + ((0U - now - st->index.base()) & (refresh_interval - 1));
 		if (st->next_passenger_sale <= now && (!oldest || st->next_passenger_sale < oldest->next_passenger_sale)) oldest = st;
 	}
