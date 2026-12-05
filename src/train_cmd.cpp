@@ -14,7 +14,6 @@
 #include <map>
 #include <set>
 #include <cstdio>
-#define UGTRAINLOG(...) do { std::fprintf(stderr, "[UGTRAIN] " __VA_ARGS__); std::fflush(stderr); } while (false)
 #include "error.h"
 #include "articulated_vehicles.h"
 #include "command_func.h"
@@ -1612,11 +1611,6 @@ static bool WaitAtBuriedSignal(Train *train)
 				const bool need_ext = rail != _buried_tracks.end() && (depot || rail->second.facility != train->current_order.GetDestination().base() || train->last_station_visited == train->current_order.GetDestination().ToStationID());
 				if (need_ext) {
 					bool ext = ExtendUndergroundStationJourney(train);
-					UGTRAINLOG("extend veh=%u here=%u last=%u/%d fac=%u dest=%u visited=%u ext=%d route=%u\n",
-							train->index.base(), here.base(), last.tile.base(), last.exit_level,
-							rail != _buried_tracks.end() ? rail->second.facility : 0,
-							train->current_order.GetDestination().base(), train->last_station_visited.base(),
-							ext ? 1 : 0, (unsigned)claim.route.size());
 				}
 			}
 			if (claim.end < claim.route.size()) {
@@ -1643,10 +1637,6 @@ static bool WaitAtBuriedSignal(Train *train)
 		blocked = TileVirtXY(front->x_pos + delta.x, front->y_pos + delta.y) != here;
 	}
 	if ((train->tick_counter & 63) == 0) {
-		UGTRAINLOG("wait-end veh=%u here=%u z=%d spd=%d bnd=%u/%d at=%d blocked=%d end=%u/%u\n",
-				train->index.base(), here.base(), front->z_pos, train->cur_speed,
-				boundary.tile.base(), boundary.exit_level, at_boundary ? 1 : 0, blocked ? 1 : 0,
-				(unsigned)claim.end, (unsigned)claim.route.size());
 	}
 	return blocked;
 }
@@ -1755,11 +1745,6 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 	const bool rail_tile = IsPlainRailTile(tile) || HasStationTileRail(tile);
 	if (mouth == INVALID_TILE || !rail_tile) {
 		const TileIndex ahead = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(TrackdirToExitdir(td)));
-		UGTRAINLOG("entry veh=%u tile=%u (%d,%d) td=%u type=%d plain=%d ahead=%u (%d,%d) aheadType=%d mouth=%u appr=%d\n",
-				train->index.base(), tile.base(), TileX(tile), TileY(tile), (unsigned)td,
-				(int)GetTileType(tile), IsPlainRailTile(tile) ? 1 : 0,
-				ahead.base(), TileX(ahead), TileY(ahead), (int)GetTileType(ahead),
-				mouth.base(), approaching ? 1 : 0);
 		return false;
 	}
 	const Track track = TrackdirToTrack(td);
@@ -1767,7 +1752,6 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 	if (HasOnewaySignalBlockingTrackdir(tile, td) || (signalled &&
 			(IsRestrictedSignal(tile) || (!IsPbsSignal(GetSignalType(tile, track)) &&
 			GetSignalStateByTrackdir(tile, td) != SignalState::Green)))) {
-		UGTRAINLOG("entry veh=%u tile=%u td=%u mouth=%u fail=signal\n", train->index.base(), tile.base(), (unsigned)td, mouth.base());
 		return false;
 	}
 
@@ -1775,7 +1759,6 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 	const bool reaches_order = !route.empty();
 	if (!reaches_order) route = GetBuriedRouteFromBoundary(train, tile, td, mouth);
 	if (route.empty()) {
-		UGTRAINLOG("entry veh=%u tile=%u td=%u mouth=%u fail=no-route\n", train->index.base(), tile.base(), (unsigned)td, mouth.base());
 		return false;
 	}
 	if (approaching && !reaches_order && !_underground_reservations.HasEntryWaitingPosition(route, train->gcache.cached_total_length)) {
@@ -1788,9 +1771,6 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 	const bool reserved = owned == _underground_reservations.Claims().end() ?
 			_underground_reservations.TryReserve(train->index, route) :
 			IsBuriedPortalExit(owned->second.route.back()) && _underground_reservations.TryReserveFollowingPortal(train->index, route);
-	UGTRAINLOG("entry veh=%u tile=%u td=%u mouth=%u route=%u order=%d appr=%d reserved=%d\n",
-			train->index.base(), tile.base(), (unsigned)td, mouth.base(), (unsigned)route.size(),
-			reaches_order ? 1 : 0, approaching ? 1 : 0, reserved ? 1 : 0);
 	if (reserved && reaches_order) train->HandlePathfindingResult(true);
 	return reserved;
 }
@@ -5402,9 +5382,6 @@ static bool CheckTrainStayInDepot(Train *v)
 		if (++v->wait_counter < 37) return true;
 		v->wait_counter = 0;
 		const TileIndex anchor = ReserveBuriedDepotDeparture(v, *depot);
-		UGTRAINLOG("buried-depot veh=%u tile=%u dest=%u anchor=%u wait=%d\n",
-				v->index.base(), v->tile.base(),
-				v->current_order.GetDestination().base(), anchor.base(), v->wait_counter);
 		if (anchor == INVALID_TILE) return true;
 		Train *front = v->GetMovingFront();
 		InvalidateVehicleDepotWindow(front);
@@ -5529,9 +5506,6 @@ static bool CheckTrainStayInDepot(Train *v)
 	/* Only leave when we can reserve a path to our destination. */
 	if (seg_state == SigSegState::Path && v->force_proceed == TFP_NONE) {
 		bool ok = TryPathReserve(v);
-		UGTRAINLOG("depot-leave veh=%u tile=%u buried=%d seg=%d ok=%d stuck=%d\n",
-				v->index.base(), v->tile.base(), v->GetBuriedDepot() != nullptr ? 1 : 0,
-				(int)seg_state, ok ? 1 : 0, v->flags.Test(VehicleRailFlag::Stuck) ? 1 : 0);
 		if (!ok) {
 			MarkTrainAsStuck(v);
 			return true;
@@ -7005,9 +6979,6 @@ static ChooseTrainTrackResult ChooseTrainTrack(Train *consist, const TileIndex t
 	}
 	route_scope.Finish(result.ctt_flags & CTTRF_RESERVATION_MADE);
 	if (!(result.ctt_flags & CTTRF_RESERVATION_MADE) && (flags & CTTF_FORCE_RES)) {
-		UGTRAINLOG("ctt veh=%u tile=%u enter=%u tracks=%u flags=%u result=%u\n",
-				consist->index.base(), tile.base(), (unsigned)enterdir, (unsigned)tracks,
-				(unsigned)flags, (unsigned)result.ctt_flags);
 	}
 	return result;
 }
@@ -7144,16 +7115,10 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 
 		if (res_dest.tile == INVALID_TILE) {
 			/* Reservation failed? */
-			UGTRAINLOG("ctt-extend-fail veh=%u tile=%u enter=%u tracks=%u originTile=%u unreservedExit=%d blocking=%u\n",
-					consist->index.base(), tile.base(), (unsigned)enterdir, (unsigned)tracks,
-					origin.tile.base(), unreserved_exit ? 1 : 0, blocking_tile.base());
 			if (mark_stuck) MarkTrainAsStuck(consist);
 			if (changed_signal != INVALID_TRACKDIR) SetSignalStateByTrackdir(tile, changed_signal, SignalState::Red);
 			return { FindFirstTrack(tracks), result_flags };
 		}
-		UGTRAINLOG("ctt-resdest veh=%u tile=%u resTile=%u resTd=%u okay=%d\n",
-				consist->index.base(), tile.base(), res_dest.tile.base(), (unsigned)res_dest.trackdir,
-				res_dest.okay ? 1 : 0);
 		if (res_dest.okay) {
 			if (temporary_slot_state.IsActive()) temporary_slot_state.PopFromChangeStackApplyTemporaryChanges(consist);
 			bool long_reserve = (CheckLongReservePbsTunnelBridgeOnTrackdir(consist, res_dest.tile, res_dest.trackdir) != INVALID_TILE);
@@ -7165,8 +7130,6 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 				}
 			}
 
-			UGTRAINLOG("ctt-longres veh=%u tile=%u resTile=%u long=%d\n",
-					consist->index.base(), tile.base(), res_dest.tile.base(), long_reserve ? 1 : 0);
 			if (!long_reserve) {
 				/* For a goto-couple order reaching a safe waiting position is
 				 * not success: without a PBS signal ahead the couple target
@@ -7272,9 +7235,6 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 		TileIndex new_tile = res_dest.tile;
 
 		Track next_track = DoTrainPathfind(consist, new_tile, dest_enterdir, tracks, path_found, do_track_reservation, &res_dest, &final_dest);
-		UGTRAINLOG("ctt-pathfind veh=%u from=%u enter=%u pathFound=%d nextTrack=%u resOkay=%d final=%u\n",
-				consist->index.base(), new_tile.base(), (unsigned)dest_enterdir,
-				path_found ? 1 : 0, (unsigned)next_track, res_dest.okay ? 1 : 0, final_dest.base());
 		DEBUG_UPDATESTATECHECKSUM("ChooseTrainTrack: consist: {}, path_found: {}, next_track: {}", consist->index, path_found, next_track);
 		UpdateStateChecksum((((uint64_t) consist->index.base()) << 32) | (path_found << 16) | next_track);
 		if (new_tile == tile && HasTrack(DiagdirReachesTracks(enterdir), next_track)) best_track = next_track;
@@ -7335,10 +7295,6 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 
 	check_destination_seen(res_dest.tile);
 
-	UGTRAINLOG("ctt-safe veh=%u resTile=%u resTd=%u safe=%d station=%d\n",
-			consist->index.base(), res_dest.tile.base(), (unsigned)res_dest.trackdir,
-			IsSafeWaitingPosition(consist, res_dest.tile, res_dest.trackdir, true, _settings_game.pf.forbid_90_deg) ? 1 : 0,
-			IsRailStationTile(res_dest.tile) ? 1 : 0);
 
 	/* Reservation target found and free, check if it is safe. */
 	while (!IsSafeWaitingPosition(consist, res_dest.tile, res_dest.trackdir, true, _settings_game.pf.forbid_90_deg)) {
@@ -7596,10 +7552,6 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 		bool has_claim = _underground_reservations.Claims().contains(consist->index);
 		bool waiting = has_claim ? WaitAtBuriedSignal(consist) : false;
 		if ((consist->tick_counter & 63) == 0) {
-			UGTRAINLOG("tpr veh=%u tile=%u z=%d spd=%d claim=%d wait=%d stuck=%d\n",
-					consist->index.base(), TileVirtXY(buried_front->x_pos, buried_front->y_pos).base(),
-					buried_front->z_pos, consist->cur_speed, has_claim ? 1 : 0, waiting ? 1 : 0,
-					consist->flags.Test(VehicleRailFlag::Stuck) ? 1 : 0);
 		}
 		if (!has_claim || waiting) return TPRRF_NONE;
 		if (consist->flags.Test(VehicleRailFlag::Stuck)) {
@@ -7622,11 +7574,6 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 	if (moving_front->track == TRACK_BIT_DEPOT) {
 		const DiagDirection depot_dir = GetRailDepotDirection(moving_front->tile);
 		const TileIndex next_tile = TileAddByDiagDir(moving_front->tile, depot_dir);
-		UGTRAINLOG("tpr-depot veh=%u tile=%u next=%u nextType=%d depotRes=%d nextRes=%u portal=%d\n",
-				consist->index.base(), moving_front->tile.base(), next_tile.base(),
-				(int)GetTileType(next_tile), HasDepotReservation(moving_front->tile) ? 1 : 0,
-				(unsigned)HasReservedTracks(next_tile, DiagdirReachesTracks(depot_dir)),
-				_unfinished_portals.contains(next_tile) ? 1 : 0);
 		if (HasDepotReservation(moving_front->tile)) {
 			if (mark_as_stuck) MarkTrainAsStuck(consist);
 			return TPRRF_NONE;
@@ -7679,11 +7626,6 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 
 	Vehicle *other_train = nullptr;
 	PBSTileInfo origin = FollowTrainReservation(consist, &other_train);
-	UGTRAINLOG("tpr-flow veh=%u front=%u platformOcc=%d originOK=%d originTile=%u originTd=%u other=%u\n",
-			consist->index.base(), moving_front->tile.base(),
-			IsPlatformAheadOccupied(consist) ? 1 : 0, origin.okay ? 1 : 0,
-			origin.tile.base(), (unsigned)origin.trackdir,
-			other_train != nullptr ? other_train->index.base() : 0);
 	/* The path we are driving on is already blocked by some other train.
 	 * This can only happen in certain situations when mixing path and
 	 * block signals or when changing tracks and/or signals.
@@ -7739,9 +7681,6 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 
 	if (Rail90DegTurnDisallowedTilesFromDiagDir(origin.tile, new_tile, exitdir, _settings_game.pf.forbid_90_deg)) reachable &= ~TrackCrossesTracks(TrackdirToTrack(origin.trackdir));
 
-	UGTRAINLOG("tpr-reach veh=%u originTile=%u exitdir=%u newTile=%u newType=%d reachable=%u portal=%d\n",
-			consist->index.base(), origin.tile.base(), (unsigned)exitdir, new_tile.base(),
-			(int)GetTileType(new_tile), (unsigned)reachable, _unfinished_portals.contains(new_tile) ? 1 : 0);
 
 	TryPathReserveResultFlags result_flags = TPRRF_NONE;
 	if (origin.tile == moving_front->tile && origin.trackdir == moving_front->GetVehicleTrackdir() &&
@@ -7758,9 +7697,6 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 	}
 
 	if ((result_flags & TPRRF_RESERVATION_OK) == 0) {
-		UGTRAINLOG("tpr-fail veh=%u front=%u originTile=%u newTile=%u reachable=%u flags=%u\n",
-				consist->index.base(), moving_front->tile.base(), origin.tile.base(), new_tile.base(),
-				(unsigned)reachable, (unsigned)result_flags);
 		for (const Train *w = consist->First(); w != nullptr; w = w->Next()) {
 		}
 		/* Free the depot reservation as well. */
@@ -13530,10 +13466,6 @@ Money Train::GetRunningCost() const
 bool Train::Tick()
 {
 	if (this == this->First() && (_tick_counter % 500) == 0) {
-		UGTRAINLOG("tick veh=%u x=%u y=%u z=%d spd=%d dest=%u visited=%u hidden=%d\n",
-				this->index.base(), this->x_pos, this->y_pos, this->z_pos, this->cur_speed,
-				this->current_order.GetDestination().base(), this->last_station_visited.base(),
-				this->vehstatus.Test(VehState::Hidden) ? 1 : 0);
 	}
 	DEBUG_UPDATESTATECHECKSUM("Train::Tick: v: {}, x: {}, y: {}, track: {}", this->index, this->x_pos, this->y_pos, this->track);
 	UpdateStateChecksum((((uint64_t) this->x_pos) << 32) | (this->y_pos << 16) | this->track);

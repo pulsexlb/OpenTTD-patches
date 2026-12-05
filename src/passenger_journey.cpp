@@ -33,162 +33,6 @@
 
 static constexpr uint PASSENGER_BOARDING_CIRCUITS = 2;
 
-/* ---------------------------------------------------------------------------
- * PXPROF: temporary, self-contained profiler for the passenger ticket pipeline.
- * Everything lives in .cpp files; no header is touched. Delete this block and
- * every PxProfScope call site together.
- *
- * Slots:
- *   1 next_sale            NextPassengerSale() whole-station scan
- *   2 station_sale         SellWaitingPassengerTickets()
- *   3   seats_scan         StationCargoList::SellPassengerSeats()
- *   4   ticket_for         PassengerBoarding::TicketFor()
- *   5     forecast_service PassengerServices::ForecastService()
- *   6     route_search     PassengerServices::FindConnection()
- *   7   inventory_rebuild  PassengerSeatInventory::Get()
- *   8 boarding             StationCargoList::BoardCargo()
- *   9   check_ticket       PassengerBoarding::CheckTicket()
- *  10 load_station         LoadUnloadStation() (all cargo, not just pax)
- *  11 query_routes         PassengerServices::QueryRoutes() (worker thread)
- *  12 capture_query        CapturePassengerQuery() (game thread)
- * ------------------------------------------------------------------------- */
-#include <atomic>
-#include <chrono>
-
-uint64_t PxProfClock()
-{
-	using namespace std::chrono;
-	return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
-}
-
-namespace {
-constexpr int PXPROF_SLOTS = 21;
-struct PxProfEntry {
-	const char *name;
-	std::atomic<uint64_t> ns{0};
-	std::atomic<uint64_t> calls{0};
-};
-PxProfEntry _pxprof[PXPROF_SLOTS] = {
-	{"(unused)"},
-	{"next_sale (scan stations)"},
-	{"station_sale (SellTickets)"},
-	{"  seats_scan (list+sort)"},
-	{"  ticket_for"},
-	{"    forecast_service"},
-	{"    route_search"},
-	{"  inventory_rebuild"},
-	{"boarding (BoardCargo)"},
-	{"  check_ticket"},
-	{"load_station (all cargo)"},
-	{"query_routes (worker)"},
-	{"capture_query (main)"},
-	{"  sell_review (packets)"},
-	{"  sell_sort (NextLeg)"},
-	{"  sell_issue"},
-	{"  next_leg"},
-	{"    timetable_at (index)"},
-	{"    is_ticket_valid"},
-	{"    route_build (cache miss)"},
-	{"  timetable_ctor (all plans)"},
-};
-constexpr int PXPROF_COUNTERS = 8;
-struct PxProfCounter {
-	const char *name;
-	std::atomic<uint64_t> v{0};
-};
-PxProfCounter _pxprof_ctr[PXPROF_COUNTERS] = {
-	{"packets scanned"},
-	{"destinations per sale"},
-	{"route cache builds"},
-	{"choose retries"},
-	{"tickets issued"},
-	{"sales"},
-	{"forecasts"},
-	{"timetables built"},
-};
-std::atomic<uint64_t> _pxprof_tick_ns{0};
-std::atomic<uint64_t> _pxprof_ticks{0};
-std::atomic<bool> _pxprof_reporting{false};
-
-void PxProfReport()
-{
-	bool expected = false;
-	if (!_pxprof_reporting.compare_exchange_strong(expected, true)) return;
-	const uint64_t ticks = _pxprof_ticks.exchange(0);
-	const uint64_t tick_ns = _pxprof_tick_ns.exchange(0);
-	const double tick_ms = ticks != 0 ? double(tick_ns) / 1e6 / double(ticks) : 0.0;
-	fprintf(stderr, "\n[PXPROF] ticks=%llu  avg_tick=%.3f ms  window_total=%.1f ms\n",
-			static_cast<unsigned long long>(ticks), tick_ms, double(tick_ns) / 1e6);
-	fprintf(stderr, "  id  %-30s %10s %10s %9s %7s %7s\n", "name", "calls", "ms", "us/call", "%tick", "c/tick");
-	uint64_t top_ns = 0;
-	for (int i = 1; i < PXPROF_SLOTS; ++i) {
-		const uint64_t ns = _pxprof[i].ns.exchange(0);
-		const uint64_t calls = _pxprof[i].calls.exchange(0);
-		if (calls == 0) continue;
-		fprintf(stderr, "  %2d  %-30s %10llu %10.2f %9.2f %7.2f %7.2f\n", i, _pxprof[i].name,
-				static_cast<unsigned long long>(calls), double(ns) / 1e6,
-				double(ns) / double(calls) / 1e3,
-				tick_ns != 0 ? double(ns) * 100.0 / double(tick_ns) : 0.0,
-				ticks != 0 ? double(calls) / double(ticks) : 0.0);
-		if (i == 1 || i == 10 || i == 11 || i == 12) top_ns += ns;
-	}
-	fprintf(stderr, "  ** top-level buckets (1,10,11,12) = %.2f ms (%.2f%% of tick)\n",
-			double(top_ns) / 1e6, tick_ns != 0 ? double(top_ns) * 100.0 / double(tick_ns) : 0.0);
-	for (int i = 0; i < PXPROF_COUNTERS; ++i) {
-		const uint64_t v = _pxprof_ctr[i].v.exchange(0);
-		if (v == 0) continue;
-		fprintf(stderr, "  ctr %-24s %10llu  %8.2f per tick\n", _pxprof_ctr[i].name,
-				static_cast<unsigned long long>(v), ticks != 0 ? double(v) / double(ticks) : 0.0);
-	}
-	fprintf(stderr, "  (indented rows nest inside their parent; %%tick uses the whole StateGameLoop tick)\n");
-	fflush(stderr);
-	_pxprof_reporting = false;
-}
-
-/** RAII timer used inside this file. Other files redeclare a local copy. */
-struct PxProfScope {
-	uint64_t start;
-	int slot;
-	explicit PxProfScope(int s) : start(PxProfClock()), slot(s) {}
-	~PxProfScope()
-	{
-		_pxprof[this->slot].ns += PxProfClock() - this->start;
-		_pxprof[this->slot].calls += 1;
-	}
-};
-} // namespace
-
-void PxProfAdd(int slot, uint64_t ns)
-{
-	if (slot <= 0 || slot >= PXPROF_SLOTS) return;
-	_pxprof[slot].ns += ns;
-	_pxprof[slot].calls += 1;
-}
-
-void PxProfCount(int idx, uint64_t add)
-{
-	if (idx < 0 || idx >= PXPROF_COUNTERS) return;
-	_pxprof_ctr[idx].v += add;
-}
-
-static constexpr int PXC_ROUTE_BUILDS = 2;
-static constexpr int PXC_CHOOSE_RETRIES = 3;
-static constexpr int PXC_TICKETS = 4;
-static constexpr int PXC_SALES = 5;
-static constexpr int PXC_FORECASTS = 6;
-static constexpr int PXC_TIMETABLES = 7;
-
-/** Called once per simulated tick from StateGameLoop with the body's start time. */
-void PxProfEndTick(uint64_t start_ns)
-{
-	const uint64_t now = PxProfClock();
-	_pxprof_tick_ns += now - start_ns;
-	const uint64_t done = ++_pxprof_ticks;
-	/* Fixed tick windows make runs directly comparable between binaries. */
-	if (done < 64) return;
-	PxProfReport();
-}
-
 uint PassengerFareDistance(const Station &from, const Station &to)
 {
 	uint external1 = 0, external2 = 0;
@@ -550,7 +394,6 @@ static uint AllocateSeats(std::vector<uint32_t> &remaining, std::pair<uint, uint
 
 PassengerSeatInventory::TrainSeats &PassengerSeatInventory::Get(VehicleID id)
 {
-	PxProfScope pxprof(7);
 	auto [it, fresh] = this->trains.try_emplace(id);
 	auto &seats = it->second;
 	if (!fresh) return seats;
@@ -730,8 +573,6 @@ void PassengerSeatInventory::Use(VehicleID id, VehicleOrderID call, uint8_t visi
  * for ticket sales and for the journey query. */
 PassengerServices::Service PassengerServices::ForecastService(const Vehicle *vehicle, CargoType cargo)
 {
-	PxProfScope pxprof(5);
-	PxProfCount(PXC_FORECASTS, 1);
 	Service service{vehicle->index, {}};
 	if (!vehicle->IsPrimaryVehicle() || vehicle->vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
 			vehicle->cur_real_order_index >= vehicle->GetNumOrders()) {
@@ -850,7 +691,6 @@ static void CapturePassengerLinks(PassengerQuerySnapshot &snapshot, CargoType ca
 
 PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint after_minutes)
 {
-	PxProfScope pxprof(12);
 	using Action = PassengerQuerySnapshot::Action;
 	PassengerQuerySnapshot snapshot;
 	snapshot.clock = _state_ticks;
@@ -1147,12 +987,10 @@ PassengerServices::PassengerServices(PassengerSeatInventory *inventory) : invent
 		_tick_timetable_tick = now;
 	}
 	this->timetable = _tick_timetable;
-	PxProfCount(PXC_TIMETABLES, 1);
 }
 
 PassengerServices::Timetable::Timetable() : stations(PlanStops().station_count), served(stations), boardings(stations), expanded(OrderList::GetPoolSize()), indexed_stations(stations), station_stale(stations), reach_useful(OrderList::GetPoolSize()), station_mask(stations)
 {
-	PxProfScope pxprof(20);
 	/* The station index lives in the shared plan index; only the per-station
 	 * presence flag is tick-local. */
 	const PassengerPlanStops &index = PlanStops();
@@ -1161,7 +999,6 @@ PassengerServices::Timetable::Timetable() : stations(PlanStops().station_count),
 
 const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable::At(StationID station)
 {
-	PxProfScope pxprof(17);
 	const size_t si = station.base();
 	/* Built after this timetable was captured; it has no indexed departures yet. */
 	if (si >= this->stations) {
@@ -1415,7 +1252,6 @@ static PassengerReachResult PreparePassengerReach(std::vector<bool> &reach_usefu
 
 const PassengerServices::Connection *PassengerServices::FindConnection(StationID from, StationID to, bool interchange_only, bool held, Query *query) const
 {
-	PxProfScope pxprof(6);
 	/* Intermediate stops still participate in every connection. Only compare
 	 * complete itineraries at destinations requested in this station sale. */
 	const std::vector<Demand> *buyers = nullptr;
@@ -1458,7 +1294,6 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 		}
 	}
 	auto [cache, inserted] = this->connections.try_emplace(std::pair{from, interchange_only});
-	if (inserted) PxProfCount(PXC_ROUTE_BUILDS, 1);
 	auto &destinations = cache->second.destinations;
 	/* A destination already answered by this cache costs one flat lookup, not a
 	 * walk through the per-station tree and the fare bookkeeping. */
@@ -1471,7 +1306,6 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 	auto time_rank = [](const Connection &c) { return std::tuple{c.arrival, c.board->departure, c.train, c.alight}; };
 	auto unknown_rank = [](const Connection &c) { return std::tuple{c.stops, c.board->visit, c.board->departure, c.train, c.alight}; };
 	if (inserted) {
-		PxProfScope pxprof(19);
 		/* Allow time to leave the arriving train and reach the connecting platform.
 		 * Both forecasts are offsets from the same simulation tick. */
 		const int64_t ticks_per_minute = std::max<uint16_t>(1, _settings_game.game_time.ticks_per_minute);
@@ -1909,7 +1743,6 @@ PassengerJourney PassengerServices::Choose(StationID from, StationID to, std::st
 		this->banned_sections.clear();
 		for (uint guard = 0; guard < 64; ++guard) {
 			if (!this->SelectedRouteIsFull(from, to, interchange_only, *this->inventory, held)) break;
-			PxProfCount(PXC_CHOOSE_RETRIES, 1);
 			this->ClearConnections();
 		}
 		this->connection_revision[cache_key] = seats_revision;
@@ -2079,7 +1912,6 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 /** Validate the exact boarding call and the remaining ride before allowing a ticket to be used. */
 bool PassengerBoarding::IsTicketValid(const PassengerTicket &ticket, StationID destination)
 {
-	PxProfScope pxprof(18);
 	const StationID station = this->station;
 	const Train *train = Train::GetIfValid(ticket.train);
 	if (train == nullptr || !train->IsPrimaryVehicle() || train->vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
@@ -2141,7 +1973,6 @@ void PassengerBoarding::InvalidateSeatChoices(bool reopened)
 
 const PassengerTicket &PassengerBoarding::TicketFor(StationID stop, bool interchange, bool held)
 {
-	PxProfScope pxprof(4);
 	auto &cache = interchange ? this->interchange_tickets : held ? this->prepaid_tickets : this->tickets;
 	auto [it, inserted] = cache.try_emplace(stop);
 	if (inserted && IsPassengerTerminal(*Station::Get(stop)) && (!interchange || Station::Get(stop)->external_city == UINT16_MAX)) {
@@ -2387,7 +2218,6 @@ const PassengerTicket &PassengerBoarding::FallbackTicket(StationID stop, Station
 
 const PassengerTicket &PassengerBoarding::NextLeg(const CargoPacket &packet)
 {
-	PxProfScope pxprof(16);
 	const StationID dest = packet.passenger_destination;
 	const auto &leg = this->TicketFor(dest, false, packet.through_fare >= 0);
 	if (leg.train == VehicleID::Invalid() && leg.rebooking != PassengerRebooking::Full && leg.rebooking != PassengerRebooking::Bus) {
@@ -2404,7 +2234,6 @@ const PassengerTicket &PassengerBoarding::NextLeg(const CargoPacket &packet)
 /** Return the unsold part of a split group to the caller, which owns its station queue. */
 CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_only)
 {
-	PxProfScope pxprof(9);
 	const StationID dest = packet.passenger_destination;
 	if (!Station::IsValidID(dest) || dest == this->station) return nullptr;
 	if (packet.ticket.train != VehicleID::Invalid()) {
@@ -2499,7 +2328,6 @@ CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_onl
 	packet.ticket.reviewed = true;
 	packet.LockThroughFare(*Station::Get(this->station));
 	packet.ticket.issued = this->inventory.NextIssue(t.train);
-	PxProfCount(PXC_TICKETS, packet.Count());
 	if (room == packet.Count()) this->InvalidateSeatChoices();
 	return rest;
 }
@@ -2523,7 +2351,6 @@ void RequestOnwardPassengerSale(Station &station)
  * across a reload or a client joining a busy game. */
 Station *NextPassengerSale()
 {
-	PxProfScope pxprof(1);
 	const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
 	if (!_settings_game.linkgraph.passenger_ticketing || cargo == INVALID_CARGO ||
 			_settings_game.linkgraph.GetDistributionType(cargo) == DistributionType::Manual) return nullptr;
@@ -2547,7 +2374,6 @@ Station *NextPassengerSale()
 
 void SellWaitingPassengerTickets(Station &station, bool background)
 {
-	PxProfScope pxprof(2);
 	if (!_settings_game.linkgraph.passenger_ticketing) return;
 	if (!background) {
 		station.passenger_routes.clear(); // A train is actually offering a new departure here.
@@ -2558,7 +2384,6 @@ void SellWaitingPassengerTickets(Station &station, bool background)
 			_settings_game.linkgraph.GetDistributionType(cargo) == DistributionType::Manual) return;
 	if (!IsPassengerTerminal(station)) return;
 	PassengerBoarding sale(station.index, true);
-	PxProfCount(PXC_SALES, 1);
 	station.goods[cargo].data->cargo.SellPassengerSeats(sale);
 }
 

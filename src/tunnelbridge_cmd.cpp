@@ -14,7 +14,6 @@
 #include "waypoint_func.h"
 #include <set>
 #include <cstdio>
-#define UGTRAINLOG(...) do { std::fprintf(stderr, "[UGTRAIN] " __VA_ARGS__); std::fflush(stderr); } while (false)
 #include "newgrf_object.h"
 #include "blueprint.h"
 #include "viewport_func.h"
@@ -1816,9 +1815,6 @@ bool ShouldReverseForBuriedStation(const Train *train)
 		FindBuriedFacilityRoute(train, front->tile, target, &reversed, reverse);
 		if (!forward.empty() || !reverse.empty()) {
 			bool result = !reverse.empty() && (forward.empty() || reverse.size() < forward.size());
-			UGTRAINLOG("revchk veh=%u target=%u buried=%d fwd=%u rev=%u result=%d\n",
-					train->index.base(), target.base(), st->buried_level,
-					(unsigned)forward.size(), (unsigned)reverse.size(), result ? 1 : 0);
 			return result;
 		}
 	}
@@ -1827,9 +1823,6 @@ bool ShouldReverseForBuriedStation(const Train *train)
 	int64_t forward_cost = INT64_MAX, reverse_cost = INT64_MAX;
 	PlanUndergroundExitFrom(train, front->tile, forward, &*head, &forward_cost);
 	PlanUndergroundExitFrom(train, front->tile, reverse, &reversed, &reverse_cost);
-	UGTRAINLOG("revchk veh=%u target=%u buried=%d fwd=0 rev=0 fwd_cost=%lld rev_cost=%lld result=%d\n",
-			train->index.base(), target.base(), st->buried_level,
-			(long long)forward_cost, (long long)reverse_cost, (reverse_cost < forward_cost) ? 1 : 0);
 	return reverse_cost < forward_cost;
 }
 
@@ -2204,9 +2197,6 @@ TileIndex ReserveBuriedDepotDeparture(const Train *train, const BuriedTrack &dep
 		if (label != depot.label || !CanUseUndergroundEntrance(train, mouth)) continue;
 		std::vector<UndergroundRouteStep> route;
 		SearchUnderground(mouth, INVALID_TILE, &route, train, StationID{depot.facility});
-		UGTRAINLOG("depot-dep veh=%u depot=%u/%d label=%u mouth=%u toDepot=%u dest=%u\n",
-				train->index.base(), depot.tile.base(), depot.level, depot.label, mouth.base(),
-				(unsigned)route.size(), dest.base());
 		if (route.empty()) continue;
 		route.clear();
 		if (train->current_order.IsBaseStationOrder()) {
@@ -2216,40 +2206,30 @@ TileIndex ReserveBuriedDepotDeparture(const Train *train, const BuriedTrack &dep
 		}
 		if (route.empty()) {
 			const TileIndex exit = PlanUndergroundExitFrom(train, mouth, route, &start);
-			UGTRAINLOG("depot-dep veh=%u exit-plan mouth=%u exit=%u route=%u\n",
-					train->index.base(), mouth.base(), exit.base(), (unsigned)route.size());
 			if (exit == INVALID_TILE) return INVALID_TILE;
 			const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
 			route.push_back({exit, DiagDirToDiagTrackdir(outward), static_cast<int16_t>(GetTileZ(exit)), static_cast<int16_t>(GetTileZ(exit))});
 		}
 		route.insert(route.begin(), start);
 		bool reserved = _underground_reservations.TryReserve(train->index, route);
-		UGTRAINLOG("depot-dep veh=%u reserve mouth=%u route=%u reserved=%d\n",
-				train->index.base(), mouth.base(), (unsigned)route.size(), reserved ? 1 : 0);
 		return reserved ? mouth : INVALID_TILE;
 	}
 	/* A wholly buried railway can start from a depot with no portal in
 	 * its component. Its first committed rail identifies the underground
 	 * layer and the depot tile is only an anchor for the vehicle chain. */
 	if (!train->current_order.IsBaseStationOrder()) {
-		UGTRAINLOG("depot-dep veh=%u no-portal fail=not-base-order\n", train->index.base());
 		return INVALID_TILE;
 	}
 	const auto target = train->current_order.GetDestination().ToStationID();
 	const auto *station = BaseStation::GetIfValid(target);
 	if (station == nullptr || station->buried_level == INT16_MIN) {
-		UGTRAINLOG("depot-dep veh=%u no-portal fail=invalid-station target=%u\n", train->index.base(), target.base());
 		return INVALID_TILE;
 	}
 	std::vector<UndergroundRouteStep> route;
 	FindBuriedFacilityRoute(train, depot.tile, target, &start, route);
-	UGTRAINLOG("depot-dep veh=%u no-portal target=%u buried=%d route=%u\n",
-			train->index.base(), target.base(), station->buried_level, (unsigned)route.size());
 	if (route.empty()) return INVALID_TILE;
 	route.insert(route.begin(), start);
 	bool reserved = _underground_reservations.TryReserve(train->index, route);
-	UGTRAINLOG("depot-dep veh=%u no-portal reserve route=%u reserved=%d\n",
-			train->index.base(), (unsigned)route.size(), reserved ? 1 : 0);
 	return reserved ? depot.tile : INVALID_TILE;
 }
 

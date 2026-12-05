@@ -40,24 +40,6 @@
 
 #include "safeguards.h"
 
-/* PXPROF: local copy of the timer defined in passenger_journey.cpp. */
-extern uint64_t PxProfClock();
-extern void PxProfAdd(int slot, uint64_t ns);
-extern void PxProfCount(int idx, uint64_t add);
-struct PxProfScope {
-	uint64_t start;
-	int slot;
-	explicit PxProfScope(int s) : start(PxProfClock()), slot(s) {}
-	~PxProfScope() { PxProfAdd(this->slot, PxProfClock() - this->start); }
-};
-static constexpr int PXP_SEATS_SCAN = 3;
-static constexpr int PXP_BOARDING = 8;
-static constexpr int PXP_SELL_REVIEW = 13;
-static constexpr int PXP_SELL_SORT = 14;
-static constexpr int PXP_SELL_ISSUE = 15;
-static constexpr int PXC_PACKETS = 0;
-static constexpr int PXC_DESTINATIONS = 1;
-
 /* Initialize the cargopacket-pool */
 CargoPacketPool _cargopacket_pool("CargoPacket");
 INSTANTIATE_POOL_METHODS(CargoPacket)
@@ -1539,7 +1521,6 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
  * already include every traveller, so append directly to the same via bucket. */
 void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 {
-	PxProfScope pxprof(PXP_SEATS_SCAN);
 	struct Request {
 		CargoPacket *packet;
 		CargoPacketList *bucket;
@@ -1549,11 +1530,9 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 	std::vector<Request> requests, rebookings;
 	const TileIndex from = Station::Get(sale.station)->xy;
 	{
-	PxProfScope pxprof(PXP_SELL_REVIEW);
 	for (auto &[via, bucket] : this->packets) {
 		for (size_t i = 0; i < bucket.size(); ++i) {
 			CargoPacket *packet = bucket[i];
-			PxProfCount(PXC_PACKETS, 1);
 			const bool had_ticket = packet->ticket.train != VehicleID::Invalid();
 			if (had_ticket) {
 				if (CargoPacket *rest = sale.CheckTicket(*packet, true); rest != nullptr) bucket.push_back(rest);
@@ -1574,8 +1553,6 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 	}
 	}
 	if (requests.size() > 1) {
-		PxProfScope pxprof(PXP_SELL_SORT);
-		PxProfCount(PXC_DESTINATIONS, requests.size());
 		/* Prioritise the rail leg being bought. The CargoDist next hop is already
 		 * the assigned direction of this waiting group, so its distance is an O(1)
 		 * proxy for the booked leg. Running a full itinerary search here only to
@@ -1595,7 +1572,6 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 		});
 	}
 	{
-	PxProfScope pxprof(PXP_SELL_ISSUE);
 	for (size_t i = 0; i < requests.size(); ++i) {
 		const Request request = requests[i];
 		if (CargoPacket *rest = sale.CheckTicket(*request.packet); rest != nullptr) {
@@ -1610,7 +1586,6 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 template <class Taction>
 uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> next, const Vehicle *vehicle, PassengerBoarding *boarding)
 {
-	PxProfScope pxprof(PXP_BOARDING);
 	if (boarding == nullptr || vehicle == nullptr || !_settings_game.linkgraph.passenger_ticketing ||
 			vehicle->cargo_type != GetCargoTypeByLabel(CT_PASSENGERS) ||
 			_settings_game.linkgraph.GetDistributionType(vehicle->cargo_type) == DistributionType::Manual) return this->ShiftCargo(action, next, true);
