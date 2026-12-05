@@ -1782,17 +1782,30 @@ const TraceRestrictProgram *_viewport_highlight_tracerestrict_program; ///< Curr
 static TileHighlightType GetTileHighlightType(TileIndex t)
 {
 	if (IsExternalReturnHighlighted(t)) return TileHighlightType::LightBlue;
+	/* The underground view frames the station tiles around the cut, whatever the
+	 * station type: the buried trackwork otherwise makes it impossible to tell
+	 * which tiles a station already occupies. Waypoints are not stations. */
+	if (_underground_rail_view) {
+		/* Only frame stations on the slice and its immediate neighbours: a station
+		 * several levels away is not what the player is working on. */
+		if (IsTileType(t, TileType::Station) && Station::IsValidID(GetStationIndex(t))) {
+			const int level = int(GetTileZ(t));
+			if (level >= _rail_slice_level - 1 && level <= _rail_slice_level + 1) return TileHighlightType::LightBlue;
+		}
+		/* Buried platforms sit on rail tiles rather than station tiles, and a
+		 * ramp belongs to both the level it is stored on and the one above. */
+		for (int level : {_rail_slice_level - 1, _rail_slice_level, _rail_slice_level + 1}) {
+			const auto buried = _buried_tracks.find({level, t});
+			if (buried != _buried_tracks.end() && buried->second.facility != UINT16_MAX &&
+					Station::IsValidID(StationID{buried->second.facility})) return TileHighlightType::LightBlue;
+		}
+	}
 	const bool cut = _underground_rail_view && GetTileMaxZ(t) > _rail_slice_level;
 	auto visible_station = [&](const BaseStation *st) {
 		if (!cut) return true;
 		if (st->buried_levels.contains(_rail_slice_level) || st->buried_levels.contains(_rail_slice_level + 1)) return true;
 		return IsTileType(t, TileType::Station) && GetStationIndex(t) == st->index && int(GetTileZ(t)) == _rail_slice_level + 1;
 	};
-	if (cut) {
-		const auto above = _buried_tracks.find({_rail_slice_level + 1, t});
-		if ((above != _buried_tracks.end() && above->second.facility != UINT16_MAX && Station::IsValidID(StationID{above->second.facility})) ||
-				(IsTileType(t, TileType::Station) && IsRailStationTile(t) && int(GetTileZ(t)) == _rail_slice_level + 1)) return TileHighlightType::LightBlue;
-	}
 	if (_viewport_highlight_station != nullptr && visible_station(_viewport_highlight_station)) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_station->index) return TileHighlightType::LightBlue;
 		if (_viewport_highlight_station->TileIsInCatchment(t)) return TileHighlightType::Blue;

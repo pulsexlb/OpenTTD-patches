@@ -1166,7 +1166,7 @@ struct BuildRailToolbarWindow : Window {
 				if (this->UseLegacyTunnelPlacement()) {
 					Command<Commands::BuildLegacyRailTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRailTunnel, tile, _cur_railtype);
 				} else {
-					Command<Commands::UndergroundPortal>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, tile, _cur_railtype,
+					Command<Commands::UndergroundPortal>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildUndergroundPortal, tile, _cur_railtype,
 							_underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN);
 				}
 				break;
