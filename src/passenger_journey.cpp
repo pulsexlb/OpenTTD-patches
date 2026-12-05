@@ -2384,7 +2384,11 @@ void SellWaitingPassengerTickets(Station &station, bool background)
 			_settings_game.linkgraph.GetDistributionType(cargo) == DistributionType::Manual) return;
 	if (!IsPassengerTerminal(station)) return;
 	PassengerBoarding sale(station.index, true);
-	station.goods[cargo].data->cargo.SellPassengerSeats(sale);
+	sale.sliced = background;
+	/* A sliced pass that ran out of budget keeps this station due soon so the
+	 * rest of its waiting list is priced within a few ticks, without letting a
+	 * large platform monopolise the one sale the scheduler grants per tick. */
+	if (station.goods[cargo].data->cargo.SellPassengerSeats(sale)) station.next_passenger_sale = _scaled_tick_counter + 8;
 }
 
 /** An edited departure number applies to tickets for this visit, including tickets sold before the edit. */

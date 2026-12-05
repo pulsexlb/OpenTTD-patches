@@ -652,7 +652,9 @@ public:
 	uint ShiftCargoFromSource(Taction action, StationID source, std::span<const StationID> next, bool include_invalid);
 
 	void Append(CargoPacket *cp, StationID next);
-	void SellPassengerSeats(PassengerBoarding &sale);
+	/** Price and issue tickets for the waiting passengers. Returns true when a
+	 * sliced background pass stopped early and more groups are still unpriced. */
+	bool SellPassengerSeats(PassengerBoarding &sale);
 	void RetryPassengerDestinations(const Station &station, CargoType cargo, uint64_t round);
 
 	/**

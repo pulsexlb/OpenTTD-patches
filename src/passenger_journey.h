@@ -267,6 +267,10 @@ struct PassengerBoarding {
 	StationID FindInterchange(StationID origin, StationID destination);
 	StationID FindOnwardHop(StationID destination);
 	bool station_sale = false;
+	/** Background sales may stop after a fixed number of groups to bound the
+	 * per-tick cost. An arrival sale is never sliced: boarding must see a
+	 * fully priced platform. */
+	bool sliced = false;
 	explicit PassengerBoarding(StationID station, bool station_sale = false) : station(station), station_sale(station_sale) {}
 	CargoPacket *CheckTicket(CargoPacket &packet, bool review_only = false);
 };

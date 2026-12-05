@@ -46,6 +46,11 @@ INSTANTIATE_POOL_METHODS(CargoPacket)
 
 btree::btree_map<uint64_t, Money> _cargo_packet_deferred_payments;
 
+/** Groups priced per background sale pass. A platform with a large waiting list
+ * is finished over several passes instead of one long stall; the scheduler puts
+ * the station back in the queue while anything is left. */
+static constexpr uint PASSENGER_SALE_BATCH = 32;
+
 /** Derived index. The saved packets are authoritative, including after joining a game. */
 static std::map<VehicleID, btree::btree_set<CargoPacketID>> _waiting_tickets;
 static bool _waiting_tickets_ready = false;
@@ -1519,7 +1524,7 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 
 /** Splitting only changes packet boundaries. The station's cached count and age
  * already include every traveller, so append directly to the same via bucket. */
-void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
+bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 {
 	struct Request {
 		CargoPacket *packet;
@@ -1571,8 +1576,15 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 			return a.rail_distance > b.rail_distance;
 		});
 	}
+	/* Background sales visit every platform in rotation, so one pass may price
+	 * only part of the queue. Tickets sold by the previous pass are skipped by
+	 * the review above, and the route hints it left behind are replayed instead
+	 * of searching the network again. An arrival sale is never sliced: the train
+	 * is already at the platform and boarding must see a fully priced list. */
+	const size_t budget = sale.sliced ? static_cast<size_t>(PASSENGER_SALE_BATCH) : std::numeric_limits<size_t>::max();
+	size_t i = 0;
 	{
-	for (size_t i = 0; i < requests.size(); ++i) {
+	for (; i < requests.size() && i < budget; ++i) {
 		const Request request = requests[i];
 		if (CargoPacket *rest = sale.CheckTicket(*request.packet); rest != nullptr) {
 			request.bucket->push_back(rest);
@@ -1580,6 +1592,7 @@ void StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 		}
 	}
 	}
+	return i < requests.size();
 }
 
 /** Compare services for each fixed destination, including passengers waiting under a different next-hop key. */
