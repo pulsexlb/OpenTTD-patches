@@ -8,6 +8,7 @@
 /** @file passenger_journey.cpp Rail journey forecasts for passengers with a known destination. */
 #include "stdafx.h"
 #include "passenger_journey.h"
+#include "cargopacket_fare.h"
 #include "train.h"
 #include "roadveh.h"
 #include "station_base.h"
@@ -47,9 +48,40 @@ uint PassengerFareDistance(const Station &from, const Station &to)
 	return PassengerFareDistanceXY(TileX(from.xy), TileY(from.xy), TileX(to.xy), TileY(to.xy), external1, external2);
 }
 
-static int32_t ReferenceFare(uint distance)
+/** How many ticks a unit of cargo carried by this vehicle takes to age. */
+uint PassengerFareAgingPeriod(const Vehicle *v)
 {
-	return ClampTo<int32_t>(GetTransportedGoodsIncome(1, distance, ClampTo<uint16_t>(distance * 16 / CARGO_AGING_TICKS), GetCargoTypeByLabel(CT_PASSENGERS)).base());
+	const Engine *e = v != nullptr ? Engine::GetIfValid(v->engine_type) : nullptr;
+	const uint period = e != nullptr ? e->info.cargo_age_period : 0;
+	return period != 0 ? period : CARGO_AGING_TICKS;
+}
+
+/**
+ * Fare for one passenger over a distance, in hundredths of the base currency.
+ *
+ * The tariff is one per-tile rate, decayed with the carrying wagon's cargo
+ * aging period: a vehicle that lets its cargo age faster loses more of the fare
+ * over a long journey. Operators that want a premium service set a higher rate
+ * on that schedule instead of relying on a speed multiplier.
+ */
+uint64_t PassengerTariff::Price(uint distance, uint aging_period, const PassengerTariff &company, const PassengerTariff *schedule) const
+{
+	const uint per_tile = this->Get(PerTile, company, schedule);
+	if (per_tile == 0 || distance == 0) return 0;
+	/* Cargo payments keep 13 fractional bits; the tariff stores hundredths of a
+	 * currency unit per tile. Inflate it like a cargo payment so that fares keep
+	 * up with the rest of the economy. */
+	int64_t payment = (int64_t(per_tile) << 13) / 100;
+	payment = payment * _economy.inflation_payment >> 16;
+	const uint period = std::max(1U, aging_period);
+	const uint16_t periods = ClampTo<uint16_t>(uint64_t(distance) * 16 / period);
+	const int64_t income = GetTransportedGoodsIncome(1, distance, periods, GetCargoTypeByLabel(CT_PASSENGERS), ClampTo<int32_t>(payment)).base();
+	return uint64_t(std::max<int64_t>(income, 0)) * 100;
+}
+
+static int32_t ReferenceFare(uint distance, const PassengerTariff &company = {}, uint aging_period = CARGO_AGING_TICKS)
+{
+	return ClampTo<int32_t>((PassengerTariff{}.Price(distance, aging_period, company) + 50) / 100);
 }
 
 static bool UseRouteFares()
@@ -72,13 +104,12 @@ struct ItineraryFare {
 		leg = std::max(1U, leg);
 		uint64_t rate;
 		const auto &plan = OrderList::Get(plan_id)->passenger_tariff;
+		const uint aging = PassengerFareAgingPeriod(&v);
 		if (company.Active() || plan.Active() || v.passenger_tariff.Active()) {
 			custom = true;
-			/* Inverse of native straight rail motion: 2048 tick-km/h per tile. */
-			const uint speed = duration > 0 ? ClampTo<uint>(uint64_t(leg) * 2048 / duration) : 0;
-			rate = Company::Get(v.owner)->QuotePassengerFare(journey_distance, speed, v.passenger_tariff, &plan);
+			rate = Company::Get(v.owner)->QuotePassengerFare(journey_distance, aging, v.passenger_tariff, &plan);
 		} else {
-			if (reference < 0) reference = ReferenceFare(journey_distance);
+			if (reference < 0) reference = ReferenceFare(journey_distance, Company::Get(v.owner)->passenger_tariff, aging);
 			rate = uint64_t(reference) * 100;
 		}
 		distance += leg;
@@ -90,9 +121,9 @@ struct ItineraryFare {
 	{
 		const auto *plan = &OrderList::Get(schedule)->passenger_tariff;
 		const auto *company = Company::Get(v.owner);
-		const uint speed = duration > 0 ? ClampTo<uint>(uint64_t(length) * 2048 / duration) : 0;
-		const uint64_t cents = company->QuotePassengerFare(offset + length, speed, v.passenger_tariff, plan)
-				- company->QuotePassengerFare(offset, speed, v.passenger_tariff, plan);
+		const uint aging = PassengerFareAgingPeriod(&v);
+		const uint64_t cents = company->QuotePassengerFare(offset + length, aging, v.passenger_tariff, plan)
+				- company->QuotePassengerFare(offset, aging, v.passenger_tariff, plan);
 		weighted += cents;
 		if (breakdown) weights.emplace_back(stop, cents);
 	}
@@ -105,12 +136,15 @@ struct ItineraryFare {
 		if (shares != nullptr) {
 			uint64_t cumulative = 0;
 			uint32_t assigned = 0;
+			bool wrapped = false;
 			for (auto [stop, weight] : weights) {
 				cumulative += weight;
 				const uint32_t upto = std::min<uint64_t>(total, (cumulative + divisor / 2) / divisor);
+				wrapped |= upto < assigned;
 				shares->insert(shares->end(), {stop.base(), upto - assigned});
 				assigned = upto;
 			}
+			if (wrapped) RepairWrappedPassengerFareShares(*shares, total);
 		}
 		return total;
 	}
@@ -325,13 +359,13 @@ std::optional<Money> EstimatePassengerLegFare(const Vehicle &train, VehicleOrder
 	if (UseRouteFares()) {
 		const auto distance = PassengerBookedDistance(train, call, from.index, to.index);
 		if (!distance) return {};
-		const uint64_t cents = Company::Get(train.owner)->QuotePassengerFare(*distance, 0, train.passenger_tariff, &train.orders->passenger_tariff);
+		const uint64_t cents = Company::Get(train.owner)->QuotePassengerFare(*distance, PassengerFareAgingPeriod(&train), train.passenger_tariff, &train.orders->passenger_tariff);
 		return Money(ClampTo<int32_t>((cents + 50) / 100));
 	}
 	if (start == INVALID_TILE || end == INVALID_TILE) return std::nullopt;
 	const uint distance = DistanceManhattan(start, end) + external_distance;
 	/* Fixed reference pace (16 simulation ticks per tile), independent of timetable, number and traction. */
-	const uint periods = distance * 16 / CARGO_AGING_TICKS;
+	const uint periods = distance * 16 / std::max(1U, PassengerFareAgingPeriod(&train));
 	return GetTransportedGoodsIncome(1, distance, ClampTo<uint16_t>(periods), cargo);
 }
 
@@ -851,10 +885,10 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 		carrier.dispatch_number = v->GetActiveDispatchServiceNumber();
 		carrier.suppress_number = v->service_number_suppressed;
 		carrier.tariff = v->passenger_tariff;
+		carrier.fare_aging_period = PassengerFareAgingPeriod(v);
 		if (const auto *table = company->FareTemplateByID(carrier.tariff.template_id)) {
 			carrier.uses_fare_template = true;
 			table->ApplyRates(carrier.tariff);
-			if (table->seating.selected < table->seating.levels.size()) carrier.template_seat = table->seating.levels[table->seating.selected].percent;
 		}
 		if (seats_known && snapshot.seat_sections + 3 * count <= SeatSectionLimit) {
 			const auto it = waiting_tickets.find(v->index);
@@ -1705,7 +1739,7 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 		const int64_t start = selected.arrival;
 		const int64_t minute = std::max<uint16_t>(1, _settings_game.game_time.ticks_per_minute);
 		const uint direct_distance = PassengerFareDistance(*Station::Get(from), *Station::Get(to));
-		const int32_t reference = UseRouteFares() ? ClampTo<int32_t>((PassengerTariff{}.Price(direct_distance, 0, {}) + 50) / 100) : ReferenceFare(direct_distance);
+		const int32_t reference = UseRouteFares() ? ClampTo<int32_t>((PassengerTariff{}.Price(direct_distance, CARGO_AGING_TICKS, {}) + 50) / 100) : ReferenceFare(direct_distance);
 		auto score = [&](const Connection &c) {
 			const int64_t price = c.quoted_fare < 0 ? reference : c.quoted_fare;
 			return (start < 0) ? price : c.arrival + price * std::max(10 * minute, start / 4) / std::max(1, reference);

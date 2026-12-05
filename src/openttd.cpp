@@ -64,6 +64,7 @@
 #include "engine_override.h"
 #include "core/random_func.hpp"
 #include "rail_gui.h"
+#include "underground_rail.h"
 #include "road_gui.h"
 #include "core/backup_type.hpp"
 #include "hotkeys.h"

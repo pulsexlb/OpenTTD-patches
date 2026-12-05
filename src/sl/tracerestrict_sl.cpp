@@ -133,6 +133,11 @@ static void Load_TRRP()
 			}
 		}
 		if (SlXvIsFeatureMissing(XSLFI_AUTOMATIC_YIELD, 8)) MigrateLegacyAutoYieldSpeedCaps(*prog);
+		if (SlXvIsFeatureMissing(XSLFI_TRACE_RESTRICT, 25)) {
+			for (auto iter : prog->IterateInstructionsMutable()) {
+				if (iter.Instruction().GetType() == TRIT_COND_PBS_ENTRY_SIGNAL) iter.InstructionRef().SetValue(0);
+			}
+		}
 		CommandCost validation_result = prog->Validate();
 		if (validation_result.Failed()) {
 			format_buffer buffer;
@@ -337,9 +342,9 @@ static void Save_TRRB()
 }
 
 /**
- * Update program reference counts from just-loaded mapping and slot group memberships from slot parent values
+ * Validate the stored bindings before any commands or migrations move them.
  */
-void AfterLoadTraceRestrict()
+void AfterLoadTraceRestrictProgramReferences()
 {
 	for (const auto &it : _tracerestrictprogram_mapping) {
 		TraceRestrictProgram::Get(it.second.program_id)->IncrementRefCount(it.first);
@@ -353,7 +358,12 @@ void AfterLoadTraceRestrict()
 			prog->IncrementRefCount({MakeTraceRestrictRefId(rail.tile, track), rail.level});
 		}
 	}
+}
 
+/** Restore backup programs, slot groups and automatic yield areas. */
+void AfterLoadTraceRestrict(bool references_restored)
+{
+	if (!references_restored) AfterLoadTraceRestrictProgramReferences();
 	for (const TraceRestrictCompanyBackups &backups : _tracerestrict_backups) {
 		for (const TraceRestrictProgramBackup &item : backups.programs) {
 			TraceRestrictProgram *prog = TraceRestrictProgram::GetIfValid(item.program_id);

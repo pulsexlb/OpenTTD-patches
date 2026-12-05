@@ -28,6 +28,7 @@ struct Tunnel : TunnelPool::PoolItem<&_tunnel_pool> {
 	std::vector<int16_t> route_levels;
 	std::map<TileIndex, size_t> route_positions;
 	bool is_chunnel = false;         ///< Whether this tunnel is a chunnel
+	bool keep_native = false;        ///< Built explicitly as a native rail tunnel.
 	uint8_t style_n = 0;             ///< Style (new signals) of north tile of tunnel.
 	uint8_t style_s = 0;             ///< Style (new signals) of south tile of tunnel.
 

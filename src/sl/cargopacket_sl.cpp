@@ -9,6 +9,7 @@
 
 #include "../stdafx.h"
 #include "../debug.h"
+#include "../cargopacket_fare.h"
 #include "../vehicle_base.h"
 #include "../station_base.h"
 #include "../scope_info.h"
@@ -227,12 +228,15 @@ static void Load_CAPA()
 	while ((index = SlIterateArray()) != -1) {
 		CargoPacket *cp = CargoPacket::CreateAtIndex(CargoPacketID(index));
 		SlObjectLoadFiltered(cp, slt);
-		auto validate = [](const std::vector<uint32_t> &shares, int32_t price) {
+		auto validate = [](std::vector<uint32_t> &shares, int32_t price) {
 			if (shares.empty()) return;
 			if (price < 0 || shares.size() % 2 != 0) SlErrorCorrupt("Invalid fare allocation");
 			uint64_t total = 0;
 			for (size_t i = 0; i < shares.size(); i += 2) total += shares[i + 1];
-			if (total != static_cast<uint32_t>(price)) SlErrorCorrupt("Inconsistent fare allocation");
+			if (total == static_cast<uint32_t>(price)) return;
+			if (SlXvIsFeaturePresent(XSLFI_PASSENGER_DESTINATIONS, 15) &&
+					RepairWrappedPassengerFareShares(shares, price)) return;
+			SlErrorCorrupt("Inconsistent fare allocation");
 		};
 		validate(cp->fare_shares, cp->through_fare);
 		validate(cp->ticket.quoted_shares, cp->ticket.quoted_fare);

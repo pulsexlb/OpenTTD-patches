@@ -8,10 +8,13 @@
 /** @file tunnel_sl.cpp Code handling saving and loading of tunnels */
 
 #include "../stdafx.h"
+#include "../debug.h"
 #include "../newgrf_newsignals.h"
 #include <set>
 #include "../tunnel_base.h"
+#include "../legacy_tunnel_migration.h"
 #include "../underground_reservation.h"
+#include "../underground_detector.h"
 #include "../train.h"
 
 #include "saveload.h"
@@ -26,6 +29,7 @@ static const NamedSaveLoad _tunnel_desc[] = {
 	NSL("route_levels", SLE_CONDVARVEC_X(Tunnel, route_levels, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 3))),
 	NSL("height",     SLE_VAR(Tunnel, height, SLE_UINT8)),
 	NSL("is_chunnel", SLE_VAR(Tunnel, is_chunnel, SLE_BOOL)),
+	NSLT("keep_native", SLE_VAR(Tunnel, keep_native, SLE_BOOL)),
 	NSL("style",      SLE_CONDVAR_X(Tunnel, style_n, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_NEW_SIGNAL_STYLES, 1, 4))),
 	NSL("style_n",    SLE_CONDVAR_X(Tunnel, style_n, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_NEW_SIGNAL_STYLES, 5))),
 	NSL("style_s",    SLE_CONDVAR_X(Tunnel, style_s, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_NEW_SIGNAL_STYLES, 5))),
@@ -84,6 +88,7 @@ static const NamedSaveLoad _buried_desc[] = {
 	NSL("facility", SLE_CONDVAR_X(BuriedTrack, facility, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 7))),
 	NSL("style", SLE_CONDVAR_X(BuriedTrack, style, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 7))),
 	NSL("owner", SLE_VAR(BuriedTrack, owner, SLE_UINT8)),
+	NSL("legacy_signal", SLE_CONDVAR_X(BuriedTrack, legacy_signal, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 19))),
 };
 
 static void Save_BTRK()
@@ -105,6 +110,9 @@ static void Load_BTRK()
 		const uint16_t allowed = track.bits | (uint16_t(track.bits) << 8);
 		const uint8_t signalled = track.signals | (track.signals >> 8);
 		if (track.portal_mouth && (track.uphill == DiagDirection::Invalid || track.bits == 0)) SlErrorCorrupt("Invalid underground portal slope");
+		const auto max_legacy_signal = SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 20) ?
+				BuriedLegacySignal::Bidirectional : BuriedLegacySignal::PbsOutlet;
+		if (track.legacy_signal > max_legacy_signal) SlErrorCorrupt("Invalid legacy buried signal context");
 		for (auto style : track.signal_styles) if (style > MAX_NEW_SIGNAL_STYLES) SlErrorCorrupt("Invalid underground signal style");
 		if ((track.signals & ~allowed) || ((track.one_way | track.semaphore) & ~signalled)) SlErrorCorrupt("Invalid buried signal");
 		if (track.tile >= Map::Size() || track.level < -16 || track.level > 255 || (track.bits == 0 && track.uphill == DiagDirection::Invalid) || (track.uphill != DiagDirection::Invalid && track.uphill >= DiagDirection::End) || track.bits > 63 ||
@@ -174,14 +182,20 @@ struct SavedUndergroundPath {
 	std::vector<uint8_t> directions;
 	std::vector<int16_t> levels;
 	std::vector<int16_t> entry_levels;
+	TileIndex joined_exit = INVALID_TILE;
+	std::vector<TileIndex> earlier_exits;
+	std::vector<TileIndex> announced_entries;
 };
 static const NamedSaveLoad _underground_path_desc[] = {
+	NSL("announced_entries", SLE_CONDVARVEC_X(SavedUndergroundPath, announced_entries, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 17))),
 	NSL("end", SLE_CONDVAR_X(SavedUndergroundPath, end, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 6))),
 	NSL("first", SLE_VAR(SavedUndergroundPath, first, SLE_UINT32)),
 	NSL("tiles", SLE_VARVEC(SavedUndergroundPath, tiles, SLE_UINT32)),
 	NSL("directions", SLE_VARVEC(SavedUndergroundPath, directions, SLE_UINT8)),
 	NSL("levels", SLE_VARVEC(SavedUndergroundPath, levels, SLE_INT16)),
 	NSL("entry_levels", SLE_CONDVARVEC_X(SavedUndergroundPath, entry_levels, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 13))),
+	NSL("earlier_exits", SLE_CONDVARVEC_X(SavedUndergroundPath, earlier_exits, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 16))),
+	NSL("joined_exit", SLE_CONDVAR_X(SavedUndergroundPath, joined_exit, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 15))),
 };
 
 static void Save_UGRS()
@@ -191,6 +205,9 @@ static void Save_UGRS()
 		SavedUndergroundPath record{};
 		record.end = static_cast<uint32_t>(claim.end);
 		record.first = static_cast<uint32_t>(claim.first);
+		record.joined_exit = claim.joined_exit;
+		record.earlier_exits = claim.earlier_exits;
+		record.announced_entries = claim.announced_entries;
 		record.levels.push_back(claim.route.front().entry_level);
 		for (const auto &piece : claim.route) {
 			record.tiles.push_back(piece.tile);
@@ -226,16 +243,54 @@ static void Load_UGRS()
 			route.push_back(step);
 		}
 		if (!_underground_reservations.Restore(VehicleID(index), route, record.first, SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 6) ? record.end : route.size())) SlErrorCorrupt("Conflicting underground reservations");
+		for (auto tile : record.earlier_exits) {
+			if (record.joined_exit == INVALID_TILE || tile == record.joined_exit || tile == INVALID_TILE ||
+					std::none_of(route.begin() + record.first, route.begin() + record.end, [tile](const auto &step) { return step.tile == tile; }) ||
+					_underground_reservations.Claims().at(VehicleID(index)).HasJoinedExit(tile)) SlErrorCorrupt("Invalid earlier underground exit");
+			_underground_reservations.SetJoinedExit(VehicleID(index), tile);
+		}
+		for (auto tile : record.announced_entries) {
+			const auto &claim = _underground_reservations.Claims().at(VehicleID(index));
+			if (std::none_of(route.begin() + claim.first, route.begin() + claim.end, [tile](const auto &step) { return step.tile == tile; }) ||
+					std::ranges::find(claim.announced_entries, tile) != claim.announced_entries.end()) SlErrorCorrupt("Invalid underground entrance detector");
+			_underground_reservations.MarkEntryAnnounced(VehicleID(index), tile);
+		}
+		if (record.joined_exit != INVALID_TILE) {
+			const auto end = route.begin() + record.end;
+			if (std::none_of(route.begin() + record.first, end, [&](const auto &step) { return step.tile == record.joined_exit; })) SlErrorCorrupt("Invalid joined underground exit");
+			_underground_reservations.SetJoinedExit(VehicleID(index), record.joined_exit);
+		}
 	}
 }
 
 static void ValidateUndergroundReservationOwners()
 {
-
-	for (const auto &[owner, claim] : _underground_reservations.Claims()) {
-		if (!Train::IsValidID(owner)) SlErrorCorrupt("Missing train for underground reservation");
+	const auto &claims = _underground_reservations.Claims();
+	for (auto it = claims.begin(); it != claims.end();) {
+		const auto &[owner, claim] = *it++;
+		if (!Train::IsValidID(owner)) {
+			/* Older saves could retain a deleted train's claim. A train
+			 * physically on this rail must still be kept protected. Only
+			 * the saved positions are available before pointer fixups. */
+			for (const auto *part : Train::Iterate()) {
+				if (!part->vehstatus.Test(VehState::Hidden) || !(part->track & TRACK_BIT_MASK)) continue;
+				const auto tile = TileVirtXY(part->x_pos, part->y_pos);
+				if (std::any_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end, [&](const auto &piece) {
+					return piece.MatchesPosition(tile, part->z_pos) && (part->track & TrackToTrackBits(TrackdirToTrack(piece.direction)));
+				})) SlErrorCorrupt("Missing owner for occupied underground reservation");
+			}
+			Debug(sl, 0, "Released unoccupied underground reservation without a train owner: {}", owner);
+			_underground_reservations.ReleaseThrough(owner, claim.route.size());
+			continue;
+		}
 		/* The portal registry is loaded after the reservation chunk. Check
 		 * live section boundaries here, after both have been restored. */
+		for (auto tile : claim.earlier_exits) {
+			if (std::none_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end,
+					[tile](const auto &piece) { return piece.tile == tile && IsBuriedPortalExit(piece); })) SlErrorCorrupt("Invalid earlier underground portal");
+		}
+		if (claim.joined_exit != INVALID_TILE && std::none_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end,
+				[&](const auto &piece) { return piece.tile == claim.joined_exit && IsBuriedPortalExit(piece); })) SlErrorCorrupt("Invalid joined underground portal");
 		for (size_t i = claim.first + 1; i < claim.route.size(); ++i) {
 			const auto &previous = claim.route[i - 1];
 			const auto &entry = claim.route[i];
@@ -255,12 +310,90 @@ static ChunkSaveLoadSpecialOpResult Special_UGRS(uint32_t, ChunkSaveLoadSpecialO
 	return CSLSOR_NONE;
 }
 
+static const NamedSaveLoad _detector_approach_desc[] = {
+	NSL("entry", SLE_VAR(UndergroundDetectorApproach, entry, SLE_UINT32)),
+	NSL("destination", SLE_VAR(UndergroundDetectorApproach, destination, SLE_UINT32)),
+	NSL("order_index", SLE_VAR(UndergroundDetectorApproach, order_index, SLE_UINT16)),
+	NSL("order_destination", SLE_VAR(UndergroundDetectorApproach, order_destination, SLE_UINT16)),
+	NSL("order_type", SLE_VAR(UndergroundDetectorApproach, order_type, SLE_UINT8)),
+};
+
+static void Save_UGDA()
+{
+	auto table = SlTableHeader(_detector_approach_desc);
+	for (const auto &[id, approach] : _underground_detector_approaches) {
+		SlSetArrayIndex(id);
+		auto record = approach;
+		SlObjectSaveFiltered(&record, table);
+	}
+}
+
+static void Load_UGDA()
+{
+	auto table = SlTableHeaderOrRiff(_detector_approach_desc);
+	for (int id; (id = SlIterateArray()) != -1;) {
+		UndergroundDetectorApproach approach{};
+		SlObjectLoadFiltered(&approach, table);
+		if (approach.entry >= Map::Size() || !_underground_detector_approaches.emplace(VehicleID(id), approach).second) SlErrorCorrupt("Invalid underground detector approach");
+	}
+}
+
+static ChunkSaveLoadSpecialOpResult Special_UGDA(uint32_t, ChunkSaveLoadSpecialOp op)
+{
+	if (op == CSLSO_PRE_PTRS) {
+		for (const auto &[id, approach] : _underground_detector_approaches) {
+			if (!Train::IsValidID(id)) SlErrorCorrupt("Invalid underground detector vehicle");
+		}
+	}
+	if (op == CSLSO_SHOULD_SAVE_CHUNK && _underground_detector_approaches.empty()) return CSLSOR_DONT_SAVE_CHUNK;
+	return CSLSOR_NONE;
+}
+
+struct SavedTunnelMigrationRetries {
+	std::vector<uint32_t> tunnels;
+};
+
+static const NamedSaveLoad _tunnel_migration_retry_desc[] = {
+	NSL("tunnels", SLE_VARVEC(SavedTunnelMigrationRetries, tunnels, SLE_UINT32)),
+};
+
+static void Save_UTMR()
+{
+	auto table = SlTableHeader(_tunnel_migration_retry_desc);
+	SavedTunnelMigrationRetries record;
+	for (auto id : _legacy_tunnel_migration_retries) record.tunnels.push_back(id.base());
+	SlSetArrayIndex(0);
+	SlObjectSaveFiltered(&record, table);
+}
+
+static void Load_UTMR()
+{
+	auto table = SlTableHeaderOrRiff(_tunnel_migration_retry_desc);
+	if (SlIterateArray() != 0) SlErrorCorrupt("Invalid tunnel migration retry queue");
+	SavedTunnelMigrationRetries record;
+	SlObjectLoadFiltered(&record, table);
+	if (SlIterateArray() != -1) SlErrorCorrupt("Multiple tunnel migration retry queues");
+	for (const uint32_t id : record.tunnels) {
+		if (!Tunnel::IsValidID(TunnelID{id}) || !_legacy_tunnel_migration_retries.emplace(id).second) {
+			SlErrorCorrupt("Invalid or duplicate tunnel migration retry");
+		}
+	}
+}
+
+static ChunkSaveLoadSpecialOpResult Special_UTMR(uint32_t, ChunkSaveLoadSpecialOp op)
+{
+	if (op == CSLSO_SHOULD_SAVE_CHUNK && _legacy_tunnel_migration_retries.empty()) return CSLSOR_DONT_SAVE_CHUNK;
+	return CSLSOR_NONE;
+}
+
 extern const ChunkHandler tunnel_chunk_handlers[] = {
+	{ 'UGDA', Save_UGDA, Load_UGDA, nullptr, nullptr, ChunkType::Table, Special_UGDA },
 	{ 'UGRS', Save_UGRS, Load_UGRS, nullptr, nullptr, ChunkType::Table, Special_UGRS },
 	{ 'UGCR', Save_UGCR, Load_UGCR, nullptr, nullptr, ChunkType::Table },
 	{ 'UPRT', Save_UPRT, Load_UPRT, nullptr, nullptr, ChunkType::Table },
 	{ 'BTRK', Save_BTRK, Load_BTRK, nullptr, nullptr, ChunkType::Table },
 	{ 'TUNN', Save_TUNN, Load_TUNN, nullptr, nullptr, ChunkType::Table },
+	{ 'UTMR', Save_UTMR, Load_UTMR, nullptr, nullptr, ChunkType::Table, Special_UTMR },
 };
 
 extern const ChunkHandlerTable _tunnel_chunk_handlers(tunnel_chunk_handlers);

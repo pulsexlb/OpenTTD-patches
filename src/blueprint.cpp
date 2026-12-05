@@ -2794,7 +2794,7 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 		if (CheckOwnership(static_cast<Owner>(it->second.owner)).Failed()) continue;
 		if (flags.Test(DoCommandFlag::Execute)) {
 			it->second.portal_mouth = false;
-			ConnectLaidPortals();
+			NotifyBuriedTrackLayoutChange();
 			MarkTileDirtyByTile(tile);
 			MarkWholeScreenDirty();
 		}

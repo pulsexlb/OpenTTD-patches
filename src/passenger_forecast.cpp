@@ -511,6 +511,9 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	carrier.dispatch_number = vehicle.GetActiveDispatchServiceNumber();
 	carrier.suppress_number = vehicle.service_number_suppressed;
 	carrier.tariff = vehicle.passenger_tariff;
+	/* The forecast itself never prices a ride, but the query side reads this
+	 * field, so keep the live path consistent with the snapshot path. */
+	carrier.fare_aging_period = PassengerFareAgingPeriod(&vehicle);
 
 	PassengerForecastContext ctx{_state_ticks, false, &_plan_cache.plans, &_plan_cache.executed};
 	static const std::atomic<bool> not_cancelled{false};

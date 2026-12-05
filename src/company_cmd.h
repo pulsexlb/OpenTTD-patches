@@ -47,7 +47,6 @@ DEF_CMD_TUPLE_NT (Commands::DeclineBuyCompany,        CmdDeclineBuyCompany,     
 
 DEF_CMD_TUPLE_NT(Commands::SetScheduleTariff, CmdSetScheduleTariff, {}, CommandType::CompanySetting, CmdDataT<OrderListID, uint8_t, uint16_t>)
 DEF_CMD_TUPLE_NT(Commands::ManageFareTemplate, CmdManageFareTemplate, {}, CommandType::CompanySetting, CmdDataT<OrderListID, bool, std::string>)
-DEF_CMD_TUPLE_NT(Commands::EditFareSeat, CmdEditFareSeat, {}, CommandType::CompanySetting, CmdDataT<OrderListID, uint8_t, std::string, std::string, uint16_t>)
 DEF_CMD_TUPLE_NT(Commands::CompanyFareTemplate, CmdCompanyFareTemplate, {}, CommandType::CompanySetting, CmdDataT<uint16_t, uint8_t, std::string, std::string, uint16_t>)
 DEF_CMD_TUPLE_NT(Commands::SelectTrainFareTemplate, CmdSelectTrainFareTemplate, {}, CommandType::CompanySetting, CmdDataT<VehicleID, uint16_t>)
 DEF_CMD_TUPLE_NT(Commands::SetPassengerTariff, CmdSetPassengerTariff, {}, CommandType::CompanySetting, CmdDataT<VehicleID, uint8_t, uint16_t>)

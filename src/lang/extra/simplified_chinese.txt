@@ -2955,7 +2955,10 @@ STR_UNDERGROUND_BRANCH_EXITS                                    :地下分岔（
 STR_UNDERGROUND_BRANCH_NO_EXIT                                  :地下分岔（当前方向无可达出口）
 STR_UNDERGROUND_EXIT_ONLY                                       :地下铁路洞口（单向出口）
 STR_RAIL_UNDERGROUND                                            :地下铁路洞口
-STR_RAIL_UNDERGROUND_TIP                                        :{BLACK}在地面斜坡上放置一个洞口。手铺轨道接通另一洞口后即可通车。
+STR_RAIL_UNDERGROUND_TIP :{BLACK}每次放置一个地下铁路洞口，分别选好两端后再手动铺轨。开启原版建设后，地表普通点击建造原版隧道，按住 Ctrl 点击放置 PXP 洞口。
+STR_CONFIG_SETTING_ALLOW_LEGACY_RAIL_TUNNELS :允许建造原版隧道: {STRING2}
+STR_CONFIG_SETTING_ALLOW_LEGACY_RAIL_TUNNELS_HELPTEXT :关闭时，地表点击只放置一个 PXP 地下铁路洞口。开启后，地表普通点击建造原版隧道，按住 Ctrl 点击放置一个 PXP 洞口。
+STR_ERROR_LEGACY_RAIL_TUNNEL_DISABLED :原版铁路隧道建设已关闭
 STR_ERROR_BURIED_PATH_SIGNAL                                    :请为地下轨道选择路径信号或单向路径信号
 STR_ERROR_UNDERGROUND_PORTAL_SIGNAL                             :请在弯线隧道两端的进路上设置信号机
 STR_BUILD_BRIDGE_PLATFORM                                       :{BLACK}桥面站台
@@ -3134,6 +3137,7 @@ STR_RAIL_SLICE_ELEVATION :{BLACK}{NUM} 米
 STR_RAIL_SLICE_HELP :{BLACK}用箭头每次升降 50 米，点击高度可直接输入。关闭地下工具栏即可返回地面。
 STR_ERROR_UNDERGROUND_PORTALS :请在可用的地面斜坡上设置洞口。
 STR_ERROR_UNDERGROUND_COVER :线路将在此处露出地面，请调整线路或另设隧道口
+STR_ERROR_UNDERGROUND_NO_CLEARANCE :上一层的地面已降到本层，这里没有铺轨所需的空间
 STR_RAIL_SLICE_INPUT :输入高度
 STR_RAIL_SLICE_PROMPT :输入轨面海拔（米，每级 50 米）
 STR_RAIL_SLICE_INVALID :请输入范围内的高度，须为 50 米的整数倍

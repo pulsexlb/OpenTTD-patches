@@ -424,11 +424,8 @@ std::optional<uint> RouteToRole(const Area &area, const Train *v, TileIndex star
 					probe_budget_remaining -= distance + 1;
 					if (free_path || signals_only) {
 						std::vector<UndergroundRouteStep> path;
-						FindUndergroundConnections(mouth, exit, &path, v);
-						if (path.empty()) continue;
-						path.insert(path.begin(), {mouth, current.td, path.front().entry_level, path.front().entry_level});
-						const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
-						path.push_back({exit, DiagDirToDiagTrackdir(outward), path.back().exit_level, path.back().exit_level});
+						if (!FindUndergroundConnections(mouth, exit, &path, v).exits.contains(exit)) continue;
+						AddUndergroundPortalSteps(path, mouth, exit);
 						/* A protected underground block cannot prove a free alternative
 						 * without executing its program. Keep this probe read-only. */
 						if (std::ranges::any_of(path, [](const auto &step) {
@@ -3004,7 +3001,9 @@ void AutoYieldSlotVacated(TraceRestrictSlotID slot_id, VehicleID vehicle)
 	auto area = areas.find({CompanyID{slot->owner}, slot_id.base()});
 	if (area == areas.end()) return;
 	for (const auto &[ref, lane] : area->second.buried_lanes) lane->VacateByID(vehicle);
-	for (const auto &[ref, targets] : area->second.buried_targets) targets->VacateByID(vehicle);
+	/* A detector reservation can be replaced before either train leaves
+	 * the region. The lane must recheck its departure against the target's
+	 * actual route even when the detector and the lane share an area. */
 	if (area->second.pending != nullptr) area->second.pending->VacateByID(vehicle);
 	for (const auto &[ref, lane] : area->second.lanes) lane->VacateByID(vehicle);
 	for (const auto &[ref, targets] : area->second.targets) targets->VacateByID(vehicle);
@@ -3013,7 +3012,10 @@ void AutoYieldSlotVacated(TraceRestrictSlotID slot_id, VehicleID vehicle)
 		TraceRestrictGetVehicleSlots(vehicle, memberships);
 		for (auto id : memberships) {
 			auto *target = TraceRestrictSlot::GetIfValid(id);
-			if (target != nullptr && target->flags.Test(TraceRestrictSlot::Flag::AutoYieldTargets)) target->VacateByID(vehicle);
+			/* A buried lane can be waiting on a proved approach from another
+			 * area. That approach can cross a gap between detector slots. */
+			if (target != nullptr && target->automatic_yield_level == INT16_MIN &&
+					target->flags.Test(TraceRestrictSlot::Flag::AutoYieldTargets)) target->VacateByID(vehicle);
 		}
 	}
 }
@@ -3440,7 +3442,9 @@ static void RefreshAutoYieldMainReservation(const Area &area, Train *v)
 	/* Only a positively owned straight continuation qualifies. Existing
 	 * siding/platform reservations, opposing routes and exhausted proofs
 	 * are left alone. Never reconsider a branch the head has already passed. */
-	const Train *owner = GetTrainForReservation(end.tile, TrackdirToTrack(end.trackdir));
+	const Track end_track = TrackdirToTrack(end.trackdir);
+	if (!HasReservedTracks(end.tile, TrackToTrackBits(end_track))) return;
+	const Train *owner = GetTrainForReservation(end.tile, end_track);
 	if (owner == nullptr || owner->Primary() != v->Primary()) return;
 	if (HasLaneClaim(area, v)) {
 		std::optional<TraceRestrictRefId> exit;
@@ -3705,7 +3709,11 @@ void AutoYieldGameTick()
 			if (marker.role != AutoYieldRole::Approach || marker.Signal().IsBuried()) return false;
 			const auto tile = GetTraceRestrictRefIdTileIndex(marker.ref);
 			const auto track = GetTraceRestrictRefIdTrack(marker.ref);
-			return (GetReservedTrackbits(tile) & TrackToTrackBits(track)) && TrainReservationPassesThroughTile(train, tile, track);
+			if (!(GetReservedTrackbits(tile) & TrackToTrackBits(track))) return false;
+			if (TrainReservationPassesThroughTrackdir(train, tile, marker.td)) return true;
+			/* The current surface reservation starts beyond the portal until
+			 * the head leaves the underground route. */
+			return BuriedExitReservationPassesThroughTrackdir(train, tile, marker.td);
 		});
 		if (booked_surface_detector) continue;
 		if (claim == _underground_reservations.Claims().end()) {
@@ -3898,25 +3906,78 @@ static std::optional<uint> BuriedYieldApproachLength(const Train *v, const Under
 	return std::nullopt;
 }
 
-/** Link the owned native path to the first mouth on the current order's
- * route. Use native route selection only where the directed track forks. */
-static std::vector<UndergroundRouteStep> ForecastBuriedYieldEntry(const Train *v, uint &approach_length)
+/** Follow the selected route across preceding tunnels until it reaches the
+ * actual conflict. A train's earlier underground claim proves its direction,
+ * but the end of that claim does not mark the end of the journey. */
+static std::vector<UndergroundRouteStep> ForecastBuriedYieldEntry(const Train *v, uint &approach_length,
+		std::span<const UndergroundRouteStep> shared, const Area *required_detector, const UndergroundRouteStep *previous_exit)
 {
 	const auto *front = v->GetMovingFront();
-	if (front->vehstatus.Test(VehState::Hidden) || v->IsInDepot()) return {};
-	const auto end = FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::OkayUnused);
-	if (!IsValidTile(end.tile) || !IsValidTrackdir(end.trackdir)) return {};
+	const bool hidden = front->vehstatus.Test(VehState::Hidden);
+	/* The approach can traverse several independent structures before the
+	 * conflict. Use the same 512-node allowance as the outlet proof. */
+	constexpr size_t forecast_limit = MAX_PROBE_NODES_PER_EVALUATION / 2;
+	if (v->IsInDepot() || (previous_exit == nullptr && hidden && (!IsValidTile(front->tile) ||
+			IsTrainOnBuriedRail(front) || !IsTrainInsideRailTunnel(front)))) return {};
+	auto end = previous_exit == nullptr ? FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::OkayUnused) :
+			PBSTileInfo(previous_exit->tile, previous_exit->direction, false);
 	std::vector<std::pair<TileIndex, Trackdir>> prefix;
-	if (!GetTrainReservationPathTo(v, end.tile, end.trackdir, MAX_ROUTE_NODES, prefix)) return {};
-	approach_length = 0;
-	for (const auto &[tile, heading] : prefix) approach_length += IsDiagonalTrackdir(heading) ? TILE_SIZE : TILE_SIZE / 2;
+	bool through_native_tunnel = hidden;
+	if (previous_exit == nullptr && ((hidden && end.tile == front->tile) ||
+			!GetTrainReservationPathTo(v, end.tile, end.trackdir, forecast_limit, prefix, hidden))) {
+		/* As the head moves onto the near portal, native PBS can already
+		 * report the far side while the owned-prefix follower is still
+		 * anchored before the tunnel. Use the actual directed portal pair. */
+		const auto td = front->GetVehicleTrackdir();
+		if (!IsValidTile(front->tile) || !IsValidTrackdir(td)) return {};
+		if (IsRailTunnelTile(front->tile) && TrackdirEntersTunnelBridge(front->tile, td)) {
+			end.tile = GetOtherTunnelEnd(front->tile);
+			end.trackdir = GetTunnelBridgeExitTrackdir(end.tile);
+			if (!SignalAllowsRoute(v, end.tile, end.trackdir, true)) return {};
+			prefix.emplace_back(front->tile, td);
+			through_native_tunnel = true;
+		} else if (!hidden) {
+			/* A preview can span an object portal that the native reservation
+			 * follower cannot reconstruct. Start at the actual directed rail. */
+			end = PBSTileInfo(front->tile, td, false);
+		} else {
+			return {};
+		}
+	}
+	if (!IsValidTile(end.tile) || !IsValidTrackdir(end.trackdir)) return {};
+	bool reached_detector = required_detector == nullptr;
+	const auto observe_native = [&](TileIndex tile, Trackdir td) {
+		if (!reached_detector) reached_detector = AtRole(*required_detector, tile, td, AutoYieldRole::Approach);
+	};
+	const auto reaches_conflict = [&](std::span<const UndergroundRouteStep> route) {
+		for (const auto &piece : route.first(std::min(route.size(), MAX_ROUTE_NODES))) {
+			if (!reached_detector) reached_detector = std::ranges::any_of(required_detector->bindings, [&](const auto &b) {
+				return b.role == AutoYieldRole::Approach && BuriedYieldMarkerMatches(b, piece);
+			});
+			if (reached_detector && BuriedYieldRoutesOverlap(shared, std::span(&piece, 1), true)) return true;
+		}
+		return false;
+	};
+	if (previous_exit == nullptr && through_native_tunnel) {
+		const auto exit = GetOtherTunnelEnd(front->tile);
+		approach_length = DistanceManhattan(TileVirtXY(front->x_pos, front->y_pos), exit) * TILE_SIZE;
+	}
+	for (const auto &[tile, heading] : prefix) {
+		observe_native(tile, heading);
+		approach_length += IsDiagonalTrackdir(heading) ? TILE_SIZE : TILE_SIZE / 2;
+	}
 	auto tile = end.tile;
 	auto td = end.trackdir;
-	for (size_t step = prefix.size(); step < MAX_ROUTE_NODES; ++step) {
-		auto mouth = GetUndergroundApproach(tile, td);
+	bool leaves_portal = previous_exit != nullptr;
+	std::set<std::pair<TileIndex, Trackdir>> visited;
+	for (size_t step = std::max(prefix.size(), size_t(approach_length / TILE_SIZE)); step < forecast_limit; ++step) {
+		if (!visited.emplace(tile, td).second || IsSplitPredictionTarget(v, tile)) return {};
+		if (!leaves_portal) observe_native(tile, td);
+		auto mouth = leaves_portal ? INVALID_TILE : GetUndergroundApproach(tile, td);
 		if (mouth == INVALID_TILE && !IsRailDepotTile(tile)) {
 			AutoYieldTrack follow(v);
-			if (!follow.Follow(tile, td)) return {};
+			const bool from_portal = std::exchange(leaves_portal, false);
+			if (from_portal ? !follow.FollowFromUndergroundExit(tile, TrackdirToExitdir(td)) : !follow.Follow(tile, td)) return {};
 			auto next = follow.new_td_bits;
 			for (const Trackdir candidate : SetTrackdirBitIterator(follow.new_td_bits)) {
 				if (HasOnewaySignalBlockingTrackdir(follow.new_tile, candidate)) next &= ~TrackdirToTrackdirBits(candidate);
@@ -3927,17 +3988,24 @@ static std::vector<UndergroundRouteStep> ForecastBuriedYieldEntry(const Train *v
 				td = FindFirstTrackdir(next);
 				if (!SignalAllowsRoute(v, tile, td, true)) return {};
 				approach_length += (IsDiagonalTrackdir(td) ? TILE_SIZE : TILE_SIZE / 2) + follow.tiles_skipped * TILE_SIZE;
+				step += follow.tiles_skipped;
 				continue;
 			}
 
 			const auto at_mouth = [](TileIndex origin, Trackdir direction) {
 				return GetUndergroundApproach(origin, direction) != INVALID_TILE;
 			};
-			const auto selected = YapfTrainPlanRoute(v, tile, td, MAX_ROUTE_NODES, {}, INVALID_TILE,
-					INVALID_TRACKDIR, MAX_ROUTE_NODES - step, std::nullopt, at_mouth);
+			/* Native route selection cannot start on an object-only outlet when
+			 * it has no booked surface continuation yet. */
+			if (from_portal) return {};
+			const auto selected = YapfTrainPlanRoute(v, tile, td, forecast_limit, {}, INVALID_TILE,
+					INVALID_TRACKDIR, forecast_limit - step, std::nullopt, at_mouth);
 			if (!selected.complete || selected.path.empty()) return {};
 			for (const auto &piece : std::span(selected.path).subspan(1)) {
+				if (piece.wormhole_from != INVALID_TILE) observe_native(piece.wormhole_from, piece.wormhole_from_trackdir);
+				observe_native(piece.tile, piece.trackdir);
 				approach_length += (IsDiagonalTrackdir(piece.trackdir) ? TILE_SIZE : TILE_SIZE / 2) + piece.wormhole_tiles * TILE_SIZE;
+				step += 1 + piece.wormhole_tiles;
 			}
 			tile = selected.path.back().tile;
 			td = selected.path.back().trackdir;
@@ -3945,14 +4013,22 @@ static std::vector<UndergroundRouteStep> ForecastBuriedYieldEntry(const Train *v
 		}
 		if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth)) {
 			auto route = UndergroundStationApproach(v, tile, td);
-			if (!route.empty()) return route;
+			if (!route.empty()) {
+				/* An underground station can be on an independent branch.
+				 * The next order after that stop cannot prove a conflict. */
+				if (reaches_conflict(route)) return route;
+				return {};
+			}
 			const auto exit = PlanUndergroundExit(v, mouth, route);
-			if (exit == INVALID_TILE || route.empty()) return {};
-			const int16_t in = route.front().entry_level, out = route.back().exit_level;
-			route.insert(route.begin(), {mouth, DiagDirToDiagTrackdir(TrackdirToExitdir(td)), in, in});
-			const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
-			route.push_back({exit, DiagDirToDiagTrackdir(outward), out, out});
-			return route;
+			if (exit == INVALID_TILE) return {};
+			AddUndergroundPortalSteps(route, mouth, exit);
+			if (reaches_conflict(route)) return route;
+			step += route.size();
+			approach_length += BuriedYieldLength(route);
+			tile = exit;
+			td = route.back().direction;
+			leaves_portal = true;
+			continue;
 		}
 		return {};
 	}
@@ -3967,27 +4043,59 @@ static std::vector<VehicleID> BuriedYieldFollowers(const Area &area, const Train
 	std::vector<VehicleID> result;
 	if (shared.empty() || area.detection->occupants.size() > MAX_PARTICIPANTS) return result;
 	const auto &claims = _underground_reservations.Claims();
-	for (const VehicleID id : area.detection->occupants) {
+	auto participants = area.native ? Participants(area, slow) :
+			std::vector<VehicleID>(area.detection->occupants.begin(), area.detection->occupants.end());
+	std::set<VehicleID> waiting;
+	if (area.native && main == nullptr) {
+		for (const auto &[ref, lane] : area.buried_lanes) {
+			if (!lane->IsOccupant(slow->index)) continue;
+			const auto &targets = area.buried_targets.at(ref)->occupants;
+			waiting.insert(targets.begin(), targets.end());
+		}
+		for (VehicleID id : waiting) {
+			if (std::ranges::find(participants, id) == participants.end()) participants.push_back(id);
+		}
+	}
+	for (const VehicleID id : participants) {
 		const auto *fast = GetTrain(id);
 		if (fast == slow || !Active(fast, true) || !HigherPriority(area, fast, slow, area.percent)) continue;
+		/* Saved obligations are specific to this train and lane. Keep
+		 * rechecking the directed conflict even between detector areas. */
+		const bool registered = area.detection->IsOccupant(id) || waiting.contains(id);
+		const auto forecast_conflict = [&](uint distance, const UndergroundRouteStep *previous_exit = nullptr) {
+			if (!area.native) return false;
+			const auto forecast = ForecastBuriedYieldEntry(fast, distance, shared, registered ? nullptr : &area, previous_exit);
+			if (forecast.empty()) return false;
+			if (main == nullptr) return true;
+			const auto main_piece = std::ranges::find_if(forecast, [main](const auto &piece) {
+				return piece.direction == main->direction && BuriedYieldSignal(piece) == BuriedYieldSignal(*main);
+			});
+			return main_piece != forecast.end() && distance + BuriedYieldLength(std::span(forecast.begin(), main_piece)) > slow_distance;
+		};
 		const auto found = claims.find(id);
 		if (found == claims.end()) {
-			if (!area.native) continue;
-			uint distance = 0;
-			const auto forecast = ForecastBuriedYieldEntry(fast, distance);
-			if (main != nullptr) {
-				const auto main_piece = std::ranges::find_if(forecast, [main](const auto &piece) {
-					return piece.direction == main->direction && BuriedYieldSignal(piece) == BuriedYieldSignal(*main);
-				});
-				if (main_piece == forecast.end() || distance + BuriedYieldLength(std::span(forecast.begin(), main_piece)) <= slow_distance) continue;
-			}
-			const auto bounded = std::span(forecast).first(std::min(forecast.size(), MAX_ROUTE_NODES));
-			if (BuriedYieldRoutesOverlap(shared, bounded, true)) result.push_back(id);
+			if (forecast_conflict(0)) result.push_back(id);
 			continue;
 		}
 		const auto &claim = found->second;
 		const auto route = std::span(claim.route).subspan(claim.first);
 		const auto window = route.first(std::min(route.size(), MAX_ROUTE_NODES));
+		if (!BuriedYieldRoutesOverlap(shared, window, true)) {
+			if (!area.native || !IsBuriedPortalExit(window.back())) continue;
+			const auto booked = window.first(std::min(window.size(), claim.end - claim.first));
+			const auto front = BuriedYieldFront(fast, booked);
+			if (front != booked.end()) {
+				if (forecast_conflict(BuriedYieldLength(std::span(front, window.end())), &window.back())) result.push_back(id);
+			} else if (const auto approach = BuriedYieldApproachLength(fast, window.front())) {
+				if (forecast_conflict(*approach + BuriedYieldLength(window), &window.back())) result.push_back(id);
+			} else if (forecast_conflict(0)) {
+				/* The head can be on the next surface block while the tail
+				 * still owns the preceding underground claim. */
+				result.push_back(id);
+			}
+			continue;
+		}
+		if (!registered) continue;
 		if (main != nullptr) {
 			const auto booked = window.first(std::min(window.size(), claim.end - claim.first));
 			const auto front = BuriedYieldFront(fast, booked);
@@ -4006,7 +4114,7 @@ static std::vector<VehicleID> BuriedYieldFollowers(const Area &area, const Train
 			}
 			if (fast_distance <= slow_distance) continue;
 		}
-		if (BuriedYieldRoutesOverlap(shared, window, true)) result.push_back(id);
+		result.push_back(id);
 	}
 	return result;
 }

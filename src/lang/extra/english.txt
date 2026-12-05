@@ -3033,7 +3033,10 @@ STR_UNDERGROUND_BRANCH_EXITS                                    :Underground jun
 STR_UNDERGROUND_BRANCH_NO_EXIT                                  :Underground junction (no reachable exit)
 STR_UNDERGROUND_EXIT_ONLY                                       :Underground railway portal (exit only)
 STR_RAIL_UNDERGROUND                                            :Underground portal
-STR_RAIL_UNDERGROUND_TIP                                        :{BLACK}Place one portal on a surface slope. Trains can enter once a continuous track reaches the other portal.
+STR_RAIL_UNDERGROUND_TIP :{BLACK}Place one underground portal at a time and lay track to connect them. If legacy construction is enabled, click in the surface view to build a legacy tunnel or hold Ctrl to place a portal.
+STR_CONFIG_SETTING_ALLOW_LEGACY_RAIL_TUNNELS :Allow construction of legacy rail tunnels: {STRING2}
+STR_CONFIG_SETTING_ALLOW_LEGACY_RAIL_TUNNELS_HELPTEXT :When enabled, a surface click builds a legacy railway tunnel. Hold Ctrl to place a single underground portal instead. When disabled, both clicks place a portal.
+STR_ERROR_LEGACY_RAIL_TUNNEL_DISABLED :Legacy railway tunnel construction is disabled
 STR_ERROR_BURIED_PATH_SIGNAL                                    :Choose a path signal or a one-way path signal for underground track
 STR_ERROR_UNDERGROUND_PORTAL_SIGNAL                             :Place the signals on the approach tracks of a curved tunnel
 STR_BUILD_BRIDGE_PLATFORM                                       :{BLACK}Bridge deck platform
@@ -3218,6 +3221,7 @@ STR_RAIL_SLICE_ELEVATION :{BLACK}{NUM} m
 STR_RAIL_SLICE_HELP :{BLACK}Use the arrows to change elevation by 50 m, or click the height to enter it. Close the underground toolbar to return to the surface.
 STR_ERROR_UNDERGROUND_PORTALS :Build the portal on an inclined, clear surface tile.
 STR_ERROR_UNDERGROUND_COVER :The tunnel would break through the surface
+STR_ERROR_UNDERGROUND_NO_CLEARANCE :The level above has been dug down into this level, leaving no room for track here
 STR_RAIL_SLICE_INPUT :Height…
 STR_RAIL_SLICE_PROMPT :Enter elevation in metres (50 m steps)
 STR_RAIL_SLICE_INVALID :Enter a supported height in multiples of 50 metres

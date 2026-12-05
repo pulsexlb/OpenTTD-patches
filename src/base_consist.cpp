@@ -25,6 +25,7 @@ void BaseConsist::CopyConsistPropertiesFrom(const BaseConsist *src)
 
 	this->name = src->name;
 	this->passenger_tariff = src->passenger_tariff;
+	this->legacy_passenger_tariff = src->legacy_passenger_tariff;
 	this->fixed_service_number = src->fixed_service_number;
 	this->service_number_suppressed = src->service_number_suppressed;
 

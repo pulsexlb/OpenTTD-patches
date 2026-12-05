@@ -800,7 +800,6 @@ enum class Commands : uint16_t {
 	SetPassengerTariff,                     ///< Edit a company or individual train tariff.
 	SetScheduleTariff,                      ///< Edit the fare of a specific shared order list.
 	ManageFareTemplate,                     ///< Save a company's fare template or apply it to an order list.
-	EditFareSeat,                           ///< Edit the comfort levels offered by an order list.
 	CompanyFareTemplate,                    ///< Manage a company's named fare templates.
 	SelectTrainFareTemplate,                ///< Select the fare template used for future ticket sales.
 	BridgePlatform,                         ///< Build or remove a platform on an existing railway bridge.
@@ -820,6 +819,7 @@ enum class Commands : uint16_t {
 	CloneBuriedRailVehicle,                 ///< Clone a train into a depot on a specified underground level.
 	ManageLayeredSignal,                    ///< Manage signal programs across height layers.
 	RestoreLayeredSignal,                   ///< Restore a signal program on a selected layer.
+	BuildLegacyRailTunnel,                  ///< Explicitly build a native rail tunnel.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 

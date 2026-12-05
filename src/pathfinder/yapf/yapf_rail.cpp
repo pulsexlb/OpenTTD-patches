@@ -19,6 +19,7 @@
 #include "../../tracerestrict.h"
 #include "../../debug.h"
 #include "../../underground_reservation.h"
+#include "../../underground_detector.h"
 #include "../../scope.h"
 #include "../../misc/dbg_helpers.h"
 
@@ -225,13 +226,18 @@ private:
 			 * the approach walk has the final say: it reports a third train only when
 			 * that train really sits between us and the contact end, so skipping the
 			 * check there keeps a partner reachable when the queue is on its far side. */
-			const bool check_foreign = couple && (seen_partner || !partner_strip) && (!on_partner || !approach_clear);
+			/* A reservation extending from a layered route can reach a
+			 * platform still occupied by a reversing train. Its body is an
+			 * obstacle even if its old forward reservation was released. */
+			const bool check_foreign = couple ? (seen_partner || !partner_strip) && (!on_partner || !approach_clear) :
+					_underground_reservations.Claims().contains(v->index);
 			if (check_foreign && HasForeignConsistOnTile(v, tile)) {
 				return false;
 			}
 			if (HasStationReservation(tile) && !partner_strip) {
 				return false;
 			}
+			if (!HasStationReservation(tile)) PortalExitReservationAttempt::Record(v, tile, DiagDirToDiagTrackdir(ReverseDiagDir(dir)));
 			SetRailStationReservation(tile, true);
 			MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 			tile = TileAdd(tile, diff);
@@ -363,7 +369,7 @@ public:
 	 * @param origin Start location of the reservation.
 	 * @return \c true iff the path could be reserved.
 	 */
-	bool TryReservePath(PBSTileInfo *target, TileIndex origin, bool unsafe_pos = false)
+	bool TryReservePath(PBSTileInfo *target, TileIndex origin, bool unsafe_pos = false, bool selected_route = false)
 	{
 		this->res_fail_tile = INVALID_TILE;
 		this->origin_tile = origin;
@@ -378,10 +384,22 @@ public:
 		 * ordinary surface track. A later signal or platform veto rolls back
 		 * only the claim taken by this attempt. */
 		const Train *train = Yapf().GetVehicle();
+		std::optional<TraceRestrictSlotReservation> buried_slots;
 		size_t acquired = 0;
+		bool appended = false;
+		TileIndex joined_exit = INVALID_TILE;
+		TileIndex required_outlet = INVALID_TILE;
+		TileIndex required_surface = INVALID_TILE;
+		TrackdirBits required_directions = TRACKDIR_BIT_NONE;
+		bool reserved_required_surface = false;
+		TileIndex outlet_stop = INVALID_TILE;
+		Trackdir outlet_td = INVALID_TRACKDIR;
+		bool extend_from_own_track = false;
 		bool committed = false;
 		auto underground_guard = scope_guard([&] {
-			if (!committed && acquired != 0) _underground_reservations.ReleaseThrough(train->index, acquired);
+			if (committed || acquired == 0) return;
+			if (appended) _underground_reservations.RollbackFollowingPortal(train->index, acquired);
+			else _underground_reservations.ReleaseThrough(train->index, acquired);
 		});
 		auto set_reservation_end = [&](Node *node) {
 			this->res_dest_node = node;
@@ -402,40 +420,87 @@ public:
 		if (first_underground != nullptr) {
 			Node *node = first_underground;
 			const auto claim = _underground_reservations.Claims().find(train->index);
-			if (claim != _underground_reservations.Claims().end()) {
-				/* Keep the existing underground reservation until its tail clears.
-				 * A later portal is a fresh block, not a replacement for it. */
+			const bool at_entry = train->lookahead && IsValidTrackdir(train->lookahead->reservation_end_trackdir) &&
+					train->lookahead->reservation_end_tile == origin &&
+					GetUndergroundApproach(origin, train->lookahead->reservation_end_trackdir) == node->underground_entrance;
+			const bool fully_booked = claim != _underground_reservations.Claims().end() &&
+					claim->second.end == claim->second.route.size() && IsBuriedPortalExit(claim->second.route.back());
+			const bool following = fully_booked && at_entry && std::none_of(
+					claim->second.route.begin() + claim->second.first, claim->second.route.end(),
+					[&](const auto &step) { return step.tile == node->underground_entrance && IsBuriedPortal(step) && !IsBuriedPortalExit(step); });
+			const bool same_exit = fully_booked && at_entry && claim->second.route.back().tile == node->underground_exit;
+			if (claim != _underground_reservations.Claims().end() && !following && !same_exit) {
 				set_reservation_end(node->parent);
 			} else {
 				std::vector<UndergroundRouteStep> route;
-				FindUndergroundConnections(node->underground_entrance, node->underground_exit, &route, train);
-				if (route.empty() || route.size() + 2 != node->underground_distance) return false;
-				const auto into = GetInclinedSlopeDirection(GetTileSlope(node->underground_entrance));
-				const auto out = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(node->underground_exit)));
-				auto z = route.front().entry_level;
-				route.insert(route.begin(), {node->underground_entrance, DiagDirToDiagTrackdir(into), z, z});
-				z = route.back().exit_level;
-				route.push_back({node->underground_exit, DiagDirToDiagTrackdir(out), z, z});
-				if (!_underground_reservations.TryReserve(train->index, route)) return false;
-				acquired = route.size();
-				if (_underground_reservations.Claims().at(train->index).end < route.size()) {
+				const auto *parent = node->parent;
+				const auto previous = parent != nullptr ? UndergroundPathSignal{parent->last_non_reserve_through_signal_tile,
+						parent->last_non_reserve_through_signal_td, parent->last_non_reserve_through_signal_level} :
+						UndergroundPathSignal{INVALID_TILE, INVALID_TRACKDIR, INT16_MIN};
+				const auto network = FindUndergroundConnectionsWithSignals(node->underground_entrance, node->underground_exit, &route, train, previous);
+				if (!network.exits.contains(node->underground_exit) || route.size() + 2 != node->underground_distance) return false;
+				AddUndergroundPortalSteps(route, node->underground_entrance, node->underground_exit);
+				if (same_exit) {
+					const auto &path = claim->second;
+					if (route.size() > path.end - path.first || !std::equal(route.rbegin(), route.rend(), path.route.rbegin(),
+							[](const auto &a, const auto &b) { return a.tile == b.tile && a.direction == b.direction &&
+									a.entry_level == b.entry_level && a.exit_level == b.exit_level; })) return false;
+				} else {
+					buried_slots.emplace(train->index);
+					const bool reserved = following ? _underground_reservations.TryReserveFollowingPortal(train->index, route, &required_outlet) :
+							_underground_reservations.TryReserve(train->index, route, &required_outlet);
+					if (!reserved) {
+						if (selected_route) RecordBlockedDetectorApproach(train, route);
+						return false;
+					}
+					appended = following;
+				}
+				if (!same_exit) acquired = route.size();
+				const auto &booked = _underground_reservations.Claims().at(train->index);
+				if (booked.end < booked.route.size()) {
 					set_reservation_end(node->parent);
-				} else if (second_underground != nullptr) {
-					set_reservation_end(second_underground->parent);
+					/* The first buried signal is the new stopping point. The
+					 * surface origin is already reserved up to the portal. */
+					extend_from_own_track = acquired != 0 && this->res_dest_node->parent == nullptr &&
+							this->res_dest_tile == origin && GetUndergroundApproach(origin, this->res_dest_td) == route.front().tile;
+				} else if (required_outlet != INVALID_TILE) {
+					/* An advanced outlet cannot end the request at the mouth.
+					 * Require the first actual surface track from this exact exit. */
+					CFollowTrackRail follower(train);
+					if (unsafe_pos || !follower.FollowFromUndergroundExit(required_outlet, TrackdirToExitdir(route.back().direction))) return false;
+					required_surface = follower.new_tile;
+					required_directions = follower.new_td_bits;
+					joined_exit = required_outlet;
+					if (second_underground != nullptr) set_reservation_end(second_underground->parent);
+				} else if (!unsafe_pos && IsSafeWaitingPosition(train, route.back().tile, route.back().direction, false, !TrackFollower::Allow90degTurns())) {
+					/* The first surface signal can be the siding exit. Keep the
+					 * buried prefix, stopping before that signal and evaluating
+					 * its normal reservation-end restrictions at the outlet. */
+					outlet_stop = route.back().tile;
+					outlet_td = route.back().direction;
+					set_reservation_end(node->parent);
+				} else {
+					if (!unsafe_pos) joined_exit = node->underground_exit;
+					if (second_underground != nullptr) set_reservation_end(second_underground->parent);
 				}
 			}
 		}
 		if (acquired == 0 && !_underground_reservations.Claims().contains(train->index)) {
 			auto route = UndergroundStationApproach(train, this->res_dest_tile, this->res_dest_td);
 			if (!route.empty()) {
+				if (!buried_slots) buried_slots.emplace(train->index);
 				if (!_underground_reservations.TryReserve(train->index, route)) return false;
 				acquired = route.size();
 			}
 		}
+		if (required_outlet != INVALID_TILE &&
+				!IsSafeWaitingPosition(train, this->res_dest_tile, this->res_dest_td, true, !TrackFollower::Allow90degTurns())) return false;
 		/* Don't bother if the target is reserved. */
 		PBSWaitingPositionRestrictedSignalState restricted_signal_state;
 		restricted_signal_state.defer_test_if_slot_conditional = true;
-		if (!unsafe_pos && !IsWaitingPositionFree(Yapf().GetVehicle(), this->res_dest_tile, this->res_dest_td, false, &restricted_signal_state)) {
+		if (!unsafe_pos && !IsWaitingPositionFree(train,
+				outlet_stop != INVALID_TILE ? outlet_stop : this->res_dest_tile,
+				outlet_stop != INVALID_TILE ? outlet_td : this->res_dest_td, false, &restricted_signal_state, extend_from_own_track)) {
 			return false;
 		}
 
@@ -475,7 +540,10 @@ public:
 					}
 				}
 
-				return this->ReserveSingleTrack(tile, td);
+				const bool keep_reserving = this->ReserveSingleTrack(tile, td);
+				if (this->res_fail_tile == INVALID_TILE && tile == required_surface &&
+						HasBit(required_directions, td)) reserved_required_surface = true;
+				return keep_reserving;
 			});
 			if (!unsafe_pos && this->res_fail_tile != INVALID_TILE) {
 				/* Reservation failed, undo. */
@@ -499,9 +567,13 @@ public:
 			if (temporary_slot_state.IsActive()) temporary_slot_state.PopFromChangeStackRevertTemporaryChanges(Yapf().GetVehicle()->index);
 		};
 
+		if (required_outlet != INVALID_TILE && !reserved_required_surface) {
+			undo_reservation();
+			return false;
+		}
+
 		/* Iterate in reverse order */
 		for (auto iter = intermediary_restricted_signals.rbegin(); iter != intermediary_restricted_signals.rend(); ++iter) {
-			extern TileIndex VehiclePosTraceRestrictPreviousSignalCallback(const Train *v, const void *, TraceRestrictPBSEntrySignalAuxField mode);
 
 			TraceRestrictProgramInput input(iter->tile, iter->trackdir, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
 			if (iter->prog->actions_used_flags & TRPAUF_SLOT_ACQUIRE) {
@@ -524,7 +596,7 @@ public:
 
 		if (restricted_signal_state.deferred_test) {
 			/* The IsWaitingPositionFree restricted signal test was deferred due to possible slot changes during reservation, test it now */
-			if (!IsWaitingPositionFreeTraceRestrictExecute(restricted_signal_state.prog, Yapf().GetVehicle(), restricted_signal_state.tile, restricted_signal_state.trackdir)) {
+			if (!restricted_signal_state.IsEndRuleSatisfied(Yapf().GetVehicle())) {
 				/* Target is reserved, undo reservation */
 				undo_reservation();
 				return false;
@@ -541,6 +613,12 @@ public:
 
 		restricted_signal_state.TraceRestrictExecuteResEndSlot(Yapf().GetVehicle());
 
+		if (joined_exit != INVALID_TILE) _underground_reservations.SetJoinedExit(train->index, joined_exit);
+		if (acquired != 0) {
+			const auto &route = _underground_reservations.Claims().at(train->index).route;
+			AnnounceBuriedPortalReservation(train, route[route.size() - acquired]);
+		}
+		if (buried_slots) buried_slots->Commit(train);
 		committed = true;
 		if (target != nullptr) target->okay = true;
 
@@ -940,7 +1018,7 @@ public:
 	bool CanExpandUnderground()
 	{
 		const Train *v = Yapf().GetVehicle();
-		return !_unfinished_portals.empty() && (v->current_order.IsType(OT_GOTO_STATION) || v->current_order.IsType(OT_GOTO_WAYPOINT));
+		return !_unfinished_portals.empty() && (v->current_order.IsBaseStationOrder() || v->current_order.IsType(OT_GOTO_DEPOT));
 	}
 
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
@@ -975,8 +1053,12 @@ public:
 		} else if (this->CanExpandUnderground()) {
 			const TileIndex entrance = GetUndergroundApproach(old_node.GetLastTile(), old_node.GetLastTrackdir());
 			if (entrance == INVALID_TILE || !CanUseUndergroundEntrance(v, entrance)) return;
-			const auto network = FindUndergroundConnections(entrance, INVALID_TILE, nullptr, v);
-			if (!network.has_junction) return;
+			std::map<TileIndex, UndergroundPathSignal> exit_signals;
+			const auto network = FindUndergroundConnectionsWithSignals(entrance, INVALID_TILE, nullptr, v,
+					{old_node.last_non_reserve_through_signal_tile, old_node.last_non_reserve_through_signal_td,
+							old_node.last_non_reserve_through_signal_level}, &exit_signals);
+			/* A physical through route can cross several converted tunnels.
+			 * Even a single-exit tunnel must be reachable in the onward search. */
 			const auto preferred = PreferredUndergroundExits(v, entrance, network);
 			for (const auto &[exit, distance] : network.exits) {
 				if (!preferred.empty() && std::ranges::find(preferred, exit) == preferred.end()) continue;
@@ -988,6 +1070,11 @@ public:
 					n.underground_entrance = entrance;
 					n.underground_exit = exit;
 					n.underground_distance = distance + 1;
+					n.underground_penalty = network.exit_penalty.at(exit);
+					if (const auto signal = exit_signals.find(exit); signal != exit_signals.end()) {
+						std::tie(n.last_non_reserve_through_signal_tile, n.last_non_reserve_through_signal_td,
+								n.last_non_reserve_through_signal_level) = signal->second;
+					}
 				});
 			}
 		}
@@ -1063,6 +1150,8 @@ public:
 			return YapfChooseNativeRailRoute(v, tile, enterdir, tracks, path_found, reserve_track, target, dest);
 		}
 
+		/* Replace any previous prediction only during a real route request. */
+		if (reserve_track) _underground_detector_approaches.erase(v->index);
 		/* if path not found - return INVALID_TRACKDIR */
 		Trackdir next_trackdir = INVALID_TRACKDIR;
 		Node *node = Yapf().GetBestNode();
@@ -1093,7 +1182,7 @@ public:
 
 			if (reserve_track && path_found) {
 				if (dest != nullptr) *dest = Yapf().GetBestNode()->GetLastTile();
-				const bool reserved = this->TryReservePath(target, node->GetLastTile());
+				const bool reserved = this->TryReservePath(target, node->GetLastTile(), false, true);
 				if (reserved && route_scope.NeedsInspection()) route_scope.Commit(YapfBuildRailRoute(v, Yapf(), path_found, 2048, export_end));
 				if (!reserved && route_scope.ReplanForSplit()) {
 					/* Native failure has rolled back this attempted extension. Keep
@@ -1395,10 +1484,11 @@ static YapfRailRoute YapfBuildRailRoute(const Train *v, Tpf &pf, bool found, uin
 		result.reason = pf.nodes.OpenCount() != 0 ? YapfRailRouteReason::NodeBudget : YapfRailRouteReason::NoPath;
 		return result;
 	}
+	result.destination_cost = pf.GetBestNode()->cost;
 	result.reason = YapfExportRailRoute(v, pf, max_path_steps, result.path, export_end);
 	result.complete = result.reason == YapfRailRouteReason::Complete;
 	if (result.complete) {
-		result.cost = pf.GetBestNode()->cost;
+		result.cost = result.destination_cost;
 	} else {
 		/* A partial trace is never presented as a usable selected corridor. */
 		result.path.clear();
@@ -1666,8 +1756,11 @@ FindDepotData YapfTrainFindNearestDepot(const Train *v, int max_penalty)
 	const Train *moving_back = v->GetMovingBack();
 
 	PBSTileInfo origin = FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::OkayUnused);
-	TileIndex last_tile = moving_back->tile;
-	Trackdir td_rev = ReverseTrackdir(moving_back->GetVehicleTrackdir());
+	/* A tail on physical underground rail has no native track direction.
+	 * Keep the forward surface search and leave underground depot routing to its caller. */
+	const Trackdir rear_direction = moving_back->GetVehicleTrackdir();
+	const Trackdir td_rev = IsValidTrackdir(rear_direction) ? ReverseTrackdir(rear_direction) : INVALID_TRACKDIR;
+	const TileIndex last_tile = td_rev == INVALID_TRACKDIR ? INVALID_TILE : moving_back->tile;
 
 	return _settings_game.pf.forbid_90_deg
 		? CYapfAnyDepotRailNo90::stFindNearestDepotTwoWay(v, origin.tile, origin.trackdir, last_tile, td_rev, max_penalty, YAPF_INFINITE_PENALTY)

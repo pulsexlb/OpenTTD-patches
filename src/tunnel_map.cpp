@@ -15,6 +15,8 @@
 #include "3rdparty/cpp-btree/btree_map.h"
 
 #include "underground_reservation.h"
+#include "legacy_tunnel_migration.h"
+#include "underground_detector.h"
 #include "viewport_func.h"
 #include "settings_type.h"
 #include "safeguards.h"
@@ -84,6 +86,7 @@ static inline uint64_t GetTunnelAxisHeightCacheKey(const Tunnel *t) {
 Tunnel::~Tunnel()
 {
 	if (CleaningPool()) return;
+	_legacy_tunnel_migration_retries.erase(this->index);
 
 	if (this->index >= TUNNEL_ID_MAP_LOOKUP) {
 		_tunnel_tile_index_map.erase(this->tile_n);
@@ -146,7 +149,9 @@ void Tunnel::UpdateIndexes()
  */
 void Tunnel::PreCleanPool()
 {
+	_legacy_tunnel_migration_retries.clear();
 	_underground_reservations = {};
+	_underground_detector_approaches.clear();
 	_unfinished_portals.clear();
 	_buried_tracks.clear();
 	_underground_corners.clear();
@@ -175,12 +180,12 @@ TileIndex GetOtherTunnelEnd(TileIndex tile)
 	return Tunnel::GetByTile(tile)->GetOtherEnd(tile);
 }
 
-static inline bool IsTunnelInWaySingleAxis(TileIndex tile, int z, IsTunnelInWayFlags flags, bool y_axis, TileIndexDiff tile_diff)
+static inline bool IsTunnelInWaySingleAxis(TileIndex tile, int z, IsTunnelInWayFlags flags, bool y_axis, TileIndexDiff tile_diff, const Tunnel *except)
 {
 	const auto key = GetTunnelAxisHeightCacheKey(tile, z, y_axis);
 	for (auto it = _tunnel_axis_height_index.lower_bound(key); it != _tunnel_axis_height_index.end() && it->first == key; ++it) {
 		const Tunnel *t = it->second;
-		if (t->tile_n > tile || tile > t->tile_s) continue;
+		if (t == except || t->tile_n > tile || tile > t->tile_s) continue;
 
 		if (!t->is_chunnel && (flags & ITIWF_CHUNNEL_ONLY)) {
 			continue;
@@ -200,16 +205,18 @@ static inline bool IsTunnelInWaySingleAxis(TileIndex tile, int z, IsTunnelInWayF
  * Is there a tunnel in the way in any direction?
  * @param tile the tile to search from.
  * @param z the 'z' to search on.
- * @param chunnel_allowed True if chunnel mid-parts are allowed, used when terraforming.
+ * @param flags Tunnel and underground track types to ignore.
+ * @param except A legacy tunnel being replaced at this position, if any.
  * @return true if and only if there is a tunnel.
  */
-bool IsTunnelInWay(TileIndex tile, int z, IsTunnelInWayFlags flags)
+bool IsTunnelInWay(TileIndex tile, int z, IsTunnelInWayFlags flags, const Tunnel *except)
 {
 	if (!(flags & (ITIWF_IGNORE_BURIED_TRACK | ITIWF_CHUNNEL_ONLY)) && !_buried_tracks.empty() && FindBuriedTile(z, tile) != _buried_tracks.end()) return true;
 	auto it = _bent_tunnels.find((uint64_t(z) << 32) | tile.base());
-	if (it != _bent_tunnels.end() && !(flags & ITIWF_CHUNNEL_ONLY)) return true;
+	if (it != _bent_tunnels.end() && it->second != except && !(flags & ITIWF_CHUNNEL_ONLY)) return true;
 	if (z < 0 || z > 255) return false;
-	return IsTunnelInWaySingleAxis(tile, z, flags, false, 1) || IsTunnelInWaySingleAxis(tile, z, flags, true, TileOffsByDiagDir(DiagDirection::SE));
+	return IsTunnelInWaySingleAxis(tile, z, flags, false, 1, except) ||
+			IsTunnelInWaySingleAxis(tile, z, flags, true, TileOffsByDiagDir(DiagDirection::SE), except);
 }
 
 void SetTunnelSignalStyle(TileIndex t, uint8_t style)

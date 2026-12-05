@@ -59,6 +59,7 @@ OrderBackup::OrderBackup(OrderBackupID index, const Vehicle *v, ClientID user) :
 
 		if (v->orders != nullptr) {
 			this->schedule_tariff = v->orders->passenger_tariff;
+			this->legacy_schedule_fare = v->orders->legacy_schedule_fare;
 			this->dispatch_schedules = v->orders->GetScheduledDispatchScheduleSet();
 		}
 	}
@@ -81,6 +82,7 @@ void OrderBackup::DoRestore(Vehicle *v)
 		this->orders.clear();
 
 		v->orders->passenger_tariff = this->schedule_tariff;
+		v->orders->legacy_schedule_fare = std::move(this->legacy_schedule_fare);
 		v->orders->GetScheduledDispatchScheduleSet() = std::move(this->dispatch_schedules);
 
 		/* Make sure buoys/oil rigs are updated in the station list. */

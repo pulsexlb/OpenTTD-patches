@@ -49,7 +49,7 @@ struct PassengerForecastPlan {
 	std::vector<PassengerForecastStep> orders;
 	std::vector<DispatchSchedule> dispatch;
 	std::vector<uint64_t> mileage;
-	ScheduleTariff tariff;
+	PassengerTariff tariff;
 };
 
 struct PassengerForecastExecutedPlan {
@@ -93,7 +93,8 @@ struct PassengerForecastCarrier {
 	bool allow_current_boarding = false, loading_here = false, waiting_here = false;
 	std::vector<uint32_t> seats; ///< Remaining places per order section, captured on the game thread.
 	PassengerTariff tariff;
-	std::optional<uint> template_seat;
+	/** How fast this carrier's cargo ages; the fare decays over that period. */
+	uint fare_aging_period = CARGO_AGING_TICKS;
 	bool uses_fare_template = false, suppress_number = false;
 	std::string fixed_number, dispatch_number;
 };

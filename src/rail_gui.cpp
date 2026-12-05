@@ -783,7 +783,7 @@ struct BuildRailToolbarWindow : Window {
 	static inline const std::initializer_list<WidgetID> can_build_widgets = {
 		WID_RAT_BUILD_NS, WID_RAT_BUILD_X, WID_RAT_BUILD_EW, WID_RAT_BUILD_Y, WID_RAT_AUTORAIL,
 		WID_RAT_BUILD_DEPOT, WID_RAT_BUILD_WAYPOINT, WID_RAT_BUILD_STATION, WID_RAT_BUILD_SIGNALS,
-		WID_RAT_BUILD_BRIDGE, WID_RAT_BUILD_TUNNEL, WID_RAT_UNDERGROUND, WID_RAT_CONVERT_RAIL,
+		WID_RAT_BUILD_BRIDGE, WID_RAT_BUILD_TUNNEL, WID_RAT_CONVERT_RAIL,
 	};
 
 	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
@@ -947,7 +947,6 @@ struct BuildRailToolbarWindow : Window {
 			case WID_RAT_BUILD_STATION: return SPR_CURSOR_RAIL_STATION;
 			case WID_RAT_BUILD_SIGNALS: return ANIMCURSOR_BUILDSIGNALS;
 			case WID_RAT_BUILD_BRIDGE: return SPR_CURSOR_BRIDGE;
-			case WID_RAT_UNDERGROUND:
 			case WID_RAT_BUILD_TUNNEL: return GetRailTypeInfo(_cur_railtype)->cursor.tunnel;
 			case WID_RAT_CONVERT_RAIL: return GetRailTypeInfo(_cur_railtype)->cursor.convert;
 			default: NOT_REACHED();
@@ -973,7 +972,6 @@ struct BuildRailToolbarWindow : Window {
 			case WID_RAT_BUILD_STATION: return HT_RECT;
 			case WID_RAT_BUILD_SIGNALS: return HT_RECT;
 			case WID_RAT_BUILD_BRIDGE: return HT_RECT;
-			case WID_RAT_UNDERGROUND:
 			case WID_RAT_BUILD_TUNNEL: return HT_SPECIAL | HT_TUNNEL;
 			case WID_RAT_CONVERT_RAIL: return _ctrl_pressed ? HT_RAIL : HT_RECT | HT_DIAGONAL;
 			default: NOT_REACHED();
@@ -1165,15 +1163,14 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_TUNNEL:
-				if (!_underground_rail_view) {
-					Command<Commands::BuildTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRailTunnel, tile, TransportType::Rail, _cur_railtype);
-					break;
+				if (this->UseLegacyTunnelPlacement()) {
+					Command<Commands::BuildLegacyRailTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRailTunnel, tile, _cur_railtype);
+				} else {
+					Command<Commands::UndergroundPortal>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, tile, _cur_railtype,
+							_underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN);
 				}
-				[[fallthrough]];
-			case WID_RAT_UNDERGROUND:
-				Command<Commands::UndergroundPortal>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildUndergroundPortal, tile, _cur_railtype,
-						_underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN);
 				break;
+
 
 			case WID_RAT_CONVERT_RAIL:
 				if (_thd.place_mode & HT_RAIL) {
@@ -1370,20 +1367,28 @@ struct BuildRailToolbarWindow : Window {
 		CloseWindowByClass(WindowClass::BuildBridge);
 	}
 
+	bool UseLegacyTunnelPlacement() const
+	{
+		return !_underground_rail_view && _settings_game.construction.allow_legacy_rail_tunnels && !_ctrl_pressed;
+	}
+
 	void OnPlacePresize([[maybe_unused]] Point pt, TileIndex tile) override
 	{
-		if (this->IsWidgetLowered(WID_RAT_UNDERGROUND) || (_underground_rail_view && this->IsWidgetLowered(WID_RAT_BUILD_TUNNEL))) {
-			const bool valid = IsValidTile(tile) &&
-					Command<Commands::UndergroundPortal>::Do(DoCommandFlag::Auto, tile, _cur_railtype, _underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN).Succeeded();
-			/* A hover preview belongs to the placement tool, not to an error window. */
-			const PaletteID palette = valid ? PAL_NONE : PALETTE_SEL_TILE_RED;
-			if (_thd.square_palette != palette) SetSelectionPalette(palette);
-			VpSetPresizeRange(tile, tile);
-			return;
+		if (!this->IsWidgetLowered(WID_RAT_BUILD_TUNNEL)) return;
+		TileIndex preview_end = tile;
+		bool valid = false;
+		if (IsValidTile(tile)) {
+			if (this->UseLegacyTunnelPlacement()) {
+				valid = Command<Commands::BuildLegacyRailTunnel>::Do(DoCommandFlag::Auto, tile, _cur_railtype).Succeeded();
+				if (_build_tunnel_endtile != INVALID_TILE) preview_end = _build_tunnel_endtile;
+			} else {
+				valid = Command<Commands::UndergroundPortal>::Do(DoCommandFlag::Auto, tile, _cur_railtype, _underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN).Succeeded();
+			}
 		}
-		if (_thd.square_palette == PALETTE_SEL_TILE_RED) SetSelectionRed(false);
-		Command<Commands::BuildTunnel>::Do(DoCommandFlag::Auto, tile, TransportType::Rail, _cur_railtype);
-		VpSetPresizeRange(tile, _build_tunnel_endtile == INVALID_TILE ? tile : _build_tunnel_endtile);
+		/* A hover preview belongs to the placement tool, not to an error window. */
+		const PaletteID palette = valid ? PAL_NONE : PALETTE_SEL_TILE_RED;
+		if (_thd.square_palette != palette) SetSelectionPalette(palette);
+		VpSetPresizeRange(tile, preview_end);
 	}
 
 	EventState OnCTRLStateChange() override
@@ -1500,7 +1505,6 @@ static constexpr std::initializer_list<NWidgetPart> _nested_build_rail_widgets =
 						SetFill(0, 1), SetToolbarMinimalSize(2), SetSpriteTip(SPR_IMG_BRIDGE, STR_RAIL_TOOLBAR_TOOLTIP_BUILD_RAILROAD_BRIDGE),
 		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_BUILD_TUNNEL),
 						SetFill(0, 1), SetToolbarMinimalSize(1), SetSpriteTip(SPR_IMG_TUNNEL_RAIL, STR_RAIL_TOOLBAR_TOOLTIP_BUILD_RAILROAD_TUNNEL),
-		NWidget(WWT_TEXTBTN, Colours::DarkGreen, WID_RAT_UNDERGROUND), SetStringTip(STR_RAIL_UNDERGROUND, STR_RAIL_UNDERGROUND_TIP), SetFill(0, 1),
 		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_REMOVE),
 						SetFill(0, 1), SetToolbarMinimalSize(1), SetSpriteTip(SPR_IMG_REMOVE, STR_RAIL_TOOLBAR_TOOLTIP_TOGGLE_BUILD_REMOVE_FOR),
 		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_CONVERT_RAIL),

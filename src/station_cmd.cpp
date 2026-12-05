@@ -1783,7 +1783,7 @@ static CommandCost RemoveBuriedFacility(DoCommandFlags flags, TileIndex tile, in
 		}
 		else { st->delete_ctr = 0; st->UpdateVirtCoord(); InvalidateWindowData(WindowClass::WaypointView, st->index); }
 		if (reconnect) {
-			ConnectLaidPortals();
+			NotifyBuriedTrackLayoutChange();
 			if (!keep_rail) MarkAllViewportMapLandscapesDirty();
 		}
 	}
@@ -1810,7 +1810,7 @@ CommandCost CmdRemoveBuriedFacility(DoCommandFlags flags, TileIndex tile, int16_
 	}
 	if (flags.Test(DoCommandFlag::Execute)) {
 		for (const auto &[id, anchor] : affected) RemoveBuriedFacility(flags, tile, level, true, end, false, keep_rail, anchor);
-		ConnectLaidPortals();
+		NotifyBuriedTrackLayoutChange();
 	}
 	return cost;
 }
@@ -1869,8 +1869,7 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 			}
 			MarkTileDirtyByTile(key.second);
 		}
-		YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
-		ConnectLaidPortals();
+		NotifyBuriedTrackLayoutChange();
 		MarkAllViewportMapLandscapesDirty();
 	}
 	return cost;

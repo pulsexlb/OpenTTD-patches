@@ -1032,8 +1032,8 @@ static void UpdateSignalsAroundSegment(SigInfo info)
 }
 
 
-/** Reset all sets after one set overflowed */
-static inline void ResetSets()
+/** Discard queued block updates, including entries left after an overflow. */
+void ResetSignalUpdateSets()
 {
 	_tbuset.Reset();
 	_tbpset.Reset();
@@ -1139,7 +1139,7 @@ static SigSegState UpdateSignalsInBuffer(Owner owner)
 
 		/* do not do anything when some buffer was full */
 		if (info.flags & SF_FULL) {
-			ResetSets(); // free all sets
+			ResetSignalUpdateSets();
 			break;
 		}
 
@@ -1687,11 +1687,11 @@ void DetermineCombineNormalShuntModeWithLookahead(Train *v, TileIndex tile, Trac
 				const TraceRestrictProgram *prog = GetExistingTraceRestrictProgram(tile, TrackdirToTrack(trackdir));
 				if (prog != nullptr && prog->actions_used_flags & TRPAUF_CMB_SIGNAL_MODE_CTRL) {
 					TraceRestrictProgramResult out;
-					TraceRestrictProgramInput input(tile, trackdir, [](const Train *v, const void *, TraceRestrictPBSEntrySignalAuxField mode) {
+					TraceRestrictProgramInput input(tile, trackdir, [](const Train *v, const void *, TraceRestrictPBSEntrySignalAuxField mode) -> TraceRestrictPreviousSignal {
 						if (mode == TRPESAF_RES_END_TILE) {
-							return v->lookahead->reservation_end_tile;
+							return {v->lookahead->reservation_end_tile};
 						} else {
-							return INVALID_TILE;
+							return {};
 						}
 					}, nullptr);
 					if (have_orders && (prog->actions_used_flags & TRPAUF_ORDER_CONDITIONALS)) {

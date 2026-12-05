@@ -28,6 +28,7 @@
 #include "cheat_type.h"
 #include "object.h"
 #include "underground_rail.h"
+#include "tracerestrict.h"
 #include "object_cmd.h"
 #include "cargopacket.h"
 #include "core/random_func.hpp"
@@ -577,7 +578,11 @@ static void DrawTile_Object(TileInfo *ti, DrawTileProcParams params)
 {
 	if (!_unfinished_portals.empty()) {
 		auto it = _unfinished_portals.find(ti->tile);
-		if (it != _unfinished_portals.end()) { DrawUnfinishedPortal(ti, it->second); return; }
+		if (it != _unfinished_portals.end()) {
+			DrawUnfinishedPortal(ti, it->second);
+			DrawBridgeMiddle(ti);
+			return;
+		}
 	}
 	const Object *obj = Object::GetByTile(ti->tile);
 	ObjectType type = obj->type;
@@ -702,7 +707,14 @@ Foundation GetFoundation_Object(TileIndex tile, Slope tileh)
  */
 static void ReallyClearObjectTile(Object *o)
 {
-	_unfinished_portals.erase(o->location.tile);
+	const TileIndex mouth = o->location.tile;
+	if (_unfinished_portals.erase(mouth) != 0) {
+		const auto rail = _buried_tracks.find({GetTileZ(mouth), mouth});
+		if (rail != _buried_tracks.end()) {
+			for (Track track : SetTrackBitIterator(static_cast<TrackBits>(rail->second.bits))) RemoveBuriedSignalProgram(rail->second, track);
+			_buried_tracks.erase(rail);
+		}
+	}
 	Object::DecTypeCount(o->type);
 	for (TileIndex tile_cur : o->location) {
 		DeleteNewGRFInspectWindow(GrfSpecFeature::Objects, tile_cur.base());
