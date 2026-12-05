@@ -76,6 +76,7 @@
 #include "station_base.h"
 #include "waypoint_base.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "underground_reservation.h"
 #include "legacy_tunnel_migration.h"
 #include "safeguards.h"
@@ -1256,6 +1257,7 @@ static CommandCost BuildNativeTunnel(DoCommandFlags flags, TileIndex start_tile,
 	_build_tunnel_endtile = INVALID_TILE;
 	if (!IsValidTile(start_tile)) return CMD_ERROR;
 	if (!Tunnel::CanAllocateItem()) return CommandCost(STR_ERROR_TUNNEL_TOO_MANY);
+	if (_unfinished_road_portals.contains(start_tile)) return CommandCost(STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL);
 	if (rail && (_unfinished_portals.contains(start_tile) || IsTileType(start_tile, TileType::TunnelBridge))) return CommandCost(STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL);
 	switch (transport_type) {
 		case TransportType::Rail:
@@ -1351,6 +1353,7 @@ static CommandCost BuildNativeTunnel(DoCommandFlags flags, TileIndex start_tile,
 	if (tiles > _settings_game.construction.max_tunnel_length) return CommandCost(STR_ERROR_TUNNEL_TOO_LONG);
 
 	if (HasTileWaterGround(end_tile)) return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
+	if (_unfinished_road_portals.contains(end_tile)) return CommandCost(STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL);
 	if (rail && (_unfinished_portals.contains(end_tile) || IsTileType(end_tile, TileType::TunnelBridge) ||
 			FindBuriedTile(start_z, start_tile) != _buried_tracks.end() || FindBuriedTile(start_z, end_tile) != _buried_tracks.end())) {
 		return CommandCost(STR_ERROR_SITE_UNSUITABLE_FOR_TUNNEL);
@@ -1965,7 +1968,7 @@ void MigrateLegacyRailTunnels(bool during_load)
 			});
 		}
 		const auto footprint_is_clear = [&](TileIndex tile, int height, IsTunnelInWayFlags flags) {
-			return !(_unfinished_portals.contains(tile) && GetTileZ(tile) == height) &&
+			return !((_unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile)) && GetTileZ(tile) == height) &&
 					!IsTunnelInWay(tile, height, flags, span);
 		};
 		bool safe = path.size() >= (adjacent ? 2u : 3u) && path.back() == end &&

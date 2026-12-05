@@ -149,6 +149,8 @@
 
 #include "train.h"
 #include "underground_rail.h"
+#include "underground_road.h"
+#include "roadveh.h"
 #include "safeguards.h"
 
 Point _tile_fract_coords;
@@ -1798,6 +1800,9 @@ static TileHighlightType GetTileHighlightType(TileIndex t)
 			const auto buried = _buried_tracks.find({level, t});
 			if (buried != _buried_tracks.end() && buried->second.facility != UINT16_MAX &&
 					Station::IsValidID(StationID{buried->second.facility})) return TileHighlightType::LightBlue;
+			const auto buried_road = _buried_roads.find({level, t});
+			if (buried_road != _buried_roads.end() && buried_road->second.facility != UINT16_MAX &&
+					Station::IsValidID(StationID{buried_road->second.facility})) return TileHighlightType::LightBlue;
 		}
 	}
 	const bool cut = _underground_rail_view && GetTileMaxZ(t) > _rail_slice_level;
@@ -2085,7 +2090,7 @@ static void ViewportAddLandscape()
 			};
 			if (_underground_rail_view || tile_type == TileType::Void) std::tie(_cur_ti.tileh, _cur_ti.z) = read_slope();
 			const int plane = _rail_slice_level * int(TILE_HEIGHT);
-			const bool portal = _underground_rail_view && _cur_ti.z == plane && ((tile_type == TileType::TunnelBridge && IsTunnelTile(_cur_ti.tile)) || (tile_type == TileType::Object && _unfinished_portals.contains(_cur_ti.tile)));
+			const bool portal = _underground_rail_view && _cur_ti.z == plane && ((tile_type == TileType::TunnelBridge && IsTunnelTile(_cur_ti.tile)) || (tile_type == TileType::Object && (_unfinished_portals.contains(_cur_ti.tile) || _unfinished_road_portals.contains(_cur_ti.tile))));
 			const bool cut = !portal && _underground_rail_view && tile_type != TileType::Void && _cur_ti.z + GetSlopeMaxPixelZ(_cur_ti.tileh) > plane;
 			if (cut) {
 				const auto [slope, height] = GetUndergroundGround(_rail_slice_level, _cur_ti.tile);
@@ -2144,17 +2149,24 @@ static void ViewportAddLandscape()
 					const Slope slope = _cur_ti.tileh;
 					const int height = _cur_ti.z / int(TILE_HEIGHT);
 					const auto [track, pieces] = GetBuriedTrackForView(height, _cur_ti.tile);
+					[[maybe_unused]] const auto [road, road_bits] = GetBuriedRoadForView(height, _cur_ti.tile);
 					/* Terraforming supplies a continuous mesh of shared corners. Drawing a flat
 					 * tile over that mesh hides the downhill face of the preceding tile. Only
 					 * a legacy rail ramp independent of the cut needs its own background. */
-					const bool separate_ramp = track != nullptr &&
+					const bool rail_ramp = track != nullptr &&
 							(track->level != height || (track->uphill != DiagDirection::Invalid && InclinedSlope(track->uphill) != slope));
+					const bool road_ramp = track == nullptr && road != nullptr &&
+							(road->level != height || (road->uphill != DiagDirection::Invalid && InclinedSlope(road->uphill) != slope));
+					const bool separate_ramp = rail_ramp || road_ramp;
 					if (separate_ramp) {
 						DrawGroundSprite(SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(slope), PAL_NONE);
 					}
 					if (track != nullptr) {
 						_cur_ti.z = track->level * int(TILE_HEIGHT);
 						_cur_ti.tileh = track->uphill == DiagDirection::Invalid ? SLOPE_FLAT : InclinedSlope(track->uphill);
+					} else if (road != nullptr) {
+						_cur_ti.z = road->level * int(TILE_HEIGHT);
+						_cur_ti.tileh = road->uphill == DiagDirection::Invalid ? SLOPE_FLAT : InclinedSlope(road->uphill);
 					}
 					const SpriteID ground = SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(_cur_ti.tileh);
 					if (separate_ramp) {
@@ -2169,6 +2181,7 @@ static void ViewportAddLandscape()
 						DrawGroundSprite(ground, PAL_NONE);
 					}
 					if (track != nullptr) DrawBuriedTrack(&_cur_ti, *track, pieces);
+					if (track == nullptr && road != nullptr) DrawBuriedRoad(&_cur_ti, *road);
 				}
 				else {
 					/* The portal is drawn on a slope but its neighbours on the cut
@@ -4669,6 +4682,7 @@ void SetUndergroundRailView(bool enabled, int level)
 		if (vp->zoom >= ZoomLevel::DrawMap) ClearViewportLandPixelCache(vp);
 	}
 	InvalidateWindowData(WindowClass::BuildToolbar, TransportType::Rail);
+	InvalidateWindowData(WindowClass::BuildToolbar, TransportType::Road);
 	MarkWholeScreenDirty();
 }
 
@@ -4915,7 +4929,9 @@ static bool _previous_slice_enabled = false;
 
 static void FollowUndergroundLayer(const Vehicle *v)
 {
-	const bool inside = v != nullptr && v->type == VehicleType::Train && IsTrainInsideRailTunnel(Train::From(v));
+	/* A road vehicle on buried road changes layer just like a train entering a tunnel. */
+	const bool road_inside = v != nullptr && v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN;
+	const bool inside = (v != nullptr && v->type == VehicleType::Train && IsTrainInsideRailTunnel(Train::From(v))) || road_inside;
 	if (!inside && !_following_underground) return;
 	if (inside && !_following_underground) {
 		_previous_slice_enabled = _underground_rail_view;
@@ -4924,7 +4940,7 @@ static void FollowUndergroundLayer(const Vehicle *v)
 	_following_underground = inside;
 	_followed_underground_consist = inside ? v->First()->index : VehicleID::Invalid();
 	const bool show = inside || _previous_slice_enabled;
-	const int level = inside ? GetUndergroundDisplayLevel(v->z_pos) : _previous_slice_level;
+	const int level = !inside ? _previous_slice_level : road_inside ? RoadVehicle::From(v)->buried_level : GetUndergroundDisplayLevel(v->z_pos);
 	SetUndergroundRailView(show, level);
 }
 
@@ -5847,6 +5863,12 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 				if (rail->second.IsMaintenanceDepot()) ShowBuriedDepotStockWindow(id);
 				else if (Waypoint::IsValidID(id)) ShowWaypointWindow(Waypoint::Get(id));
 				else ShowStationViewWindow(id);
+				return true;
+			}
+			/* Same handling for a buried road stop. */
+			const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (road != _buried_roads.end() && road->second.stop_kind != 0 && road->second.facility != UINT16_MAX) {
+				ShowStationViewWindow(StationID{road->second.facility});
 				return true;
 			}
 			return false; // The surface facility is hidden above this cut.

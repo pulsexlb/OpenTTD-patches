@@ -3138,11 +3138,14 @@ STR_RAIL_SLICE_HELP :{BLACK}用箭头每次升降 50 米，点击高度可直接
 STR_ERROR_UNDERGROUND_PORTALS :请在可用的地面斜坡上设置洞口。
 STR_ERROR_UNDERGROUND_COVER :线路将在此处露出地面，请调整线路或另设隧道口
 STR_ERROR_UNDERGROUND_NO_CLEARANCE :上一层的地面已降到本层，这里没有铺轨所需的空间
+STR_ERROR_UNDERGROUND_NO_ROAD_STOP :这里没有地下公路站
+STR_ERROR_UNDERGROUND_NO_ROAD_HERE :请先在这里铺设地下公路，再放置车站
 STR_RAIL_SLICE_INPUT :输入高度
 STR_RAIL_SLICE_PROMPT :输入轨面海拔（米，每级 50 米）
 STR_RAIL_SLICE_INVALID :请输入范围内的高度，须为 50 米的整数倍
 STR_UNDERGROUND_GRADE_ERROR :请点击直轨要升高或降低的一端，两层都需有覆土和可用空间。
 STR_UNDERGROUND_CLEAR_MIXED :请分别框选露出的地面和地下铁路
+STR_UNDERGROUND_MIXED_ROAD :地面与地下请分段铺设道路，过渡处须设置洞口。
 STR_UNDERGROUND_MIXED_TRACK :露天与地下轨道请分段铺设，在过渡处设置洞口。
 STR_UNDERGROUND_BRIDGE_HEIGHT :请把两端桥头放在当前层或更低处露出的地面上。
 STR_UNDERGROUND_GRADE_PREVIEW :{BLACK}地下坡道：{NUM} 米 → {NUM} 米

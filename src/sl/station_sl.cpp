@@ -10,6 +10,7 @@
 #include "../stdafx.h"
 #include "../waypoint_func.h"
 #include "../underground_rail.h"
+#include "../underground_road.h"
 #include "../command_type.h"
 #include "../station_base.h"
 #include "../waypoint_base.h"
@@ -240,15 +241,23 @@ void AfterLoadRoadStops()
 {
 	/* First construct the drive through entries */
 	for (RoadStop *rs : RoadStop::Iterate()) {
-		if (IsDriveThroughStopTile(rs->xy)) rs->MakeDriveThrough();
+		if (rs->IsBuried()) {
+			if (rs->buried_drive_through) rs->MakeBuriedDriveThrough();
+		} else if (IsDriveThroughStopTile(rs->xy)) {
+			rs->MakeDriveThrough();
+		}
 	}
 	/* And then rebuild the data in those entries */
 	for (RoadStop *rs : RoadStop::Iterate()) {
+		if (rs->IsBuried()) continue;
 		if (!rs->status.Test(RoadStop::RoadStopStatusFlag::BaseEntry)) continue;
 
 		rs->GetEntry(DiagDirection::NE).Rebuild(rs);
 		rs->GetEntry(DiagDirection::NW).Rebuild(rs);
 	}
+	/* Buried road stops are not on a road tile, so their owner links are rebuilt
+	 * from the buried road tiles rather than from the map. */
+	RebuildBuriedRoadFacilities();
 }
 
 static const SaveLoad _old_station_desc[] = {

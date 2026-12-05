@@ -749,7 +749,7 @@ static void HandleAutoSignalPlacement()
 
 
 /** Rail toolbar management class. */
-static void CloseLinkedUndergroundView();
+void CloseLinkedUndergroundView();
 
 struct BuildRailToolbarWindow : Window {
 	RailType railtype = INVALID_RAILTYPE; ///< Rail type to build.
@@ -1702,28 +1702,33 @@ void ShowUndergroundView(bool activate)
 	if (w == nullptr) {
 		w = new UndergroundViewWindow(_underground_view_desc, activate);
 		if (!activate) {
+			/* The linked toolbar need not be the rail one: the road toolbar also
+			 * opens this window. Anchor to whichever construction toolbar exists. */
 			Window *rail = FindWindowById(WindowClass::BuildToolbar, TransportType::Rail);
+			if (rail == nullptr) rail = FindWindowById(WindowClass::BuildToolbar, TransportType::Road);
 			Window *terrain = _settings_client.gui.link_terraform_toolbar ? FindWindowById(WindowClass::ScenarioGenerateLandscape, 0) : nullptr;
-			const int available = GetMainWindow()->width;
-			const int total = rail->width + w->width + (terrain == nullptr ? 0 : terrain->width);
-			const bool rtl = _current_text_dir == TD_RTL;
-			int x = std::clamp(rail->left, 0, std::max(0, available - total));
-			if (rtl) x += std::min(total, available);
-			int y = rail->top, row_height = 0;
-			for (Window *tool : {rail, static_cast<Window *>(w), terrain}) {
-				if (tool == nullptr) continue;
-				const int needed = tool == w && terrain != nullptr && w->width + terrain->width <= available ? w->width + terrain->width : tool->width;
-				if (row_height > 0 && (rtl ? x < needed : x + needed > available)) {
-					x = rtl ? available : 0;
-					y += row_height;
-					row_height = 0;
+			if (rail != nullptr) {
+				const int available = GetMainWindow()->width;
+				const int total = rail->width + w->width + (terrain == nullptr ? 0 : terrain->width);
+				const bool rtl = _current_text_dir == TD_RTL;
+				int x = std::clamp(rail->left, 0, std::max(0, available - total));
+				if (rtl) x += std::min(total, available);
+				int y = rail->top, row_height = 0;
+				for (Window *tool : {rail, static_cast<Window *>(w), terrain}) {
+					if (tool == nullptr) continue;
+					const int needed = tool == w && terrain != nullptr && w->width + terrain->width <= available ? w->width + terrain->width : tool->width;
+					if (row_height > 0 && (rtl ? x < needed : x + needed > available)) {
+						x = rtl ? available : 0;
+						y += row_height;
+						row_height = 0;
+					}
+					tool->SetDirty();
+					tool->left = rtl ? x - tool->width : x;
+					tool->top = y;
+					tool->SetDirty();
+					x += rtl ? -tool->width : tool->width;
+					row_height = std::max(row_height, tool->height);
 				}
-				tool->SetDirty();
-				tool->left = rtl ? x - tool->width : x;
-				tool->top = y;
-				tool->SetDirty();
-				x += rtl ? -tool->width : tool->width;
-				row_height = std::max(row_height, tool->height);
 			}
 		}
 	} else if (activate) {
@@ -1733,7 +1738,7 @@ void ShowUndergroundView(bool activate)
 	}
 }
 
-static void CloseLinkedUndergroundView()
+void CloseLinkedUndergroundView()
 {
 	auto *w = static_cast<UndergroundViewWindow *>(FindWindowById(WindowClass::UndergroundView, 0));
 	if (w != nullptr && w->linked) w->Close();

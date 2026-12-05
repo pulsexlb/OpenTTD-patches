@@ -8,6 +8,7 @@
 /** @file road_gui.cpp GUI for building roads. */
 
 #include "stdafx.h"
+#include <algorithm>
 #include "external_city.h"
 #include "gui.h"
 #include "window_gui.h"
@@ -16,6 +17,7 @@
 #include "terraform_gui.h"
 #include "viewport_func.h"
 #include "command_func.h"
+#include "error.h"
 #include "road_cmd.h"
 #include "station_func.h"
 #include "window_func.h"
@@ -43,6 +45,10 @@
 #include "newgrf_badge_gui.h"
 #include "newgrf_roadstop.h"
 #include "debug.h"
+#include "rail_gui.h"
+#include "underground_road.h"
+#include "underground_road_cmd.h"
+#include "underground_rail.h"
 #include "newgrf_station.h"
 #include "core/backup_type.hpp"
 #include "picker_gui.h"
@@ -410,6 +416,7 @@ struct BuildRoadToolbarWindow : Window {
 	{
 		if (_game_mode == GameMode::Normal && (this->IsWidgetLowered(WID_ROT_BUS_STATION) || this->IsWidgetLowered(WID_ROT_TRUCK_STATION))) SetViewportCatchmentStation(nullptr, true);
 		if (_game_mode == GameMode::Normal && this->IsWidgetLowered(WID_ROT_BUILD_WAYPOINT)) SetViewportCatchmentWaypoint(nullptr, true);
+		CloseLinkedUndergroundView();
 		if (_settings_client.gui.link_terraform_toolbar) CloseWindowById(WindowClass::ScenarioGenerateLandscape, 0, false);
 		CloseWindowById(WindowClass::JoinStation, 0);
 		this->Window::Close();
@@ -711,6 +718,23 @@ struct BuildRoadToolbarWindow : Window {
 		return Window::OnHotkey(hotkey);
 	}
 
+	/** Same rule as rail: the native tunnel is opt-in, Ctrl always builds a real portal. */
+	bool UseLegacyTunnelPlacement() const
+	{
+		return !_underground_rail_view && _settings_game.construction.allow_legacy_rail_tunnels && !_ctrl_pressed;
+	}
+
+	/** 1 exposed surface, 0 buried, -1 mixed; mirrors ClassifyUndergroundRailDrag. */
+	int ClassifyUndergroundRoadArea(TileIndex start, TileIndex end) const
+	{
+		if (!IsValidTile(start)) return -1;
+		const bool exposed = GetTileMaxZ(start) <= _rail_slice_level;
+		for (TileIndex tile : TileArea(start, end)) {
+			if (!IsValidTile(tile) || (GetTileMaxZ(tile) <= _rail_slice_level) != exposed) return -1;
+		}
+		return exposed ? 1 : 0;
+	}
+
 	void OnPlaceObject([[maybe_unused]] Point pt, TileIndex tile) override
 	{
 		_remove_button_clicked = this->IsWidgetLowered(WID_ROT_REMOVE);
@@ -761,8 +785,13 @@ struct BuildRoadToolbarWindow : Window {
 				break;
 
 			case WID_ROT_BUILD_TUNNEL:
-				Command<Commands::BuildTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRoadTunnel,
-						tile, TransportType::Road, _cur_roadtype);
+				if (this->UseLegacyTunnelPlacement()) {
+					Command<Commands::BuildTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRoadTunnel,
+							tile, TransportType::Road, _cur_roadtype);
+				} else {
+					Command<Commands::RoadUndergroundPortal>::Post(STR_ERROR_UNDERGROUND_PORTALS, CommandCallback::BuildRoadUndergroundPortal,
+							tile, static_cast<uint8_t>(_cur_roadtype), static_cast<int16_t>(_underground_rail_view ? _rail_slice_level : INT16_MIN));
+				}
 				break;
 
 			case WID_ROT_CONVERT_ROAD:
@@ -850,12 +879,37 @@ struct BuildRoadToolbarWindow : Window {
 					break;
 
 				case DDSP_DEMOLISH_AREA:
+					/* Buried road is cleared by the shared underground bulldozer (CmdClearBuriedArea). */
 					GUIPlaceProcDragXY(select_proc, start_tile, end_tile);
 					break;
 
 				case DDSP_PLACE_ROAD_X_DIR:
 				case DDSP_PLACE_ROAD_Y_DIR:
 				case DDSP_PLACE_AUTOROAD: {
+					/* A drag that ends on a road portal means "connect the surface road to
+					 * the mouth". The mouth keeps its own tile; the road stops in front of it. */
+					if (start_tile != end_tile && _unfinished_road_portals.contains(end_tile) &&
+							!_unfinished_road_portals.contains(start_tile) && (!_underground_rail_view || GetTileMaxZ(start_tile) <= _rail_slice_level)) {
+						const DiagDirection back = DiagdirBetweenTiles(end_tile, start_tile);
+						if (back != DiagDirection::Invalid) end_tile = TileAddByDiagDir(end_tile, back);
+					}
+					if (_underground_rail_view) {
+						const int terrain = this->ClassifyUndergroundRoadArea(start_tile, end_tile);
+						if (terrain < 0) {
+							ShowErrorMessage(GetEncodedString(STR_UNDERGROUND_MIXED_ROAD), {}, WarningLevel::Error);
+							break;
+						}
+						if (terrain == 0) {
+							/* Same stretch semantics as the surface: interior tiles get
+							 * both directions, ends become stubs when nothing connects. */
+							const bool start_half = _place_road_dir == Axis::Y ? _place_road_start_half_y : _place_road_start_half_x;
+							Command<Commands::BuildLongBuriedRoad>::Post(STR_ERROR_CAN_T_BUILD_ROAD_HERE,
+									end_tile, start_tile, static_cast<uint8_t>(_cur_roadtype), static_cast<uint8_t>(_place_road_dir),
+									start_half, _place_road_end_half, _remove_button_clicked, static_cast<int16_t>(_rail_slice_level));
+								break;
+							}
+							/* Exposed ground: fall through to the normal surface command. */
+					}
 					bool start_half = _place_road_dir == Axis::Y ? _place_road_start_half_y : _place_road_start_half_x;
 
 					if (_remove_button_clicked) {
@@ -893,6 +947,23 @@ struct BuildRoadToolbarWindow : Window {
 
 				case DDSP_BUILD_BUSSTOP:
 				case DDSP_REMOVE_BUSSTOP:
+					if (_underground_rail_view) {
+						const int terrain = this->ClassifyUndergroundRoadArea(start_tile, end_tile);
+						if (terrain < 0) {
+							ShowErrorMessage(GetEncodedString(STR_UNDERGROUND_MIXED_ROAD), {}, WarningLevel::Error);
+							break;
+						}
+						if (terrain == 0) {
+							const uint8_t kind = _roadstop_gui.orientation < DiagDirection::End ? 2 : 1;
+							Command<Commands::BuriedRoadStation>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_build_station[RoadStopType::Bus],
+									end_tile, start_tile, static_cast<int16_t>(_rail_slice_level), kind,
+									static_cast<uint8_t>(_cur_roadtype), static_cast<uint8_t>(RoadStopType::Bus),
+								static_cast<uint8_t>(kind == 2 ? _roadstop_gui.orientation : (_roadstop_gui.orientation - DiagDirection::End)),
+								_remove_button_clicked);
+							break;
+						}
+						/* Exposed ground: fall through to the normal surface stop. */
+					}
 					if (this->IsWidgetLowered(WID_ROT_BUS_STATION) && GetIfClassHasNewStopsByType(RoadStopClass::Get(_roadstop_gui.sel_class), RoadStopType::Bus, _cur_roadtype)) {
 						if (_remove_button_clicked) {
 							TileArea ta(start_tile, end_tile);
@@ -907,6 +978,23 @@ struct BuildRoadToolbarWindow : Window {
 
 				case DDSP_BUILD_TRUCKSTOP:
 				case DDSP_REMOVE_TRUCKSTOP:
+					if (_underground_rail_view) {
+						const int terrain = this->ClassifyUndergroundRoadArea(start_tile, end_tile);
+						if (terrain < 0) {
+							ShowErrorMessage(GetEncodedString(STR_UNDERGROUND_MIXED_ROAD), {}, WarningLevel::Error);
+							break;
+						}
+						if (terrain == 0) {
+							const uint8_t kind = _roadstop_gui.orientation < DiagDirection::End ? 2 : 1;
+							Command<Commands::BuriedRoadStation>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_build_station[RoadStopType::Truck],
+									end_tile, start_tile, static_cast<int16_t>(_rail_slice_level), kind,
+									static_cast<uint8_t>(_cur_roadtype), static_cast<uint8_t>(RoadStopType::Truck),
+								static_cast<uint8_t>(kind == 2 ? _roadstop_gui.orientation : (_roadstop_gui.orientation - DiagDirection::End)),
+								_remove_button_clicked);
+							break;
+						}
+						/* Exposed ground: fall through to the normal surface stop. */
+					}
 					if (this->IsWidgetLowered(WID_ROT_TRUCK_STATION) && GetIfClassHasNewStopsByType(RoadStopClass::Get(_roadstop_gui.sel_class), RoadStopType::Truck, _cur_roadtype)) {
 						if (_remove_button_clicked) {
 							TileArea ta(start_tile, end_tile);
@@ -928,8 +1016,17 @@ struct BuildRoadToolbarWindow : Window {
 
 	void OnPlacePresize([[maybe_unused]] Point pt, TileIndex tile) override
 	{
-		Command<Commands::BuildTunnel>::Do(DoCommandFlag::Auto, tile, TransportType::Road, _cur_roadtype);
-		VpSetPresizeRange(tile, _build_tunnel_endtile == INVALID_TILE ? tile : _build_tunnel_endtile);
+		if (this->UseLegacyTunnelPlacement()) {
+			Command<Commands::BuildTunnel>::Do(DoCommandFlag::Auto, tile, TransportType::Road, _cur_roadtype);
+			VpSetPresizeRange(tile, _build_tunnel_endtile == INVALID_TILE ? tile : _build_tunnel_endtile);
+		} else {
+			const bool valid = Command<Commands::RoadUndergroundPortal>::Do(DoCommandFlag::Auto, tile, static_cast<uint8_t>(_cur_roadtype),
+					static_cast<int16_t>(_underground_rail_view ? _rail_slice_level : INT16_MIN)).Succeeded();
+			/* A hover preview belongs to the placement tool, not to an error window. */
+			const PaletteID palette = valid ? PAL_NONE : PALETTE_SEL_TILE_RED;
+			if (_thd.square_palette != palette) SetSelectionPalette(palette);
+			VpSetPresizeRange(tile, tile);
+		}
 	}
 
 	EventState OnCTRLStateChange() override
@@ -1123,6 +1220,17 @@ static WindowDesc _build_tramway_desc(__FILE__, __LINE__,
 	&BuildRoadToolbarWindow::tram_hotkeys
 );
 
+/** Command callback: a road portal opens the underground view after building. */
+void CcBuildRoadUndergroundPortal(const CommandCost &result, TileIndex tile, [[maybe_unused]] uint8_t type, int16_t level)
+{
+	if (result.Failed()) return;
+	if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
+	/* A surface portal continues at the elevation of its sloped tile. */
+	const int height = level == INT16_MIN ? int(GetTileZ(tile)) : int(level);
+	SetUndergroundRailView(true, std::clamp(height, -16, int(_settings_game.construction.map_height_limit)));
+	ShowUndergroundView(true);
+}
+
 /**
  * Open the build road toolbar window
  *
@@ -1142,13 +1250,16 @@ Window *ShowBuildRoadToolbar(RoadType roadtype)
 		if (w != nullptr) {
 			_cur_roadtype = roadtype;
 			w->OnInvalidateData();
+			ShowUndergroundView(false);
 			return w;
 		}
 	}
 
 	_cur_roadtype = roadtype;
 	CloseWindowByClass(WindowClass::BuildToolbar);
-	return AllocateWindowDescFront<BuildRoadToolbarWindow>(RoadTypeIsRoad(_cur_roadtype) ? _build_road_desc : _build_tramway_desc, TransportType::Road);
+	Window *w = AllocateWindowDescFront<BuildRoadToolbarWindow>(RoadTypeIsRoad(_cur_roadtype) ? _build_road_desc : _build_tramway_desc, TransportType::Road);
+	ShowUndergroundView(false);
+	return w;
 }
 
 static constexpr std::initializer_list<NWidgetPart> _nested_build_road_scen_widgets = {

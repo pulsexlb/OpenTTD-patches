@@ -3222,11 +3222,14 @@ STR_RAIL_SLICE_HELP :{BLACK}Use the arrows to change elevation by 50 m, or click
 STR_ERROR_UNDERGROUND_PORTALS :Build the portal on an inclined, clear surface tile.
 STR_ERROR_UNDERGROUND_COVER :The tunnel would break through the surface
 STR_ERROR_UNDERGROUND_NO_CLEARANCE :The level above has been dug down into this level, leaving no room for track here
+STR_ERROR_UNDERGROUND_NO_ROAD_STOP :There is no underground road stop here
+STR_ERROR_UNDERGROUND_NO_ROAD_HERE :Lay buried road here first, then place the stop
 STR_RAIL_SLICE_INPUT :Height…
 STR_RAIL_SLICE_PROMPT :Enter elevation in metres (50 m steps)
 STR_RAIL_SLICE_INVALID :Enter a supported height in multiples of 50 metres
 STR_UNDERGROUND_GRADE_ERROR :Click the end of the straight track to raise or lower. Both levels need cover and clear track.
 STR_UNDERGROUND_CLEAR_MIXED :Select exposed ground and underground railway separately
+STR_UNDERGROUND_MIXED_ROAD :Lay surface and buried road separately, with a portal at the transition.
 STR_UNDERGROUND_MIXED_TRACK :Lay surface and buried track separately, with a portal at the transition.
 STR_UNDERGROUND_BRIDGE_HEIGHT :Place both ends of the bridge on exposed ground at or below the selected level.
 STR_UNDERGROUND_GRADE_PREVIEW :{BLACK}Underground slope: {NUM} m → {NUM} m

@@ -15,6 +15,7 @@
 #include "3rdparty/cpp-btree/btree_map.h"
 
 #include "underground_reservation.h"
+#include "underground_road.h"
 #include "legacy_tunnel_migration.h"
 #include "underground_detector.h"
 #include "viewport_func.h"
@@ -154,6 +155,8 @@ void Tunnel::PreCleanPool()
 	_underground_detector_approaches.clear();
 	_unfinished_portals.clear();
 	_buried_tracks.clear();
+	_unfinished_road_portals.clear();
+	_buried_roads.clear();
 	_underground_corners.clear();
 	_laid_tunnel_lengths.clear();
 	_has_laid_tunnels = false;

@@ -85,6 +85,7 @@
 
 #include "passenger_journey.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "underground_reservation.h"
 #include "underground_detector.h"
 #include "safeguards.h"
@@ -1278,7 +1279,8 @@ void Vehicle::PreDestructor()
 		RoadVehicle *v = RoadVehicle::From(this);
 		if ((!v->vehstatus.Test(VehState::Crashed) && IsInsideMM(v->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END)) || IsInsideMM(v->state, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END)) {
 			/* Leave the roadstop (bay or drive-through), when you have not already left it. */
-			RoadStop::GetByTile(v->tile, GetRoadStopType(v->tile))->Leave(v);
+			RoadStop *rs = GetRoadStopForVehicle(v);
+			if (rs != nullptr) rs->Leave(v);
 		}
 
 		ReleaseDisasterVehicleTargetingVehicle(this->index);
@@ -2100,6 +2102,13 @@ static ViewportHashBound GetViewportHashBound(int l, int r, int t, int b, int x_
 	return { xl, xu, yl, yu };
 };
 
+static bool IsRoadVehicleVisibleInCut(const Vehicle *v)
+{
+	if (!_underground_rail_view || v->type != VehicleType::Road) return false;
+	const int16_t level = RoadVehicle::From(v)->buried_level;
+	return level != INT16_MIN && level == _rail_slice_level;
+}
+
 static bool IsTrainVisibleInCut(const Vehicle *v)
 {
 	if (!_underground_rail_view || v->type != VehicleType::Train || !IsTrainInsideRailTunnel(Train::From(v))) return false;
@@ -2137,7 +2146,11 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 			while (v != nullptr) {
 
 				const bool inside_cut = IsTrainVisibleInCut(v);
-				if (inside_cut || v->IsDrawn()) {
+				const bool road_cut = IsRoadVehicleVisibleInCut(v);
+				/* Like a train on buried rail: a buried road vehicle is only shown at its own cut plane. */
+				const bool road_hidden = v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN && !road_cut;
+				if (road_hidden) { v = v->hash_viewport_next; continue; }
+				if (inside_cut || road_cut || v->IsDrawn()) {
 					if (update_vehicles &&
 							HasBit(v->vcache.cached_veh_flags, VCF_IMAGE_REFRESH) &&
 							ul <= v->coord.right &&
@@ -2160,7 +2173,7 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 							t <= v->coord.bottom &&
 							r >= v->coord.left &&
 							b >= v->coord.top) {
-						if (inside_cut || !_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)) DoDrawVehicle(v, inside_cut);
+						if (inside_cut || road_cut || !_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)) DoDrawVehicle(v, inside_cut || road_cut);
 					}
 				}
 				v = v->hash_viewport_next;
@@ -2279,7 +2292,8 @@ Vehicle *CheckClickOnVehicle(const Viewport *vp, int x, int y)
 
 			while (v != nullptr) {
 				if (!v->vehstatus.Test(VehState::Unclickable) &&
-					(IsTrainVisibleInCut(v) || (v->IsDrawn() && (!_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT)))) &&
+					((IsRoadVehicleVisibleInCut(v) || v->type != VehicleType::Road || RoadVehicle::From(v)->buried_level == INT16_MIN) &&
+					(IsTrainVisibleInCut(v) || IsRoadVehicleVisibleInCut(v) || (v->IsDrawn() && (!_underground_rail_view || v->z_pos <= _rail_slice_level * int(TILE_HEIGHT))))) &&
 					x >= v->coord.left && x <= v->coord.right &&
 					y >= v->coord.top && y <= v->coord.bottom) {
 
@@ -3331,7 +3345,10 @@ Direction GetDirectionTowards(const Vehicle *v, int x, int y)
  */
 VehicleEnterTileStates VehicleEnterTile(Vehicle *v, TileIndex tile, int x, int y)
 {
-	return _tile_type_procs[GetTileType(tile)]->vehicle_enter_tile_proc(v, tile, x, y);
+	/* Most tile types have no reaction to a vehicle entering them. */
+	VehicleEnterTileProc *proc = _tile_type_procs[GetTileType(tile)]->vehicle_enter_tile_proc;
+	if (proc == nullptr) return {};
+	return proc(v, tile, x, y);
 }
 
 /**
@@ -3847,7 +3864,9 @@ void Vehicle::BeginLoading(bool timetable_arrival_booked)
 				deck->train_station.Contains(TileVirtXY(loading->x_pos, loading->y_pos))), station_tile);
 #endif
 	} else {
-		assert_tile(IsTileType(this->tile, TileType::Station) || this->type == VehicleType::Ship, this->tile);
+		/* A vehicle on buried road stands on a memory-only stop, its map tile is clear ground. */
+		const bool buried_stop = this->type == VehicleType::Road && GetRoadStationForVehicle(RoadVehicle::From(this)) != StationID::Invalid();
+		assert_tile(IsTileType(this->tile, TileType::Station) || this->type == VehicleType::Ship || buried_stop, this->tile);
 	}
 
 	const bool resume_payment = this->type == VehicleType::Train && this->cargo_payment != nullptr;

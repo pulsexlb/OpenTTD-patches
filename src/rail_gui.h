@@ -16,6 +16,7 @@
 
 struct Window *ShowBuildRailToolbar(RailType railtype);
 void ShowUndergroundView(bool activate = true);
+void CloseLinkedUndergroundView();
 void ShowBuildRailToolbarWithPickTile(RailType railtype, TileIndex tile);
 void ShowBuildRailStationPickerAndSelect(StationType station_type, const StationSpec *spec);
 RailType GetCurrentRailType();

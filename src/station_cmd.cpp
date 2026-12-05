@@ -58,6 +58,7 @@ extern CommandCost RemoveAirport(TileIndex tile, DoCommandFlags flags);
 #include "waypoint_cmd.h"
 #include "waypoint_func.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "underground_reservation.h"
 #include "tunnelbridge.h"
 #include "tunnelbridge_cmd.h"
@@ -1820,14 +1821,24 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 {
 	if (!IsValidTile(start) || !IsValidTile(end) || !Company::IsValidID(_current_company) || level < -16 || level > _settings_game.construction.map_height_limit) return CMD_ERROR;
 	std::vector<std::pair<int, TileIndex>> tiles;
+	std::vector<TileIndex> roads;
 	std::set<TileIndex> mouths;
 	CommandCost cost(ExpensesType::Construction);
+	bool road_only = true;
 	for (OrthogonalOrDiagonalTileIterator it(start, end, diagonal); *it != INVALID_TILE; ++it) {
 		const TileIndex t = *it;
 		if (int(GetTileMaxZ(t)) <= level) return CommandCost(STR_UNDERGROUND_CLEAR_MIXED);
 		const int z = GetUndergroundGround(level, t).second;
 		const auto rail = FindBuriedTile(z, t);
-		if (rail == _buried_tracks.end() || rail->second.bits == 0) continue;
+		if (rail == _buried_tracks.end() || rail->second.bits == 0) {
+			/* Buried road shares the bulldozer with railway; a tile holds either of the two. */
+			auto ret = ClearBuriedRoadAt({}, t, level);
+			if (ret.Failed()) continue;
+			cost.AddCost(ret.GetCost());
+			roads.push_back(t);
+			continue;
+		}
+		road_only = false;
 		const auto &piece = rail->second;
 		if (auto owner = CheckOwnership(static_cast<Owner>(piece.owner)); owner.Failed()) return owner;
 		for (const auto &[id, claim] : _underground_reservations.Claims()) {
@@ -1845,7 +1856,8 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 		cost.AddCost(CountBits(piece.bits) * _price[Price::ClearRail] + CountBits(piece.signals) * _price[Price::ClearSignals]);
 		tiles.push_back(rail->first);
 	}
-	if (tiles.empty()) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+	if (tiles.empty() && roads.empty()) return CommandCost(road_only ? STR_ERROR_THERE_IS_NO_ROAD : STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+	if (!roads.empty() && !Object::CanAllocateItem(2 * mouths.size())) return CMD_ERROR;
 	for (TileIndex mouth : mouths) {
 		if (auto ret = OpenLaidTunnelForSignals({}, mouth); ret.Failed()) return ret;
 	}
@@ -1869,6 +1881,7 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 			}
 			MarkTileDirtyByTile(key.second);
 		}
+		for (const TileIndex t : roads) ClearBuriedRoadAt(flags, t, level);
 		NotifyBuriedTrackLayoutChange();
 		MarkAllViewportMapLandscapesDirty();
 	}
@@ -1894,6 +1907,9 @@ CommandCost FindAdjacentUndergroundStation(TileArea area, int level, CompanyID c
 			auto rail = _buried_tracks.find({z, t});
 			if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX &&
 					!consider(Station::GetIfValid(StationID{rail->second.facility}))) return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
+			auto road = _buried_roads.find({z, t});
+			if (road != _buried_roads.end() && road->second.facility != UINT16_MAX &&
+					!consider(Station::GetIfValid(StationID{road->second.facility}))) return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
 		}
 	}
 	return CommandCost();

@@ -199,10 +199,25 @@ struct CFollowTrackT {
 		this->exitdir = outward;
 		this->new_tile = AddTileIndexDiffCWrap(portal, TileIndexDiffCByDiagDir(outward));
 		if (!IsValidTile(this->new_tile)) return false;
-		this->is_station = HasStationTileRail(this->new_tile);
+		this->is_station = IsRailTT() ? HasStationTileRail(this->new_tile) : IsStationRoadStopTile(this->new_tile);
 		if (!this->QueryNewTileTrackStatus()) return false;
 		this->new_td_bits &= DiagdirReachesTrackdirs(outward);
 		return this->new_td_bits != TRACKDIR_BIT_NONE && this->CanEnterNewTile();
+	}
+
+	/** Place the follower on a buried destination tile: the node stands on that tile itself. */
+	inline bool FollowToBuriedGoal(TileIndex tile, Trackdir td)
+	{
+		this->old_tile = tile;
+		this->old_td = td;
+		this->exitdir = TrackdirToExitdir(td);
+		this->new_tile = tile;
+		this->new_td_bits = TrackdirToTrackdirBits(td);
+		this->is_station = true;
+		this->is_bridge = this->is_tunnel = false;
+		this->tiles_skipped = 0;
+		this->err = ErrorCode::None;
+		return true;
 	}
 
 	/** Follow a booked surface path through the actual exit selected by its owner. */

@@ -93,6 +93,9 @@ struct BaseStation : StationPool::PoolItem<&_station_pool> {
 
 	std::set<int16_t> buried_levels; ///< Rebuilt from the owned rail tiles after loading.
 	int16_t buried_level = INT16_MIN; ///< Level of an underground railway facility.
+	/** Cut planes that carry a buried road stop belonging to this station.
+	 * Rebuilt from the buried road tiles after loading. */
+	std::set<int16_t> buried_road_levels;
 	TileArea train_station{INVALID_TILE, 0, 0}; ///< Tile area the train 'station' part covers
 	StationRect rect{}; ///< NOSAVE: Station spread out rectangle maintained by StationRect::xxx() functions
 

@@ -20,6 +20,7 @@
 #include "landscape_cmd.h"
 #include "terraform_cmd.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "tile_cmd.h"
 #include "core/backup_type.hpp"
 
@@ -431,21 +432,38 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 	if (company != nullptr && GB(company->terraform_limit, 16, 16) < ts.tile_to_new_height.size()) return CommandCost(STR_ERROR_TERRAFORM_LIMIT_REACHED);
 	std::vector<std::pair<BuriedTrack, BuriedTrack>> moves;
 	std::vector<BuriedTrackMap::key_type> redundant_grades;
+	std::vector<std::pair<BuriedRoadMap::key_type, BuriedRoad>> road_moves;
 	for (TileIndex tile : ts.dirty_tiles) {
 		if (!IsValidTile(tile) || TileX(tile) >= Map::MaxX() || TileY(tile) >= Map::MaxY()) return CMD_ERROR;
 		const auto [slope, low] = GetTileSlopeGivenHeight(TerraformGetHeightOfTile(&ts, tile),
 				TerraformGetHeightOfTile(&ts, TileAddXY(tile, 1, 0)), TerraformGetHeightOfTile(&ts, TileAddXY(tile, 0, 1)),
 				TerraformGetHeightOfTile(&ts, TileAddXY(tile, 1, 1)));
 		const int high = low + GetSlopeMaxZ(slope);
-		if (GetTileZ(tile) <= high || _unfinished_portals.contains(tile)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
+		if (GetTileZ(tile) <= high || _unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 		const auto old_ground = GetUndergroundGround(level, tile);
 		auto old = FindBuriedTile(old_ground.second, tile);
+		const auto old_road = FindBuriedRoadTile(old_ground.second, tile);
 		for (int z = std::min({int(level), low, old_ground.second}); z <= std::max({int(level), high, old_ground.second + int(GetSlopeMaxZ(old_ground.first))}); ++z) {
 			if (IsTunnelInWay(tile, z, ITIWF_IGNORE_BURIED_TRACK)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 			auto other = FindBuriedTile(z, tile);
 			if (other != _buried_tracks.end() && other != old) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+			/* A road on any level the edit touches is in the way, whether rail or road is being moved. */
+			auto other_road = FindBuriedRoadTile(z, tile);
+			if (other_road != _buried_roads.end() && other_road != old_road) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 		}
-		if (old == _buried_tracks.end()) continue;
+		if (old == _buried_tracks.end() && old_road == _buried_roads.end()) continue;
+		if (old_road != _buried_roads.end()) {
+			/* The road follows the new terrain shape exactly as a buried track does. */
+			if (old_road->second.owner != _current_company.base()) return CMD_ERROR;
+			if (old_road->second.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
+			BuriedRoad to = old_road->second;
+			to.level = static_cast<int16_t>(low);
+			to.uphill = GetInclinedSlopeDirection(slope);
+			if (slope != SLOPE_FLAT && (to.uphill == DiagDirection::Invalid ||
+					(to.bits && to.bits != DiagDirToRoadBits(to.uphill).base()))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+			road_moves.emplace_back(old_road->first, to);
+			if (old == _buried_tracks.end()) continue;
+		}
 		const BuriedTrack &from = old->second;
 		/* Older saves kept a trackless copy of the grade after demolishing rail.
 		 * The shared corners already describe it, so it cannot constrain this edit. */
@@ -473,7 +491,12 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 			_buried_tracks.erase({from.level, from.tile});
 			if (to.bits || to.uphill != DiagDirection::Invalid) _buried_tracks[{to.level, to.tile}] = to;
 		}
+		for (const auto &[key,to] : road_moves) {
+			_buried_roads.erase(key);
+			if (to.bits || to.uphill != DiagDirection::Invalid) _buried_roads[{to.level, to.tile}] = to;
+		}
 		if (!moves.empty()) NotifyBuriedTrackLayoutChange();
+		if (!road_moves.empty()) NotifyBuriedRoadLayoutChange();
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();
 	}

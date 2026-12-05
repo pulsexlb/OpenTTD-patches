@@ -52,6 +52,7 @@
 #include "tunnelbridge_cmd.h"
 #include "tunnelbridge_map.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "water_cmd.h"
 #include "water_map.h"
 #include "window_type.h"
@@ -1967,7 +1968,7 @@ static void TrimBlueprintUndoRecord(BlueprintUndoRecord &record)
 	std::erase_if(record.portals, [&](const BlueprintPortalUndo &v) {
 		if (!on_map(v.offset)) return true;
 		TileIndex t = target(v.offset);
-		if (v.level == INT16_MIN) return !_unfinished_portals.contains(t) || !ours(t);
+		if (v.level == INT16_MIN) return !(_unfinished_portals.contains(t) || _unfinished_road_portals.contains(t)) || !ours(t);
 		auto it = FindBuriedTile(v.level, t);
 		return it == _buried_tracks.end() || it->second.owner != _local_company.base() || !it->second.portal_mouth;
 	});
@@ -2785,7 +2786,7 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 		if (!tile_valid(portal.offset)) continue;
 		TileIndex tile = target_tile(portal.offset);
 		if (portal.level == INT16_MIN) {
-			if (!_unfinished_portals.contains(tile) || !IsTileOwner(tile, _current_company)) continue;
+			if ((!_unfinished_portals.contains(tile) && !_unfinished_road_portals.contains(tile)) || !IsTileOwner(tile, _current_company)) continue;
 			BlueprintDoCommand<CMD_LANDSCAPE_CLEAR>(state, flags, tile);
 			continue;
 		}

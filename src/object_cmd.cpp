@@ -28,6 +28,7 @@
 #include "cheat_type.h"
 #include "object.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "tracerestrict.h"
 #include "object_cmd.h"
 #include "cargopacket.h"
@@ -584,6 +585,14 @@ static void DrawTile_Object(TileInfo *ti, DrawTileProcParams params)
 			return;
 		}
 	}
+	if (!_unfinished_road_portals.empty()) {
+		auto it = _unfinished_road_portals.find(ti->tile);
+		if (it != _unfinished_road_portals.end()) {
+			DrawRoadPortalMouth(ti, GetInclinedSlopeDirection(ti->tileh), it->second);
+			DrawBridgeMiddle(ti);
+			return;
+		}
+	}
 	const Object *obj = Object::GetByTile(ti->tile);
 	ObjectType type = obj->type;
 	const ObjectSpec *spec = ObjectSpec::Get(type);
@@ -708,6 +717,11 @@ Foundation GetFoundation_Object(TileIndex tile, Slope tileh)
 static void ReallyClearObjectTile(Object *o)
 {
 	const TileIndex mouth = o->location.tile;
+	if (_unfinished_road_portals.erase(mouth) != 0) {
+		const auto road = _buried_roads.find({GetTileZ(mouth), mouth});
+		if (road != _buried_roads.end()) road->second.portal_mouth = false;
+		NotifyBuriedRoadLayoutChange();
+	}
 	if (_unfinished_portals.erase(mouth) != 0) {
 		const auto rail = _buried_tracks.find({GetTileZ(mouth), mouth});
 		if (rail != _buried_tracks.end()) {
@@ -776,6 +790,7 @@ static CommandCost ClearTile_Object(TileIndex tile, DoCommandFlags flags)
 
 	CommandCost cost(ExpensesType::Construction, spec->GetClearCost() * ta.w * ta.h / 5);
 	if (_unfinished_portals.contains(tile)) cost = CommandCost(ExpensesType::Construction, _price[Price::ClearRail]);
+	else if (_unfinished_road_portals.contains(tile)) cost = CommandCost(ExpensesType::Construction, _price[Price::ClearRoad]);
 	else if (spec->flags.Test(ObjectFlag::ClearIncome)) cost.MultiplyCost(-1); // They get an income!
 
 	/* Towns can't remove any objects. */
@@ -1347,7 +1362,7 @@ static int GetObjectEffectiveZ(TileIndex tile, const ObjectSpec *spec, int z, Sl
 /** @copydoc TerraformTileProc */
 static CommandCost TerraformTile_Object(TileIndex tile, DoCommandFlags flags, int z_new, Slope tileh_new)
 {
-	if (_unfinished_portals.contains(tile)) return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
+	if (_unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile)) return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
 	ObjectType type = GetObjectType(tile);
 
 	auto update_water_class = [&]() {

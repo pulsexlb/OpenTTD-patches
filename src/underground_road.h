@@ -1,0 +1,153 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef UNDERGROUND_ROAD_H
+#define UNDERGROUND_ROAD_H
+
+#include <map>
+#include <vector>
+#include "tile_map.h"
+#include "direction_func.h"
+#include "road_type.h"
+#include "station_type.h"
+#include "track_type.h"
+#include "command_type_fwd_declare.h"
+#include "slope_func.h"
+
+struct RoadVehicle;
+struct Station;
+struct TileInfo;
+struct SpriteBounds;
+
+/** One tile of road on one underground level.
+ * Roads need no signals or reservations: traffic on a buried tile is ordered by
+ * the ordinary road-vehicle controller, exactly as on the surface. */
+struct BuriedRoad {
+	TileIndex tile;
+	int16_t level;
+	uint8_t bits;                ///< RoadBits on this level.
+	uint8_t owner;
+	uint8_t roadtype;            ///< RoadType index, INVALID_ROADTYPE when unset.
+	DiagDirection uphill = DiagDirection::Invalid; ///< Ramp tile between two levels.
+	uint16_t facility = UINT16_MAX; ///< Station occupying this tile, if any.
+	uint16_t stop = UINT16_MAX;     ///< RoadStop occupying this tile, if any.
+	uint8_t stop_kind = 0;          ///< 0 none, 1 drive-through, 2 bay.
+	uint8_t stop_type = 0;          ///< RoadStopType: 0 bus, 1 truck.
+	uint8_t stop_axis = 0;          ///< Drive-through axis: 0 X, 1 Y.
+	DiagDirection bay_dir = DiagDirection::Invalid; ///< Entry face of a bay stop.
+	bool portal_mouth = false;      ///< Surface opening at the end of a ramp.
+};
+
+using BuriedRoadMap = std::map<std::pair<int, TileIndex>, BuriedRoad>;
+extern BuriedRoadMap _buried_roads;
+
+/** Surface mouth tiles that have been opened but not yet connected. */
+extern std::map<TileIndex, uint8_t> _unfinished_road_portals;
+
+/** A ramp tile belongs to both the lower and the upper cut plane. */
+inline auto FindBuriedRoadTile(int level, TileIndex tile)
+{
+	auto it = _buried_roads.find({level, tile});
+	if (it != _buried_roads.end()) return it;
+	it = _buried_roads.find({level - 1, tile});
+	return it != _buried_roads.end() && it->second.uphill != DiagDirection::Invalid ? it : _buried_roads.end();
+}
+
+/** Uphill direction of a surface mouth, Invalid when the tile is no inclined slope. */
+inline DiagDirection GetRoadPortalDirection(TileIndex tile)
+{
+	return GetInclinedSlopeDirection(GetTileSlope(tile));
+}
+
+/** One directed road piece on a buried level; a ramp occupies both endpoint levels. */
+struct BuriedRoadStep {
+	TileIndex tile;
+	int16_t entry_level;
+	int16_t exit_level;
+	DiagDirection direction; ///< Direction of travel out of this tile.
+};
+
+struct BuriedRoadConnections {
+	std::map<TileIndex, uint> exits; ///< Reachable mouths (and the goal tile) with their distance in tiles.
+	std::vector<BuriedRoadStep> route; ///< Physical tiles of the route to #goal, or to the exit requested by the caller.
+	TileIndex goal = INVALID_TILE; ///< Tile of the destination station's buried stop that was reached, if any.
+	DiagDirection goal_direction = DiagDirection::Invalid; ///< Direction of travel onto #goal.
+	bool has_junction = false;
+};
+
+/**
+ * Explore buried road a vehicle reaches by leaving `from` in direction `travel`.
+ * When `goal_station` is given, a buried stop of that station on the way is an exit too.
+ * The physical route is filled in for the goal, or for `route_exit` when given.
+ */
+BuriedRoadConnections FindBuriedRoadConnections(const RoadVehicle *v, TileIndex from, int16_t level, DiagDirection travel,
+		const Station *goal_station = nullptr, TileIndex route_exit = INVALID_TILE);
+
+/** Build or remove buried road along a straight line, like CmdBuriedTrack. */
+CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, uint8_t type, uint8_t piece, int16_t level, bool remove);
+/** Lay or remove a dragged buried road, mirroring CmdBuildLongRoad. */
+CommandCost CmdBuildLongBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, uint8_t type, uint8_t axis, bool start_half, bool end_half, bool remove, int16_t level);
+
+/** Open a surface mouth, or mark an existing buried tile as a mouth. */
+CommandCost CmdRoadUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t type, int16_t level);
+CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level,
+		uint8_t kind, uint8_t type, uint8_t stop_type, uint8_t direction, bool remove);
+
+/** Draw the mouth of a surface road portal instead of the owned-land marker. */
+void DrawRoadPortalMouth(TileInfo *ti, DiagDirection dir, [[maybe_unused]] uint8_t roadtype);
+
+/** Draw the buried road occupying this tile at the current cut plane. */
+void DrawBuriedRoad(TileInfo *ti, const BuriedRoad &road);
+/** The road pieces visible at this level, empty when nothing is buried here. */
+std::pair<const BuriedRoad *, RoadBits> GetBuriedRoadForView(int level, TileIndex tile);
+
+/** Bump the road layout generation so cached paths are discarded. */
+void NotifyBuriedRoadLayoutChange();
+uint64_t GetBuriedRoadLayoutGeneration();
+
+/** Rebuild per-station buried stop bookkeeping after loading a savegame. */
+void RebuildBuriedRoadFacilities();
+
+/* ---- Vehicle side: a buried tile has no map tile, these replace the map lookups. ---- */
+
+/** Whether the vehicle may drive on this buried piece: its owner's rules and its road type. */
+bool IsBuriedRoadUsableBy(const BuriedRoad &road, const RoadVehicle *v);
+/** Whether the vehicle may use the buried road it is on. */
+bool IsBuriedRoadInfraAllowed(const RoadVehicle *v);
+/** Whether driving from the vehicle's surface tile in `travel` leads into this road portal. */
+bool IsRoadPortalEntrance(const RoadVehicle *v, TileIndex tile, DiagDirection travel);
+/** The road portal a vehicle on `tile` leaving along `td` would enter, INVALID_TILE when none. */
+TileIndex GetRoadPortalApproach(TileIndex tile, Trackdir td, const RoadVehicle *v);
+/** Whether this surface mouth leads out of the buried level when reached driving in `travel`. */
+bool IsRoadPortalExit(TileIndex tile, DiagDirection travel, int16_t level);
+/** Level of the tile reached by leaving the vehicle's tile in `travel`; INT16_MIN on the surface. */
+int16_t GetBuriedRoadLevelAhead(const RoadVehicle *v, DiagDirection travel);
+/** Directions a vehicle can take on this buried tile; a bay stop only admits its own vehicle type. */
+TrackdirBits GetBuriedRoadTrackdirs(const RoadVehicle *v, TileIndex tile, int16_t level);
+
+/** Whether this buried stop admits the vehicle: road type and bay length rules of the surface apply. */
+bool IsBuriedRoadStopUsableBy(const RoadStop *rs, const RoadVehicle *v);
+uint8_t GetBuriedRoadStopKind(TileIndex tile, int16_t level);
+struct RoadStop;
+RoadStop *GetBuriedRoadStop(TileIndex tile, int16_t level);
+
+/** Vehicle-oriented queries: surface uses the map tile, buried uses BuriedRoad. */
+RoadStop *GetRoadStopForVehicle(const RoadVehicle *v);
+StationID GetRoadStationForVehicle(const RoadVehicle *v);
+bool IsDriveThroughStopForVehicle(const RoadVehicle *v);
+bool IsBayRoadStopForVehicle(const RoadVehicle *v);
+bool IsRoadStopForVehicle(const RoadVehicle *v);
+bool IsRoadStopForVehicle(const RoadVehicle *v, TileIndex tile);
+RoadStopType GetRoadStopTypeForVehicle(const RoadVehicle *v);
+DiagDirection GetBayRoadStopDirForVehicle(const RoadVehicle *v);
+/** Bulldoze the buried road of one tile for the underground bulldozer; no-op cost when there is none. */
+CommandCost ClearBuriedRoadAt(DoCommandFlags flags, TileIndex tile, int16_t level);
+/** Level a vehicle leaves a buried ramp tile on; see underground_road.cpp. */
+int16_t GetBuriedRoadExitLevel(const BuriedRoad &road, DiagDirection travel);
+/** Station serving a buried road stop at this tile/level, or invalid. */
+StationID GetBuriedRoadStationAt(TileIndex tile, int level);
+
+/** Level a road vehicle drives on, INT16_MIN when it is on the surface. */
+int16_t GetBuriedRoadLevelAt(int pixel_height);
+/** Whether this tile may carry buried road at the given level. */
+bool IsBuriedRoadTile(int level, TileIndex tile);
+
+#endif /* UNDERGROUND_ROAD_H */

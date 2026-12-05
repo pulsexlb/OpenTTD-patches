@@ -15,6 +15,7 @@
 #include "vehicle_type.h"
 #include "roadveh.h"
 #include "road_map.h"
+#include "station_map.h"
 
 using RoadStopPool = Pool<RoadStop, RoadStopID, 32>;
 extern RoadStopPool _roadstop_pool;
@@ -82,6 +83,10 @@ struct RoadStop : RoadStopPool::PoolItem<&_roadstop_pool> {
 	RoadStopStatusFlags status{RoadStopStatusFlag::Bay0Free, RoadStopStatusFlag::Bay1Free}; ///< Current status of the Stop. Access using *Bay and *Busy functions.
 	TileIndex xy = INVALID_TILE; ///< Position on the map
 	RoadStop *next = nullptr;    ///< Next stop of the given type at this station
+	/** Cut plane of a buried stop; INT16_MIN for an ordinary surface stop. */
+	int16_t level = INT16_MIN;
+	/** Drive-through selection of a buried stop (surface uses the map tile). */
+	bool buried_drive_through = false;
 
 	/**
 	 * Initializes a RoadStop.
@@ -165,6 +170,10 @@ struct RoadStop : RoadStopPool::PoolItem<&_roadstop_pool> {
 
 	void MakeDriveThrough();
 	void ClearDriveThrough();
+	/** Underground drive-through stop: no map tile to read the axis from. */
+	void MakeBuriedDriveThrough();
+	bool IsBuried() const { return this->level != INT16_MIN; }
+	bool IsDriveThroughStop() const { return this->IsBuried() ? this->buried_drive_through : IsDriveThroughStopTile(this->xy); }
 	void ChangeDriveThroughDisallowedRoadDirections(DisallowedRoadDirections drd);
 
 	void Leave(RoadVehicle *rv);

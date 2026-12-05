@@ -11,6 +11,7 @@
 #include "waypoint_func.h"
 #include "waypoint_base.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "company_func.h"
 #include "company_base.h"
 #include "roadveh.h"
@@ -424,9 +425,9 @@ RoadStop *Station::GetPrimaryRoadStop(const RoadVehicle *v) const
 
 	for (; rs != nullptr; rs = rs->next) {
 		/* The vehicle cannot go to this roadstop (different roadtype) */
-		if (!HasTileAnyRoadType(rs->xy, v->compatible_roadtypes)) continue;
+		if (rs->IsBuried() ? !IsBuriedRoadStopUsableBy(rs, v) : !HasTileAnyRoadType(rs->xy, v->compatible_roadtypes)) continue;
 		/* The vehicle is articulated and can therefore not go to a standard road stop. */
-		if (IsBayRoadStopTile(rs->xy) && v->HasArticulatedPart()) continue;
+		if (!rs->IsDriveThroughStop() && v->HasArticulatedPart()) continue;
 
 		/* The vehicle can actually go to this road stop. So, return it! */
 		break;
@@ -791,6 +792,18 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 			if (rail == _buried_tracks.end() || rail->second.facility != this->index.base()) continue;
 			++this->station_tiles;
 			this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(rail_radius));
+		}
+		/* Buried road stops contribute the normal road catchment radius. */
+		if (this->buried_road_levels.contains(level)) {
+			const uint road_radius = this->GetCatchmentRadius();
+			for (const TileArea *area : {&this->bus_station, &this->truck_station}) {
+				for (TileIndex tile : *area) {
+					auto road = _buried_roads.find({level, tile});
+					if (road == _buried_roads.end() || road->second.facility != this->index.base() || road->second.stop_kind == 0) continue;
+					++this->station_tiles;
+					this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(road_radius));
+				}
+			}
 		}
 	}
 

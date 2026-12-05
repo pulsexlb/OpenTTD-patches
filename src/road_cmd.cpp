@@ -8,6 +8,8 @@
 /** @file road_cmd.cpp Commands related to road tiles. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
+#include "underground_road.h"
 #include "blueprint.h"
 #include "road.h"
 #include "road_internal.h"
@@ -1014,6 +1016,11 @@ static bool CanConvertUnownedRoadType(Owner owner, RoadTramType rtt)
  */
 CommandCost CmdBuildRoad(DoCommandFlags flags, TileIndex tile, RoadBits pieces, RoadType rt, DisallowedRoadDirections toggle_drd, TownID town_id, BuildRoadFlags build_flags)
 {
+	/* A real underground portal is an owned-land object. Ordinary road laying
+	 * would clear it and leave a stale portal record behind, so require the
+	 * portal to be removed first, just as for a native tunnel mouth. */
+	if (_unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile)) return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
+
 	CompanyID company = _current_company;
 	CommandCost cost(ExpensesType::Construction);
 

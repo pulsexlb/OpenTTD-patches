@@ -819,6 +819,10 @@ enum class Commands : uint16_t {
 	CloneBuriedRailVehicle,                 ///< Clone a train into a depot on a specified underground level.
 	ManageLayeredSignal,                    ///< Manage signal programs across height layers.
 	RestoreLayeredSignal,                   ///< Restore a signal program on a selected layer.
+	BuriedRoad,                             ///< Lay or remove road on a selected underground level.
+	BuildLongBuriedRoad,                    ///< Lay or remove a dragged stretch of buried road.
+	RoadUndergroundPortal,                  ///< Build one road entrance on a surface slope.
+	BuriedRoadStation,                      ///< Place or remove a road stop on underground road.
 	BuildLegacyRailTunnel,                  ///< Explicitly build a native rail tunnel.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
@@ -871,6 +875,7 @@ enum class CommandCallback : uint8_t {
 	Station,
 	BuildRailTunnel,
 	BuildUndergroundPortal,
+	BuildRoadUndergroundPortal,
 
 	/* road_gui.cpp */
 	PlaySound_CONSTRUCTION_OTHER,

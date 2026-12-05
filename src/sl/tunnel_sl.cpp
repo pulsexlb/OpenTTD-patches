@@ -15,6 +15,7 @@
 #include "../legacy_tunnel_migration.h"
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
+#include "../underground_road.h"
 #include "../train.h"
 
 #include "saveload.h"
@@ -386,6 +387,73 @@ static ChunkSaveLoadSpecialOpResult Special_UTMR(uint32_t, ChunkSaveLoadSpecialO
 	return CSLSOR_NONE;
 }
 
+static const NamedSaveLoad _buried_road_desc[] = {
+	NSL("tile", SLE_VAR(BuriedRoad, tile, SLE_UINT32)),
+	NSL("level", SLE_VAR(BuriedRoad, level, SLE_INT16)),
+	NSL("bits", SLE_VAR(BuriedRoad, bits, SLE_UINT8)),
+	NSL("owner", SLE_VAR(BuriedRoad, owner, SLE_UINT8)),
+	NSL("roadtype", SLE_VAR(BuriedRoad, roadtype, SLE_UINT8)),
+	NSL("uphill", SLE_VAR(BuriedRoad, uphill, SLE_UINT8)),
+	NSL("facility", SLE_VAR(BuriedRoad, facility, SLE_UINT16)),
+	NSL("stop", SLE_VAR(BuriedRoad, stop, SLE_UINT16)),
+	NSL("stop_kind", SLE_VAR(BuriedRoad, stop_kind, SLE_UINT8)),
+	NSL("stop_type", SLE_VAR(BuriedRoad, stop_type, SLE_UINT8)),
+	NSL("stop_axis", SLE_VAR(BuriedRoad, stop_axis, SLE_UINT8)),
+	NSL("bay_dir", SLE_VAR(BuriedRoad, bay_dir, SLE_UINT8)),
+	NSL("portal_mouth", SLE_VAR(BuriedRoad, portal_mouth, SLE_BOOL)),
+};
+
+static void Save_BRSR()
+{
+	auto table = SlTableHeader(_buried_road_desc);
+	int index = 0;
+	for (auto &[key, road] : _buried_roads) {
+		SlSetArrayIndex(index++);
+		SlObjectSaveFiltered(&road, table);
+	}
+}
+
+static void Load_BRSR()
+{
+	auto table = SlTableHeaderOrRiff(_buried_road_desc);
+	while (SlIterateArray() != -1) {
+		BuriedRoad road{};
+		SlObjectLoadFiltered(&road, table);
+		if (road.tile >= Map::Size() || road.level < -16 || road.level > 255 || road.bits > 15 ||
+				(road.uphill != DiagDirection::Invalid && road.uphill >= DiagDirection::End) ||
+				road.stop_kind > 2 ||
+				(road.bay_dir != DiagDirection::Invalid && road.bay_dir >= DiagDirection::End) ||
+				!_buried_roads.emplace(std::make_pair(road.level, road.tile), road).second) SlErrorCorrupt("Invalid buried road");
+	}
+}
+
+struct SavedRoadPortal { TileIndex tile; uint8_t roadtype; };
+static const NamedSaveLoad _road_portal_desc[] = {
+	NSL("tile", SLE_VAR(SavedRoadPortal, tile, SLE_UINT32)),
+	NSL("roadtype", SLE_VAR(SavedRoadPortal, roadtype, SLE_UINT8)),
+};
+
+static void Save_BRPT()
+{
+	auto table = SlTableHeader(_road_portal_desc);
+	int index = 0;
+	for (const auto &[tile, roadtype] : _unfinished_road_portals) {
+		SavedRoadPortal portal{tile, roadtype};
+		SlSetArrayIndex(index++);
+		SlObjectSaveFiltered(&portal, table);
+	}
+}
+
+static void Load_BRPT()
+{
+	auto table = SlTableHeaderOrRiff(_road_portal_desc);
+	while (SlIterateArray() != -1) {
+		SavedRoadPortal portal{};
+		SlObjectLoadFiltered(&portal, table);
+		if (portal.tile >= Map::Size() || !_unfinished_road_portals.emplace(portal.tile, portal.roadtype).second) SlErrorCorrupt("Invalid road portal");
+	}
+}
+
 extern const ChunkHandler tunnel_chunk_handlers[] = {
 	{ 'UGDA', Save_UGDA, Load_UGDA, nullptr, nullptr, ChunkType::Table, Special_UGDA },
 	{ 'UGRS', Save_UGRS, Load_UGRS, nullptr, nullptr, ChunkType::Table, Special_UGRS },
@@ -394,6 +462,8 @@ extern const ChunkHandler tunnel_chunk_handlers[] = {
 	{ 'BTRK', Save_BTRK, Load_BTRK, nullptr, nullptr, ChunkType::Table },
 	{ 'TUNN', Save_TUNN, Load_TUNN, nullptr, nullptr, ChunkType::Table },
 	{ 'UTMR', Save_UTMR, Load_UTMR, nullptr, nullptr, ChunkType::Table, Special_UTMR },
+	{ 'BRSR', Save_BRSR, Load_BRSR, nullptr, nullptr, ChunkType::Table },
+	{ 'BRPT', Save_BRPT, Load_BRPT, nullptr, nullptr, ChunkType::Table },
 };
 
 extern const ChunkHandlerTable _tunnel_chunk_handlers(tunnel_chunk_handlers);

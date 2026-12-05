@@ -98,6 +98,8 @@ void GetRoadVehSpriteSize(EngineID engine, uint &width, uint &height, int &xoffs
 struct RoadVehPathCache {
 	std::array<TileIndex, RV_PATH_CACHE_SEGMENTS> tile;
 	std::array<Trackdir, RV_PATH_CACHE_SEGMENTS> td;
+	/** Cut plane of each cached tile; INT16_MIN on the surface. */
+	std::array<int16_t, RV_PATH_CACHE_SEGMENTS> level;
 	uint32_t layout_ctr = 0;
 	uint8_t start = 0;
 	uint8_t count = 0;
@@ -114,18 +116,21 @@ struct RoadVehPathCache {
 
 	inline TileIndex front_tile() const { return this->tile[this->start]; }
 	inline Trackdir front_td() const { return this->td[this->start]; }
+	inline int16_t front_level() const { return this->level[this->start]; }
 
 	inline uint8_t back_index() const { return (this->start + this->count - 1) & RV_PATH_CACHE_SEGMENT_MASK; }
 	inline TileIndex back_tile() const { return this->tile[this->back_index()]; }
 	inline Trackdir back_td() const { return this->td[this->back_index()]; }
+	inline int16_t back_level() const { return this->level[this->back_index()]; }
 
 	/* push an item to the front of the ring, if the ring is already full, the back item is overwritten */
-	inline void push_front(TileIndex tile, Trackdir td)
+	inline void push_front(TileIndex tile, Trackdir td, int16_t cut_level = INT16_MIN)
 	{
 		this->start = (this->start - 1) & RV_PATH_CACHE_SEGMENT_MASK;
 		if (!this->full()) this->count++;
 		this->tile[this->start] = tile;
 		this->td[this->start] = td;
+		this->level[this->start] = cut_level;
 	}
 
 	inline void pop_front()
@@ -159,6 +164,9 @@ struct RoadVehicle final : public GroundVehicle<RoadVehicle, VehicleType::Road> 
 	uint8_t reverse_ctr = 0;
 	uint8_t critical_breakdown_count = 0;              ///< Counter for the number of critical breakdowns since last service
 	uint8_t rvflags = 0;                               ///< Road vehicle flags
+
+	/** Cut plane the vehicle drives on; INT16_MIN while it is on the surface. */
+	int16_t buried_level = INT16_MIN;
 
 	RoadType roadtype{};                               ///< Roadtype of this vehicle.
 

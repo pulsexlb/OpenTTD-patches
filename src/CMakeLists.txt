@@ -681,6 +681,9 @@ add_files(
     tunnel_map.h
     tunnelbridge.h
     tunnelbridge_cmd.cpp
+    underground_road.cpp
+    underground_road.h
+    underground_road_cmd.h
     tunnelbridge_cmd.h
     tunnelbridge_map.h
     unit_conversion.h
