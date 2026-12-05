@@ -2388,7 +2388,10 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 		if (rail.uphill != DiagDirection::Invalid) {
 			if (travel != rail.uphill && travel != ReverseDiagDir(rail.uphill)) continue;
 			out = rail.level + (travel == rail.uphill);
-			if (out == level) continue;
+			/* A ramp tile is reachable from both its planes. Traversal that
+			 * stays on the current plane is a legal level passage across the
+			 * ramp's lower end, not an invalid step. */
+			if (out == level && level != rail.level) continue;
 		}
 		const TrackBits bits = static_cast<TrackBits>(rail.bits & DiagdirReachesTracks(travel));
 		if (bits == TRACK_BIT_NONE) continue;
@@ -2410,8 +2413,15 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 			}
 			const auto penalty = EvaluateUndergroundPathSignal(rail, signal_direction, train, previous_signal);
 			if (!penalty) continue;
-			if (visit != nullptr && !(*visit)({tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(out)})) return result;
-			const UndergroundRouteStep current{tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(out)};
+			const auto exit = TrackdirToExitdir(directed);
+			const TileIndex next_tile = TileAddByDiagDir(tile, exit);
+			/* A ramp's computed exit plane is only valid if the next tile exists
+			 * on that plane. Adjacent ramps can point in opposite directions;
+			 * when the raised plane leads nowhere, stay on the current plane. */
+			int next_level = out;
+			if (next_level != level && FindBuriedTile(next_level, next_tile) == _buried_tracks.end()) next_level = level;
+			if (visit != nullptr && !(*visit)({tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(next_level)})) return result;
+			const UndergroundRouteStep current{tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(next_level)};
 			if (goal != nullptr && current.tile == goal->tile && current.direction == goal->direction &&
 					current.entry_level == goal->entry_level && current.exit_level == goal->exit_level) {
 				route->push_back(current);
@@ -2423,13 +2433,12 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 				std::reverse(route->begin(), route->end());
 				return result;
 			}
-			const auto exit = TrackdirToExitdir(directed);
 			/* Detect facing and trailing junctions. A one-exit native tunnel must
 			 * never consume a branch merely because it was approached backwards. */
 			if (!HasExactlyOneBit(bits) || !HasExactlyOneBit(rail.bits & DiagdirReachesTracks(ReverseDiagDir(exit)))) result.has_junction = true;
 			const auto next_signal = train != nullptr && !follow_incoming && HasBit(rail.signals, signal_direction) ?
 					TraceRestrictPreviousSignal{tile, signal_direction, rail.level} : previous_signal;
-			Position successor{TileAddByDiagDir(tile, exit), out, exit, next_signal};
+			Position successor{next_tile, next_level, exit, next_signal};
 			const auto cost = node.cost + YAPF_TILE_LENGTH + *penalty;
 			const uint distance = node.clearance_distance + (IsDiagonalTrackdir(directed) ? TILE_SIZE : TILE_SIZE / 2);
 			const auto [best, fresh] = best_cost.try_emplace(successor, cost);
@@ -2437,11 +2446,11 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 			if (better) {
 				best->second = cost;
 				if (route != nullptr) predecessors.insert_or_assign(successor, std::make_pair(node.position,
-						UndergroundRouteStep{tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(out)}));
+						UndergroundRouteStep{tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(next_level)}));
 			}
 			if (clearance != 0) {
 				if (distance >= clearance) {
-					route->push_back({tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(out)});
+					route->push_back({tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(next_level)});
 					for (Position pos = node.position; pos != first;) {
 						const auto &previous = predecessors.at(pos);
 						route->push_back(previous.second);
@@ -2452,12 +2461,12 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 				}
 			}
 			if (station != StationID::Invalid() && rail.facility == station.base() && cost < best_facility_cost) {
-				auto following = FindBuriedTile(out, std::get<0>(successor));
+				auto following = FindBuriedTile(next_level, std::get<0>(successor));
 				if (following == _buried_tracks.end() || following->second.facility != rail.facility ||
 						following->second.bits != rail.bits) {
 					best_facility_cost = cost;
 					route->clear();
-					route->push_back({tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(out)});
+					route->push_back({tile, directed, static_cast<int16_t>(level), static_cast<int16_t>(next_level)});
 					for (Position pos = node.position; pos != first;) {
 						const auto &previous = predecessors.at(pos);
 						route->push_back(previous.second);
