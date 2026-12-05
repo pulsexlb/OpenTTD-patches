@@ -3221,6 +3221,7 @@ STR_RAIL_SLICE_ELEVATION :{BLACK}{NUM} m
 STR_RAIL_SLICE_HELP :{BLACK}Use the arrows to change elevation by 50 m, or click the height to enter it. Close the underground toolbar to return to the surface.
 STR_ERROR_UNDERGROUND_PORTALS :Build the portal on an inclined, clear surface tile.
 STR_ERROR_UNDERGROUND_COVER :The tunnel would break through the surface
+STR_ERROR_UNDERGROUND_NO_CROSSING :Rail and road cannot cross each other underground
 STR_ERROR_UNDERGROUND_NO_CLEARANCE :The level above has been dug down into this level, leaving no room for track here
 STR_ERROR_UNDERGROUND_NO_ROAD_STOP :There is no underground road stop here
 STR_ERROR_UNDERGROUND_NO_ROAD_HERE :Lay buried road here first, then place the stop

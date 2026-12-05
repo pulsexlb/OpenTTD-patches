@@ -61,6 +61,7 @@
 
 #include "station_base.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "underground_reservation.h"
 #include <set>
 #include "object_base.h"
@@ -1589,6 +1590,8 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		auto it = FindBuriedTile(z, t);
 		if (!remove && int(GetTileZ(t)) <= z + GetSlopeMaxZ(slope)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 		if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+		/* No level crossings underground: rail and road never share a tile on one level. A grade counts on both of its levels. */
+		if (!remove && FindBuriedRoadTile(z, t) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
 		if (it != _buried_tracks.end()) {
 			auto owner = CheckOwnership(static_cast<Owner>(it->second.owner));
 			if (owner.Failed()) return owner;

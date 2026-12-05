@@ -53,8 +53,6 @@
 #include "safeguards.h"
 
 
-/* Temporary diagnostics for underground road driving: appended to /tmp/ug_road.log. */
-extern void UgRoadLog(const char *fmt, ...);
 /** Number of movement frames a road vehicle spends on one tile. */
 static const int RV_FRAMES_PER_TILE = 16;
 
@@ -1317,7 +1315,6 @@ static Trackdir RoadFindPathToDestBuried(RoadVehicle *v, TileIndex tile, DiagDir
 			cache.pop_front();
 			return cached;
 		}
-		UgRoadLog("CTRL   cached dir unusable on tile=%u (enterdir=%d), searching again", tile.base(), (int)(enterdir));
 		cache.clear();
 	}
 
@@ -1361,13 +1358,8 @@ static Trackdir RoadFindPathToDestBuried(RoadVehicle *v, TileIndex tile, DiagDir
 			return cached;
 		}
 	}
-	UgRoadLog("CTRL   route from tile=%u unusable (goal=%u exits=%zu route=%zu), picking a reachable direction", tile.base(),
-			chosen == INVALID_TILE ? 999999u : chosen.base(), network.exits.size(), route.size());
 	return static_cast<Trackdir>(PickRandomBit(ts.trackdirs));
 }
-
-static uint8_t cache_size(const RoadVehicle *v) { return v->cached_path == nullptr ? 0 : v->cached_path->size(); }
-static uint32_t cache_front(const RoadVehicle *v) { return v->cached_path == nullptr || v->cached_path->empty() ? 999999u : v->cached_path->front_tile().base(); }
 
 static Trackdir RoadFindPathToDest(RoadVehicle *v, TileIndex tile, DiagDirection enterdir)
 {
@@ -1377,8 +1369,6 @@ static Trackdir RoadFindPathToDest(RoadVehicle *v, TileIndex tile, DiagDirection
 		/* The mouth is a plain surface tile to the controller. Which exit the
 		 * buried section leads to is a pathfinder decision, made once here. */
 		const Trackdir into = DiagDirToDiagTrackdir(enterdir);
-		UgRoadLog("PORTAL veh=%u enters mouth tile=%u z=%d dest_tile=%u cache=%u front=%u", v->index.base(), tile.base(), GetTileZ(tile),
-				v->dest_tile == INVALID_TILE ? 999999u : v->dest_tile.base(), cache_size(v), cache_front(v));
 		if (v->dest_tile == INVALID_TILE) return _road_reverse_table[enterdir];
 		RoadVehPathCache &cache = v->GetOrCreatePathCache();
 		if (!cache.empty()) {
@@ -1393,7 +1383,6 @@ static Trackdir RoadFindPathToDest(RoadVehicle *v, TileIndex tile, DiagDirection
 		/* The mouth itself is the first entry of every section it opens. */
 		if (!cache.empty() && cache.front_tile() == tile) cache.pop_front();
 		v->HandlePathfindingResult(path_found);
-		UgRoadLog("PORTAL   yapf path_found=%d trackdir=%d cache=%u front=%u", path_found, into, cache.size(), cache.empty() ? 999999u : cache.front_tile().base());
 		return into;
 	}
 
@@ -2029,15 +2018,6 @@ bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev)
 		const int16_t tile_level = (into_mouth || out_of_mouth) ? INT16_MIN : GetBuriedRoadLevelAhead(v, diagdir);
 		const bool buried = tile_level != INT16_MIN;
 		if (v->IsFrontEngine()) {
-			const auto ahead = FindBuriedRoadTile(tile_level == INT16_MIN ? 9999 : tile_level, tile);
-			UgRoadLog("CTRL veh=%u on tile=%u (z=%d obj=%d portal=%d buried_level=%d state=%u frame=%u) -> tile=%u (z=%d type=%d): into_mouth=%d out_of_mouth=%d tile_level=%d buried=%d road_ahead=%s",
-					v->index.base(), v->tile.base(), GetTileZ(v->tile), IsTileType(v->tile, TileType::Object), _unfinished_road_portals.contains(v->tile),
-					v->buried_level, v->state, v->frame, tile.base(), GetTileZ(tile), (int)(GetTileType(tile)),
-					into_mouth, out_of_mouth, tile_level, buried,
-					buried ? (ahead != _buried_roads.end() ? "yes" : "NO") : "n/a");
-		}
-
-		if (v->IsFrontEngine()) {
 			/* If this is the front engine, look for the right path. */
 			if (out_of_mouth) {
 				dir = DiagDirToDiagTrackdir(diagdir);
@@ -2045,7 +2025,6 @@ bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev)
 				dir = RoadFindPathToDest(v, tile, diagdir);
 			} else if (buried) {
 				dir = RoadFindPathToDestBuried(v, tile, diagdir, tile_level);
-				UgRoadLog("CTRL   buried choice dir=%d", dir);
 			} else if (HasTileAnyRoadType(tile, v->compatible_roadtypes)) {
 				dir = RoadFindPathToDest(v, tile, diagdir);
 			} else {
@@ -2203,7 +2182,6 @@ again:
 			}
 			v->frame = start_frame;
 			v->buried_level = tile_level;
-			UgRoadLog("CTRL   entered tile=%u buried_level=%d", v->tile.base(), v->buried_level);
 			RoadTramType rtt = GetRoadTramType(v->roadtype);
 			if (!buried && GetRoadType(old_tile, rtt) != GetRoadType(tile, rtt)) {
 				if (v->IsFrontEngine()) {
@@ -2221,7 +2199,6 @@ again:
 		v->UpdatePosition();
 		RoadZPosAffectSpeed(v, v->UpdateInclination(true, true));
 		ApplyBuriedRoadHeight(v);
-		UgRoadLog("CTRL   tile entered fully: z=%d", v->z_pos);
 		return true;
 	}
 
@@ -2322,8 +2299,6 @@ again:
 	/* Calculate new position for the vehicle */
 	int x = (v->x_pos & ~15) + (rd.x & 15);
 	int y = (v->y_pos & ~15) + (rd.y & 15);
-	const bool trace = v->buried_level != INT16_MIN && v->frame == 0;
-	if (trace) UgRoadLog("FRAME veh=%u buried tile=%u frame=%u: start of frame path", v->index.base(), v->tile.base(), v->frame);
 
 	Direction new_dir = RoadVehGetSlidingDirection(v, x, y);
 
@@ -2358,7 +2333,6 @@ again:
 		}
 	}
 
-	if (trace) UgRoadLog("FRAME  after overtake check");
 	Direction old_dir = v->direction;
 	if (new_dir != old_dir) {
 		v->direction = new_dir;
@@ -2445,9 +2419,7 @@ again:
 
 	/* Check tile position conditions - i.e. stop position in depot,
 	 * entry onto bridge or into tunnel */
-	if (trace) UgRoadLog("FRAME  before enter-tile hook state=%u", v->state);
 	auto vets = RoadVehicleEnterTile(v, v->tile, x, y, v->buried_level, v->buried_level == INT16_MIN);
-	if (trace) UgRoadLog("FRAME  after enter-tile hook");
 	if (vets.Test(VehicleEnterTileState::CannotEnter)) {
 		v->cur_speed = 0;
 		return false;
@@ -2465,11 +2437,8 @@ again:
 	v->x_pos = x;
 	v->y_pos = y;
 		v->UpdatePosition();
-	if (trace) UgRoadLog("FRAME  after UpdatePosition");
 	RoadZPosAffectSpeed(v, v->UpdateInclination(false, true, v->state == RVSB_WORMHOLE));
-	if (trace) UgRoadLog("FRAME  after UpdateInclination");
 	ApplyBuriedRoadHeight(v);
-	if (trace) UgRoadLog("FRAME  end of frame path z=%d", v->z_pos);
 	return true;
 }
 

@@ -1157,6 +1157,7 @@ static CommandCost BuildStraightUndergroundRail(DoCommandFlags flags, TileIndex 
 	for (auto tile = TileAddByDiagDir(start, direction); tile != end; tile = TileAddByDiagDir(tile, direction)) {
 		if (GetTileZ(tile) <= level || GetUndergroundGround(level, tile) != std::pair{SLOPE_FLAT, int(level)}) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 		if (IsTunnelInWay(tile, level)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+		if (FindBuriedRoadTile(level, tile) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
 	}
 	CommandCost cost(ExpensesType::Construction, TunnelExcavationCost(distance - 1) + (distance - 1) * RailBuildCost(rt));
 	const auto test_flags = DoCommandFlags{flags}.Reset(DoCommandFlag::Execute);
@@ -1507,6 +1508,7 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 	const auto uphill = GetInclinedSlopeDirection(GetTileSlope(tile));
 	if (uphill == DiagDirection::Invalid || HasTileWaterGround(tile) || !HasUndergroundPortalBridgeClearance(tile, uphill) ||
 			_unfinished_portals.contains(tile) || IsTileType(tile, TileType::TunnelBridge) || IsTunnelInWay(tile, GetTileZ(tile))) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
+	if (FindBuriedRoadTile(GetTileZ(tile), tile) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
 	auto clear = Command<Commands::LandscapeClear>::Do(flags, tile);
 	if (clear.Failed()) return clear;
 	if (flags.Test(DoCommandFlag::Execute)) {

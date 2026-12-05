@@ -53,19 +53,6 @@
 
 extern const TrackBits _road_trackbits[16];
 
-#include <cstdarg>
-void UgRoadLog(const char *fmt, ...)
-{
-	FILE *f = fopen("/tmp/ug_road.log", "a");
-	if (f == nullptr) return;
-	va_list ap;
-	va_start(ap, fmt);
-	vfprintf(f, fmt, ap);
-	va_end(ap);
-	fputc('\n', f);
-	fclose(f);
-}
-
 BuriedRoadMap _buried_roads;
 std::map<TileIndex, uint8_t> _unfinished_road_portals;
 
@@ -103,39 +90,14 @@ void NotifyBuriedRoadLayoutChange()
 /** Rebuild the station back-references a loaded savegame cannot carry. */
 void RebuildBuriedRoadFacilities()
 {
-	UgRoadLog("== RebuildBuriedRoadFacilities: %zu buried roads, %zu road portals", _buried_roads.size(), _unfinished_road_portals.size());
-	for (const auto &[key, road] : _buried_roads) {
-		UgRoadLog("  road key=(%d,%u) tile=%u level=%d bits=0x%x owner=%d rt=%d uphill=%d stop_kind=%d facility=%d mouth=%d tileZ=%d bay_dir=%d stop_type=%d",
-				key.first, key.second.base(), road.tile.base(), road.level, road.bits, road.owner, road.roadtype,
-				(int)(road.uphill), road.stop_kind, road.facility, road.portal_mouth, GetTileZ(road.tile), (int)(road.bay_dir), road.stop_type);
-	}
 	for (auto &[key, road] : _buried_roads) {
 		/* A grade or a mouth record with a single piece is half a road: nothing can
 		 * drive on it (_road_trackbits maps it to no track at all). Older saves hold
 		 * such halves, laid by the portal tool on an existing grade. Complete them. */
 		const DiagDirection along = road.uphill != DiagDirection::Invalid ? road.uphill : GetRoadPortalDirection(road.tile);
 		if (std::has_single_bit(road.bits) && along != DiagDirection::Invalid) {
-			UgRoadLog("  completing half road tile=%u level=%d bits=0x%x", road.tile.base(), road.level, road.bits);
 			road.bits |= DiagDirToRoadBits(ReverseDiagDir(along)).base();
 		}
-		const auto [slope, ground] = GetUndergroundGround(road.level, road.tile);
-		UgRoadLog("  terrain tile=%u record=%d ground=%d slope=%d uphill=%d bits=0x%x",
-				road.tile.base(), road.level, ground, slope, (int)(GetInclinedSlopeDirection(slope)), road.bits);
-		{
-			const TileIndex t = road.tile;
-			UgRoadLog("  corners tile=%u up=%d L%d:[%d %d %d %d] L%d:[%d %d %d %d] g(L)=%d/s%d g(L+1)=%d/s%d", t.base(),
-				(int)(road.uphill), road.level,
-				GetUndergroundCorner(road.level, t), GetUndergroundCorner(road.level, TileAddXY(t, 1, 0)),
-				GetUndergroundCorner(road.level, TileAddXY(t, 0, 1)), GetUndergroundCorner(road.level, TileAddXY(t, 1, 1)), road.level + 1,
-				GetUndergroundCorner(road.level + 1, t), GetUndergroundCorner(road.level + 1, TileAddXY(t, 1, 0)),
-				GetUndergroundCorner(road.level + 1, TileAddXY(t, 0, 1)), GetUndergroundCorner(road.level + 1, TileAddXY(t, 1, 1)),
-				GetUndergroundGround(road.level, t).second, GetUndergroundGround(road.level, t).first,
-				GetUndergroundGround(road.level + 1, t).second, GetUndergroundGround(road.level + 1, t).first);
-		}
-	}
-	for (const auto &[tile, rt] : _unfinished_road_portals) {
-		UgRoadLog("  portal tile=%u rt=%d tileZ=%d slopeDir=%d owner=%d", tile.base(), rt, GetTileZ(tile),
-				(int)(GetRoadPortalDirection(tile)), GetTileOwner(tile).base());
 	}
 	for (BaseStation *st : BaseStation::Iterate()) st->buried_road_levels.clear();
 	for (auto &[key, road] : _buried_roads) {
@@ -236,12 +198,9 @@ TrackdirBits GetBuriedRoadTrackdirs(const RoadVehicle *v, TileIndex tile, int16_
 {
 	const auto road = FindBuriedRoadTile(level, tile);
 	if (road == _buried_roads.end()) {
-		UgRoadLog("  trackdirs: NO buried road at tile=%u level=%d (veh %u owner %d rt %d)", tile.base(), level, v->index.base(), v->owner.base(), (int)(v->roadtype));
 		return TRACKDIR_BIT_NONE;
 	}
 	if (!IsBuriedRoadUsableBy(road->second, v)) {
-		UgRoadLog("  trackdirs: NOT USABLE tile=%u level=%d road.owner=%d road.rt=%d veh.owner=%d veh.rt=%d", tile.base(), level,
-				road->second.owner, road->second.roadtype, v->owner.base(), (int)(v->roadtype));
 		return TRACKDIR_BIT_NONE;
 	}
 	const BuriedRoad &piece = road->second;
@@ -517,8 +476,8 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 				(it != _buried_roads.end() && it->second.portal_mouth);
 		if (!remove && !is_portal && int(GetTileZ(tile)) <= z + GetSlopeMaxZ(slope)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 		if (IsTunnelInWay(tile, z)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
-		/* Rail and road cannot share a level: they have no common surface. */
-		if (FindBuriedTile(z, tile) != _buried_tracks.end()) return CommandCost(STR_ERROR_ALREADY_BUILT);
+		/* No level crossings underground: rail and road never share a tile on one level. */
+		if (FindBuriedTile(z, tile) != _buried_tracks.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
 
 		if (it != _buried_roads.end()) {
 			auto owner = CheckOwnership(static_cast<Owner>(it->second.owner));

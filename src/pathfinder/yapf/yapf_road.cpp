@@ -14,8 +14,6 @@
 #include "../../vehicle_func.h"
 #include "../../depot_base.h"
 #include "../../underground_road.h"
-/* Temporary diagnostics for underground road driving: appended to /tmp/ug_road.log. */
-extern void UgRoadLog(const char *fmt, ...);
 
 #include "../../safeguards.h"
 
@@ -432,10 +430,6 @@ public:
 			goal = old_node.buried_entrance == INVALID_TILE ? Yapf().GetDestinationStation() : nullptr;
 		}
 		const auto network = FindBuriedRoadConnections(v, entrance, static_cast<int16_t>(GetTileZ(entrance)), into, goal);
-		UgRoadLog("YAPF arc: last tile=%u td=%d entrance=%u z=%d into=%d exits=%zu goal=%u", old_node.segment_last_tile.base(),
-				old_node.segment_last_td, entrance.base(), GetTileZ(entrance), (int)(into), network.exits.size(),
-				network.goal == INVALID_TILE ? 999999u : network.goal.base());
-		for (const auto &[x, d] : network.exits) UgRoadLog("YAPF   exit tile=%u dist=%u", x.base(), d);
 		for (const auto &[exit, distance] : network.exits) {
 			TrackFollower onward{v};
 			if (exit == network.goal) {
@@ -589,7 +583,6 @@ public:
 
 		/* find the best path */
 		path_found = Yapf().FindPath(v);
-		UgRoadLog("YAPF choose: src tile=%u enterdir=%d path_found=%d", tile.base(), (int)(enterdir), path_found);
 
 		/* if path not found - return INVALID_TRACKDIR */
 		Trackdir next_trackdir = INVALID_TRACKDIR;
