@@ -16,6 +16,7 @@
 #include "station_gui.h"
 #include "terraform_gui.h"
 #include "viewport_func.h"
+#include "bridge_map.h"
 #include "command_func.h"
 #include "error.h"
 #include "road_cmd.h"
@@ -322,6 +323,43 @@ static void PlaceRoad_Waypoint(TileIndex tile)
 	}
 }
 
+/** Whether road stops are being placed on the deck of a road bridge rather than on the ground. */
+static bool _build_bridge_road_stop = false;
+
+/** Whether the cursor is over the deck of a road bridge, whose stops are built in place. */
+static bool IsRoadBridgeDeckTile(TileIndex tile)
+{
+	return IsValidTile(tile) && IsBridgeAbove(tile) && GetTunnelBridgeTransportType(GetNorthernBridgeEnd(tile)) == TransportType::Road;
+}
+
+/**
+ * The deck stretch of a road bridge covered by a drag.
+ * @param start First dragged tile, on the bridge deck.
+ * @param end Last dragged tile, clamped to the deck.
+ * @param[out] tile First tile of the stretch.
+ * @param[out] length Number of tiles in the stretch.
+ * @return false when the drag is not on a road bridge deck at all.
+ */
+static bool GetBridgeRoadStopArea(TileIndex start, TileIndex end, TileIndex &tile, uint8_t &length)
+{
+	if (!IsRoadBridgeDeckTile(start)) return false;
+	const TileIndex north = GetNorthernBridgeEnd(start);
+	const TileIndex south = GetOtherBridgeEnd(north);
+	const bool along_x = GetBridgeAxis(start) == Axis::X;
+	const int lo = along_x ? TileX(north) : TileY(north);
+	const int hi = along_x ? TileX(south) : TileY(south);
+	const int first_coord = along_x ? TileX(start) : TileY(start);
+	const int last_coord = IsValidTile(end) ? (along_x ? TileX(end) : TileY(end)) : first_coord;
+	/* The ramps stay clear, as a surface stop keeps the road in front of it. */
+	const int from = std::clamp(std::min(first_coord, last_coord), lo + 1, hi - 1);
+	const int to = std::clamp(std::max(first_coord, last_coord), lo + 1, hi - 1);
+	if (from > to) return false;
+	const int other = along_x ? TileY(start) : TileX(start);
+	tile = along_x ? TileXY(from, other) : TileXY(other, from);
+	length = static_cast<uint8_t>(to - from + 1);
+	return true;
+}
+
 /**
  * Callback for placing a bus station.
  * @param tile Position to place the station.
@@ -329,8 +367,22 @@ static void PlaceRoad_Waypoint(TileIndex tile)
 static void PlaceRoad_BusStation(TileIndex tile)
 {
 	if (_remove_button_clicked) {
+		/* A stop on a bridge deck is under the cursor's ground tile, not on it. */
+		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road) : INVALID_TILE;
+		if (deck != INVALID_TILE) {
+			VpStartPlaceSizing(deck, VPM_X_AND_Y_LIMITED, DDSP_REMOVE_BUSSTOP);
+			VpSetPlaceSizingLimit(_settings_game.station.station_spread);
+			return;
+		}
 		VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_REMOVE_BUSSTOP);
 	} else {
+		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road) : INVALID_TILE;
+		if (deck != INVALID_TILE) {
+			/* A bridge deck only takes drive-through stops along its axis. */
+			VpStartPlaceSizing(deck, VPM_X_AND_Y_LIMITED, DDSP_BUILD_BUSSTOP);
+			VpSetPlaceSizingLimit(_settings_game.station.station_spread);
+			return;
+		}
 		if (_roadstop_gui.orientation < DiagDirection::End) { // Not a drive-through stop.
 			VpStartPlaceSizing(tile, (DiagDirToAxis(_roadstop_gui.orientation) == Axis::X) ? VPM_X_LIMITED : VPM_Y_LIMITED, DDSP_BUILD_BUSSTOP);
 		} else {
@@ -347,8 +399,22 @@ static void PlaceRoad_BusStation(TileIndex tile)
 static void PlaceRoad_TruckStation(TileIndex tile)
 {
 	if (_remove_button_clicked) {
+		/* A stop on a bridge deck is under the cursor's ground tile, not on it. */
+		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road) : INVALID_TILE;
+		if (deck != INVALID_TILE) {
+			VpStartPlaceSizing(deck, VPM_X_AND_Y_LIMITED, DDSP_REMOVE_TRUCKSTOP);
+			VpSetPlaceSizingLimit(_settings_game.station.station_spread);
+			return;
+		}
 		VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_REMOVE_TRUCKSTOP);
 	} else {
+		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road) : INVALID_TILE;
+		if (deck != INVALID_TILE) {
+			/* A bridge deck only takes drive-through stops along its axis. */
+			VpStartPlaceSizing(deck, VPM_X_AND_Y_LIMITED, DDSP_BUILD_TRUCKSTOP);
+			VpSetPlaceSizingLimit(_settings_game.station.station_spread);
+			return;
+		}
 		if (_roadstop_gui.orientation < DiagDirection::End) { // Not a drive-through stop.
 			VpStartPlaceSizing(tile, (DiagDirToAxis(_roadstop_gui.orientation) == Axis::X) ? VPM_X_LIMITED : VPM_Y_LIMITED, DDSP_BUILD_TRUCKSTOP);
 		} else {
@@ -946,7 +1012,15 @@ struct BuildRoadToolbarWindow : Window {
 					break;
 
 				case DDSP_BUILD_BUSSTOP:
-				case DDSP_REMOVE_BUSSTOP:
+				case DDSP_REMOVE_BUSSTOP: {
+					TileIndex deck_tile;
+					uint8_t deck_length;
+					if (_build_bridge_road_stop && !_underground_rail_view && GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length)) {
+						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
+						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Bus] : rti->strings.err_build_station[RoadStopType::Bus],
+								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Bus, StationID::Invalid(), _ctrl_pressed);
+						break;
+					}
 					if (_underground_rail_view) {
 						const int terrain = this->ClassifyUndergroundRoadArea(start_tile, end_tile);
 						if (terrain < 0) {
@@ -975,9 +1049,18 @@ struct BuildRoadToolbarWindow : Window {
 						}
 					}
 					break;
+				}
 
 				case DDSP_BUILD_TRUCKSTOP:
-				case DDSP_REMOVE_TRUCKSTOP:
+				case DDSP_REMOVE_TRUCKSTOP: {
+					TileIndex deck_tile;
+					uint8_t deck_length;
+					if (_build_bridge_road_stop && !_underground_rail_view && GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length)) {
+						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
+						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Truck] : rti->strings.err_build_station[RoadStopType::Truck],
+								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Truck, StationID::Invalid(), _ctrl_pressed);
+						break;
+					}
 					if (_underground_rail_view) {
 						const int terrain = this->ClassifyUndergroundRoadArea(start_tile, end_tile);
 						if (terrain < 0) {
@@ -1006,6 +1089,7 @@ struct BuildRoadToolbarWindow : Window {
 						}
 					}
 					break;
+				}
 
 				case DDSP_CONVERT_ROAD:
 					Command<Commands::ConvertRoad>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_convert_road, CommandCallback::PlaySound_CONSTRUCTION_OTHER, end_tile, start_tile, _cur_roadtype, _ctrl_pressed);
@@ -1565,6 +1649,13 @@ struct BuildRoadStationWindow : public PickerWindow {
 private:
 	uint coverage_height = 0; ///< Height of the coverage texts.
 
+	/** Point the tile highlight at the road bridge deck while the deck toggle is on. */
+	void UpdateDeckPreference()
+	{
+		_thd.prefer_bridge_deck = _build_bridge_road_stop;
+		_thd.bridge_deck_type = TransportType::Road;
+	}
+
 	void CheckOrientationValid()
 	{
 		const RoadStopSpec *spec = RoadStopClass::Get(_roadstop_gui.sel_class)->GetSpec(_roadstop_gui.sel_type);
@@ -1607,6 +1698,11 @@ public:
 
 		this->LowerWidget(WID_BROS_STATION_NE + _roadstop_gui.orientation);
 		this->LowerWidget(WID_BROS_LT_OFF + _settings_client.gui.station_show_coverage);
+		/* The tram picker has no deck to build on. */
+		if (this->widget_lookup.contains(WID_BROS_BRIDGE_PLATFORM)) {
+			this->SetWidgetLoweredState(WID_BROS_BRIDGE_PLATFORM, _build_bridge_road_stop);
+			this->UpdateDeckPreference();
+		}
 
 		this->ChangeWindowClass((rs == RoadStopType::Bus) ? WindowClass::BuildBusStation : WindowClass::BuildTruckStation);
 	}
@@ -1614,6 +1710,8 @@ public:
 	void Close([[maybe_unused]] int data = 0) override
 	{
 		CloseWindowById(WindowClass::JoinStation, 0);
+		/* The deck preference belongs to the station tool, not to the cursor. */
+		if (_thd.bridge_deck_type == TransportType::Road) _thd.prefer_bridge_deck = false;
 		this->PickerWindow::Close();
 	}
 
@@ -1750,6 +1848,14 @@ public:
 				CloseWindowById(WindowClass::JoinStation, 0);
 				break;
 
+			case WID_BROS_BRIDGE_PLATFORM:
+				_build_bridge_road_stop = !_build_bridge_road_stop;
+				this->SetWidgetLoweredState(WID_BROS_BRIDGE_PLATFORM, _build_bridge_road_stop);
+				this->UpdateDeckPreference();
+				SndClickBeep();
+				this->SetDirty();
+				break;
+
 			case WID_BROS_LT_OFF:
 			case WID_BROS_LT_ON:
 				this->RaiseWidget(_settings_client.gui.station_show_coverage + WID_BROS_LT_OFF);
@@ -1831,6 +1937,8 @@ static constexpr std::initializer_list<NWidgetPart> _nested_road_station_picker_
 						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BROS_LT_ON), SetMinimalSize(60, 12),
 								SetStringTip(STR_STATION_BUILD_COVERAGE_ON, STR_STATION_BUILD_COVERAGE_AREA_ON_TOOLTIP),
 					EndContainer(),
+					NWidget(WWT_TEXTBTN, Colours::Grey, WID_BROS_BRIDGE_PLATFORM), SetFill(1, 0),
+							SetStringTip(STR_BUILD_BRIDGE_ROAD_STOP, STR_BUILD_BRIDGE_ROAD_STOP_TIP),
 					NWidget(WWT_EMPTY, Colours::Invalid, WID_BROS_ACCEPTANCE), SetFill(1, 1), SetResize(1, 0), SetMinimalTextLines(2, 0),
 				EndContainer(),
 			EndContainer(),

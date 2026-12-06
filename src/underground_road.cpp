@@ -37,6 +37,7 @@
 #include "tile_map.h"
 #include "tile_cmd.h"
 #include "tunnel_map.h"
+#include "bridge_map.h"
 #include "table/strings.h"
 #include "table/sprites.h"
 #include "underground_rail.h"
@@ -927,9 +928,22 @@ uint8_t GetBuriedRoadStopKind(TileIndex tile, int16_t level)
 	return road == _buried_roads.end() ? 0 : road->second.stop_kind;
 }
 
+/** The deck stop a front vehicle is serving while crossing a road bridge, nullptr otherwise. */
+static RoadStop *GetDeckRoadStopOfVehicle(const RoadVehicle *v)
+{
+	if (!v->IsFrontEngine() || v->state != RVSB_WORMHOLE || v->buried_level != INT16_MIN || !IsBridgeTile(v->tile)) return nullptr;
+	const Order &order = v->current_order;
+	if (!order.IsType(OT_LOADING) && !order.IsType(OT_LEAVESTATION) &&
+			!(order.IsType(OT_GOTO_STATION) && order.GetDestination() == v->last_station_visited)) return nullptr;
+	if (!BridgeHasRoadStop(v->tile)) return nullptr;
+	RoadStop *rs = GetBridgeRoadStop(TileVirtXY(v->x_pos, v->y_pos)).rs;
+	return rs != nullptr && rs->deck_ramp == std::min(v->tile, GetOtherBridgeEnd(v->tile)) ? rs : nullptr;
+}
+
 /** The road stop serving this vehicle on the plane it drives on. */
 RoadStop *GetRoadStopForVehicle(const RoadVehicle *v)
 {
+	if (RoadStop *deck = GetDeckRoadStopOfVehicle(v); deck != nullptr) return deck;
 	if (v->buried_level == INT16_MIN) {
 		if (!IsStationRoadStop(v->tile)) return nullptr;
 		return RoadStop::GetByTile(v->tile, GetRoadStopType(v->tile));
@@ -940,6 +954,10 @@ RoadStop *GetRoadStopForVehicle(const RoadVehicle *v)
 /** The station this vehicle is currently at, on either plane. */
 StationID GetRoadStationForVehicle(const RoadVehicle *v)
 {
+	if (RoadStop *deck = GetDeckRoadStopOfVehicle(v); deck != nullptr) {
+		const auto entry = GetBridgeRoadStop(deck->xy);
+		return entry.st != nullptr ? entry.st->index : StationID::Invalid();
+	}
 	if (v->buried_level == INT16_MIN) return GetStationIndex(v->tile);
 	const auto road = FindBuriedRoadTile(v->buried_level, v->tile);
 	if (road == _buried_roads.end() || road->second.facility == UINT16_MAX ||
@@ -949,6 +967,7 @@ StationID GetRoadStationForVehicle(const RoadVehicle *v)
 
 bool IsDriveThroughStopForVehicle(const RoadVehicle *v)
 {
+	if (GetDeckRoadStopOfVehicle(v) != nullptr) return true;
 	if (v->buried_level == INT16_MIN) return IsDriveThroughStopTile(v->tile);
 	return GetBuriedRoadStopKind(v->tile, v->buried_level) == 1;
 }
@@ -972,6 +991,9 @@ bool IsRoadStopForVehicle(const RoadVehicle *v, TileIndex tile)
 
 RoadStopType GetRoadStopTypeForVehicle(const RoadVehicle *v)
 {
+	if (RoadStop *deck = GetDeckRoadStopOfVehicle(v); deck != nullptr) {
+		return deck->deck_stop_type == to_underlying(RoadStopType::Truck) ? RoadStopType::Truck : RoadStopType::Bus;
+	}
 	if (v->buried_level == INT16_MIN) return GetRoadStopType(v->tile);
 	/* Read the stop itself: a station may hold both kinds, on different tiles. */
 	const auto road = FindBuriedRoadTile(v->buried_level, v->tile);

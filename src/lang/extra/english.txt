@@ -3041,6 +3041,10 @@ STR_ERROR_BURIED_PATH_SIGNAL                                    :Choose a path s
 STR_ERROR_UNDERGROUND_PORTAL_SIGNAL                             :Place the signals on the approach tracks of a curved tunnel
 STR_BUILD_BRIDGE_PLATFORM                                       :{BLACK}Bridge deck platform
 STR_BUILD_BRIDGE_PLATFORM_TIP                                   :{BLACK}Drag a rectangle across parallel railway bridges at the same height to build station platforms. Nearby platforms join automatically. Hold Ctrl to choose a station or build separately. To remove, click one deck tile or drag along the same platform.
+STR_ERROR_BRIDGE_ROAD_STOP_TOO_SHORT                            :{WHITE}The bridge deck has no room for a stop between its ramps
+STR_ERROR_BRIDGE_ROAD_STOP_WRONG_TYPE                           :{WHITE}Another kind of stop already stands on this bridge
+STR_BUILD_BRIDGE_ROAD_STOP                                      :{BLACK}Bridge deck platform
+STR_BUILD_BRIDGE_ROAD_STOP_TIP                                  :{BLACK}With this selected, bus and lorry stops are built on the deck of a road bridge instead of on the ground below it. Drag along the deck; deck stops stay drive-through and do not use NewGRF stop graphics
 ##end-after
 
 ##after STR_STATION_VIEW_CARGO_SUPPLY_RATING

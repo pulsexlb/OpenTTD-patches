@@ -2963,6 +2963,10 @@ STR_ERROR_BURIED_PATH_SIGNAL                                    :请为地下轨
 STR_ERROR_UNDERGROUND_PORTAL_SIGNAL                             :请在弯线隧道两端的进路上设置信号机
 STR_BUILD_BRIDGE_PLATFORM                                       :{BLACK}桥面站台
 STR_BUILD_BRIDGE_PLATFORM_TIP                                   :{BLACK}拖选站台范围，可一次覆盖多座并排、同高的铁路桥。邻近站台自动并站；按住 Ctrl 建造可选择并入车站或单独建站。拆除时单击一格，或沿同一站台拖选连续多格。
+STR_ERROR_BRIDGE_ROAD_STOP_TOO_SHORT                            :{WHITE}两桥头之间的桥面空间不足，无法建站
+STR_ERROR_BRIDGE_ROAD_STOP_WRONG_TYPE                           :{WHITE}这座桥上已经建有另一种车站
+STR_BUILD_BRIDGE_ROAD_STOP                                      :{BLACK}桥面站台
+STR_BUILD_BRIDGE_ROAD_STOP_TIP                                  :{BLACK}选中后，巴士站和卡车站建在公路桥的桥面上，而不是桥下的地面。沿桥面拖拽建造；桥面车站只能是直通式，且不使用 NewGRF 车站图形
 
 STR_PASSENGER_SERVICE_GROUP                                     :购票状态／发车车次
 STR_PASSENGER_SERVICE_NO_DESTINATION                            :{YELLOW}{CARGO_SHORT} · 目的站未确定

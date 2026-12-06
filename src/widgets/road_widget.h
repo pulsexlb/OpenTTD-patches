@@ -53,6 +53,7 @@ enum BuildRoadStationWidgets : WidgetID {
 	WID_BROS_LT_ON,                  ///< Turn on area highlight.
 	WID_BROS_ACCEPTANCE,             ///< Station acceptance info.
 	WID_BROS_AVAILABLE_ORIENTATIONS, ///< Selection for selecting 6 or 2 orientations.
+	WID_BROS_BRIDGE_PLATFORM,        ///< Build the stop on the deck of a road bridge instead of the ground.
 };
 
 /** Widgets of the #BuildRoadWaypointWindow class. */

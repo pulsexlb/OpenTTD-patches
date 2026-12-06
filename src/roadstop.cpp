@@ -43,7 +43,7 @@ RoadStop *RoadStop::GetNextRoadStop(const RoadVehicle *v) const
 {
 	for (RoadStop *rs = this->next; rs != nullptr; rs = rs->next) {
 		/* The vehicle cannot go to this roadstop (different roadtype) */
-		if (rs->IsBuried() ? !IsBuriedRoadStopUsableBy(rs, v) : !HasTileAnyRoadType(rs->xy, v->compatible_roadtypes)) continue;
+		if (rs->IsBuried() ? !IsBuriedRoadStopUsableBy(rs, v) : !HasTileAnyRoadType(rs->IsDeckStop() ? rs->deck_ramp : rs->xy, v->compatible_roadtypes)) continue;
 		/* The vehicle is articulated and can therefore not go to a standard road stop. */
 		if (!rs->IsDriveThroughStop() && v->HasArticulatedPart()) continue;
 
@@ -140,8 +140,8 @@ void RoadStop::ClearDriveThrough()
 {
 	assert(this->entries != nullptr);
 
-	if (this->IsBuried()) {
-		/* A buried drive-through stop is one tile with entries of its own; there are no neighbours to split. */
+	if (this->IsBuried() || this->IsDeckStop()) {
+		/* A buried or deck drive-through stop is one tile with entries of its own; there are no neighbours to split. */
 		delete this->entries;
 		this->entries = nullptr;
 		this->status.Reset(RoadStopStatusFlag::BaseEntry);

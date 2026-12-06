@@ -1281,6 +1281,10 @@ void Vehicle::PreDestructor()
 			/* Leave the roadstop (bay or drive-through), when you have not already left it. */
 			RoadStop *rs = GetRoadStopForVehicle(v);
 			if (rs != nullptr) rs->Leave(v);
+		} else if (v->state == RVSB_WORMHOLE && !v->vehstatus.Test(VehState::Crashed)) {
+			/* A vehicle sold while serving a stop on a bridge deck. */
+			RoadStop *rs = GetRoadStopForVehicle(v);
+			if (rs != nullptr) rs->Leave(v);
 		}
 
 		ReleaseDisasterVehicleTargetingVehicle(this->index);
@@ -5442,14 +5446,14 @@ StringID GetVehicleCannotUseStationReason(const Vehicle *v, const Station *st)
 
 			for (; rs != nullptr; rs = rs->next) {
 				/* Articulated vehicles cannot use bay road stops, only drive-through. Make sure the vehicle can actually use this bay stop */
-				if (HasTileAnyRoadType(rs->xy, rv->compatible_roadtypes) && IsBayRoadStopTile(rs->xy) && rv->HasArticulatedPart()) {
+				if (HasTileAnyRoadType(rs->RoadTile(), rv->compatible_roadtypes) && !rs->IsDeckStop() && IsBayRoadStopTile(rs->xy) && rv->HasArticulatedPart()) {
 					err = STR_ERROR_NO_STOP_ARTICULATED_VEHICLE;
 					continue;
 				}
 
 				/* Bay stop errors take precedence, but otherwise the vehicle may not be compatible with the roadtype/tramtype of this station tile.
 				 * We give bay stop errors precedence because they are usually a bus sent to a tram station or vice versa. */
-				if (!HasTileAnyRoadType(rs->xy, rv->compatible_roadtypes) && err != STR_ERROR_NO_STOP_ARTICULATED_VEHICLE) {
+				if (!HasTileAnyRoadType(rs->RoadTile(), rv->compatible_roadtypes) && err != STR_ERROR_NO_STOP_ARTICULATED_VEHICLE) {
 					err = RoadTypeIsRoad(rv->roadtype) ? STR_ERROR_NO_STOP_COMPATIBLE_ROAD_TYPE : STR_ERROR_NO_STOP_COMPATIBLE_TRAM_TYPE;
 					continue;
 				}

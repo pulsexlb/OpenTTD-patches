@@ -131,6 +131,11 @@ CommandCost GetStationAround(TileArea ta, StationID closest_station, CompanyID c
 				if (closest_station != StationID::Invalid() && closest_station != deck->index) return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
 				closest_station = deck->index;
 			}
+			Station *road_deck = GetBridgeRoadStop(tile_cur).st;
+			if (road_deck != nullptr && road_deck->owner == company && filter(road_deck)) {
+				if (closest_station != StationID::Invalid() && closest_station != road_deck->index) return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
+				closest_station = road_deck->index;
+			}
 		}
 		StationID t;
 		if (waypoint_bridge != INVALID_TILE) {
@@ -1718,6 +1723,153 @@ void RemoveRailBridgePlatform(Station *st, const TileArea &area)
 	YapfNotifyTrackLayoutChange(ramp, AxisToTrack(axis));
 	UpdateBridgeSignalsAfterPlatformChange(ramp, end, previous_signal_count);
 }
+/** Remove one road stop from a bridge deck; the bridge keeps its road. */
+void RemoveBridgeRoadStop(Station *st, TileIndex tile)
+{
+	const BridgeRoadStopEntry entry = GetBridgeRoadStop(tile);
+	assert(entry.st == st && entry.rs != nullptr);
+	const bool truck = entry.type == RoadStopType::Truck;
+	RoadStop **primary = truck ? &st->truck_stops : &st->bus_stops;
+	TileArea *area = truck ? &st->truck_station : &st->bus_station;
+	const int height = GetBridgeHeight(entry.rs->deck_ramp) - TileHeight(tile);
+
+	st->IndexBridgeRoadStop(false);
+	RoadStop **slot = primary;
+	while (*slot != nullptr && *slot != entry.rs) slot = &(*slot)->next;
+	if (*slot == entry.rs) *slot = entry.rs->next;
+	entry.rs->ClearDriveThrough();
+	delete entry.rs;
+	st->bridge_road_stop_tiles.erase(std::lower_bound(st->bridge_road_stop_tiles.begin(), st->bridge_road_stop_tiles.end(), tile));
+	/* Rebuild the area from the stops that remain; the list is the truth. */
+	area->Clear();
+	for (const RoadStop *left = *primary; left != nullptr; left = left->next) area->Add(left->xy);
+	st->facilities.Reset(truck ? StationFacility::TruckStop : StationFacility::BusStop);
+	if (*primary != nullptr) st->facilities.Set(truck ? StationFacility::TruckStop : StationFacility::BusStop);
+	st->rect.AfterRemoveTile(st, tile);
+	if (Company *owner = Company::GetIfValid(st->owner)) owner->infrastructure.station--;
+	st->IndexBridgeRoadStop(true);
+	MarkTileDirtyByTile(tile, {}, height);
+	st->AfterStationTileSetChange(false, truck ? StationType::Truck : StationType::Bus);
+}
+
+/**
+ * Build or remove drive-through bus/truck stops on the deck of an existing road bridge.
+ * The bridge keeps its tiles; the station owns only stop records addressed by deck tile.
+ * @param tile First deck tile, or a ramp to count from that end.
+ * @param length Number of deck tiles along the bridge.
+ * @param remove Whether to remove instead of build.
+ * @param stop_type Bus or truck stop.
+ * @param station_to_join Station ID to join (NEW_STATION to build a new one).
+ * @param adjacent Allow building directly adjacent to other stations.
+ */
+CommandCost CmdBridgeRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t length, bool remove, RoadStopType stop_type, StationID station_to_join, bool adjacent)
+{
+	if (!IsValidTile(tile) || stop_type >= RoadStopType::End || length == 0) return CMD_ERROR;
+	if (!remove && length > _settings_game.station.station_spread) return CMD_ERROR;
+	const bool from_ramp = IsBridgeTile(tile) && !IsBridgeAbove(tile);
+	if (!from_ramp && !IsBridgeAbove(tile)) return CMD_ERROR;
+	TileIndex ramp = from_ramp ? std::min(tile, GetOtherBridgeEnd(tile)) : GetNorthernBridgeEnd(tile);
+	const TileIndex other = GetOtherBridgeEnd(ramp);
+	if (GetTunnelBridgeTransportType(ramp) != TransportType::Road) return CMD_ERROR;
+	auto owned = CheckTileOwnership(ramp);
+	if (owned.Failed()) return owned;
+	const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(ramp));
+	const TileIndexDiff step = TileOffsByAxis(axis);
+	/* The ramps themselves stay clear. */
+	if (DistanceManhattan(ramp, other) < 2) return CommandCost(STR_ERROR_BRIDGE_ROAD_STOP_TOO_SHORT);
+	length = std::min<uint>(length, DistanceManhattan(ramp, other) - 1);
+	if (from_ramp) tile = tile == ramp ? ramp + step : other - step * length;
+	const TileArea area(tile, axis == Axis::X ? length : 1, axis == Axis::Y ? length : 1);
+	if (TileAddWrap(tile, area.w - 1, area.h - 1) == INVALID_TILE) return CMD_ERROR;
+
+	const bool truck = stop_type == RoadStopType::Truck;
+	StationID existing = StationID::Invalid();
+	uint changed = 0;
+	bool other_type = false;
+	for (TileIndex part : area) {
+		if (!IsBridgeAbove(part) || GetNorthernBridgeEnd(part) != ramp) return CMD_ERROR;
+		const auto entry = GetBridgeRoadStop(part);
+		if (entry.rs == nullptr) {
+			if (!remove) ++changed;
+			continue;
+		}
+		if (entry.type != stop_type) {
+			/* A stop of the other kind keeps its tile; the drag may still build around it. */
+			other_type = true;
+			continue;
+		}
+		if (existing != StationID::Invalid() && existing != entry.st->index) {
+			return CommandCost(remove ? STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING : STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
+		}
+		existing = entry.st->index;
+		if (remove) ++changed;
+	}
+	if (remove) {
+		if (changed == 0) return CommandCost(STR_ERROR_THERE_IS_NO_STATION);
+	} else {
+		if (changed == 0) {
+			return other_type ? CommandCost(STR_ERROR_BRIDGE_ROAD_STOP_WRONG_TYPE) : CommandCost();
+		}
+		auto authority = CheckIfAuthorityAllowsNewStation(tile, flags);
+		if (authority.Failed()) return authority;
+	}
+	/* A stop may not appear or vanish under a vehicle crossing the bridge. */
+	if (auto free = TunnelBridgeIsFree(ramp, other); free.Failed()) return CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
+
+	const bool reuse = station_to_join != NEW_STATION;
+	if (!reuse) station_to_join = StationID::Invalid();
+	if (station_to_join != StationID::Invalid() && (!_settings_game.station.distant_join_stations || !Station::IsValidID(station_to_join))) return CMD_ERROR;
+
+	Station *st = nullptr;
+	CommandCost ret = FindJoiningStation(existing, station_to_join, adjacent, area, &st, STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
+	if (ret.Failed()) return ret;
+	if (!remove) {
+		if (!RoadStop::CanAllocateItem(changed)) return CommandCost(truck ? STR_ERROR_TOO_MANY_TRUCK_STOPS : STR_ERROR_TOO_MANY_BUS_STOPS);
+		ret = BuildStationPart(&st, flags, reuse, area, StationNaming::Road);
+		if (ret.Failed()) return ret;
+	}
+
+	if (flags.Test(DoCommandFlag::Execute)) {
+		if (remove) {
+			RemoveBridgeRoadStop(st, tile);
+			/* RemoveBridgeRoadStop detaches the index of one station only. */
+			for (TileIndex part = tile + step; area.Contains(part); part += step) {
+				if (GetBridgeRoadStop(part).rs != nullptr) RemoveBridgeRoadStop(st, part);
+			}
+			ZoningMarkDirtyStationCoverageArea(st);
+			st->UpdateVirtCoord();
+			InvalidateWindowData(WindowClass::StationList, st->owner, 0);
+			SetWindowWidgetDirty(WindowClass::StationView, st->index, WID_SV_ROADVEHS);
+			DirtyCompanyInfrastructureWindows(st->owner);
+		} else {
+			st->IndexBridgeRoadStop(false);
+			RoadStop **slot = truck ? &st->truck_stops : &st->bus_stops;
+			while (*slot != nullptr) slot = &(*slot)->next;
+			for (TileIndex part : area) {
+				if (GetBridgeRoadStop(part).rs != nullptr) continue;
+				RoadStop *rs = RoadStop::Create(part);
+				rs->deck_ramp = ramp;
+				rs->deck_stop_type = to_underlying(stop_type);
+				rs->MakeBuriedDriveThrough();
+				*slot = rs;
+				slot = &rs->next;
+				st->bridge_road_stop_tiles.insert(std::lower_bound(st->bridge_road_stop_tiles.begin(), st->bridge_road_stop_tiles.end(), part), part);
+				(truck ? st->truck_station : st->bus_station).Add(part);
+			}
+			st->AddFacility(truck ? StationFacility::TruckStop : StationFacility::BusStop, tile);
+			st->rect.BeforeAddRect(tile, area.w, area.h, StationRect::ADD_FORCE);
+			Company::Get(st->owner)->infrastructure.station += changed;
+			st->IndexBridgeRoadStop(true);
+			st->UpdateVirtCoord();
+			ZoningMarkDirtyStationCoverageArea(st);
+			st->AfterStationTileSetChange(true, truck ? StationType::Truck : StationType::Bus);
+		}
+		for (TileIndex part : area) MarkTileDirtyByTile(part, {}, GetBridgeHeight(ramp) - TileHeight(part));
+	}
+	const Price price = truck ? (remove ? Price::ClearStationTruck : Price::BuildStationTruck) : (remove ? Price::ClearStationBus : Price::BuildStationBus);
+	return CommandCost(ExpensesType::Construction, _price[price] * changed);
+}
+
 
 static CommandCost RemoveBuriedFacility(DoCommandFlags flags, TileIndex tile, int16_t level, bool waypoint, TileIndex end, bool reconnect, bool keep_rail = true, TileIndex anchor = INVALID_TILE)
 {

@@ -3843,6 +3843,19 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 		return order; // Surface stations at this coordinate are above the cut.
 	}
 
+	/* A bus or lorry can be sent to a stop standing on a road bridge deck. */
+	if (v->type == VehicleType::Road) {
+		const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile);
+		if (deck.rs != nullptr && IsInfraUsageAllowed(v->type, v->owner, deck.st->owner)) {
+			order.MakeGoToStation(deck.st->index);
+			if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+			if ((_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) && v->IsGroundVehicle()) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+			/* A road vehicle has no choice of stop location; the order default is not valid for it. */
+			order.SetStopLocation(OrderStopLocation::FarEnd);
+			return order;
+		}
+	}
+
 	/* Clicking either bridge end also selects the elevated station when a
 	 * ground station shares its coordinates. */
 	if (const BaseStation *deck = GetBridgeOrderTarget(tile, select_deck); deck != nullptr && v->type == VehicleType::Train && IsInfraUsageAllowed(v->type, v->owner, deck->owner)) {
@@ -3963,6 +3976,15 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 			return order;
 		}
 		return order; // Surface stations at this coordinate are above the cut.
+	}
+
+	/* A stop standing on a road bridge deck has no station tile of its own. */
+	if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile); deck.rs != nullptr) {
+		order.MakeGoToStation(deck.st->index);
+		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		order.SetStopLocation(OrderStopLocation::FarEnd);
+		return order;
 	}
 
 	/* Clicking either bridge end also selects the elevated station when a

@@ -87,6 +87,9 @@ struct RoadStop : RoadStopPool::PoolItem<&_roadstop_pool> {
 	int16_t level = INT16_MIN;
 	/** Drive-through selection of a buried stop (surface uses the map tile). */
 	bool buried_drive_through = false;
+	/** Northern ramp of the road bridge whose deck carries this stop; INVALID_TILE for any other stop. */
+	TileIndex deck_ramp = INVALID_TILE;
+	uint8_t deck_stop_type = 0; ///< RoadStopType of a deck stop, 0 bus, 1 truck.
 
 	/**
 	 * Initializes a RoadStop.
@@ -173,7 +176,11 @@ struct RoadStop : RoadStopPool::PoolItem<&_roadstop_pool> {
 	/** Underground drive-through stop: no map tile to read the axis from. */
 	void MakeBuriedDriveThrough();
 	bool IsBuried() const { return this->level != INT16_MIN; }
-	bool IsDriveThroughStop() const { return this->IsBuried() ? this->buried_drive_through : IsDriveThroughStopTile(this->xy); }
+	/** A drive-through stop on the deck of a road bridge; the deck tile keeps its bridge tile type. */
+	bool IsDeckStop() const { return this->deck_ramp != INVALID_TILE; }
+	/** The tile that carries the road this stop serves; a deck stop has no road on its own tile. */
+	TileIndex RoadTile() const { return this->IsDeckStop() ? this->deck_ramp : this->xy; }
+	bool IsDriveThroughStop() const { return this->IsBuried() ? this->buried_drive_through : this->IsDeckStop() || IsDriveThroughStopTile(this->xy); }
 	void ChangeDriveThroughDisallowedRoadDirections(DisallowedRoadDirections drd);
 
 	void Leave(RoadVehicle *rv);

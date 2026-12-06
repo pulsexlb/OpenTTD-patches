@@ -99,6 +99,60 @@ Station::Station(StationID index, TileIndex tile) :
 static std::map<TileIndex, std::map<TileIndex, Station *>> _bridge_platform_ramps;
 static std::map<TileIndex, Station *> _bridge_platform_tiles;
 
+static std::map<TileIndex, BridgeRoadStopEntry> _bridge_road_stop_tiles;
+static std::set<TileIndex> _bridge_road_stop_ramps;
+
+BridgeRoadStopEntry GetBridgeRoadStop(TileIndex tile)
+{
+	static const BridgeRoadStopEntry none{nullptr, nullptr, RoadStopType::Bus};
+	const auto it = _bridge_road_stop_tiles.find(tile);
+	return it == _bridge_road_stop_tiles.end() ? none : it->second;
+}
+
+/** Whether either end of this ramp leads onto a bridge that carries road stops. */
+bool BridgeHasRoadStop(TileIndex ramp)
+{
+	return _bridge_road_stop_ramps.contains(ramp);
+}
+
+void Station::IndexBridgeRoadStop(bool add)
+{
+	if (this->bridge_road_stop_tiles.empty()) return;
+	if (CleaningPool()) {
+		if (add) return;
+		for (TileIndex tile : this->bridge_road_stop_tiles) {
+			_bridge_road_stop_tiles.erase(tile);
+			_bridge_road_stop_ramps.erase(GetNorthernBridgeEnd(tile));
+			_bridge_road_stop_ramps.erase(GetOtherBridgeEnd(GetNorthernBridgeEnd(tile)));
+		}
+		return;
+	}
+	/* The stop type is only kept by the station's stop lists. */
+	std::map<TileIndex, std::pair<RoadStop *, RoadStopType>> stops;
+	for (auto [list, type] : {std::pair{this->bus_stops, RoadStopType::Bus}, std::pair{this->truck_stops, RoadStopType::Truck}}) {
+		for (const RoadStop *rs = list; rs != nullptr; rs = rs->next) stops.emplace(rs->xy, std::pair{const_cast<RoadStop *>(rs), type});
+	}
+	for (TileIndex tile : this->bridge_road_stop_tiles) {
+		if (add) {
+			const auto it = stops.find(tile);
+			assert(it != stops.end());
+			_bridge_road_stop_tiles[tile] = {it->second.first, this, it->second.second};
+			_bridge_road_stop_ramps.insert(GetNorthernBridgeEnd(tile));
+			_bridge_road_stop_ramps.insert(GetOtherBridgeEnd(GetNorthernBridgeEnd(tile)));
+		} else {
+			_bridge_road_stop_tiles.erase(tile);
+		}
+	}
+	if (!add) {
+		/* Ramps of bridges that still carry a stop of any station stay behind. */
+		_bridge_road_stop_ramps.clear();
+		for (const auto &[tile, entry] : _bridge_road_stop_tiles) {
+			_bridge_road_stop_ramps.insert(GetNorthernBridgeEnd(tile));
+			_bridge_road_stop_ramps.insert(GetOtherBridgeEnd(GetNorthernBridgeEnd(tile)));
+		}
+	}
+}
+
 /** Stations with rail platforms that cannot be discovered from surface station tiles. */
 static btree::btree_set<StationID> _layered_catchment_stations;
 
@@ -271,6 +325,12 @@ void Station::IndexBridgePlatform(bool add)
 Station::~Station()
 {
 	_layered_catchment_stations.erase(this->index);
+	if (!this->bridge_road_stop_tiles.empty()) {
+		if (CleaningPool()) {
+			_bridge_road_stop_tiles.clear();
+			_bridge_road_stop_ramps.clear();
+		} else this->IndexBridgeRoadStop(false);
+	}
 	if (this->platform_bridge != INVALID_TILE) {
 		if (CleaningPool()) {
 			_bridge_platform_tiles.clear();
@@ -284,6 +344,23 @@ Station::~Station()
 		}
 		return;
 	}
+
+	/* A stop on a bridge deck has no map tile, so clearing tiles never reaches its
+	 * record; the station has to take it with it. */
+	for (RoadStop **list : {&this->bus_stops, &this->truck_stops}) {
+		RoadStop **slot = list;
+		while (*slot != nullptr) {
+			RoadStop *rs = *slot;
+			if (!rs->IsDeckStop()) {
+				slot = &rs->next;
+				continue;
+			}
+			*slot = rs->next;
+			rs->ClearDriveThrough();
+			delete rs;
+		}
+	}
+	this->bridge_road_stop_tiles.clear();
 
 	/* End the station stops of the vehicles still listed here. The list is
 	 * detached first: LeaveStation() removes the vehicle from the station named
@@ -425,7 +502,7 @@ RoadStop *Station::GetPrimaryRoadStop(const RoadVehicle *v) const
 
 	for (; rs != nullptr; rs = rs->next) {
 		/* The vehicle cannot go to this roadstop (different roadtype) */
-		if (rs->IsBuried() ? !IsBuriedRoadStopUsableBy(rs, v) : !HasTileAnyRoadType(rs->xy, v->compatible_roadtypes)) continue;
+		if (rs->IsBuried() ? !IsBuriedRoadStopUsableBy(rs, v) : !HasTileAnyRoadType(rs->IsDeckStop() ? rs->deck_ramp : rs->xy, v->compatible_roadtypes)) continue;
 		/* The vehicle is articulated and can therefore not go to a standard road stop. */
 		if (!rs->IsDriveThroughStop() && v->HasArticulatedPart()) continue;
 
@@ -724,7 +801,7 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 	this->industries_near.clear();
 	if (!no_clear_nearby_lists) this->RemoveFromAllNearbyLists();
 
-	if (!this->rect.IsEmpty() && (this->platform_bridge != INVALID_TILE || !this->buried_levels.empty())) {
+	if (!this->rect.IsEmpty() && (this->platform_bridge != INVALID_TILE || !this->buried_levels.empty() || !this->bridge_road_stop_tiles.empty())) {
 		_layered_catchment_stations.insert(this->index);
 	} else {
 		_layered_catchment_stations.erase(this->index);
@@ -784,6 +861,13 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 	if (this->platform_bridge != INVALID_TILE) {
 		this->station_tiles += this->bridge_platform_tiles.size();
 		for (TileIndex tile : this->bridge_platform_tiles) this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(rail_radius));
+	}
+
+	/* Stops on a road bridge deck contribute the normal road catchment radius. */
+	if (!this->bridge_road_stop_tiles.empty()) {
+		const uint road_radius = this->GetCatchmentRadius();
+		this->station_tiles += this->bridge_road_stop_tiles.size();
+		for (TileIndex tile : this->bridge_road_stop_tiles) this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(road_radius));
 	}
 
 	for (auto level : this->buried_levels) {
@@ -969,6 +1053,7 @@ CommandCost StationRect::BeforeAddRect(TileIndex tile, int w, int h, StationRect
 			if (it != _buried_tracks.end() && it->second.facility == st_id.base()) return true;
 		}
 		if (const Station *deck = GetBridgePlatform(tile); deck != nullptr && deck->index == st_id) return true;
+		if (const BridgeRoadStopEntry stop = GetBridgeRoadStop(tile); stop.st != nullptr && stop.st->index == st_id) return true;
 		if (IsTileType(tile, TileType::Station) && GetStationIndex(tile) == st_id) return true;
 	}
 

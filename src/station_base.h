@@ -817,11 +817,23 @@ Station *GetBridgePlatformByRamp(TileIndex ramp);
 TileArea GetBridgePlatformArea(TileIndex tile, const Station *st);
 void RemoveRailBridgePlatform(Station *st, const TileArea &area);
 
+/** A drive-through road stop on the deck of a road bridge; found by deck tile. */
+struct BridgeRoadStopEntry {
+	RoadStop *rs;      ///< The stop, nullptr while the index is being rebuilt after a vehicle is gone.
+	Station *st;       ///< Station owning the stop.
+	RoadStopType type; ///< Bus or truck.
+};
+BridgeRoadStopEntry GetBridgeRoadStop(TileIndex deck_tile);
+bool BridgeHasRoadStop(TileIndex ramp);
+void RemoveBridgeRoadStop(Station *st, TileIndex tile);
+
 struct Station final : SpecializedStation<Station, false> {
 	TileIndex platform_bridge = INVALID_TILE; ///< Representative ramp, also used to import older single-platform saves.
 	std::vector<uint16_t> bridge_platform_styles; ///< Parallel deck tiles: station spec index in high byte and layout in low byte.
 	std::vector<TileIndex> bridge_platform_tiles; ///< Sorted occupied deck tiles; ground facilities can share these coordinates.
 	void IndexBridgePlatform(bool add);
+	std::vector<TileIndex> bridge_road_stop_tiles; ///< Sorted road bridge deck tiles carrying one of this station's road stops.
+	void IndexBridgeRoadStop(bool add);
 
 	std::map<StationID, PassengerRouteHint> passenger_routes;
 	uint64_t next_passenger_sale = 0; ///< Due time of the next background sale, for fair service across stations.

@@ -988,6 +988,8 @@ void CollectFreeRoadStopTiles(const Station *st, Vehicle *rv, std::vector<RVTran
 			if (GetRoadStopType(t) != wanted) continue;
 			RoadStop *rs = RoadStop::GetByTile(t, wanted);
 			if (rs == nullptr) continue;
+			/* A stop on a bridge deck is reached differently; a vehicle cannot be put down there. */
+			if (rs->IsDeckStop()) continue;
 
 			for (DiagDirection dd = DiagDirection::Begin; dd < DiagDirection::End; dd++) {
 				TileIndex next = TileAddByDiagDir(t, dd);

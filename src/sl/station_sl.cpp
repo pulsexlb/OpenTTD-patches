@@ -234,13 +234,20 @@ void AfterLoadStations()
 	}
 }
 
+static void RebuildBridgeRoadStops();
+
 /**
  * (Re)building of road stop caches after loading a savegame.
  */
 void AfterLoadRoadStops()
 {
-	/* First construct the drive through entries */
+	/* Deck stops first: they are recognised by the bridge they belong to, and their
+	 * entries are built here because they have no station tile to read the axis from. */
+	RebuildBridgeRoadStops();
+
+	/* Then construct the drive through entries of the surface and buried stops */
 	for (RoadStop *rs : RoadStop::Iterate()) {
+		if (rs->IsDeckStop()) continue;
 		if (rs->IsBuried()) {
 			if (rs->buried_drive_through) rs->MakeBuriedDriveThrough();
 		} else if (IsDriveThroughStopTile(rs->xy)) {
@@ -249,7 +256,8 @@ void AfterLoadRoadStops()
 	}
 	/* And then rebuild the data in those entries */
 	for (RoadStop *rs : RoadStop::Iterate()) {
-		if (rs->IsBuried()) continue;
+		/* A deck stop owns a single tile, so there is no run of tiles to count. */
+		if (rs->IsBuried() || rs->IsDeckStop()) continue;
 		if (!rs->status.Test(RoadStop::RoadStopStatusFlag::BaseEntry)) continue;
 
 		rs->GetEntry(DiagDirection::NE).Rebuild(rs);
@@ -258,6 +266,41 @@ void AfterLoadRoadStops()
 	/* Buried road stops are not on a road tile, so their owner links are rebuilt
 	 * from the buried road tiles rather than from the map. */
 	RebuildBuriedRoadFacilities();
+}
+
+/**
+ * Restore which bridge each deck road stop stands on from the station it serves,
+ * then index the stops again for the vehicle and drawing lookups.
+ */
+static void RebuildBridgeRoadStops()
+{
+	for (RoadStop *rs : RoadStop::Iterate()) rs->deck_ramp = INVALID_TILE;
+	for (BaseStation *bst : BaseStation::Iterate()) {
+		if (!Station::IsExpected(bst)) continue;
+		Station *st = Station::From(bst);
+		if (st->bridge_road_stop_tiles.empty()) continue;
+		std::map<TileIndex, RoadStop *> stops;
+		for (auto [list, type] : {std::pair{st->bus_stops, RoadStopType::Bus}, std::pair{st->truck_stops, RoadStopType::Truck}}) {
+			for (RoadStop *rs = list; rs != nullptr; rs = rs->next) {
+				stops[rs->xy] = rs;
+				rs->deck_stop_type = to_underlying(type);
+			}
+		}
+		std::vector<TileIndex> tiles;
+		for (TileIndex tile : st->bridge_road_stop_tiles) {
+			const auto it = stops.find(tile);
+			if (it == stops.end()) continue;
+			if (!IsBridgeAbove(tile) || GetTunnelBridgeTransportType(GetNorthernBridgeEnd(tile)) != TransportType::Road) continue;
+			it->second->deck_ramp = GetNorthernBridgeEnd(tile);
+			tiles.push_back(tile);
+		}
+		st->bridge_road_stop_tiles = std::move(tiles);
+		st->IndexBridgeRoadStop(true);
+	}
+	/* A deck stop is a one-tile drive-through like a buried one. */
+	for (RoadStop *rs : RoadStop::Iterate()) {
+		if (rs->IsDeckStop()) rs->MakeBuriedDriveThrough();
+	}
 }
 
 static const SaveLoad _old_station_desc[] = {
@@ -944,6 +987,7 @@ static const NamedSaveLoad _station_desc[] = {
 	NSL("bridge_platform_styles", SLE_CONDVARVEC_X(Station, bridge_platform_styles, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 4))),
 	NSL("bridge_platform_tiles", SLE_CONDVARVEC_X(Station, bridge_platform_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 3))),
 	NSL("platform_bridge", SLE_CONDVAR_X(Station, platform_bridge, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS))),
+	NSL("bridge_road_stop_tiles", SLE_CONDVARVEC_X(Station, bridge_road_stop_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_ROAD_STOP))),
 	NSL("train_station.tile",                     SLE_VAR(Station, train_station.tile,            SLE_UINT32)),
 	NSL("train_station.w",                        SLE_VAR(Station, train_station.w,               SLE_FILE_U8 | SLE_VAR_U16)),
 	NSL("train_station.h",                        SLE_VAR(Station, train_station.h,               SLE_FILE_U8 | SLE_VAR_U16)),

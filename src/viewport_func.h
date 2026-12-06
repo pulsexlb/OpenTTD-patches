@@ -35,6 +35,7 @@ Viewport *IsPtInWindowViewport(const Window *w, int x, int y);
 Point TranslateXYToTileCoord(const Viewport *vp, int x, int y, bool clamp_to_map = true);
 Point GetTileBelowCursor();
 TileIndex GetRailBridgeDeckBelowCursor();
+TileIndex GetBridgeDeckBelowCursor(TransportType transport_type);
 struct Waypoint;
 void DrawBridgeWaypointSelection(const TileInfo &deck, const Waypoint *wp);
 void UpdateNextViewportPosition(Window *w, uint32_t delta_ms);

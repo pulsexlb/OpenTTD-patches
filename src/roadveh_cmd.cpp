@@ -1864,6 +1864,64 @@ inline uint8_t IncreaseOvertakingCounter(RoadVehicle *v)
 	return v->overtaking_ctr;
 }
 
+static bool CheckRestartLoadingAtRoadStop(RoadVehicle *v);
+
+/**
+ * Serve a drive-through road stop on the deck of the road bridge this front vehicle is crossing.
+ * The vehicle stays in its wormhole: its tile remains the ramp, so followers and the bridge checks
+ * see it as before; only its position counts.
+ * @param gp The position the vehicle is about to move to.
+ * @return true when the vehicle must stay where it is this step.
+ */
+static bool HandleBridgeRoadStop(RoadVehicle *v, const GetNewVehiclePosResult &gp)
+{
+	const DiagDirection travel = DirToDiagDir(v->direction);
+	const bool positive = travel == DiagDirection::SE || travel == DiagDirection::SW;
+	const Axis axis = DiagDirToAxis(travel);
+	/* Pixels travelled into the tile, counted from the edge the vehicle entered. */
+	const auto progress = [axis, positive](int x, int y) {
+		const int c = (axis == Axis::X ? x : y) & (TILE_SIZE - 1);
+		return positive ? c : int(TILE_SIZE) - 1 - c;
+	};
+
+	/* Loading is over: give the stop free and carry on across the bridge. */
+	if (v->current_order.IsType(OT_LEAVESTATION)) {
+		const auto here = GetBridgeRoadStop(TileVirtXY(v->x_pos, v->y_pos));
+		if (here.rs != nullptr && here.st->index == v->last_station_visited && here.rs->deck_ramp == std::min(v->tile, GetOtherBridgeEnd(v->tile))) {
+			if (CheckRestartLoadingAtRoadStop(v)) return true;
+			here.rs->Leave(v);
+			v->current_order.Free();
+			return false;
+		}
+		/* A stop removed while the vehicle was loading would otherwise keep it waiting for ever. */
+		if (v->cur_speed == 0) {
+			v->current_order.Free();
+			return false;
+		}
+	}
+
+	const auto entry = GetBridgeRoadStop(TileVirtXY(gp.x, gp.y));
+	if (entry.rs == nullptr || entry.rs->deck_ramp != std::min(v->tile, GetOtherBridgeEnd(v->tile))) return false;
+	if (entry.type != (v->IsBus() ? RoadStopType::Bus : RoadStopType::Truck)) return false;
+	if (!v->current_order.ShouldStopAtStation(v, entry.st->index, false) || !RoadVehMayUseTile(v)) return false;
+	/* Halt on the last tile of the run of stop tiles ahead, so the vehicle stands inside the stop. */
+	if (GetBridgeRoadStop(TileVirtXY(gp.x, gp.y) + TileOffsByDiagDir(travel)).rs != nullptr) return false;
+	if (progress(gp.x, gp.y) < static_cast<int>(RVC_DRIVE_THROUGH_STOP_FRAME)) return false;
+
+	/* Stop where the vehicle is, inside the stop tile, rather than moving it back to the
+	 * frame a surface stop would use: it must not reverse while it is crossing. */
+	v->x_pos = gp.x;
+	v->y_pos = gp.y;
+	v->UpdatePosition();
+	if (v->IsDrawn()) v->Vehicle::UpdateViewport(true);
+	v->cur_speed = 0;
+	entry.rs->Enter(v);
+	v->last_station_visited = entry.st->index;
+	RoadVehArrivesAt(v, entry.st);
+	v->BeginLoading();
+	return true;
+}
+
 static bool CheckRestartLoadingAtRoadStop(RoadVehicle *v)
 {
 	if (v->GetNumOrders() < 1 || !Company::Get(v->owner)->settings.remain_if_next_order_same_station) return false;
@@ -1972,6 +2030,7 @@ bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev)
 				return false;
 			}
 		}
+		if (v->IsFrontEngine() && BridgeHasRoadStop(v->tile) && HandleBridgeRoadStop(v, gp)) return false;
 		v->overtaking &= ~1;
 
 		if (IsTileType(gp.new_tile, TileType::TunnelBridge) && VehicleEnterTile(v, gp.new_tile, gp.x, gp.y).Test(VehicleEnterTileState::EnteredWormhole)) {

@@ -3253,6 +3253,7 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 
 	Station *deck = GetBridgePlatformByRamp(tile);
 	if ((deck != nullptr || GetBridgeWaypointByRamp(tile) != nullptr) && !flags.Test(DoCommandFlag::Bankrupt)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+	if (BridgeHasRoadStop(tile) && !flags.Test(DoCommandFlag::Bankrupt)) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
 	TileIndex endtile = GetOtherBridgeEnd(tile);
 
 	ret = TunnelBridgeIsFree(tile, endtile);
@@ -3313,6 +3314,14 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 		while (auto *wp = GetBridgeWaypointByRamp(tile)) {
 			if (Company *company = Company::GetIfValid(wp->owner)) company->infrastructure.station -= static_cast<uint>(wp->bridge_waypoint_tiles.size());
 			delete wp;
+		}
+		/* Bus and truck stops on the deck go with the bridge in bankruptcy. */
+		{
+			const TileIndex north = GetNorthernBridgeEnd(tile), south = GetOtherBridgeEnd(north);
+			const TileIndexDiff step = TileOffsByAxis(DiagDirToAxis(GetTunnelBridgeDirection(north)));
+			for (TileIndex part = north + step; part != south; part += step) {
+				if (const BridgeRoadStopEntry entry = GetBridgeRoadStop(part); entry.rs != nullptr) RemoveBridgeRoadStop(entry.st, part);
+			}
 		}
 		/* read this value before actual removal of bridge */
 		Owner owner = GetTileOwner(tile);
@@ -3549,16 +3558,36 @@ static void GetBridgeRoadCatenary(const RoadTypeInfo *rti, TileIndex head_tile, 
 }
 
 /**
- * Draws the road and trambits over an already drawn (lower end) of a bridge.
- * @param head_tile    bridge head tile with roadtype information
- * @param x            the x of the bridge
- * @param y            the y of the bridge
- * @param z            the z of the bridge
- * @param offset       sprite offset identifying flat to sloped bridge tiles
- * @param head         are we drawing bridge head?
- * @param is_custom_layout Set if the bridge uses a custom sprite layout.
+ * Draw a drive-through road stop standing on the bridge deck.
+ *
+ * Its layout's ground sprite is plain paved road, which the bridge already supplies,
+ * so only the kerbs and the stop's buildings are drawn.  Like the railway deck
+ * platforms these are sprites of their own, drawn over the road and below the
+ * bridge's front railing, and never inside the sprite combine: the deck and railing
+ * are thin planes, and a flat sprite sharing their sort key would flip with the
+ * viewport.
+ * @param ti Middle bridge tile being drawn.
+ * @param z Deck height.
  */
-static void DrawBridgeRoadBits(TileIndex head_tile, int x, int y, int z, int offset, bool head, bool is_custom_layout)
+static void DrawBridgeRoadStop(const TileInfo *ti, int z)
+{
+	const BridgeRoadStopEntry entry = GetBridgeRoadStop(ti->tile);
+	const Axis axis = GetBridgeAxis(ti->tile);
+	const DrawTileSprites *t = GetStationTileLayout(entry.type == RoadStopType::Truck ? StationType::Truck : StationType::Bus,
+			GFX_TRUCK_BUS_DRIVETHROUGH_OFFSET + static_cast<StationGfx>(to_underlying(axis)));
+
+	/* Buildings stand on the deck, so they are placed at its height rather than the map's. */
+	TileInfo deck = *ti;
+	deck.z = z;
+	deck.tileh = SLOPE_FLAT;
+	DrawRailTileSeq(&deck, t, TransparencyOption::Buildings, 0, 0, GetCompanyPalette(entry.st->owner));
+}
+
+/**
+ * @param deck_stop Stop standing on this deck tile, drawn over the road surface and
+ *                  below the front railing; nullptr for a plain bridge tile.
+ */
+static void DrawBridgeRoadBits(TileIndex head_tile, int x, int y, int z, int offset, bool head, bool is_custom_layout, const TileInfo *deck_stop = nullptr)
 {
 	RoadType road_rt = GetRoadTypeRoad(head_tile);
 	RoadType tram_rt = GetRoadTypeTram(head_tile);
@@ -3671,6 +3700,14 @@ static void DrawBridgeRoadBits(TileIndex head_tile, int x, int y, int z, int off
 	}
 	for (uint i = 3; i < lengthof(seq_back); ++i) {
 		draw_back_sprite(seq_back[i], trans_back[i]);
+	}
+
+	/* A stop on this deck goes over the road and under the front railing, outside
+	 * the combine so its sorting cannot tie with the deck's thin planes. */
+	if (deck_stop != nullptr) {
+		EndSpriteCombine();
+		DrawBridgeRoadStop(deck_stop, z);
+		StartSpriteCombine();
 	}
 
 	/* Start a new SpriteCombine for the front part */
@@ -4570,8 +4607,10 @@ void DrawBridgeMiddle(const TileInfo *ti)
 	psid++;
 
 	if (transport_type == TransportType::Road) {
+		const bool show_stop = GetBridgeRoadStop(ti->tile).rs != nullptr &&
+				!IsInvisibilitySet(TransparencyOption::Bridges) && !IsInvisibilitySet(TransparencyOption::Buildings);
 		/* DrawBridgeRoadBits() calls EndSpriteCombine() and StartSpriteCombine() */
-		DrawBridgeRoadBits(rampsouth, x, y, bridge_z, to_underlying(OtherAxis(axis)), false, is_custom_layout);
+		DrawBridgeRoadBits(rampsouth, x, y, bridge_z, to_underlying(OtherAxis(axis)), false, is_custom_layout, show_stop ? ti : nullptr);
 	} else if (transport_type == TransportType::Rail) {
 		const RailTypeInfo *rti = GetRailTypeInfo(GetRailType(rampsouth));
 		if ((is_custom_layout || rti->UsesOverlay()) && !IsInvisibilitySet(TransparencyOption::Bridges)) {
@@ -5117,6 +5156,20 @@ static void ChangeTileOwner_TunnelBridge(TileIndex tile, Owner old_owner, Owner 
 	if (tt == TransportType::Road && tile < other_end) {
 		/* Only execute this for one of the two ends */
 		SubtractRoadTunnelBridgeInfrastructure(tile, other_end);
+
+		/* Road stops on the deck change hands with the bridge. */
+		if (new_owner != INVALID_OWNER) {
+			const TileIndexDiff delta = TileOffsByDiagDir(GetTunnelBridgeDirection(tile));
+			for (TileIndex part = tile + delta; part != other_end; part += delta) {
+				if (BridgeRoadStopEntry entry = GetBridgeRoadStop(part); entry.rs != nullptr && entry.st->owner == old_owner) {
+					Company::Get(old_owner)->infrastructure.station--;
+					Company::Get(new_owner)->infrastructure.station++;
+					entry.st->IndexBridgeRoadStop(false);
+					entry.st->owner = new_owner;
+					entry.st->IndexBridgeRoadStop(true);
+				}
+			}
+		}
 
 		for (RoadTramType rtt : ROADTRAMTYPES_ALL) {
 			/* Update all roadtypes, no matter if they are present */

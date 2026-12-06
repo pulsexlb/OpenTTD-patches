@@ -1097,8 +1097,11 @@ static Point GetTileFromScreenXY(int x, int y, int zoom_x, int zoom_y)
 	return { -1, -1 };
 }
 
-/** Pick a railway bridge deck at its displayed height, independent of the ground under the cursor. */
-TileIndex GetRailBridgeDeckBelowCursor()
+/**
+ * Pick a bridge deck at its displayed height, independent of the ground under the cursor.
+ * @param transport_type Kind of bridge to pick.
+ */
+TileIndex GetBridgeDeckBelowCursor(TransportType transport_type)
 {
 	if (_underground_rail_view || IsInvisibilitySet(TransparencyOption::Bridges)) return INVALID_TILE;
 	Window *window = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
@@ -1113,9 +1116,17 @@ TileIndex GetRailBridgeDeckBelowCursor()
 		const TileIndex tile = TileVirtXY(p.x, p.y);
 		if (!IsBridgeAbove(tile)) continue;
 		const TileIndex ramp = GetNorthernBridgeEnd(tile);
-		if (IsRailBridgeHeadTile(ramp) && GetBridgeHeight(ramp) == height) return tile;
+		if (GetTunnelBridgeTransportType(ramp) != transport_type || GetBridgeHeight(ramp) != height) continue;
+		if (transport_type == TransportType::Rail && !IsRailBridgeHeadTile(ramp)) continue;
+		return tile;
 	}
 	return INVALID_TILE;
+}
+
+/** Pick a railway bridge deck at its displayed height. */
+TileIndex GetRailBridgeDeckBelowCursor()
+{
+	return GetBridgeDeckBelowCursor(TransportType::Rail);
 }
 
 Point GetTileBelowCursor()
@@ -1816,11 +1827,13 @@ static TileHighlightType GetTileHighlightType(TileIndex t)
 	};
 	if (_viewport_highlight_station != nullptr && visible_station(_viewport_highlight_station)) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_station->index) return TileHighlightType::LightBlue;
+		if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(t); deck.rs != nullptr && deck.st == _viewport_highlight_station) return TileHighlightType::LightBlue;
 		if (_viewport_highlight_station->TileIsInCatchment(t)) return TileHighlightType::Blue;
 	}
 
 	if (_viewport_highlight_station_rect != nullptr && visible_station(_viewport_highlight_station_rect)) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_station_rect->index) return TileHighlightType::White;
+		if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(t); deck.rs != nullptr && deck.st == _viewport_highlight_station_rect) return TileHighlightType::White;
 		const StationRect *r = &_viewport_highlight_station_rect->rect;
 		if (r->PtInExtendedRect(TileX(t), TileY(t))) return TileHighlightType::Blue;
 	}
@@ -6031,6 +6044,11 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 
 	if (pt.x != -1) {
 		const TileIndex tile = TileVirtXY(pt.x, pt.y);
+		/* A stop standing on a bridge deck has no station tile of its own. */
+		if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile); deck.rs != nullptr) {
+			ShowStationViewWindow(deck.st->index);
+			return true;
+		}
 		if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 			if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX) {
@@ -6375,7 +6393,7 @@ void UpdateTileSelection()
 	} else if ((_thd.place_mode & HT_DRAG_MASK) != HT_NONE) {
 		Point pt = GetTileBelowCursor();
 		if (_thd.prefer_bridge_deck && (_thd.place_mode & HT_DRAG_MASK) == HT_RECT) {
-			const TileIndex tile = GetRailBridgeDeckBelowCursor();
+			const TileIndex tile = GetBridgeDeckBelowCursor(_thd.bridge_deck_type);
 			if (tile != INVALID_TILE) {
 				new_bridge = GetNorthernBridgeEnd(tile);
 				pt = {int(TileX(tile) * TILE_SIZE), int(TileY(tile) * TILE_SIZE)};

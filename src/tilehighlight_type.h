@@ -14,6 +14,7 @@
 #include "window_type.h"
 #include "tile_type.h"
 #include "viewport_type.h"
+#include "transport_type.h"
 
 /** Highlighting draw styles */
 enum HighLightStyle : uint16_t {
@@ -55,7 +56,8 @@ struct TileHighlightData {
 	bool diagonal;       ///< Whether the dragged area is a 45 degrees rotated rectangle.
 
 	bool freeze;         ///< Freeze highlight in place.
-	bool prefer_bridge_deck = false; ///< The waypoint tool can select a rail bridge deck.
+	bool prefer_bridge_deck = false; ///< The tool prefers a bridge deck over the ground below the cursor.
+	TransportType bridge_deck_type = TransportType::Rail; ///< Kind of bridge whose deck #prefer_bridge_deck picks.
 	TileIndex bridge_selection = INVALID_TILE; ///< Northern ramp of the drawn selection.
 	TileIndex bridge_drag = INVALID_TILE; ///< Northern ramp picked when starting a drag.
 
