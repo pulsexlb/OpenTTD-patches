@@ -15,6 +15,7 @@
 #include "../station_base.h"
 #include "../waypoint_base.h"
 #include "../roadstop_base.h"
+#include "../roadveh.h"
 #include "../vehicle_base.h"
 #include "../newgrf_station.h"
 #include "../newgrf_roadstop.h"
@@ -281,6 +282,21 @@ void AfterLoadRoadStops()
 
 		rs->GetEntry(DiagDirection::NE).Rebuild(rs);
 		rs->GetEntry(DiagDirection::NW).Rebuild(rs);
+	}
+	/* Buried drive-through stops have no surface tile to run Entry::Rebuild()
+	 * over, but a vehicle saved mid-stop still carries the stop state and will
+	 * call Leave() on the entry. Recover the occupancy from the vehicles so the
+	 * leave does not underflow a freshly zeroed entry. */
+	for (RoadStop *rs : RoadStop::Iterate()) {
+		if (!rs->IsBuried() || !rs->IsDriveThroughStop()) continue;
+		if (!rs->status.Test(RoadStop::RoadStopStatusFlag::BaseEntry)) continue;
+		rs->GetEntry(DiagDirection::NE).AdjustOccupation(-static_cast<int>(rs->GetEntry(DiagDirection::NE).GetOccupied()));
+		rs->GetEntry(DiagDirection::NW).AdjustOccupation(-static_cast<int>(rs->GetEntry(DiagDirection::NW).GetOccupied()));
+		for (const RoadVehicle *rv : RoadVehicle::Iterate()) {
+			if (!rv->IsPrimaryVehicle() || !IsInsideMM(rv->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END)) continue;
+			if (GetRoadStopForVehicle(rv) != rs) continue;
+			rs->GetEntry(rv).AdjustOccupation(static_cast<int>(rv->gcache.cached_total_length));
+		}
 	}
 	/* Buried road stops are not on a road tile, so their owner links are rebuilt
 	 * from the buried road tiles rather than from the map. */

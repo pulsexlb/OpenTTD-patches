@@ -13,6 +13,7 @@
 #include "../train.h"
 #include "../train_cmd.h"
 #include "../roadveh.h"
+#include "../underground_road.h"
 #include "../ship.h"
 #include "../aircraft.h"
 #include "../station_base.h"
@@ -884,13 +885,18 @@ void AfterLoadVehiclesPhase2(bool part_of_load)
 					for (RoadVehicle *u = rv; u != nullptr; u = u->Next()) {
 						u->roadtype = rv->roadtype;
 						u->compatible_roadtypes = rv->compatible_roadtypes;
-						if (IsSavegameVersionBefore(SLV_62)) {
-							/* Use simplified check before trams were introduced */
-							if (!MayTileTypeHaveRoad(GetTileType(u->tile))) is_invalid = true;
-						} else {
-							if (!MayHaveRoad(u->tile) || GetRoadType(u->tile, GetRoadTramType(u->roadtype)) == INVALID_ROADTYPE) is_invalid = true;
-						}
+					if (IsSavegameVersionBefore(SLV_62)) {
+						/* Use simplified check before trams were introduced */
+						if (!MayTileTypeHaveRoad(GetTileType(u->tile))) is_invalid = true;
+					} else {
+						/* A buried vehicle drives on _buried_roads, not on the map tile
+						 * under it; portal mouths are object tiles with no road either.
+						 * The surface road check would delete every such vehicle on load. */
+						const bool buried = u->buried_level != INT16_MIN ? IsBuriedRoadTile(u->buried_level, u->tile) :
+								_unfinished_road_portals.contains(u->tile);
+						if (!buried && (!MayHaveRoad(u->tile) || GetRoadType(u->tile, GetRoadTramType(u->roadtype)) == INVALID_ROADTYPE)) is_invalid = true;
 					}
+				}
 
 					if (is_invalid && part_of_load) {
 						_load_invalid_vehicles_to_delete.push_back(rv);
