@@ -304,6 +304,7 @@ struct BlueprintPasteData {
 	Blueprint blueprint;                                                  ///< Pre-transformed and pre-filtered blueprint.
 	BlueprintTerraformMode terraform_mode = BlueprintTerraformMode::None; ///< Landscape adjustment mode.
 	int8_t height_offset = 0;                                             ///< Height offset applied when pasting.
+	int16_t underground_level = INT16_MIN; ///< Target underground slice; INT16_MIN means paste on the surface.
 
 	static constexpr bool command_payload_as_ref = true; ///< Passed to the command handler by reference.
 	void Serialise(struct BufferSerialisationRef buffer) const;
@@ -323,6 +324,12 @@ struct BlueprintStationRect {
 	BlueprintSpecRef spec{}; ///< All tiles in this rectangle share the same style.
 };
 
+/** One underground portal created by an action, for undo only. */
+struct BlueprintPortalUndo {
+	TileIndexDiffC offset; ///< Tile offset relative to the undo record origin.
+	int16_t level;         ///< Portal slice, or INT16_MIN for an unfinished surface portal.
+};
+
 /**
  * Everything an undo command needs: the parts a paste built, and whether the
  * landscape should be put back as well.
@@ -335,6 +342,8 @@ struct BlueprintStationRect {
 struct BlueprintUndoData {
 	Blueprint built;              ///< What the paste built; #Blueprint::corner_heights holds the heights to restore.
 	bool restore_terrain = false; ///< Whether to restore those heights, rather than only removing the infrastructure.
+	int16_t underground_level = INT16_MIN; ///< Underground slice the paste built on; INT16_MIN means the surface.
+	std::vector<BlueprintPortalUndo> portals; ///< Underground portals created by the action.
 
 	static constexpr bool command_payload_as_ref = true; ///< Passed to the command handler by reference.
 	void Serialise(struct BufferSerialisationRef buffer) const;
@@ -385,10 +394,13 @@ struct BlueprintUndoRecord {
 	 */
 	Blueprint built;
 
+	int16_t underground_level = INT16_MIN; ///< Underground slice this paste built on; INT16_MIN means the surface.
+	std::vector<BlueprintPortalUndo> portals; ///< Underground portals created by the action.
+
 	std::chrono::steady_clock::time_point when; ///< Real time of the paste, for the expiry. Client-side only, never serialised.
 
 	/** Is there anything here to undo? */
-	bool IsEmpty() const { return this->built.IsEmpty() && this->built.corner_heights.empty(); }
+	bool IsEmpty() const { return this->built.IsEmpty() && this->built.corner_heights.empty() && this->portals.empty(); }
 };
 
 Blueprint &GetBlueprint(uint slot);
@@ -412,8 +424,10 @@ void FilterBlueprintUndoData(Blueprint &built, const BlueprintUndoFilters &filte
 void BeginBlueprintUndoGroup();
 void EndBlueprintUndoGroup(bool success);
 void AbandonBlueprintUndoGroup();
+void SetBlueprintUndoGroupLevel(int16_t level);
 
 void RecordBlueprintUndoRailTrack(TileIndex tile, Track track, RailType railtype);
+void RecordBlueprintUndoPortal(TileIndex tile, int16_t level);
 void RecordBlueprintUndoSignal(TileIndex tile, Track track);
 void RecordBlueprintUndoObject(TileIndex tile);
 void RecordBlueprintUndoRailDepot(TileIndex tile, DiagDirection dir, RailType railtype);

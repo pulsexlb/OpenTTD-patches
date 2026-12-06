@@ -17,6 +17,7 @@ void ShowDepotWindow(TileIndex tile, VehicleType type);
 void InitDepotWindowBlockSizes();
 
 void DeleteDepotHighlightOfVehicle(const Vehicle *v);
+void InvalidateVehicleDepotWindow(const Vehicle *v);
 
 /**
  * Find out if the slope of the tile is suitable to build a depot of given direction

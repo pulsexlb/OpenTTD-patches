@@ -13,6 +13,7 @@
 #include "../../roadstop_base.h"
 #include "../../vehicle_func.h"
 #include "../../depot_base.h"
+#include "../../underground_road.h"
 
 #include "../../safeguards.h"
 
@@ -156,6 +157,10 @@ public:
 		 * and we have advanced across the bridge in the initial step */
 		int segment_cost = tf->tiles_skipped * YAPF_TILE_LENGTH;
 
+		/* A buried arc is one edge: charge its length here, the tile walk below
+		 * starts at the exit mouth and sees only surface road. */
+		if (n.buried_entrance != INVALID_TILE) segment_cost += int{n.buried_distance} * YAPF_TILE_LENGTH;
+
 		uint tiles = 0;
 		/* start at n.key.tile / n.key.td and walk to the end of segment */
 		TileIndex tile = n.key.tile;
@@ -166,9 +171,16 @@ public:
 			/* base tile cost depending on distance between edges */
 			segment_cost += Yapf().OneTileCost(tile, trackdir, tf);
 
+			/* The buried section ends on the destination itself: nothing on the surface continues it. */
+			if (n.buried_goal) break;
+
 			const RoadVehicle *v = Yapf().GetVehicle();
 			/* we have reached the vehicle's destination - segment should end here to avoid target skipping */
 			if (Yapf().PfDetectDestinationTile(tile, trackdir)) break;
+
+			/* A road portal is the end of its surface segment: whatever the map holds
+			 * beyond it is buried, or belongs to another level. See PfFollowBuried(). */
+			if (_unfinished_road_portals.contains(tile)) break;
 
 			/* Finish if we already exceeded the maximum path cost (i.e. when
 			 * searching for the nearest depot). */
@@ -185,6 +197,11 @@ public:
 			/* if there are no reachable trackdirs on new tile, we have end of road */
 			TrackFollower follower_local{Yapf().GetVehicle()};
 			if (!follower_local.Follow(tile, trackdir)) break;
+
+			/* A road that ends at a portal mouth looks like a dead end, and the follower
+			 * answers a dead end by bouncing back over the same tile. The segment has to
+			 * stop here instead: the way on is the buried section, see PfFollowBuried(). */
+			if (follower_local.new_tile == tile && GetRoadPortalApproach(tile, trackdir, v) != INVALID_TILE) break;
 
 			/* if we skipped some tunnel tiles, add their cost */
 			/* with custom bridge heads, this cost must be added before checking if the segment has ended */
@@ -333,6 +350,7 @@ public:
 	/** @copydoc CYapfBaseT::PfDetectDestinationFunc */
 	inline bool PfDetectDestination(Node &n)
 	{
+		if (n.buried_goal) return true;
 		return this->PfDetectDestinationTile(n.segment_last_tile, n.segment_last_td);
 	}
 
@@ -340,6 +358,19 @@ public:
 	inline bool PfDetectDestinationTile(TileIndex tile, Trackdir td)
 	{
 		if (this->dest_station != StationID::Invalid()) {
+			/* Deck tiles are skipped by the track follower, so a bridge stop can only
+			 * be recognised at the ramp the vehicle enters the bridge through. */
+			if (IsTileType(tile, TileType::TunnelBridge) &&
+					GetTunnelBridgeTransportType(tile) == TransportType::Road &&
+					TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile)) {
+				const Station *st = Station::GetIfValid(this->dest_station);
+				if (st != nullptr) {
+					const auto stop = GetBridgeRoadStopFromRamp(tile, st);
+					const StationType stop_type = stop.type == RoadStopType::Bus ? StationType::Bus : StationType::Truck;
+					if (stop.rs != nullptr && this->station_type == stop_type &&
+							(this->dest_trackdirs == INVALID_TRACKDIR_BIT || HasTrackdir(this->dest_trackdirs, td))) return true;
+				}
+			}
 			return IsTileType(tile, TileType::Station) &&
 				GetStationIndex(tile) == this->dest_station &&
 				(this->station_type == GetStationType(tile)) &&
@@ -386,8 +417,53 @@ public:
 	inline void PfFollowNode(Node &old_node)
 	{
 		TrackFollower follower{Yapf().GetVehicle()};
-		if (follower.Follow(old_node.segment_last_tile, old_node.segment_last_td)) {
+		if (!old_node.buried_goal && !_unfinished_road_portals.contains(old_node.segment_last_tile) &&
+				follower.Follow(old_node.segment_last_tile, old_node.segment_last_td)) {
 			Yapf().AddMultipleNodes(&old_node, follower);
+		}
+		this->PfFollowBuried(old_node);
+	}
+
+	/**
+	 * A surface mouth is one edge in YAPF: the buried section is not expanded,
+	 * only its length is charged. Every reachable mouth becomes a child node,
+	 * exactly as rail does with its underground arcs.
+	 */
+	inline void PfFollowBuried(Node &old_node)
+	{
+		const RoadVehicle *v = Yapf().GetVehicle();
+		if (v == nullptr || old_node.buried_exit != INVALID_TILE) return;
+		const TileIndex entrance = GetRoadPortalApproach(old_node.segment_last_tile, old_node.segment_last_td, v);
+		if (entrance == INVALID_TILE) return;
+		const DiagDirection into = GetRoadPortalDirection(entrance);
+		if (into == DiagDirection::Invalid) return;
+		/* Only the tile-destination search looks for a station; the depot search has no station goal. */
+		const Station *goal = nullptr;
+		if constexpr (requires { Yapf().GetDestinationStation(); }) {
+			goal = old_node.buried_entrance == INVALID_TILE ? Yapf().GetDestinationStation() : nullptr;
+		}
+		const auto network = FindBuriedRoadConnections(v, entrance, static_cast<int16_t>(GetTileZ(entrance)), into, goal);
+		for (const auto &[exit, distance] : network.exits) {
+			TrackFollower onward{v};
+			if (exit == network.goal) {
+				/* The stop tile is the node: the surface above it is not what the vehicle drives on. */
+				if (!onward.FollowToBuriedGoal(exit, DiagDirToDiagTrackdir(network.goal_direction))) continue;
+				Yapf().AddMultipleNodes(&old_node, onward, [&](Node &n) {
+					n.buried_entrance = entrance;
+					n.buried_exit = exit;
+					n.buried_distance = static_cast<uint16_t>(distance);
+					n.buried_goal = true;
+				});
+				continue;
+			}
+			const DiagDirection outward = ReverseDiagDir(GetRoadPortalDirection(exit));
+			if (outward == DiagDirection::Invalid) continue;
+			if (!onward.FollowFromUndergroundExit(exit, outward)) continue;
+			Yapf().AddMultipleNodes(&old_node, onward, [&](Node &n) {
+				n.buried_entrance = entrance;
+				n.buried_exit = exit;
+				n.buried_distance = static_cast<uint16_t>(distance + 1);
+			});
 		}
 	}
 
@@ -464,6 +540,10 @@ public:
 		TileIndex src_tile = tile;
 		/* get available trackdirs on the start tile */
 		TrackdirBits src_trackdirs = GetTrackdirBitsForRoad(tile, GetRoadTramType(v->roadtype));
+		if (src_trackdirs == TRACKDIR_BIT_NONE && IsRoadPortalEntrance(v, tile, enterdir)) {
+			/* The vehicle stands on a mouth: the only way on is into the buried section. */
+			src_trackdirs = TrackdirToTrackdirBits(DiagDirToDiagTrackdir(enterdir));
+		}
 		/* select reachable trackdirs only */
 		src_trackdirs &= DiagdirReachesTrackdirs(enterdir);
 
@@ -476,7 +556,7 @@ public:
 		const Station *st = Yapf().GetDestinationStation();
 		if (st) {
 			const RoadStop *stop = st->GetPrimaryRoadStop(v);
-			if (stop != nullptr && (IsDriveThroughStopTile(stop->xy) || stop->GetNextRoadStop(v) != nullptr)) {
+			if (stop != nullptr && (stop->IsDriveThroughStop() || stop->GetNextRoadStop(v) != nullptr)) {
 				multiple_targets = true;
 				non_cached_area = v->IsBus() ? st->bus_station : st->truck_station;
 				non_cached_area.Expand(YAPF_ROADVEH_PATH_CACHE_DESTINATION_LIMIT);
@@ -524,8 +604,26 @@ public:
 			/* path was found or at least suggested
 			 * walk through the path back to its origin */
 			while (node->parent != nullptr) {
-				if (node->GetIsChoice()) {
-					path_cache.push_front(node->GetTile(), node->GetTrackdir());
+				if (node->buried_entrance != INVALID_TILE) {
+					/* The buried arc is one YAPF edge; expand it back into physical
+					 * tiles so the controller can drive through it tile by tile:
+					 * the mouth, then the buried tiles, then the surface again. */
+					const DiagDirection into = GetRoadPortalDirection(node->buried_entrance);
+					const auto network = FindBuriedRoadConnections(v, node->buried_entrance,
+							static_cast<int16_t>(GetTileZ(node->buried_entrance)), into, nullptr, node->buried_exit);
+					if (network.exits.contains(node->buried_exit) && into != DiagDirection::Invalid) {
+						if (!node->buried_goal && node->GetIsChoice()) {
+							path_cache.push_front(node->GetTile(), node->GetTrackdir(), INT16_MIN);
+						}
+						for (auto it = network.route.rbegin(); it != network.route.rend(); ++it) {
+							path_cache.push_front(it->tile, DiagDirToDiagTrackdir(it->direction), it->entry_level);
+						}
+						path_cache.push_front(node->buried_entrance, DiagDirToDiagTrackdir(into), INT16_MIN);
+					} else if (node->GetIsChoice()) {
+						path_cache.push_front(node->GetTile(), node->GetTrackdir(), INT16_MIN);
+					}
+				} else if (node->GetIsChoice()) {
+					path_cache.push_front(node->GetTile(), node->GetTrackdir(), INT16_MIN);
 				}
 				node = node->parent;
 			}
@@ -605,6 +703,7 @@ struct CYapfRoad : CYapfRoadCommon<CYapfRoad_TypesT<CYapfRoad, CYapfDestinationT
 
 struct CYapfRoadAnyDepot : CYapfRoadCommon<CYapfRoad_TypesT<CYapfRoadAnyDepot, CYapfDestinationAnyDepotRoadT>> {};
 
+
 Trackdir YapfRoadVehicleChooseTrack(const RoadVehicle *v, TileIndex tile, DiagDirection enterdir, TrackdirBits trackdirs, bool &path_found, RoadVehPathCache &path_cache)
 {
 	Trackdir td_ret = CYapfRoad::stChooseRoadTrack(v, tile, enterdir, path_found, path_cache);
@@ -628,4 +727,12 @@ FindDepotData YapfRoadVehicleFindNearestDepot(const RoadVehicle *v, int max_dist
 	}
 
 	return CYapfRoadAnyDepot::stFindNearestDepot(v, tile, trackdir, max_distance);
+}
+
+FindDepotData YapfRoadVehicleFindNearestDepotFrom(const RoadVehicle *v, TileIndex tile, Trackdir td, int max_distance)
+{
+	if (!IsValidTile(tile) || !IsValidTrackdir(td) ||
+			!HasTrackdir(GetTrackdirBitsForRoad(tile, GetRoadTramType(v->roadtype)), td)) return FindDepotData();
+
+	return CYapfRoadAnyDepot::stFindNearestDepot(v, tile, td, max_distance);
 }

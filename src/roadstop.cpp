@@ -13,6 +13,7 @@
 #include "core/pool_func.hpp"
 #include "core/container_func.hpp"
 #include "roadstop_base.h"
+#include "underground_road.h"
 #include "station_base.h"
 #include "vehicle_func.h"
 
@@ -42,9 +43,9 @@ RoadStop *RoadStop::GetNextRoadStop(const RoadVehicle *v) const
 {
 	for (RoadStop *rs = this->next; rs != nullptr; rs = rs->next) {
 		/* The vehicle cannot go to this roadstop (different roadtype) */
-		if (!HasTileAnyRoadType(rs->xy, v->compatible_roadtypes)) continue;
+		if (rs->IsBuried() ? !IsBuriedRoadStopUsableBy(rs, v) : !HasTileAnyRoadType(rs->IsDeckStop() ? rs->deck_ramp : rs->xy, v->compatible_roadtypes)) continue;
 		/* The vehicle is articulated and can therefore not go to a standard road stop. */
-		if (IsBayRoadStopTile(rs->xy) && v->HasArticulatedPart()) continue;
+		if (!rs->IsDriveThroughStop() && v->HasArticulatedPart()) continue;
 
 		/* The vehicle can actually go to this road stop. So, return it! */
 		return rs;
@@ -117,12 +118,35 @@ void RoadStop::MakeDriveThrough()
 }
 
 /**
+ * Initialize a buried drive-through stop. Its tiles have no station map data,
+ * so the axis cannot be read from the tile and there are no neighbours to join;
+ * each stop owns its own entries with one tile of length.
+ */
+void RoadStop::MakeBuriedDriveThrough()
+{
+	assert(this->entries == nullptr);
+	this->buried_drive_through = true;
+	this->entries = new Entries();
+	this->status.Set(RoadStopStatusFlag::BaseEntry);
+	this->entries->east.length += TILE_SIZE;
+	this->entries->west.length += TILE_SIZE;
+}
+
+/**
  * Prepare for removal of this stop; update other neighbouring stops
  * if needed. Also update the length etc.
  */
 void RoadStop::ClearDriveThrough()
 {
 	assert(this->entries != nullptr);
+
+	if (this->IsBuried() || this->IsDeckStop()) {
+		/* A buried or deck drive-through stop is one tile with entries of its own; there are no neighbours to split. */
+		delete this->entries;
+		this->entries = nullptr;
+		this->status.Reset(RoadStopStatusFlag::BaseEntry);
+		return;
+	}
 
 	RoadStopType rst = GetRoadStopType(this->xy);
 	Axis axis = GetDriveThroughStopAxis(this->xy);
@@ -295,7 +319,7 @@ void RoadStop::ChangeDriveThroughDisallowedRoadDirections(DisallowedRoadDirectio
  */
 void RoadStop::Leave(RoadVehicle *rv)
 {
-	if (IsBayRoadStopTile(rv->tile)) {
+	if (!this->IsDriveThroughStop()) {
 		/* Vehicle is leaving a road stop tile, mark bay as free */
 		this->FreeBay(HasBit(rv->state, RVS_USING_SECOND_BAY));
 		this->SetEntranceBusy(false);
@@ -312,7 +336,7 @@ void RoadStop::Leave(RoadVehicle *rv)
  */
 bool RoadStop::Enter(RoadVehicle *rv)
 {
-	if (IsBayRoadStopTile(this->xy)) {
+	if (!this->IsDriveThroughStop()) {
 		/* For normal (non drive-through) road stops
 		 * Check if station is busy or if there are no free bays or whether it is a articulated vehicle. */
 		if (this->IsEntranceBusy() || !this->HasFreeBay() || rv->HasArticulatedPart()) return false;

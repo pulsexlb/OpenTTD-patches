@@ -16,6 +16,7 @@
 #include "tracerestrict.h"
 #include "core/serialisation.hpp"
 
+#include "underground_rail.h"
 #include "safeguards.h"
 
 /**
@@ -75,7 +76,7 @@ void VehicleListIdentifier::fmt_format_value(format_target &output) const
  * @param wagons  Pointer to list to add wagons to (can be nullptr)
  * @param individual_wagons If true add every wagon to \a wagons which is not attached to an engine. If false only add the first wagon of every row.
  */
-void BuildDepotVehicleList(VehicleType type, TileIndex tile, VehicleList *engines, VehicleList *wagons, bool individual_wagons)
+void BuildDepotVehicleList(VehicleType type, TileIndex tile, VehicleList *engines, VehicleList *wagons, bool individual_wagons, int16_t buried_level)
 {
 	engines->clear();
 	if (wagons != nullptr && wagons != engines) wagons->clear();
@@ -85,6 +86,8 @@ void BuildDepotVehicleList(VehicleType type, TileIndex tile, VehicleList *engine
 
 		if (type == VehicleType::Train) {
 			const Train *t = Train::From(v);
+			const auto *depot = t->GetBuriedDepot();
+			if ((depot == nullptr ? INT16_MIN : depot->level) != buried_level) continue;
 			if (wagons != nullptr && t->First()->IsFreeWagon()) {
 				/* A free parts-first unit has an articulated physical head. */
 				if (individual_wagons ? (!t->IsArticulatedPart() && !t->IsRearDualheaded()) : t == t->First()) wagons->push_back(t);

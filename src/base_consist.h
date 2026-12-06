@@ -10,6 +10,8 @@
 #ifndef BASE_CONSIST_H
 #define BASE_CONSIST_H
 
+#include "passenger_fare.h"
+#include "legacy_passenger_fare.h"
 #include "core/enum_type.hpp"
 #include "order_type.h"
 #include "date_type.h"
@@ -60,6 +62,8 @@ using VehicleFlags = EnumBitSet<VehicleFlag, uint32_t>;
 /** Various front vehicle properties that are preserved when autoreplacing, using order-backup or switching front engines within a consist. */
 struct BaseConsist {
 	bool service_number_suppressed = false;      ///< No inherited identity on an engine-only decoupled part.
+	PassengerTariff passenger_tariff{};
+	LegacyPassengerTariff legacy_passenger_tariff{};
 	TinyString fixed_service_number{};           ///< Fixed service number; empty selects scheduled-dispatch numbering.
 	TinyString name{};                            ///< Name of vehicle
 
@@ -68,6 +72,7 @@ struct BaseConsist {
 	/* Used for timetabling. */
 	uint32_t current_order_time = 0;              ///< How many ticks have passed since this order started.
 	int32_t lateness_counter = 0;                 ///< How many ticks late (or early if negative) this vehicle is.
+	uint64_t travel_ticks = 0;                    ///< Cumulative travelling ticks, excluding station loading/waiting.
 	StateTicks timetable_start{};                 ///< When the vehicle is supposed to start the timetable.
 
 	uint16_t service_interval = 0;                ///< The interval for (automatic) servicing; either in days or %.

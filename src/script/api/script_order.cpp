@@ -288,9 +288,9 @@ static ScriptOrder::OrderPosition RealOrderPositionToScriptOrderPosition(Vehicle
 					if (IsTileType(t, TileType::Station) && (IsDock(t) || IsOilRig(t) || IsBuiltInHeliportTile(t)) && GetStationIndex(t) == st->index) return t;
 				}
 			} else if (st->bus_stops != nullptr) {
-				return st->bus_stops->xy;
+				return st->bus_stops->RoadTile();
 			} else if (st->truck_stops != nullptr) {
-				return st->truck_stops->xy;
+				return st->truck_stops->RoadTile();
 			} else if (!st->airport.IsEmpty()) {
 				for (TileIndex tile : st->airport) {
 					if (st->TileBelongsToAirport(tile) && !::IsHangar(tile)) return tile;

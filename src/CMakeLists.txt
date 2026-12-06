@@ -109,6 +109,12 @@ add_files(
     cargoaction.h
     cargomonitor.cpp
     cargomonitor.h
+    passenger_forecast.cpp
+    passenger_journey.cpp
+    passenger_query.cpp
+    passenger_query.h
+    passenger_query_topology.cpp
+    passenger_query_topology.h
     cargopacket.cpp
     cargopacket.h
     cargotype.cpp
@@ -675,6 +681,9 @@ add_files(
     tunnel_map.h
     tunnelbridge.h
     tunnelbridge_cmd.cpp
+    underground_road.cpp
+    underground_road.h
+    underground_road_cmd.h
     tunnelbridge_cmd.h
     tunnelbridge_map.h
     unit_conversion.h

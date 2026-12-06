@@ -1,0 +1,316 @@
+/*
+ * This file is part of OpenTTD.
+ * OpenTTD is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 2.
+ * OpenTTD is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+ * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
+ */
+
+/** @file passenger_journey.h Forecast passenger train calls in simulation time. */
+#ifndef PASSENGER_JOURNEY_H
+#define PASSENGER_JOURNEY_H
+
+#include "cargopacket.h"
+#include "vehicle_type.h"
+#include "order_type.h"
+#include "station_type.h"
+#include "cargo_type.h"
+#include "3rdparty/robin_hood/robin_hood.h"
+#include <vector>
+#include <optional>
+#include <map>
+#include <memory>
+
+struct PassengerJourney {
+	VehicleID train = VehicleID::Invalid();
+	StationID alight = StationID::Invalid();
+	bool boarding_now = false;
+	int64_t arrival = 0;
+	int64_t alternative_arrival = -1;
+	VehicleOrderID board_order = INVALID_VEH_ORDER_ID;
+	uint8_t visit = 0;
+	int32_t quoted_fare = -1;
+	std::vector<uint32_t> quoted_shares;
+
+	StationID bus_via = StationID::Invalid();
+	OrderListID schedule = OrderListID::Invalid(); ///< Plan at the booked departure.
+	uint32_t quoted_distance = 0;
+	bool quoted_pending = false;
+};
+
+/** Available passenger places on each successive order-to-order section of a train. */
+class PassengerSeatInventory {
+	struct TrainSeats {
+		std::vector<uint32_t> remaining;
+		robin_hood::unordered_flat_map<uint32_t, uint> retained; ///< Lookup only. Ticket priority is determined by issue order.
+		uint64_t last_issue = 0;
+		bool has_shortfall = false;
+	};
+	std::map<VehicleID, TrainSeats> trains;
+	std::map<VehicleID, uint> capacities;
+	uint64_t revision = 0; ///< Bumped whenever seats are taken or released.
+	TrainSeats &Get(VehicleID train);
+public:
+	uint64_t Revision() const { return this->revision; }
+	uint Capacity(const Vehicle &train);
+	uint Room(VehicleID train, VehicleOrderID call, uint8_t visit, StationID alight);
+	uint FirstFullSection(VehicleID train, uint start);
+	uint SectionRoom(VehicleID train, uint start, uint end);
+	uint FirstKnownFullSection(VehicleID train, uint start) const;
+	void Use(VehicleID train, VehicleOrderID call, uint8_t visit, StationID alight, uint count);
+	uint64_t NextIssue(VehicleID train) { return ++this->Get(train).last_issue; }
+	uint Retained(const CargoPacket &packet);
+	bool Cancel(const CargoPacket &packet, bool station_sale);
+	CargoPacket *ExtendReservation(CargoPacket &packet, StationID stop, uint start, uint end);
+};
+
+struct PassengerRouteHint;
+
+struct PassengerQueryLeg {
+	VehicleID vehicle;
+	StationID from, to;
+	std::string number;
+	int64_t departure, arrival;
+	uint seats;
+	bool bus;
+	std::string last_number; ///< Number leaving the final intermediate stop.
+	bool estimated_seats = false; ///< Seats mapped from a later timetable cycle, not captured directly.
+	std::vector<StationID> via{}; ///< Stops passed between boarding and alighting, consecutive repeats removed.
+};
+
+struct PassengerQueryFareSegment {
+	size_t carrier = 0;
+	uint distance = 0;
+	uint64_t travel_time = 0;
+};
+
+struct PassengerQueryRoute {
+	std::vector<PassengerQueryLeg> legs;
+	int32_t fare = -1;
+	/** Carrier index, polyline distance, and travel time for each leg, priced on the game thread. */
+	std::vector<PassengerQueryFareSegment> fare_segments{};
+};
+
+class PassengerServices {
+	struct Call {
+		StationID station;
+		int64_t arrival, departure;
+		bool board, alight, must_leave, boarding_now, deliver;
+		VehicleOrderID order;
+		int dispatch_schedule, dispatch_slot;
+		bool timed;
+		uint8_t visit;
+		uint32_t headway; ///< Observed bus interval in the absence of a fixed departure.
+		uint section; ///< Order offset in this train's forecast.
+		OrderListID schedule; ///< Plan this departure was sold against.
+		std::string number; ///< Public service number resolved by the shared forecast.
+		int64_t exclusive_slot_tick; ///< Absolute dispatch time, or -1 for unrestricted departures.
+		int64_t slot_ready; ///< Expected readiness at the dispatch order, before waiting for the slot.
+		int64_t travel_time_cum = 0; ///< Cumulative scheduled/measured travel ticks (excluding wait time).
+		uint32_t untimed_travel_steps = 0; ///< Steps without explicit timetabled travel time.
+		uint32_t unmeasured_travel_steps = 0; ///< Steps without any recorded travel time.
+	};
+	struct Service {
+		VehicleID train;
+		std::vector<Call> calls;
+		bool priced = false;
+	};
+	static std::string PublicNumber(const Vehicle &vehicle, const Call &call);
+	static Service ForecastService(const Vehicle *vehicle, CargoType cargo);
+	PassengerSeatInventory *inventory;
+	struct BoardingCall {
+		size_t service, call;
+		mutable size_t next_visit = SIZE_MAX;
+		size_t NextVisit(const std::vector<Call> &calls) const;
+	};
+	struct RouteDistances {
+		robin_hood::unordered_flat_map<OrderListID, std::vector<uint64_t>> plans;
+		uint64_t Between(const Call &board, const Call &end);
+	};
+	struct Timetable {
+		RouteDistances distances;
+		std::vector<Service> services;
+		size_t stations = 0; ///< Stations the plan index covers.
+		std::vector<bool> served; ///< A passenger plan calls at this station.
+		std::vector<std::vector<BoardingCall>> boardings;
+		std::vector<bool> expanded;
+		std::vector<bool> indexed_stations;
+		/** Departures were appended to this station since its list was last pruned. */
+		std::vector<bool> station_stale;
+		/** Monotone reach mask for this tick. Once a plan can serve a waiting
+		 * destination it stays usable, so cached station lists never need to be
+		 * discarded when another origin asks for a different mask. */
+		std::vector<bool> reach_useful;
+		/** Bumped when the mask widens; cached station lists key on it. */
+		uint64_t mask_version = 0;
+		/** Mask version each station list was built under. */
+		std::vector<uint64_t> station_mask;
+		explicit Timetable();
+		const std::vector<BoardingCall> &At(StationID station);
+	};
+	static std::shared_ptr<Timetable> _tick_timetable;
+	static uint64_t _tick_timetable_tick;
+	std::shared_ptr<Timetable> timetable;
+	struct RideSection {
+		VehicleID train;
+		uint start, end;
+		size_t previous;
+		const Call *board;
+		const Call *end_call;
+		bool priced; ///< Any leg of this itinerary has a custom tariff.
+		uint64_t total_distance = UINT64_MAX; ///< Calculated only for competing routes with similar arrival times.
+	};
+	int32_t Quote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares = nullptr, uint32_t *distance = nullptr, bool *pending = nullptr) const;
+	int32_t ComputeQuote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares, uint32_t *distance, bool *pending) const;
+	/** A fare depends only on the itinerary and its endpoints, never on how many
+	 * seats this sale has already sold, so it is resolved once per route. */
+	struct FareQuote {
+		int32_t fare = -1;
+		uint32_t distance = UINT32_MAX;
+		bool has_shares = false;
+		bool pending = false;
+		std::vector<uint32_t> shares;
+	};
+	mutable std::map<std::tuple<StationID, StationID, size_t>, FareQuote> fare_quotes;
+	mutable std::vector<RideSection> ride_sections;
+	uint64_t RouteLength(size_t route) const;
+	struct Connection {
+		VehicleID train = VehicleID::Invalid();
+		StationID alight = StationID::Invalid();
+		int64_t arrival = -1;
+		const Call *board = nullptr;
+		uint rides = 0;
+		uint stops = 0;
+		size_t route = 0;
+		int64_t alternative_arrival = -1;
+		int32_t quoted_fare = -1;
+		size_t fastest_route = 0; ///< The arrival used to set this destination's time budget must also be feasible.
+	};
+	struct Destination {
+		Connection selected;
+		std::vector<Connection> nearby;
+		int64_t close_limit = -1;
+		std::pair<VehicleID, StationID> fastest_leg;
+		int64_t fastest_arrival = -1, other_arrival = -1;
+	};
+	/** A station sale shares the longer itineraries across all waiting destinations. */
+	struct ConnectionSet {
+		std::map<StationID, Destination> destinations;
+		/** Resolved answers per (destination, held); a null pointer records "no journey". */
+		robin_hood::unordered_flat_map<uint32_t, const Connection *> resolved;
+	};
+	mutable std::map<std::pair<StationID, bool>, ConnectionSet> connections;
+	/** Single-ride connections enumerated by the full search for one origin.
+	 * An interchange probe only asks whether a first leg exists, which the
+	 * full search has already answered for every station it reached. */
+	struct OneRide {
+		std::vector<Connection> legs; ///< Best one-ride connection per station.
+		std::map<StationID, Connection> resolved;
+	};
+	mutable std::map<StationID, OneRide> one_ride;
+	/** Seat revision each connection cache was validated against. */
+	mutable std::map<std::pair<StationID, bool>, uint64_t> connection_revision;
+	/** First section known to have no room left, per train. A full section only
+	 * vetoes the itinerary that hit it, so the rebuilt search skips just this
+	 * stretch instead of rediscovering it. */
+	mutable robin_hood::unordered_flat_map<uint16_t, uint> banned_sections;
+	mutable std::map<std::pair<StationID, StationID>, Connection> prepaid_alternatives;
+	mutable std::map<std::pair<StationID, StationID>, std::vector<Connection>> fare_offers;
+	enum class Demand : uint8_t { None, Prepaid, NeedsQuote };
+	mutable std::map<StationID, std::vector<Demand>> waiting_destinations;
+	struct Query {
+		int64_t earliest;
+		std::vector<size_t> routes;
+	};
+	const Connection *FindConnection(StationID from, StationID to, bool interchange_only, bool held = false, Query *query = nullptr) const;
+public:
+	explicit PassengerServices(PassengerSeatInventory *inventory = nullptr);
+	PassengerServices(PassengerSeatInventory &inventory, const PassengerServices &forecast) : inventory(&inventory), timetable(forecast.timetable) {}
+	static void ClearTickTimetable(); ///< Drop the per-tick forecast snapshot after an order/timetable edit.
+	static std::optional<int64_t> DepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit);
+	bool SelectedRouteIsFull(StationID from, StationID to, bool interchange, PassengerSeatInventory &seats, bool held = false) const;
+	void ClearConnections() const { this->connections.clear(); this->prepaid_alternatives.clear(); this->fare_offers.clear(); this->fare_quotes.clear(); this->ride_sections.clear(); this->one_ride.clear(); this->connection_revision.clear(); }
+
+	bool Serves(StationID station) const { return station.base() < this->timetable->stations && this->timetable->served[station.base()]; }
+	bool HasItinerary(StationID from, StationID to) const { return this->Serves(to) && this->FindConnection(from, to, false, true) != nullptr; }
+	PassengerJourney Choose(StationID from, StationID to, std::string *service_number = nullptr, bool interchange_only = false, PassengerRouteHint *hint = nullptr, bool held = false) const;
+	class ReplayCache {
+		RouteDistances distances;
+		std::map<std::pair<VehicleID, VehicleOrderID>, bool> shared_departures;
+		std::map<VehicleID, Service> services;
+		bool CanSellSharedDeparture(const Vehicle &vehicle, const Call &board);
+		const Service &GetService(const Vehicle &v, bool refresh = false);
+	public:
+		std::string_view BookedNumber(const PassengerTicket &ticket, StationID station);
+		PassengerJourney Choose(const PassengerRouteHint &hint, StationID from, PassengerSeatInventory &seats, std::string &number, bool station_sale);
+	};
+};
+
+/** A private, lazy snapshot for one station loading pass, shared by all its coaches. */
+struct PassengerBoarding {
+	StationID station;
+	PassengerSeatInventory inventory;
+	PassengerServices::ReplayCache replays;
+	std::optional<PassengerServices> services;
+	std::optional<PassengerServices> limited;
+	std::map<StationID, PassengerTicket> tickets;
+	std::map<StationID, PassengerTicket> interchange_tickets;
+	std::map<StationID, PassengerTicket> prepaid_tickets;
+	/** For each passenger origin, the first rail leg on an unrestricted flow path to each destination. */
+	std::map<StationID, std::map<StationID, StationID>> interchange_by_origin;
+	std::vector<StationID> onward_hops;
+	struct LaterStop { StationID station; uint offset; bool deliver; };
+	std::map<std::tuple<VehicleID, VehicleOrderID, StationID>, std::vector<LaterStop>> later_stops;
+	struct OnwardSearch {
+		std::vector<uint16_t> distance;
+		std::vector<uint16_t> queue;
+		size_t cursor = 0;
+	};
+	std::map<StationID, OnwardSearch> onward_distances;
+	uint OnwardDistance(StationID from, StationID to, uint max_hops);
+	LaterStop BetterInterchange(const PassengerTicket &ticket, StationID destination, uint &start);
+	PassengerTicket extended_ticket;
+	const PassengerTicket &FallbackTicket(StationID stop, StationID destination);
+	robin_hood::unordered_flat_map<uint64_t, bool> valid_rides;
+	/** One boarding pass may inspect the same packet for several coaches. Skip
+	 * the repeat while the ticket and the seat inventory are unchanged. */
+	robin_hood::unordered_flat_map<uint64_t, uint64_t> checked_noop;
+	bool IsTicketValid(const PassengerTicket &ticket, StationID destination);
+	void InvalidateSeatChoices(bool reopened = false);
+	const PassengerTicket &TicketFor(StationID stop, bool interchange, bool held = false);
+	const PassengerTicket &NextLeg(const CargoPacket &packet);
+	StationID FindInterchange(StationID origin, StationID destination);
+	StationID FindOnwardHop(StationID destination);
+	bool station_sale = false;
+	/** Background sales may stop after a fixed number of groups to bound the
+	 * per-tick cost. An arrival sale is never sliced: boarding must see a
+	 * fully priced platform. */
+	bool sliced = false;
+	explicit PassengerBoarding(StationID station, bool station_sale = false) : station(station), station_sale(station_sale) {}
+	CargoPacket *CheckTicket(CargoPacket &packet, bool review_only = false);
+};
+
+void SellWaitingPassengerTickets(Station &station, bool background = true);
+Station *NextPassengerSale();
+void RefreshEditedDepartureTickets(OrderListID schedule, VehicleOrderID call, const Order &order);
+void FollowPassengerSchedule(VehicleID previous, const Train *successor);
+bool IsPassengerTerminal(const Station &station);
+uint PassengerFareDistance(const Station &from, const Station &to);
+uint PassengerFareAgingPeriod(const Vehicle *v);
+struct PassengerBookedLeg {
+	uint32_t distance = 0;
+	uint64_t travel_time = 0; ///< Sum of travel_time (excluding wait_time); 0 if not all steps measured.
+	bool timetabled = false;  ///< Every movement step along this leg has an explicit timetabled travel_time > 0.
+	bool measured = false;    ///< Every movement step along this leg has travel_time > 0.
+};
+
+std::optional<PassengerBookedLeg> PassengerBookedLegInfo(const Vehicle &v, VehicleOrderID call, StationID from, StationID to);
+std::optional<uint32_t> PassengerBookedDistance(const Vehicle &v, VehicleOrderID call, StationID from, StationID to);
+std::optional<Money> EstimatePassengerLegFare(const Vehicle &train, VehicleOrderID call, const Station &from, const Station &to);
+bool IsPassengerBoardingAt(const Vehicle &vehicle, StationID station);
+bool PassengerLoadingOpen(const Vehicle &vehicle);
+void RequestOnwardPassengerSale(Station &station);
+void ReleaseMissedPassengerTickets(const Vehicle &train, StationID station);
+void CancelSkippedPassengerCalls(const Vehicle &train, VehicleOrderID next);
+bool CanBoardPassengerBus(const Vehicle &vehicle, const PassengerTicket &plan, CargoType cargo, bool final_stop);
+bool CanContinuePassengerLeg(const Vehicle &vehicle, StationID alight, CargoType cargo);
+#endif

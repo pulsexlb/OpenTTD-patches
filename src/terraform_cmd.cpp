@@ -19,6 +19,8 @@
 #include "company_func.h"
 #include "landscape_cmd.h"
 #include "terraform_cmd.h"
+#include "underground_rail.h"
+#include "underground_road.h"
 #include "tile_cmd.h"
 #include "core/backup_type.hpp"
 
@@ -36,6 +38,7 @@ typedef btree::btree_map<TileIndex, int> TileIndexToHeightMap;
 
 /** State of the terraforming. */
 struct TerraformerState {
+	std::optional<int> underground_level;
 	TileIndexSet dirty_tiles;                ///< The tiles that need to be redrawn.
 	TileIndexToHeightMap tile_to_new_height; ///< The tiles for which the height has changed.
 };
@@ -50,7 +53,8 @@ struct TerraformerState {
 static int TerraformGetHeightOfTile(const TerraformerState *ts, TileIndex tile)
 {
 	TileIndexToHeightMap::const_iterator it = ts->tile_to_new_height.find(tile);
-	return it != ts->tile_to_new_height.end() ? it->second : TileHeight(tile);
+	if (it != ts->tile_to_new_height.end()) return it->second;
+	return ts->underground_level ? GetUndergroundCorner(*ts->underground_level, tile) : TileHeight(tile);
 }
 
 /**
@@ -106,7 +110,8 @@ static CommandCost TerraformTileHeight(TerraformerState *ts, TileIndex tile, int
 	assert(tile < Map::Size());
 
 	/* Check range of destination height */
-	if (height < 0) return CommandCost(STR_ERROR_ALREADY_AT_SEA_LEVEL);
+	if (height < (ts->underground_level ? -16 : 0)) return CommandCost(STR_ERROR_ALREADY_AT_SEA_LEVEL);
+	if (ts->underground_level && std::abs(height - *ts->underground_level) > 1) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
 	if (height > _settings_game.construction.map_height_limit) return CommandCost(STR_ERROR_TOO_HIGH);
 
 	/*
@@ -405,4 +410,95 @@ CommandCost CmdLevelLand(DoCommandFlags flags, TileIndex tile, TileIndex start_t
 	}
 
 	return had_success ? cost : last_error;
+}
+
+/** Use the same corner propagation and area selection as surface terraforming. */
+CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex start, bool diagonal, LevelMode mode, int16_t level)
+{
+	if (!IsValidTile(start) || !IsValidTile(end) || level < -16 || level > _settings_game.construction.map_height_limit ||
+			(mode != LevelMode::Raise && mode != LevelMode::Lower && mode != LevelMode::Level)) return CMD_ERROR;
+	TerraformerState ts;
+	ts.underground_level = level;
+	const int target = GetUndergroundCorner(level, start) + (mode == LevelMode::Raise) - (mode == LevelMode::Lower);
+	CommandCost total(ExpensesType::Construction);
+	for (OrthogonalOrDiagonalTileIterator it(end, start, diagonal); *it != INVALID_TILE; ++it) {
+		if (TerraformGetHeightOfTile(&ts, *it) == target) continue;
+		auto cost = TerraformTileHeight(&ts, *it, target);
+		if (cost.Failed()) return cost;
+		total.AddCost(cost.GetCost());
+	}
+	if (ts.tile_to_new_height.empty()) return CommandCost(STR_ERROR_ALREADY_LEVELLED);
+	Company *company = Company::GetIfValid(_current_company);
+	if (company != nullptr && GB(company->terraform_limit, 16, 16) < ts.tile_to_new_height.size()) return CommandCost(STR_ERROR_TERRAFORM_LIMIT_REACHED);
+	std::vector<std::pair<BuriedTrack, BuriedTrack>> moves;
+	std::vector<BuriedTrackMap::key_type> redundant_grades;
+	std::vector<std::pair<BuriedRoadMap::key_type, BuriedRoad>> road_moves;
+	for (TileIndex tile : ts.dirty_tiles) {
+		if (!IsValidTile(tile) || TileX(tile) >= Map::MaxX() || TileY(tile) >= Map::MaxY()) return CMD_ERROR;
+		const auto [slope, low] = GetTileSlopeGivenHeight(TerraformGetHeightOfTile(&ts, tile),
+				TerraformGetHeightOfTile(&ts, TileAddXY(tile, 1, 0)), TerraformGetHeightOfTile(&ts, TileAddXY(tile, 0, 1)),
+				TerraformGetHeightOfTile(&ts, TileAddXY(tile, 1, 1)));
+		const int high = low + GetSlopeMaxZ(slope);
+		if (GetTileZ(tile) <= high || _unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
+		const auto old_ground = GetUndergroundGround(level, tile);
+		auto old = FindBuriedTile(old_ground.second, tile);
+		const auto old_road = FindBuriedRoadTile(old_ground.second, tile);
+		for (int z = std::min({int(level), low, old_ground.second}); z <= std::max({int(level), high, old_ground.second + int(GetSlopeMaxZ(old_ground.first))}); ++z) {
+			if (IsTunnelInWay(tile, z, ITIWF_IGNORE_BURIED_TRACK)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+			auto other = FindBuriedTile(z, tile);
+			if (other != _buried_tracks.end() && other != old) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+			/* A road on any level the edit touches is in the way, whether rail or road is being moved. */
+			auto other_road = FindBuriedRoadTile(z, tile);
+			if (other_road != _buried_roads.end() && other_road != old_road) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+		}
+		if (old == _buried_tracks.end() && old_road == _buried_roads.end()) continue;
+		if (old_road != _buried_roads.end()) {
+			/* The road follows the new terrain shape exactly as a buried track does. */
+			if (old_road->second.owner != _current_company.base()) return CMD_ERROR;
+			if (old_road->second.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
+			BuriedRoad to = old_road->second;
+			to.level = static_cast<int16_t>(low);
+			to.uphill = GetInclinedSlopeDirection(slope);
+			if (slope != SLOPE_FLAT && (to.uphill == DiagDirection::Invalid ||
+					(to.bits && to.bits != DiagDirToRoadBits(to.uphill).base()))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+			road_moves.emplace_back(old_road->first, to);
+			if (old == _buried_tracks.end()) continue;
+		}
+		const BuriedTrack &from = old->second;
+		/* Older saves kept a trackless copy of the grade after demolishing rail.
+		 * The shared corners already describe it, so it cannot constrain this edit. */
+		if (from.bits == 0 && from.level == old_ground.second && from.uphill == GetInclinedSlopeDirection(old_ground.first)) {
+			redundant_grades.push_back(old->first);
+			continue;
+		}
+		if (from.owner != _current_company.base()) return CMD_ERROR;
+		if (from.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+		BuriedTrack to = from;
+		to.level = low;
+		to.uphill = GetInclinedSlopeDirection(slope);
+		if (slope != SLOPE_FLAT && (to.uphill == DiagDirection::Invalid ||
+				(to.bits && to.bits != TrackToTrackBits(DiagDirToDiagTrack(to.uphill))))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+		moves.emplace_back(from, to);
+	}
+	if (flags.Test(DoCommandFlag::Execute)) {
+		if (company != nullptr) company->terraform_limit -= uint32_t(ts.tile_to_new_height.size()) << 16;
+		for (const auto &[tile,height] : ts.tile_to_new_height) {
+			if (height == level) _underground_corners.erase({level, tile});
+			else _underground_corners[{level, tile}] = height;
+		}
+		for (const auto &key : redundant_grades) _buried_tracks.erase(key);
+		for (const auto &[from,to] : moves) {
+			_buried_tracks.erase({from.level, from.tile});
+			if (to.bits || to.uphill != DiagDirection::Invalid) _buried_tracks[{to.level, to.tile}] = to;
+		}
+		for (const auto &[key,to] : road_moves) {
+			_buried_roads.erase(key);
+			if (to.bits || to.uphill != DiagDirection::Invalid) _buried_roads[{to.level, to.tile}] = to;
+		}
+		if (!moves.empty()) NotifyBuriedTrackLayoutChange();
+		if (!road_moves.empty()) NotifyBuriedRoadLayoutChange();
+		MarkAllViewportMapLandscapesDirty();
+		MarkWholeScreenDirty();
+	}
+	return total;
 }

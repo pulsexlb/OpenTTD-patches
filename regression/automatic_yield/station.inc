@@ -83,7 +83,11 @@ void StationRouteTick()
  if(TileY(demo_slow->tile)==42&&!entered){entered=true;fprintf(demo_log,"STATION ENTER %u\n",n);}
  /* Conventional PBS commits a shorter approach: start the contender early
   * enough to register before the slow train reserves its last siding fork. */
- if(!started&&((mode=="station-same"&&n==700)||(mode=="station-priority"&&n==(_settings_game.vehicle.train_braking_model==TBM_REALISTIC?800u:500u))||(mode!="station-same"&&mode!="station-priority"&&entered&&TileX(demo_slow->tile)>=62))){
+ /* Align the two scheduled trains at the feeder approach. Signal sighting
+  * changes the travel time to this point under realistic braking. */
+ const bool priority_start = _settings_game.vehicle.train_braking_model == TBM_REALISTIC
+     ? TileX(demo_slow->GetMovingFront()->tile) >= 42 : n == 500;
+ if(!started&&((mode=="station-same"&&n==700)||(mode=="station-priority"&&priority_start)||(mode!="station-same"&&mode!="station-priority"&&entered&&TileX(demo_slow->tile)>=62))){
   DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,demo_fast->index,true),"start following station express");started=true;fprintf(demo_log,"STATION START_FAST %u\n",n);
  }
  if(demo_slow->current_order.IsAnyLoadingType()&&!slow_work){slow_work=true;fprintf(demo_log,"STATION SLOW_LOADING %u\n",n);}

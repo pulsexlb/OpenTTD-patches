@@ -8,6 +8,7 @@
 /** @file signal.cpp Functions related to rail signals updating. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
 #include "debug.h"
 #include "station_map.h"
 #include "tunnelbridge_map.h"
@@ -662,6 +663,7 @@ static uint8_t GetSignalledTunnelBridgeEntranceForwardAspect(TileIndex tile, Til
 	if (IsBridge(tile)) {
 		uint8_t aspect = 0;
 		for (uint i = 0; i < signal_count; i++) {
+			if (!IsTunnelBridgeMiddleSignalPosition(tile, (i + 1) * spacing)) continue;
 			if (GetBridgeEntranceSimulatedSignalState(tile, i) == SignalState::Green) {
 				aspect++;
 			} else {
@@ -1050,8 +1052,8 @@ static void UpdateSignalsAroundSegment(SigInfo info)
 }
 
 
-/** Reset all sets after one set overflowed */
-static inline void ResetSets()
+/** Discard queued block updates, including entries left after an overflow. */
+void ResetSignalUpdateSets()
 {
 	_tbuset.Reset();
 	_tbpset.Reset();
@@ -1126,6 +1128,9 @@ static SigSegState UpdateSignalsInBuffer(Owner owner)
 				[[fallthrough]];
 
 			default:
+				/* A structure-centre update has no adjacent side. The structure
+				 * may have been removed or replaced before the buffer is drained. */
+				if (dir == DiagDirection::Invalid) continue;
 				/* jump to next tile */
 				tile = tile + TileOffsByDiagDir(dir);
 				dir = ReverseDiagDir(dir);
@@ -1154,7 +1159,7 @@ static SigSegState UpdateSignalsInBuffer(Owner owner)
 
 		/* do not do anything when some buffer was full */
 		if (info.flags & SF_FULL) {
-			ResetSets(); // free all sets
+			ResetSignalUpdateSets();
 			break;
 		}
 
@@ -1420,12 +1425,10 @@ static void RefreshBridgeOnExitAspectChange(TileIndex entrance, TileIndex exit)
 	const TileIndexDiffC offset = TileIndexDiffCByDiagDir(GetTunnelBridgeDirection(entrance));
 	const TileIndexDiff diff = TileDiffXY(offset.x * simulated_wormhole_signals, offset.y * simulated_wormhole_signals);
 	const uint signal_count = bridge_length / simulated_wormhole_signals;
-	if (signal_count == 0) return;
-	TileIndex tile = entrance + ((int)signal_count * diff);
-	const uint redraw_count = std::min<uint>(_extra_aspects, signal_count);
-	for (uint i = 0; i < redraw_count; i++) {
-		MarkSingleBridgeSignalDirty(tile, entrance);
-		tile -= diff;
+	for (uint offset = signal_count * simulated_wormhole_signals, redraw_count = 0; offset > 0 && redraw_count < _extra_aspects; offset -= simulated_wormhole_signals) {
+		if (!IsTunnelBridgeMiddleSignalPosition(entrance, offset)) continue;
+		MarkSingleBridgeSignalDirty(entrance + (static_cast<int>(offset / simulated_wormhole_signals) * diff), entrance);
+		++redraw_count;
 	}
 }
 
@@ -1715,11 +1718,11 @@ void DetermineCombineNormalShuntModeWithLookahead(Train *v, TileIndex tile, Trac
 				const TraceRestrictProgram *prog = GetExistingTraceRestrictProgram(tile, TrackdirToTrack(trackdir));
 				if (prog != nullptr && prog->actions_used_flags & TRPAUF_CMB_SIGNAL_MODE_CTRL) {
 					TraceRestrictProgramResult out;
-					TraceRestrictProgramInput input(tile, trackdir, [](const Train *v, const void *, TraceRestrictPBSEntrySignalAuxField mode) {
+					TraceRestrictProgramInput input(tile, trackdir, [](const Train *v, const void *, TraceRestrictPBSEntrySignalAuxField mode) -> TraceRestrictPreviousSignal {
 						if (mode == TRPESAF_RES_END_TILE) {
-							return v->lookahead->reservation_end_tile;
+							return {v->lookahead->reservation_end_tile};
 						} else {
-							return INVALID_TILE;
+							return {};
 						}
 					}, nullptr);
 					if (have_orders && (prog->actions_used_flags & TRPAUF_ORDER_CONDITIONALS)) {
@@ -1888,6 +1891,9 @@ static bool RemapNewSignalStyles(const std::array<NewSignalStyleMapping, MAX_NEW
 
 	auto populate_usage_table = [&]() {
 		usage_table_populated = true;
+		for (const auto &[key, rail] : _buried_tracks) {
+			for (auto style : rail.signal_styles) if (style != 0) usage_table[style - 1] = true;
+		}
 
 		const uint32_t map_size = Map::Size();
 		for (TileIndex t(0); t < map_size; t++) {
@@ -1947,6 +1953,12 @@ static bool RemapNewSignalStyles(const std::array<NewSignalStyleMapping, MAX_NEW
 
 	bool signal_remapped = false;
 	if (do_remap) {
+		for (auto &[key, rail] : _buried_tracks) {
+			for (auto &style : rail.signal_styles) {
+				signal_remapped |= style != remap_table[style];
+				style = remap_table[style];
+			}
+		}
 		const uint32_t map_size = Map::Size();
 		for (TileIndex t(0); t < map_size; t++) {
 			if (IsTileType(t, TileType::Railway) && HasSignals(t)) {

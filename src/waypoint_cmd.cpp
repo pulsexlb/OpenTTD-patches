@@ -49,7 +49,9 @@
 void Waypoint::UpdateVirtCoord()
 {
 	if (IsHeadless()) return;
-	Point pt = RemapCoords2(TileX(this->xy) * TILE_SIZE, TileY(this->xy) * TILE_SIZE);
+	Point pt = this->bridge_ramp == INVALID_TILE || !this->IsInUse() ?
+			RemapCoords2(TileX(this->xy) * TILE_SIZE, TileY(this->xy) * TILE_SIZE) :
+			RemapCoords(TileX(this->xy) * TILE_SIZE, TileY(this->xy) * TILE_SIZE, GetBridgePixelHeight(this->bridge_ramp));
 	if (_viewport_sign_kdtree_valid && this->sign.kdtree_valid()) _viewport_sign_kdtree.Remove(ViewportSignKdtreeItem::MakeWaypoint(this->index));
 
 	auto params = MakeParameters(this->index);
@@ -79,13 +81,13 @@ void Waypoint::MoveSign(TileIndex new_xy)
  * @param cid previous owner of the waypoint
  * @return the deleted nearby waypoint
  */
-static Waypoint *FindDeletedWaypointCloseTo(TileIndex tile, StringID str, CompanyID cid, bool is_road)
+Waypoint *FindDeletedWaypointCloseTo(TileIndex tile, StringID str, CompanyID cid, bool is_road, TileIndex bridge_ramp)
 {
 	Waypoint *best = nullptr;
 	uint thres = 8;
 
 	for (Waypoint *wp : Waypoint::Iterate()) {
-		if (!wp->IsInUse() && wp->string_id == str && wp->owner == cid && HasBit(wp->waypoint_flags, WPF_ROAD) == is_road) {
+		if (!wp->IsInUse() && wp->bridge_ramp == bridge_ramp && wp->string_id == str && wp->owner == cid && HasBit(wp->waypoint_flags, WPF_ROAD) == is_road) {
 			uint cur_dist = DistanceManhattan(tile, wp->xy);
 
 			if (cur_dist < thres) {
@@ -269,7 +271,7 @@ CommandCost CmdBuildRailWaypoint(DoCommandFlags flags, TileIndex start_tile, Axi
 
 	if (wp != nullptr) {
 		/* Reuse an existing waypoint. */
-		if (HasBit(wp->waypoint_flags, WPF_ROAD)) return CMD_ERROR;
+		if (HasBit(wp->waypoint_flags, WPF_ROAD) || wp->bridge_ramp != INVALID_TILE) return CMD_ERROR;
 		if (wp->owner != _current_company) return CommandCost(STR_ERROR_TOO_CLOSE_TO_ANOTHER_WAYPOINT);
 
 		/* Check if we want to expand an already existing waypoint. */
@@ -689,12 +691,18 @@ CommandCost CmdMoveWaypointName(DoCommandFlags flags, StationID waypoint_id, Til
 	}
 
 	bool other_station = false;
-	/* Check if the tile is the base tile of another station */
-	ForAllStationsRadius(tile, 0, [&](BaseStation *st) {
-		if (st != nullptr) {
-			if (st != wp && st->xy == tile) other_station = true;
+	if (wp->bridge_ramp != INVALID_TILE) {
+		for (const auto *other : Waypoint::Iterate()) {
+			if (other != wp && other->IsInUse() && other->bridge_ramp == wp->bridge_ramp && other->xy == tile) {
+				other_station = true;
+				break;
+			}
 		}
-	});
+	} else {
+		ForAllStationsRadius(tile, 0, [&](BaseStation *st) {
+			if (st != nullptr && st != wp && st->xy == tile) other_station = true;
+		});
+	}
 	if (other_station) return CommandCost(STR_ERROR_SITE_UNSUITABLE);
 
 	if (flags.Test(DoCommandFlag::Execute)) {

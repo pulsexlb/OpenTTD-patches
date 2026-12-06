@@ -4116,6 +4116,7 @@ bool Aircraft::Tick()
 	if (this->IsHelicopter()) HandleHelicopterRotor(this);
 
 	this->current_order_time++;
+	if (!this->current_order.IsAnyLoadingType() && !(this->IsInExternalTrip() && this->GetExternalTripPhase() == ExternalTripPhase::Stopped)) this->travel_ticks++;
 	if (this->IsInExternalTrip()) { this->TickExternalTrip(); return true; }
 
 	for (uint i = 0; i != 2; i++) {

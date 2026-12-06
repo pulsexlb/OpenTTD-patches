@@ -16,6 +16,8 @@
 #include "../tunnelbridge_map.h"
 #include "../tunnelbridge.h"
 #include "../station_base.h"
+#include "../waypoint_base.h"
+#include "../underground_rail.h"
 #include "../settings_func.h"
 #include "../strings_func.h"
 #include "../network/network.h"
@@ -25,6 +27,7 @@
 
 #include "saveload.h"
 #include "saveload_buffer.h"
+#include "legacy_passenger_fare_sl.h"
 
 #include "table/strings.h"
 
@@ -36,8 +39,21 @@ void AfterLoadCompanyStats()
 	/* Reset infrastructure statistics to zero. */
 	for (Company *c : Company::Iterate()) c->infrastructure = {};
 
+	for (const auto &[key, track] : _buried_tracks) {
+		if (track.facility != UINT16_MAX) {
+			if (auto *owner = Company::GetIfValid(CompanyID{track.owner})) owner->infrastructure.station++;
+		}
+	}
+
+	for (const Waypoint *wp : Waypoint::Iterate()) {
+		if (auto *owner = Company::GetIfValid(wp->owner)) owner->infrastructure.station += wp->bridge_waypoint_tiles.size();
+	}
+
 	/* Collect airport count. */
 	for (const Station *st : Station::Iterate()) {
+		if (st->platform_bridge != INVALID_TILE && Company::IsValidID(st->owner)) {
+			Company::Get(st->owner)->infrastructure.station += st->bridge_platform_tiles.size();
+		}
 		if (st->facilities.Test(StationFacility::Airport) && Company::IsValidID(st->owner)) {
 			Company::Get(st->owner)->infrastructure.airport++;
 		}
@@ -445,6 +461,40 @@ public:
 	void LoadCheck(CompanyProperties *cprops) const override { this->Load(cprops); }
 };
 
+struct CompanyFareTemplatesHandler final : public TypedSaveLoadStructHandler<CompanyFareTemplatesHandler, CompanyProperties> {
+	using Seats = LegacyFareSeatsHandler<FareTemplate, [](FareTemplate &item) -> auto & { return item.legacy_seats; }>;
+
+	NamedSaveLoadTable GetDescription() const override
+	{
+		static const NamedSaveLoad description[] = {
+			NSLT("name", SLE_SSTR(FareTemplate, name, SLE_STR)),
+			NSLT("rate", SLE_VAR(FareTemplate, rate, SLE_UINT16)),
+			NSLT("rates", SLE_CONDARR_X(FareTemplate, legacy_rates, SLE_UINT16, std::tuple_size_v<LegacyFareTemplateRates>, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 12, 14))),
+			NSLT("legacy_rates", SLE_CONDARR_X(FareTemplate, legacy_rates, SLE_UINT16, std::tuple_size_v<LegacyFareTemplateRates>, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 16))),
+			NSLT_STRUCTLIST<Seats>("comfort_levels", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 12, 14)),
+			NSLT_STRUCTLIST<Seats>("legacy_seats", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 16)),
+		};
+		return description;
+	}
+
+	void Save(CompanyProperties *company) const override
+	{
+		SlSetStructListLength(company->fare_templates.size());
+		for (auto &item : company->fare_templates) SlObjectSaveFiltered(&item, this->GetLoadDescription());
+	}
+
+	void Load(CompanyProperties *company) const override
+	{
+		company->fare_templates.resize(SlGetStructListLength(FareTemplate::MAX_COUNT));
+		const bool old_fare_model = SlXvIsFeaturePresent(XSLFI_PASSENGER_DESTINATIONS, 12, 14);
+		for (auto &item : company->fare_templates) {
+			SlObjectLoadFiltered(&item, this->GetLoadDescription());
+			if (old_fare_model) item.rate = PassengerTariff::defaults[PassengerTariff::PerTile] + 1;
+		}
+	}
+	void LoadCheck(CompanyProperties *company) const override { this->Load(company); }
+};
+
 /* Save/load of companies */
 static const NamedSaveLoad _company_desc[] = {
 	NSL("name_2",                           SLE_VAR(CompanyProperties, name_2,                SLE_UINT32)),
@@ -455,6 +505,11 @@ static const NamedSaveLoad _company_desc[] = {
 	NSL("president_name_2",                 SLE_VAR(CompanyProperties, president_name_2,      SLE_UINT32)),
 	NSL("president_name",              SLE_CONDSSTR(CompanyProperties, president_name,        SLE_STR | SLF_ALLOW_CONTROL, SLV_84, SL_MAX_VERSION)),
 
+	NSL("passenger_tariff", SLE_CONDARR_X(CompanyProperties, legacy_passenger_tariff, SLE_UINT16, std::tuple_size_v<LegacyPassengerTariff>, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9, 14))),
+
+	NSL("passenger_tariff", SLE_CONDARR_X(CompanyProperties, passenger_tariff.values, SLE_UINT16, PassengerTariff::Fields, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 15))),
+
+	NSL("legacy_passenger_tariff", SLE_CONDARR_X(CompanyProperties, legacy_passenger_tariff, SLE_UINT16, std::tuple_size_v<LegacyPassengerTariff>, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 16))),
 	NSL("face",                             SLE_VAR(CompanyProperties, face.bits,             SLE_UINT32)),
 	NSLT("face_style",                     SLE_SSTR(CompanyProperties, face.style_label,      SLE_STR)),
 
@@ -516,6 +571,7 @@ static const NamedSaveLoad _company_desc[] = {
 	NSLT_STRUCTLIST<CompanyOldEconomyStructHandler>("old_economy"),
 	NSLT_STRUCTLIST<CompanyLiveriesStructHandler>("liveries"),
 	NSLT_STRUCTLIST<CompanyAllowListStructHandler>("allow_list"),
+	NSLT_STRUCTLIST<CompanyFareTemplatesHandler>("fare_templates", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 11)),
 	NSLT("allow_any", SLE_VAR(CompanyProperties, allow_any, SLE_BOOL)),
 };
 

@@ -4,6 +4,7 @@
 #include "tracerestrict_early_route.h"
 #include "tracerestrict_overtaking.h"
 #include "train.h"
+#include "underground_detector.h"
 #include "station_base.h"
 #include "station_map.h"
 #include "rail_map.h"
@@ -623,7 +624,9 @@ bool AutoYieldNativeStopNeedsApproach(const Train *v, uint16_t slot, TileIndex t
 
 void AutoYieldInvalidateNativeRoutes(TileIndex tile)
 {
+	AutoYieldTrackLayoutChanged();
 	if (!IsValidTile(tile)) return;
+	_underground_detector_approaches.clear();
 	/* Only trains with plans incur work on an actual layout command. A nearby
 	 * new connector can improve a valid old route too, so invalidate the local
 	 * corridor, not only an exactly deleted tile. Native reservations remain. */

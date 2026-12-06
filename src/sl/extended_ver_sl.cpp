@@ -42,6 +42,9 @@
 #include "extended_ver_sl.h"
 #include "../timetable.h"
 #include "../map_func.h"
+#include "../underground_reservation.h"
+#include "../underground_detector.h"
+#include "../tracerestrict.h"
 #include "../rev.h"
 #include "../strings_func.h"
 #include "../company_func.h"
@@ -91,7 +94,7 @@ static uint32_t saveSTC(const SlxiSubChunkInfo &info, bool dry_run);
 const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_VERSION_LABEL,                    XSCF_IGNORABLE_ALL,       1,   1, "version_label",                    saveVL,  loadVL,  nullptr          },
 	{ XSLFI_UPSTREAM_VERSION,                 XSCF_NULL,                2,   2, "upstream_version",                 saveUV,  loadUV,  nullptr          },
-	{ XSLFI_TRACE_RESTRICT,                   XSCF_NULL,               24,  24, "tracerestrict",                    nullptr, nullptr, "TRRM,TRRP,TRRS,TRRG,TRRB" },
+	{ XSLFI_TRACE_RESTRICT,                   XSCF_NULL,               25,  25, "tracerestrict",                    nullptr, nullptr, "TRRM,TRRP,TRRS,TRRG,TRRB" },
 	{ XSLFI_TRACE_RESTRICT_OWNER,             XSCF_NULL,                1,   1, "tracerestrict_owner",              nullptr, nullptr, nullptr          },
 	{ XSLFI_TRACE_RESTRICT_ORDRCND,           XSCF_NULL,                4,   4, "tracerestrict_order_cond",         nullptr, nullptr, nullptr          },
 	{ XSLFI_TRACE_RESTRICT_STATUSCND,         XSCF_NULL,                2,   2, "tracerestrict_status_cond",        nullptr, nullptr, nullptr          },
@@ -174,7 +177,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_ONE_WAY_DT_ROAD_STOP,             XSCF_NULL,                1,   1, "one_way_dt_road_stop",             nullptr, nullptr, nullptr          },
 	{ XSLFI_ONE_WAY_ROAD_BRIDGE,              XSCF_NULL,                1,   1, "one_way_road_bridge",              nullptr, nullptr, nullptr          },
 	{ XSLFI_ONE_WAY_ROAD_STATE,               XSCF_NULL,                1,   1, "one_way_road_state",               nullptr, nullptr, nullptr          },
-	{ XSLFI_VENC_CHUNK,                       XSCF_IGNORABLE_ALL,       0,   1, "venc_chunk",                       nullptr, nullptr, "VENC"           },
+	{ XSLFI_VENC_CHUNK,                       XSCF_IGNORABLE_ALL,       0,   2, "venc_chunk",                       nullptr, nullptr, "VENC"           },
 	{ XSLFI_ANIMATED_TILE_EXTRA,              XSCF_NULL,                2,   2, "animated_tile_extra",              nullptr, nullptr, nullptr          },
 	{ XSLFI_NEWGRF_INFO_EXTRA,                XSCF_NULL,                2,   2, "newgrf_info_extra",                nullptr, nullptr, nullptr          },
 	{ XSLFI_INDUSTRY_CARGO_ADJ,               XSCF_IGNORABLE_UNKNOWN,   2,   2, "industry_cargo_adj",               nullptr, nullptr, nullptr          },
@@ -265,7 +268,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 
 	{ XSLFI_ROAD_VEH_TRANSPORT,               XSCF_NULL,                4,   4, "road_veh_transport",               nullptr, nullptr, nullptr          },
 	{ XSLFI_CARGO_TYPES_128,                  XSCF_NULL,                1,   1, "cargo_types_128",                  nullptr, nullptr, nullptr          },
-	{ XSLFI_COUPLE_CLAIM_STATE,               XSCF_NULL,                3,   3, "couple_claim_state",               nullptr, nullptr, "CPLM"           },
+	{ XSLFI_COUPLE_CLAIM_STATE,               XSCF_NULL,                4,   4, "couple_claim_state",               nullptr, nullptr, "CPLM"           },
 	{ XSLFI_WEATHER,                          XSCF_NULL,                1,   1, "weather",                          nullptr, nullptr, "WTHR"           },
 	{ XSLFI_COUPLE_SEARCH_FAIL_CACHE,         XSCF_NULL,                1,   1, "couple_search_fail_cache",         nullptr, nullptr, "CSFC"           },
 	{ XSLFI_ORDER_LIST_GROUPS,               XSCF_NULL,                1,   1, "order_list_groups",               nullptr, nullptr, nullptr          },
@@ -273,7 +276,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_WAIT_COUPLE_TARGET,              XSCF_NULL,                1,   1, "wait_couple_target",              nullptr, nullptr, nullptr          },
 	{ XSLFI_COUPLE_CHECK_POINT,               XSCF_NULL,                1,   1, "couple_check_point",               nullptr, nullptr, nullptr          },
 	{ XSLFI_COUPLE_SPEED_FILTER,              XSCF_NULL,                3,   3, "couple_speed_filter",              nullptr, nullptr, nullptr          },
-	{ XSLFI_AUTOMATIC_YIELD,                 XSCF_NULL,               11,  11, "pxp_automatic_yield",              nullptr, nullptr, nullptr          },
+	{ XSLFI_AUTOMATIC_YIELD,                 XSCF_NULL,               11,  12, "pxp_automatic_yield",              nullptr, nullptr, nullptr          },
 	{ XSLFI_WAYPOINT_STOP, XSCF_NULL, 2, 2, "pxp_waypoint_stop", nullptr, nullptr, nullptr },
 	{ XSLFI_FIXED_SERVICE_NUMBER, XSCF_NULL, 2, 2, "pxp_fixed_service_number", nullptr, nullptr, nullptr },
 	{ XSLFI_AUTO_YIELD_ROUTE_PLAN,           XSCF_NULL,                1,   1, "pxp_auto_yield_route_plan",         nullptr, nullptr, nullptr          },
@@ -283,11 +286,17 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_WAIT_COUPLE_COMPANIES,          XSCF_NULL,                1,   1, "wait_couple_companies",            nullptr, nullptr, nullptr          },
 	{ XSLFI_WAIT_COUPLE_SLOT, XSCF_NULL, 1, 1, "wait_couple_slot", nullptr, nullptr, nullptr },
 	{ XSLFI_DECOUPLE_KEEP_LATENESS, XSCF_NULL, 1, 1, "decouple_keep_lateness", nullptr, nullptr, nullptr },
-	{ XSLFI_WAIT_COUPLE_CRITERIA, XSCF_NULL, 2, 2, "wait_couple_criteria", nullptr, nullptr, nullptr },
+	{ XSLFI_WAIT_COUPLE_CRITERIA, XSCF_NULL, 3, 3, "wait_couple_criteria", nullptr, nullptr, nullptr },
 	{ XSLFI_AIRCRAFT_ROLLING_RESERVATION,     XSCF_NULL,                9,   9, "aircraft_rolling_reservation",     nullptr, nullptr, nullptr          },
 	{ XSLFI_EXTERNAL_CONNECTIONS, XSCF_NULL, 19, 19, "external_connections", nullptr, nullptr, "EXCT,EXBR" },
 	{ XSLFI_AIRCRAFT_LANDING_BRAKE, XSCF_NULL, 1, 1, "aircraft_landing_brake", nullptr, nullptr, nullptr },
+	{ XSLFI_UNDERGROUND_RAIL, XSCF_NULL, 12, 20, "underground_rail", nullptr, nullptr, nullptr },
+	{ XSLFI_RAIL_TUNNEL_MIGRATION_STARTED, XSCF_IGNORABLE_UNKNOWN, 2, 2, "rail_tunnel_migration_started", nullptr, nullptr, "UTMR" },
+	{ XSLFI_BRIDGE_PLATFORMS, XSCF_NULL, 7, 7, "bridge_platforms", nullptr, nullptr, nullptr },
+		{ XSLFI_PASSENGER_DESTINATIONS, XSCF_NULL, 17, 17, "passenger_destinations", nullptr, nullptr, nullptr },
 	{ XSLFI_AIRPORT_GRF_TILES, XSCF_NULL, 3, 3, "airport_grf_tiles", nullptr, nullptr, nullptr },
+	{ XSLFI_UNDERGROUND_ROAD, XSCF_NULL, 1, 1, "underground_road", nullptr, nullptr, "BRSR,BRPT" },
+	{ XSLFI_BRIDGE_ROAD_STOP, XSCF_NULL, 1, 1, "bridge_road_stop", nullptr, nullptr, nullptr },
 };
 
 /**
@@ -370,6 +379,47 @@ void SlXvSetCurrentState()
 	for (const SlxiSubChunkInfo &info : _sl_xv_sub_chunk_infos) {
 		_sl_xv_feature_versions[info.index] = info.save_version;
 	}
+	if (std::ranges::none_of(_buried_tracks, [](const auto &item) { return std::ranges::any_of(item.second.signal_programs, [](uint32_t id) { return id != 0; }); })) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 11;
+	if (_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] == 11 && std::ranges::none_of(_buried_tracks, [](const auto &item) { return item.second.portal_mouth || item.second.facility != UINT16_MAX || std::ranges::any_of(item.second.signal_styles, [](uint8_t style) { return style != 0; }); })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 6;
+	}
+	if (_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] == 6 && std::none_of(_buried_tracks.begin(), _buried_tracks.end(), [](const auto &rail) { return rail.second.signals != 0; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = _underground_reservations.Claims().empty() ? 4 : 5;
+	}
+	for (const auto &[owner, claim] : _underground_reservations.Claims()) {
+		const auto gap = std::adjacent_find(claim.route.begin(), claim.route.end(), [](const auto &a, const auto &b) { return !b.Continues(a); });
+		if (gap != claim.route.end()) {
+			_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 13;
+			break;
+		}
+	}
+	/* Older readers require every buried signal program to have a single reference. */
+	if (std::ranges::any_of(_buried_tracks, [](const auto &item) {
+		for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
+			const auto *program = GetBuriedSignalProgram(item.second, track);
+			if (program != nullptr && program->GetReferenceCount() > 1) return true;
+		}
+		return false;
+	})) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 14;
+	if (std::ranges::any_of(_underground_reservations.Claims(), [](const auto &item) { return item.second.joined_exit != INVALID_TILE; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = std::ranges::any_of(_underground_reservations.Claims(), [](const auto &item) { return !item.second.earlier_exits.empty(); }) ? 16 : 15;
+	}
+	if (std::ranges::any_of(_underground_reservations.Claims(), [](const auto &item) { return !item.second.announced_entries.empty(); })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 17;
+	}
+	if (!_underground_detector_approaches.empty()) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 18;
+	for (const auto &[key, rail] : _buried_tracks) {
+		if (rail.legacy_signal == BuriedLegacySignal::Bidirectional) {
+			_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 20;
+			break;
+		}
+		if (rail.legacy_signal != BuriedLegacySignal::None) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 19;
+	}
+	for (const auto *slot : TraceRestrictSlot::Iterate()) {
+		if (slot->automatic_yield_level == INT16_MIN) continue;
+		_sl_xv_feature_versions[XSLFI_AUTOMATIC_YIELD] = 12;
+		break;
+	}
 	if (Map::SizeX() > 8192 || Map::SizeY() > 8192) {
 		_sl_xv_feature_versions[XSLFI_EXTRA_LARGE_MAP] = 1;
 	}
@@ -377,7 +427,7 @@ void SlXvSetCurrentState()
 		_sl_xv_feature_versions[XSLFI_WHOLE_MAP_CHUNK] = 0;
 	}
 	if (IsNetworkServerSave()) {
-		_sl_xv_feature_versions[XSLFI_VENC_CHUNK] = 1;
+		_sl_xv_feature_versions[XSLFI_VENC_CHUNK] = 2;
 		_sl_xv_feature_versions[XSLFI_TNNC_CHUNK] = 1;
 		_sl_xv_feature_versions[XSLFI_ERNC_CHUNK] = 2;
 	}

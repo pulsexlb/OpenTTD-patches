@@ -149,7 +149,10 @@ void MixedTick()
   fprintf(demo_log,"MIXED ORDER %u type=%u index=%u dest=%u direction=%u xy=%u,%u flags=%u\n",n,prior_order,demo_slow->cur_real_order_index,demo_slow->current_order.GetDestination().base(),prior_direction,TileX(demo_slow->tile),TileY(demo_slow->tile),demo_slow->flags.base());fflush(demo_log);
  }
  if(n==1&&std::getenv("PXP_STRICT_DEBUG"))_debug_levels[size_t(DebugLevelID::yapf)]=7;
- if(!reload&&!started&&n==(independent?100u:mode.starts_with("mixed-rejoin-")?150u:(scheduled||mode.ends_with("-signals"))?900u:400u)){
+ const bool timed_for_approach = !mode.starts_with("mixed-rejoin-") && (scheduled || mode.ends_with("-signals"));
+ const bool start_express = timed_for_approach ? demo_slow->GetMovingFront()->x_pos >= 46 * TILE_SIZE :
+     n == (independent ? 100u : mode.starts_with("mixed-rejoin-") ? 150u : 400u);
+ if(!reload&&!started&&start_express){
   started=true;DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,demo_fast->index,true),"start mixed express");fprintf(demo_log,"MIXED START_FAST %u\n",n);
  }
  const uint row=TileY(demo_slow->tile),x=TileX(demo_slow->tile);
@@ -274,7 +277,9 @@ void MixedCandidateTick()
  }
  n++;demo_tick=n;
  if(n==1&&std::getenv("PXP_STRICT_DEBUG"))_debug_levels[size_t(DebugLevelID::yapf)]=7;
- if(!reload&&!started&&n==900){started=true;DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,demo_fast->index,true),"start mixed candidate express");}
+ if(!reload&&!started&&demo_slow->GetMovingFront()->x_pos>=46*TILE_SIZE){
+  started=true;DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,demo_fast->index,true),"start mixed candidate express");
+ }
  const uint x=TileX(demo_slow->tile),row=TileY(demo_slow->tile);
  if(!free_seen&&EvaluateAutoYield(demo_slow,demo_slot->index.base(),AutoYieldCondition::FreeSiding)){free_seen=true;fprintf(demo_log,"MIXED CANDIDATE FREE %u\n",n);}
  if(row==42&&x>=56&&!entered){entered=true;fprintf(demo_log,"MIXED CANDIDATE ENTER %u current_station=%u\n",n,demo_slow->current_order.IsType(OT_GOTO_STATION));}

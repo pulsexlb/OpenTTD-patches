@@ -11,6 +11,7 @@
 #include "company_base.h"
 #include "company_cmd.h"
 #include "company_func.h"
+#include "order_func.h"
 #include "company_gui.h"
 #include "town.h"
 #include "news_func.h"
@@ -34,6 +35,7 @@
 #include "core/string_consumer.hpp"
 #include "settings_func.h"
 #include "vehicle_base.h"
+#include "station_base.h"
 #include "vehicle_func.h"
 #include "smallmap_gui.h"
 #include "game/game.hpp"
@@ -1219,6 +1221,117 @@ CommandCost CmdCompanyAllowListCtrl(DoCommandFlags flags, CompanyAllowListCtrlAc
 	}
 
 	return CommandCost();
+}
+
+/** Apply an edit to a company, schedule or vehicle tariff. */
+static CommandCost ApplyTariff(DoCommandFlags flags, Company &company, Vehicle *train, OrderList *schedule, const PassengerTariff &changed)
+{
+	auto &target = train ? train->passenger_tariff : schedule ? schedule->passenger_tariff : company.passenger_tariff;
+	if (changed == target) return CommandCost();
+	if (flags.Test(DoCommandFlag::Execute)) {
+		target = changed;
+		for (Station *st : Station::Iterate()) st->passenger_routes.clear();
+		MarkWholeScreenDirty();
+	}
+	return CommandCost();
+}
+
+static CommandCost SetTariff(DoCommandFlags flags, Company &company, Vehicle *train, OrderList *plan, uint8_t, uint16_t encoded)
+{
+	/* A tariff is a single per-tile rate; the old field selector in the command
+	 * payload is ignored so that only the per-tile slot can be written. */
+	const auto field = PassengerTariff::PerTile;
+	if (encoded > PassengerTariff::maxima[field] + 1) return CMD_ERROR;
+	auto changed = train ? train->passenger_tariff : plan ? plan->passenger_tariff : company.passenger_tariff;
+	changed.values[field] = encoded;
+	return ApplyTariff(flags, company, train, plan, changed);
+}
+
+CommandCost CmdManageFareTemplate(DoCommandFlags flags, OrderListID id, bool save, const std::string &name)
+{
+	Company *company = Company::GetIfValid(_current_company);
+	OrderList *plan = OrderList::GetIfValid(id);
+	if (!company || !plan || plan->IsScheduleGroup() || GetOrderListReferenceOwner(plan) != company->index) return CMD_ERROR;
+	if (name.empty() || Utf8StringLength(name) >= FareTemplate::NAME_CHARS) return CMD_ERROR;
+
+	auto &templates = company->fare_templates;
+	auto it = std::ranges::find(templates, name, &FareTemplate::name);
+	if (save) {
+		if (it == templates.end() && templates.size() >= FareTemplate::MAX_COUNT) return CMD_ERROR;
+		if (flags.Test(DoCommandFlag::Execute)) {
+			auto &item = it == templates.end() ? templates.emplace_back() : *it;
+			item.name = name;
+			item.Capture(plan->passenger_tariff, company->passenger_tariff);
+			for (Station *st : Station::Iterate()) st->passenger_routes.clear();
+			InvalidateWindowClassesData(WindowClass::PassengerTariff);
+		}
+		return CommandCost();
+	}
+	if (it == templates.end()) return CMD_ERROR;
+	if (it->rate == 0 || it->rate > PassengerTariff::maxima[PassengerTariff::PerTile] + 1) return CMD_ERROR;
+	auto changed = plan->passenger_tariff;
+	changed.values[PassengerTariff::PerTile] = it->rate;
+	return ApplyTariff(flags, *company, nullptr, plan, changed);
+}
+
+CommandCost CmdCompanyFareTemplate(DoCommandFlags flags, uint16_t id, uint8_t action, const std::string &key, const std::string &name, uint16_t value)
+{
+	Company *company = Company::GetIfValid(_current_company);
+	if (!company || (action != FTA_CREATE && !company->FareTemplateByID(id))) return CMD_ERROR;
+	auto &items = company->fare_templates;
+	if (action == FTA_CREATE || action == FTA_RENAME) {
+		if (name.empty() || Utf8StringLength(name) >= FareTemplate::NAME_CHARS || std::ranges::find(items, name, &FareTemplate::name) != items.end()) return CMD_ERROR;
+		if (action == FTA_CREATE && items.size() >= FareTemplate::MAX_COUNT) return CMD_ERROR;
+		if (flags.Test(DoCommandFlag::Execute)) {
+			if (action == FTA_CREATE) {
+				auto &item = items.emplace_back();
+				item.name = name;
+				item.Capture(company->passenger_tariff, company->passenger_tariff);
+			} else {
+				items[id - 1].name = name;
+			}
+			MarkWholeScreenDirty();
+		}
+		return CommandCost();
+	}
+	auto &item = items[id - 1];
+	/* Seat classes are gone: only the single per-tile rate can still be edited. */
+	if (action != FTA_FIELD + PassengerTariff::PerTile || value > PassengerTariff::maxima[PassengerTariff::PerTile] + 1) return CMD_ERROR;
+	PassengerTariff rates;
+	item.ApplyRates(rates);
+	rates.values[PassengerTariff::PerTile] = value ? value : company->passenger_tariff.Get(PassengerTariff::PerTile, company->passenger_tariff) + 1;
+	if (flags.Test(DoCommandFlag::Execute)) {
+		item.Capture(rates, company->passenger_tariff);
+		for (Station *st : Station::Iterate()) st->passenger_routes.clear();
+		MarkWholeScreenDirty();
+	}
+	return CommandCost();
+}
+
+CommandCost CmdSelectTrainFareTemplate(DoCommandFlags flags, VehicleID id, uint16_t template_id)
+{
+	Company *company = Company::GetIfValid(_current_company);
+	Vehicle *train = Vehicle::GetIfValid(id);
+	if (!company || !train || train->type != VehicleType::Train || !train->IsPrimaryVehicle() || train->owner != company->index || (template_id && !company->FareTemplateByID(template_id))) return CMD_ERROR;
+	auto rates = train->passenger_tariff;
+	rates.template_id = template_id;
+	return ApplyTariff(flags, *company, train, nullptr, rates);
+}
+
+CommandCost CmdSetPassengerTariff(DoCommandFlags flags, VehicleID id, uint8_t field, uint16_t encoded)
+{
+	Company *company = Company::GetIfValid(_current_company);
+	Vehicle *train = Vehicle::GetIfValid(id);
+	if (!company || (id != VehicleID::Invalid() && (!train || train->type != VehicleType::Train || !train->IsPrimaryVehicle() || train->owner != _current_company))) return CMD_ERROR;
+	return SetTariff(flags, *company, train, nullptr, field, encoded);
+}
+
+CommandCost CmdSetScheduleTariff(DoCommandFlags flags, OrderListID id, uint8_t field, uint16_t encoded)
+{
+	Company *company = Company::GetIfValid(_current_company);
+	OrderList *plan = OrderList::GetIfValid(id);
+	if (!company || !plan || plan->IsScheduleGroup() || GetOrderListReferenceOwner(plan) != company->index) return CMD_ERROR;
+	return SetTariff(flags, *company, nullptr, plan, field, encoded);
 }
 
 /**

@@ -12,10 +12,12 @@
 #include "../debug.h"
 #include "../direction_func.h"
 #include "../cargotype.h"
+#include "../cargopacket_fare.h"
 #include "../tracerestrict_overtaking.h"
 #include "../tracerestrict_cmd.h"
 #include "../date_func.h"
 #include "../train_cmd.h"
+#include "../train_speed_adaptation.h"
 #include "../order_func.h"
 #include "../order_cmd.h"
 #include "../company_base.h"
@@ -38,17 +40,32 @@
 #include "../core/random_func.hpp"
 #include "../core/backup_type.hpp"
 #include "../map_func.h"
+#include "../landscape.h"
 #include "../station_map.h"
 #include "../rail_map.h"
 #include "../rail_cmd.h"
+#include "../terraform_cmd.h"
 #include "../signal_func.h"
 #include "../bridge_map.h"
+#include "../bridge.h"
 #include "../tunnel_base.h"
+#include "../tunnelbridge_cmd.h"
+#include "../tunnelbridge.h"
+#include "../town.h"
+#include "../object_base.h"
+#include "../object_map.h"
+#include "../newgrf_object.h"
+#include "../underground_rail.h"
+#include "../underground_reservation.h"
+#include "../legacy_tunnel_migration.h"
+#include "../underground_detector.h"
 #include "../depot_base.h"
 #include "../external_city.h"
 #include "../external_city_cmd.h"
 #include "../industrytype.h"
 #include "../economy_func.h"
+#include "../economy_base.h"
+#include "../economy_type.h"
 #include "../roadveh_transport.h"
 #include "../scope.h"
 #include "../gfx_type.h"
@@ -1011,6 +1028,228 @@ TEST_CASE("External rail travel uses the shared clock rate even when clients ove
 	CHECK(Vehicle::ExternalTravelTicks(100, 100) == 2048);
 }
 
+TEST_CASE("Passenger fares - distance-times-speed pricing scales with speed and aging period")
+{
+	extern CargoType _cargo_id_passengers;
+	const CargoType cargo{0};
+	AutoRestoreBackup passenger_id(_cargo_id_passengers, cargo);
+	AutoRestoreBackup spec(*CargoSpec::Get(cargo), CargoSpec{});
+	CargoSpec::Get(cargo)->bitnum = 0;
+	CargoSpec::Get(cargo)->transit_periods[0] = 0;
+	CargoSpec::Get(cargo)->transit_periods[1] = 24;
+	AutoRestoreBackup inflation(_economy.inflation_payment, uint64_t{65536});
+	AutoRestoreBackup aging(_settings_game.economy.cargo_aging_rate, decltype(_settings_game.economy.cargo_aging_rate){100});
+	AutoRestoreBackup late_factor(_settings_game.linkgraph.fare_late_factor, decltype(_settings_game.linkgraph.fare_late_factor){2});
+
+	PassengerTariff company, train;
+	/* Reference speed (16 ticks/tile): 25p/tile * 100 tiles = 2500 cents. */
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 2500);
+	/* Same speed over 2x distance produces exactly 2x fare (no long-distance decay). */
+	CHECK(train.Price(200, 3200, CARGO_AGING_TICKS, company) == 5000);
+	/* 2x speed over same distance produces exactly 2x fare (no speed cap). */
+	CHECK(train.Price(100, 800, CARGO_AGING_TICKS, company) == 5000);
+	/* No timetable lower bound: very short scheduled time scales freely. */
+	CHECK(train.Price(100, 10, CARGO_AGING_TICKS, company) == 400000);
+	/* Custom company rate (100p/tile) and aging period scaling. */
+	company.values[PassengerTariff::PerTile] = 101;
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 10000);
+	CHECK(train.Price(100, 1600, CARGO_AGING_TICKS * 2, company) == 20000);
+	CHECK(train.Price(100, 20, company) == 1081);
+	CHECK(train.Price(0, CARGO_AGING_TICKS, company) == 0);
+	train.values[PassengerTariff::PerTile] = 1;
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 0);
+
+	/* Late penalty checks: on-time/early keep locked fare; late deducts linearly and may go negative. */
+	CHECK(ApplyPassengerFareLatePenalty(255, 0, CARGO_AGING_TICKS) == 255);
+	CHECK(ApplyPassengerFareLatePenalty(255, -500, CARGO_AGING_TICKS) == 255);
+	/* Factor 2: 10 aging periods late -> 20 scaled periods -> 20/255 deducted -> 235. */
+	CHECK(ApplyPassengerFareLatePenalty(255, 10 * CARGO_AGING_TICKS, CARGO_AGING_TICKS) == 235);
+	/* Factor 2: 30 aging periods late -> 60 scaled periods -> 60 + (60 - 24) = 96 deducted -> 159. */
+	CHECK(ApplyPassengerFareLatePenalty(255, 30 * CARGO_AGING_TICKS, CARGO_AGING_TICKS) == 159);
+	/* Factor 2: 70 aging periods late -> 140 scaled periods -> 140 + (140 - 24) = 256 deducted -> -1 (negative!). */
+	CHECK(ApplyPassengerFareLatePenalty(255, 70 * CARGO_AGING_TICKS, CARGO_AGING_TICKS) == -1);
+	/* Factor 0 disables late penalty completely. */
+	_settings_game.linkgraph.fare_late_factor = 0;
+	CHECK(ApplyPassengerFareLatePenalty(255, 70 * CARGO_AGING_TICKS, CARGO_AGING_TICKS) == 255);
+}
+
+TEST_CASE("Passenger fares - one rate inherits and explicit zero is a fare")
+{
+	using T = PassengerTariff;
+	T company, plan, train;
+	CHECK(train.Get(T::PerTile, company, &plan) == 25);
+	company.values[T::PerTile] = 51;
+	CHECK(train.Get(T::PerTile, company, &plan) == 50);
+	plan.values[T::PerTile] = 61;
+	CHECK(train.Get(T::PerTile, company, &plan) == 60);
+	train.values[T::PerTile] = 71;
+	CHECK(train.Get(T::PerTile, company, &plan) == 70);
+	train.values[T::PerTile] = 1;
+	CHECK(train.Get(T::PerTile, company, &plan) == 0);
+	FareTemplate rates;
+	rates.Capture(train, company);
+	T other;
+	rates.ApplyRates(other);
+	CHECK(other.Get(T::PerTile, company, &plan) == 0);
+}
+
+TEST_CASE("Rail route fares - learned mileage belongs to one directed order section")
+{
+	Order stop;
+	const TileIndex from{100}, to{200}, other{300};
+	CHECK(stop.FareDistanceFrom(from, to) == 0);
+	stop.RecordFareDistance(from, to, 180);
+	CHECK(stop.FareDistanceFrom(from, to) == 180);
+	CHECK(stop.FareDistanceFrom(to, from) == 0);
+	CHECK(stop.FareDistanceFrom(other, to) == 0);
+	stop.RecordFareDistance(other, to, 95);
+	CHECK(stop.FareDistanceFrom(from, to) == 0);
+	CHECK(stop.FareDistanceFrom(other, to) == 95);
+}
+
+TEST_CASE("Passenger through fares - a partial transfer preserves the quote and separates carrier mileage")
+{
+	auto *group = CargoPacket::Create(uint16_t{7}, uint16_t{0}, StationID{1}, TileIndex{10}, Money{0});
+	auto cleanup_group = scope_guard([&]{ delete group; });
+	group->through_fare = 148;
+	group->through_distance = 180;
+	group->fare_shares = {2, 48, 3, 100};
+	group->fare_interchange = TileIndex{20};
+	group->fare_mileage = {24, 0, 0, 0, 15};
+	group->passenger_destination = StationID{3};
+
+	auto *part = group->Split(2);
+	REQUIRE(part != nullptr);
+	auto cleanup_part = scope_guard([&]{ delete part; });
+	CHECK(group->Count() == 5);
+	CHECK(part->Count() == 2);
+	CHECK(part->SameThroughFare(*group));
+	CHECK(part->passenger_destination == group->passenger_destination);
+	part->SetPassengerTicket({});
+	CHECK(part->through_fare == 148);
+	CHECK(part->through_distance == 180);
+	CHECK(part->fare_shares == group->fare_shares);
+	part->through_distance = 100;
+	CHECK_FALSE(part->SameThroughFare(*group));
+	part->through_distance = group->through_distance;
+	part->fare_mileage[0] += 1;
+	CHECK_FALSE(part->SameThroughFare(*group));
+	CHECK(group->fare_mileage[0] == 24);
+	part->fare_mileage = group->fare_mileage;
+	part->through_fare = 147;
+	CHECK_FALSE(part->SameThroughFare(*group));
+}
+
+TEST_CASE("Passenger through fares - wrapped leg shares preserve the locked total")
+{
+	std::vector<uint32_t> shares{113, 89, 1004, 373, 221, 679, 200, UINT32_MAX, 201, 1};
+	REQUIRE(RepairWrappedPassengerFareShares(shares, 1141));
+	CHECK(shares == std::vector<uint32_t>{113, 89, 1004, 373, 221, 678, 200, 0, 201, 1});
+	CHECK_FALSE(RepairWrappedPassengerFareShares(shares, 1141));
+
+	std::vector<uint32_t> inconsistent{1, 10, 2, UINT32_MAX};
+	CHECK_FALSE(RepairWrappedPassengerFareShares(inconsistent, 10));
+	CHECK(inconsistent == std::vector<uint32_t>{1, 10, 2, UINT32_MAX});
+}
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Passenger through fares - accepted passengers credit each company's accounts")
+{
+	Company *second = Company::Create();
+	Company *last = Company::Create();
+	Train *first_train = MakeDepotTrain();
+	Train *second_train = MakeDepotTrain();
+	Train *last_train = MakeDepotTrain();
+	second_train->owner = second->index;
+	last_train->owner = last->index;
+
+	auto *packet = CargoPacket::Create(uint16_t{7}, uint16_t{0}, StationID{1}, depot, Money{0});
+	auto cleanup_packet = scope_guard([&]{ delete packet; });
+	packet->through_fare = 1141;
+	packet->fare_interchange = depot;
+	packet->fare_shares = {113, 89, 1004, 373, 221, 679, 200, UINT32_MAX, 201, 1};
+	REQUIRE(RepairWrappedPassengerFareShares(packet->fare_shares, packet->through_fare));
+	packet->RecordFareTransfer(*first_train, depot, StationID{113});
+	packet->RecordFareTransfer(*first_train, depot, StationID{1004});
+	packet->RecordFareTransfer(*second_train, depot, StationID{200});
+
+	auto *payment = CargoPayment::Create(last_train);
+	payment->route_profit = packet->SettleThroughFare(3, *last_train, depot);
+	payment->visual_profit = payment->route_profit;
+	delete payment;
+
+	CHECK(company->money == Money{1386});
+	CHECK(second->money == Money{2034});
+	CHECK(last->money == Money{3});
+	CHECK(company->cur_economy.income == company->money);
+	CHECK(second->cur_economy.income == second->money);
+	CHECK(last->cur_economy.income == last->money);
+	CHECK(company->money + second->money + last->money == Money{3423});
+}
+
+extern CargoType _cargo_id_passengers;
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Passenger through fares - per-leg late penalty can go negative and pending leg uses actual travel ticks")
+{
+	const CargoType cargo{0};
+	AutoRestoreBackup passenger_id(_cargo_id_passengers, cargo);
+	AutoRestoreBackup spec(*CargoSpec::Get(cargo), CargoSpec{});
+	CargoSpec::Get(cargo)->bitnum = 0;
+	CargoSpec::Get(cargo)->transit_periods[0] = 0;
+	CargoSpec::Get(cargo)->transit_periods[1] = 24;
+	AutoRestoreBackup inflation(_economy.inflation_payment, uint64_t{65536});
+	AutoRestoreBackup aging(_settings_game.economy.cargo_aging_rate, decltype(_settings_game.economy.cargo_aging_rate){100});
+	AutoRestoreBackup late_factor(_settings_game.linkgraph.fare_late_factor, decltype(_settings_game.linkgraph.fare_late_factor){2});
+
+	Company *second = Company::Create();
+	second->passenger_tariff.values[PassengerTariff::PerTile] = 101; // 100p/tile = £1/tile
+	Train *first_train = MakeDepotTrain();
+	Train *second_train = MakeDepotTrain();
+	second_train->owner = second->index;
+
+	auto *packet = CargoPacket::Create(uint16_t{4}, uint16_t{0}, StationID{1}, depot, Money{0});
+	auto cleanup_packet = scope_guard([&]{ delete packet; });
+	packet->passenger_destination = StationID{3};
+	packet->through_fare = 255;
+
+	/* Leg 1: locked fare £255 on first_train; train starts on-time (lateness=0) and arrives 80 aging periods late.
+	 * Scaled late periods = 160 -> deduction = 255 * (160 + 136) / 255 = 296 -> settled = -41 per passenger! */
+	packet->fare_leg_active = true;
+	packet->fare_leg_locked = true;
+	packet->fare_leg_locked_price = 255;
+	packet->fare_leg_start_lateness = 0;
+	first_train->lateness_counter = 80 * CARGO_AGING_TICKS;
+	packet->RecordFareTransfer(*first_train, depot, StationID{2});
+	CHECK_FALSE(packet->fare_leg_active);
+	REQUIRE(packet->fare_settled.size() == 2);
+	CHECK(packet->fare_settled[1] == -41);
+
+	/* Leg 2: pending leg on second_train (distance 100 tiles, actual travel_ticks = 800 = 2x reference speed).
+	 * Rate 100p/tile * 100 tiles * 2x speed = £200 per passenger. */
+	packet->fare_leg_active = true;
+	packet->fare_leg_locked = false;
+	packet->fare_leg_distance = 100;
+	packet->fare_leg_start_travel_ticks = 500;
+	second_train->travel_ticks = 1300; // delta = 800 ticks
+
+	/* Verify Split preserves all leg/settled state and SameThroughFare compares them. */
+	auto *split_part = packet->Split(1);
+	REQUIRE(split_part != nullptr);
+	auto cleanup_split = scope_guard([&]{ delete split_part; });
+	CHECK(split_part->SameThroughFare(*packet));
+	split_part->fare_leg_start_travel_ticks += 1;
+	CHECK_FALSE(split_part->SameThroughFare(*packet));
+
+	/* Settle 3 passengers delivered by second_train:
+	 * Company 1 is debited -41 * 3 = -£123; Company 2 earns +200 * 3 = +£600. */
+	auto *payment = CargoPayment::Create(second_train);
+	payment->route_profit = packet->SettleThroughFare(3, *second_train, depot);
+	payment->visual_profit = payment->route_profit;
+	delete payment;
+
+	CHECK(company->money == Money{-123});
+	CHECK(second->money == Money{600});
+}
+
 TEST_CASE("External routes - native tile speed conversion and partial cargo sales preserve packet accounting")
 {
  CHECK(Vehicle::ExternalTravelTicks(100,100)==2048);
@@ -1043,6 +1282,82 @@ TEST_CASE("External routes - native tile speed conversion and partial cargo sale
  CHECK(list.DeliverToExternal(100,cargo,TileXY(20,10),9,10,income)==0);
  CHECK(income==earned+GetTransportedGoodsIncome(70,45,5,cargo)-18);
  CHECK(CargoPacket::GetNumItems()==0);
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - a train beyond a signal on the parallel track leaves the approach free")
+{
+	AllocateMap(64, 64);
+	auto map_cleanup = scope_guard([] { DeallocateMap(); });
+	const TileIndex tile = TileXY(20, 20);
+	Train *mover = MakeTrain(), *other = MakeTrain();
+	mover->SetFrontEngine();
+	mover->current_order.MakeGoToCouple();
+	other->SetFrontEngine();
+	other->tile = tile;
+	UpdateVehicleTileHash(other, false);
+	auto hash_cleanup = scope_guard([&] { UpdateVehicleTileHash(other, true); });
+	for (Track requested = TRACK_BEGIN; requested < TRACK_END; requested++) {
+		for (Track occupied = TRACK_BEGIN; occupied < TRACK_END; occupied++) {
+			other->track = TrackToTrackBits(occupied);
+			const TrackBits layout = other->track | TrackToTrackBits(requested);
+			MakeRailNormal(tile, OWNER_NONE, layout, RAILTYPE_RAIL);
+			CHECK(HasForeignConsistOnTile(mover, tile, requested) == (layout != TRACK_BIT_HORZ && layout != TRACK_BIT_VERT));
+		}
+	}
+	MakeRailNormal(tile, OWNER_NONE, TRACK_BIT_VERT, RAILTYPE_RAIL);
+	other->track = TRACK_BIT_LEFT;
+	CHECK(HasForeignConsistOnTile(mover, tile));
+	other->track = TRACK_BIT_WORMHOLE;
+	CHECK(HasForeignConsistOnTile(mover, tile, TRACK_RIGHT));
+	other->track = TRACK_BIT_NONE;
+	CHECK(HasForeignConsistOnTile(mover, tile, TRACK_RIGHT));
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "PBS reservation - a track conflicts only with the occupied geometry")
+{
+	AllocateMap(64, 64);
+	const TileIndex tile = TileXY(20, 20);
+	Train *mover = MakeTrain();
+	mover->SetFrontEngine();
+	mover->tile = tile;
+	mover->owner = OWNER_NONE;
+	Train *foreign = MakeTrain();
+	foreign->SetFrontEngine();
+	foreign->tile = tile;
+	UpdateVehicleTileHash(foreign, false);
+	auto cleanup = scope_guard([&] {
+		UpdateVehicleTileHash(foreign, true);
+		DeallocateMap();
+	});
+
+	for (Track requested = TRACK_BEGIN; requested < TRACK_END; requested++) {
+		mover->track = TrackToTrackBits(requested);
+		const Trackdir forward = TrackToTrackdir(requested);
+		for (Trackdir direction : {forward, ReverseTrackdir(forward)}) {
+			mover->direction = TrackdirToDirection(direction);
+			REQUIRE(mover->GetVehicleTrackdir() == direction);
+			for (Track occupied = TRACK_BEGIN; occupied < TRACK_END; occupied++) {
+				const TrackBits occupied_bits = TrackToTrackBits(occupied);
+				const TrackBits layout = mover->track | occupied_bits;
+				MakeRailNormal(tile, OWNER_NONE, layout, RAILTYPE_RAIL);
+				REQUIRE(TryReserveRailTrack(tile, requested));
+				foreign->track = occupied_bits;
+				const bool conflict = layout != TRACK_BIT_HORZ && layout != TRACK_BIT_VERT;
+				CAPTURE(requested, direction, occupied);
+				CHECK(FindForeignTrainOnReservation(mover) == (conflict ? foreign : nullptr));
+				CHECK(HasForeignConsistOnTile(mover, tile, requested) == conflict);
+			}
+		}
+	}
+
+	MakeRailNormal(tile, OWNER_NONE, TRACK_BIT_X, RAILTYPE_RAIL);
+	mover->track = TRACK_BIT_X;
+	mover->direction = TrackdirToDirection(TRACKDIR_X_SW);
+	REQUIRE(TryReserveRailTrack(tile, TRACK_X));
+	for (TrackBits unknown : {TRACK_BIT_NONE, TRACK_BIT_WORMHOLE, TRACK_BIT_DEPOT}) {
+		foreign->track = unknown;
+		CHECK(FindForeignTrainOnReservation(mover) == (unknown == TRACK_BIT_DEPOT ? nullptr : foreign));
+	}
 }
 
 TEST_CASE_METHOD(TrainDecoupleFixture, "Decouple - a pending partner is excluded only when its whole body is behind the departing front")
@@ -1108,6 +1423,33 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Decouple - a pending partner is excluded
 
 #include "coupling_trial_orientation.inc"
 
+TEST_CASE_METHOD(TrainDecoupleFixture, "Reversed articulated locomotives retain their cab artwork at the coupling joint")
+{
+	Train *a = MakeTrain(), *ax = MakeTrain(), *b = MakeTrain(), *bx = MakeTrain(), *by = MakeTrain(), *single = MakeTrain();
+	for (auto [part, base] : {std::pair{ax, a}, std::pair{bx, b}, std::pair{by, b}}) {
+		part->ClearEngine();
+		part->SetArticulatedPart();
+		part->SetUnitMain(base);
+	}
+	/* Two reversed units of different lengths, followed by a same-type single engine. */
+	const std::array<Train *, 6> physical{by, bx, b, ax, a, single};
+	const std::array<uint, 6> property_positions{2, 1, 0, 4, 3, 5};
+	const std::array<uint, 6> sprite_positions{4, 3, 2, 1, 0, 5};
+	for (size_t i = 1; i < physical.size(); ++i) physical[i - 1]->SetNext(physical[i]);
+	for (size_t i = 0; i < physical.size(); ++i) {
+		VehicleResolverObject resolver(engine->index, physical[i], VehicleResolverObject::WagonOverride::None);
+		GetVariableExtra extra{};
+		for (bool sprite : {true, false, true}) {
+			resolver.self_scope.resolving_sprite = sprite;
+			const uint32_t position = resolver.self_scope.GetVariable(0x41, 0, extra);
+			const uint expected = sprite ? sprite_positions[i] : property_positions[i];
+			CHECK(GB(position, 0, 8) == expected);
+			CHECK(GB(position, 8, 8) == physical.size() - 1 - expected);
+			CHECK(GB(position, 16, 8) == physical.size());
+		}
+	}
+}
+
 TEST_CASE_METHOD(TrainDecoupleFixture, "Train relocation - crossing a tile during spacing preserves rail and physical facing")
 {
 	AllocateMap(64, 64);
@@ -1162,6 +1504,21 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Transport - batch fill preserves per-par
 	a->transported_weight = tonnes; b->transported_weight = 1;
 	c->transported_host_part = tail->index; c->transported_weight = 3;
 	unrelated->transported_host_part = other->index; unrelated->transported_weight = 1000;
+	SECTION("carried weight follows live load, transfer and unload within the same vehicle tick") {
+		RVTransportSetVehicleTick(true);
+		CHECK(RVTransportGetCarriedWeightTonnes(head) == tonnes + 4u);
+		a->transported_weight++;
+		CHECK(RVTransportGetCarriedWeightTonnes(tail) == tonnes + 5u);
+		b->transported_host_part = other->index;
+		CHECK(RVTransportGetCarriedWeightTonnes(head) == tonnes + 4u);
+		c->rv_transport_flags = 0;
+		CHECK(RVTransportGetCarriedWeightTonnes(head) == tonnes + 1u);
+		RVTransportSetVehicleTick(false);
+		a->transported_weight--;
+		b->transported_host_part = head->index;
+		c->rv_transport_flags = RVTF_TRANSPORTED;
+		CHECK(RVTransportGetCarriedWeightTonnes(head) == tonnes + 4u);
+	}
 	const uint32_t expected_head = std::min<uint32_t>(3 + (tonnes + 1) / 2, 10);
 	GameRandomSeedChecker random_checker;
 	CHECK(RVTransportGetConsistCargoAmount(nullptr) == 0);
@@ -1518,6 +1875,8 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - network snapshot preserves wide
 	b->couple_claimant = a->index;
 	b->couple_body_hold = true;
 	b->wait_couple_acquired_slot = TraceRestrictSlotID{0x1234};
+	a->split_partner = b->index;
+	b->split_partner = a->index;
 	auto snapshot = std::make_shared<CoupleSnapshotCapture>();
 	const SaveLoadResult result = SaveWithFilter(snapshot, false, SMF_NET_SERVER);
 	DeallocateMap();
@@ -1534,23 +1893,25 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - network snapshot preserves wide
 	/* SLXI also mentions CPLM by name; the actual state chunk is the last occurrence. */
 	auto chunk = std::find_end(snapshot->bytes.begin(), snapshot->bytes.end(), marker.begin(), marker.end());
 	REQUIRE(chunk != snapshot->bytes.end());
-	REQUIRE(std::distance(chunk, snapshot->bytes.end()) >= 50);
+	REQUIRE(std::distance(chunk, snapshot->bytes.end()) >= 58);
 	auto read32 = [&](size_t offset) {
 		return (uint32_t(chunk[offset]) << 24) | (uint32_t(chunk[offset + 1]) << 16) | (uint32_t(chunk[offset + 2]) << 8) | chunk[offset + 3];
 	};
-	CHECK(read32(4) == 42); // 4-byte count and two v3 19-byte records, including the acquired slot.
+	CHECK(read32(4) == 50); // 4-byte count and two 23-byte records with the acquired slot and split partner.
 	CHECK(read32(8) == 2);
 	CHECK(read32(12) == 0x10001);
 	CHECK(read32(16) == 0x20002);
 	CHECK(read32(20) == VehicleID::Invalid().base());
 	CHECK(read32(24) == 123);
 	CHECK(chunk[28] == 0);
-	CHECK(read32(31) == 0x20002);
-	CHECK(read32(35) == VehicleID::Invalid().base());
-	CHECK(read32(39) == 0x10001);
-	CHECK(chunk[47] == 1);
 	CHECK(chunk[29] == 0xFF); CHECK(chunk[30] == 0xFF);
-	CHECK(chunk[48] == 0x12); CHECK(chunk[49] == 0x34);
+	CHECK(read32(31) == b->index.base());
+	CHECK(read32(35) == 0x20002);
+	CHECK(read32(39) == VehicleID::Invalid().base());
+	CHECK(read32(43) == 0x10001);
+	CHECK(chunk[51] == 1);
+	CHECK(chunk[52] == 0x12); CHECK(chunk[53] == 0x34);
+	CHECK(read32(54) == a->index.base());
 }
 
 TEST_CASE_METHOD(TrainDecoupleFixture, "Decouple - cuts preserve legacy dual-head order counts")
@@ -2720,6 +3081,9 @@ protected:
 		REQUIRE(Company::GetNumItems() == 0);
 		REQUIRE(TraceRestrictSlot::GetNumItems() == 0);
 		REQUIRE(_tracerestrictprogram_mapping.empty());
+		/* A different test map must never inherit tile IDs queued for signal updates. */
+		extern void ResetSignalUpdateSets();
+		ResetSignalUpdateSets();
 		ResetVehicleHash();
 		AllocateMap(map_width, 64);
 		_current_company = Company::Create()->index;
@@ -7155,7 +7519,7 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple - coupling holds keep t
 	REQUIRE(rear->Tick());
 	REQUIRE(rear->current_order.IsType(OT_LOADING));
 	CHECK_FALSE(HasReservedTracks(rear_exit, TRACK_BIT_X));
-	LoadUnloadStation(station);
+	LoadUnloadStation(station, false);
 	REQUIRE(rear->vehicle_flags.Test(VehicleFlag::LoadingFinished));
 	REQUIRE(rear->Tick());
 	REQUIRE(rear->current_order.IsType(OT_WAIT_COUPLE));
@@ -7262,6 +7626,40 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple PBS hold - proves both 
 		if (simulated) CHECK(GetTunnelBridgeExitSignalState(exit) == SignalState::Green);
 	}
 	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Station departure must fit beyond the points at a queued simulated entrance")
+{
+	const TileIndex entrance = TileXY(18, 10), exit = TileXY(24, 10), points = TileXY(14, 10);
+	Place(moving, 12);
+	for (uint x = 13; x < 18; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(points, _current_company, TRACK_BIT_X | TRACK_BIT_Y, RAILTYPE_RAIL);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 19; x < 24; ++x) SetBridgeMiddle(TileXY(x, 10), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 3);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Red);
+	Place(waiting, 18);
+	waiting->track = TRACK_BIT_WORMHOLE;
+	waiting->x_pos += TILE_SIZE;
+
+	moving->gcache.cached_total_length = 3 * TILE_SIZE;
+	CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	moving->gcache.cached_total_length++;
+	CHECK_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	CHECK(GetReservedTrackbits(points) == TRACK_BIT_NONE);
+	SECTION("without crossing points the train may queue") {
+		MakeRailNormal(points, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+	SECTION("the longer train can depart when the leading train clears") {
+		Place(waiting, 25);
+		waiting->track = TRACK_BIT_X;
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
 }
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Decouple PBS hold - a waypoint successor holds before moving or reserving")
@@ -7492,6 +7890,49 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail bridge release uses real oc
 	CHECK(HasStationReservation(station->xy));
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail reservation ownership checks the actual track at a curved bridge exit")
+{
+	const TileIndex entrance = TileXY(11, 10), exit = TileXY(14, 10);
+	const auto curve = FindFirstTrack(DiagdirReachesTracks(DiagDirection::SW) & ~TRACK_BIT_X);
+	const auto curve_td = TrackEnterdirToTrackdir(curve, DiagDirection::SW);
+	const auto out = TrackdirToExitdir(curve_td);
+	const auto road = TileAddByDiagDir(exit, out);
+	const auto further = TileAddByDiagDir(road, out);
+	const auto road_track = DiagDirToDiagTrack(out);
+	const auto curve_bits = TrackToTrackBits(curve);
+	const auto other_bits = (curve_bits & TRACK_BIT_HORZ) ? TRACK_BIT_HORZ : TRACK_BIT_VERT;
+	const auto bypass_bits = other_bits & ~curve_bits;
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup track_edit(_settings_game.vehicle.track_edit_ignores_realistic_braking, false);
+	UnreserveRailTrack(moving->tile, TRACK_X);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	SetCustomBridgeHeadTrackBits(exit, curve_bits | bypass_bits);
+	SetBridgeMiddle(TileXY(12, 10), Axis::X);
+	SetBridgeMiddle(TileXY(13, 10), Axis::X);
+	MakeRailNormal(road, _current_company, TrackToTrackBits(road_track), RAILTYPE_RAIL);
+	MakeRailNormal(further, _current_company, TrackToTrackBits(road_track), RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	REQUIRE(TryReserveRailTrack(exit, curve));
+	REQUIRE(TryReserveRailTrack(road, road_track));
+	REQUIRE(TryReserveRailTrack(further, road_track));
+
+	Place(waiting, 14);
+	waiting->track = bypass_bits;
+	CHECK(GetTrainForReservation(road, road_track) == nullptr);
+
+	Place(moving, 14);
+	moving->track = curve_bits;
+	moving->direction = TrackdirToDirection(curve_td);
+	moving->cur_speed = 30;
+	moving->tcache.cached_tflags |= TCF_RL_BRAKING;
+	CHECK(GetTrainForReservation(road, road_track) == moving);
+	CHECK(GetTrainForReservation(further, road_track) == moving);
+	CHECK(CmdRemoveSingleRail({}, road, road_track).Failed());
+	CHECK(HasReservedTracks(road, TrackToTrackBits(road_track)));
+	CHECK(HasReservedTracks(further, TrackToTrackBits(road_track)));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail wrecks do not release a path from an invalid moving track")
 {
 	UnreserveRailTrack(moving->tile, TRACK_X);
@@ -7609,6 +8050,156 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Rail wrecks release unsignalled 
 	CHECK(HasReservedTracks(entrance, TRACK_BIT_X) == (keep && near_reserved));
 	CHECK(HasReservedTracks(exit, TRACK_BIT_X) == keep);
 	CHECK(HasStationReservation(station->xy));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Detached bridge reservation repair preserves live paths")
+{
+	const TileIndex entrance = TileXY(12, 10), exit = TileXY(15, 10);
+	const TileIndex approach = TileXY(11, 10), below = TileXY(13, 10);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	MakeRailNormal(below, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+	SetBridgeMiddle(below, Axis::X);
+	SetBridgeMiddle(TileXY(14, 10), Axis::X);
+	Place(waiting, 25);
+
+	bool keep = false;
+	const bool from_exit = GENERATE(false, true);
+	const TileIndex reserved = from_exit ? exit : entrance;
+	const TileIndex other = from_exit ? entrance : exit;
+	REQUIRE(TryReserveRailTrack(reserved, TRACK_X));
+	SECTION("empty bridge with no attached path") {}
+	SECTION("a train on the crossing at ground level does not occupy the bridge") {
+		Place(waiting, 13);
+		waiting->track = TRACK_BIT_Y;
+		REQUIRE(TryReserveRailTrack(below, TRACK_Y));
+	}
+	SECTION("bridge occupied by a wagon indexed at either end") {
+		Place(waiting, TileX(other));
+		waiting->track = TRACK_BIT_WORMHOLE;
+		keep = true;
+	}
+	SECTION("entry ramp occupied with the span empty") {
+		Place(waiting, TileX(reserved));
+		waiting->track = TRACK_BIT_X;
+		keep = true;
+	}
+	SECTION("exit ramp occupied with the span empty") {
+		Place(waiting, TileX(other));
+		waiting->track = TRACK_BIT_X;
+		keep = true;
+	}
+	SECTION("connected PBS approach") {
+		const TileIndex attached = from_exit ? TileXY(16, 10) : approach;
+		MakeRailNormal(attached, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(attached, TRACK_X));
+		keep = true;
+	}
+	SECTION("complete reservation") {
+		REQUIRE(TryReserveRailTrack(other, TRACK_X));
+		keep = true;
+	}
+	SECTION("bridge with simulated signals") {
+		SetTunnelBridgeSignalSimulationEntrance(entrance);
+		SetTunnelBridgeSignalSimulationExit(exit);
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Red);
+		keep = true;
+	}
+	SECTION("clear one-way bridge with a disconnected entrance reservation") {
+		SetTunnelBridgeSignalSimulationEntrance(entrance);
+		SetTunnelBridgeSignalSimulationExit(exit);
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+		keep = from_exit;
+	}
+	SECTION("green one-way entrance with an attached reservation") {
+		SetTunnelBridgeSignalSimulationEntrance(entrance);
+		SetTunnelBridgeSignalSimulationExit(exit);
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+		MakeRailNormal(approach, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(approach, TRACK_X));
+		keep = true;
+	}
+	SECTION("green one-way entrance with an occupied span") {
+		SetTunnelBridgeSignalSimulationEntrance(entrance);
+		SetTunnelBridgeSignalSimulationExit(exit);
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+		Place(waiting, TileX(entrance));
+		waiting->track = TRACK_BIT_WORMHOLE;
+		keep = true;
+	}
+
+	const bool other_reserved = HasAcrossBridgeReservation(other);
+	const auto ground_reserved = GetReservedTrackbits(below);
+	CHECK(TryClearDetachedRailBridgeReservation(reserved) == !keep);
+	CHECK(HasAcrossBridgeReservation(reserved) == keep);
+	CHECK(HasAcrossBridgeReservation(other) == other_reserved);
+	CHECK_FALSE(TryClearDetachedRailBridgeReservation(other));
+	CHECK(GetReservedTrackbits(below) == ground_reserved);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Releasing a train path clears its detached bridge ramp")
+{
+	const TileIndex signal = TileXY(11, 10), entrance = TileXY(12, 10), exit = TileXY(15, 10);
+	Place(waiting, 25);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	SetBridgeMiddle(TileXY(13, 10), Axis::X);
+	SetBridgeMiddle(TileXY(14, 10), Axis::X);
+	SB(_m[signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(signal, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(signal, TRACK_X, SignalType::PathOneWay);
+	REQUIRE(TryReserveRailTrackdir(moving, signal, TRACKDIR_X_SW));
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	REQUIRE_FALSE(HasAcrossBridgeReservation(exit));
+
+	FreeTrainTrackReservation(moving);
+
+	CHECK(GetSignalStateByTrackdir(signal, TRACKDIR_X_SW) == SignalState::Red);
+	CHECK_FALSE(HasReservedTracks(signal, TRACK_BIT_X));
+	CHECK_FALSE(HasAcrossBridgeReservation(entrance));
+	CHECK_FALSE(HasAcrossBridgeReservation(exit));
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS retries a one-way bridge after rolling back its disconnected approach")
+{
+	const TileIndex signal = TileXY(11, 10), approach = TileXY(12, 10);
+	const TileIndex entrance = TileXY(13, 10), exit = TileXY(17, 10);
+	UnreserveRailTrack(waiting->tile, TRACK_X);
+	Place(waiting, 25);
+	moving->current_order.MakeDummy();
+	MakeRailNormal(approach, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 14; x < 17; ++x) SetBridgeMiddle(TileXY(x, 10), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+	SB(_m[signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(signal, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(signal, TRACK_X, SignalType::PathOneWay);
+	SetSignalStateByTrackdir(signal, TRACKDIR_X_SW, SignalState::Red);
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	REQUIRE_FALSE(HasAcrossBridgeReservation(exit));
+	REQUIRE_FALSE(HasReservedTracks(approach, TRACK_BIT_X));
+
+	bool succeeds = true;
+	SECTION("disconnected entrance over a clear bridge") {}
+	SECTION("another train still occupies the bridge") {
+		Place(waiting, 13);
+		waiting->track = TRACK_BIT_WORMHOLE;
+		succeeds = false;
+	}
+	SECTION("the far ramp is still reserved") {
+		REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+		succeeds = false;
+	}
+
+	CHECK(TryPathReserve(moving, true, false) == succeeds);
+	CHECK(GetSignalStateByTrackdir(signal, TRACKDIR_X_SW) == (succeeds ? SignalState::Green : SignalState::Red));
+	CHECK(HasReservedTracks(approach, TRACK_BIT_X) == succeeds);
+	CHECK(HasAcrossBridgeReservation(entrance));
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
 }
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserved approach recognises a claimed rear vehicle")
@@ -7833,6 +8424,26 @@ TEST_CASE_METHOD(CouplePowerFixture, "Couple - waiting wagons filter approaching
 	CHECK((result != CoupleCandidateResult::WaitPartnerPower) == matches);
 }
 
+TEST_CASE_METHOD(CouplePowerFixture, "Couple - other half required, other criteria still apply")
+{
+	auto check = [&](Train *moving) { return GetCoupleCandidateResult(moving, moving->current_order, waiting, waiting->tile, false); };
+	REQUIRE_FALSE(waiting->current_order.RequiresSplitPartner());
+	waiting->current_order.SetRequiresSplitPartner(true);
+	CHECK(check(low) == CoupleCandidateResult::WaitSplitPartner);
+	waiting->split_partner = low->index;
+	low->split_partner = waiting->index;
+	CHECK(check(strong) == CoupleCandidateResult::WaitSplitPartner);
+	CHECK(check(low) == CoupleCandidateResult::Valid);
+	waiting->current_order.SetWaitCouplePowerMode(WaitCouplePowerMode::Greater);
+	waiting->current_order.SetWaitCouplePowerValue(1500);
+	CHECK(check(low) == CoupleCandidateResult::WaitPartnerPower);
+	low->ClearSplitPartner();
+	CHECK(waiting->split_partner == VehicleID::Invalid());
+	CHECK(check(low) == CoupleCandidateResult::WaitSplitPartner);
+	waiting->current_order.SetRequiresSplitPartner(false);
+	CHECK(check(strong) == CoupleCandidateResult::Valid);
+}
+
 TEST_CASE_METHOD(CouplePowerFixture, "Couple - waiting slot gates targets and returns only acquired membership")
 {
  auto cleanup = scope_guard([](){ _tracerestrictslot_pool.CleanPool(); });
@@ -7972,4 +8583,2457 @@ TEST_CASE("External CargoDist - retain cargo routed elsewhere and sell only the 
  CHECK(list.DeliverToExternal(70,cargo,TileXY(20,10),9,10,income,destination,&goods)==70);
  CHECK(list.StoredCount()==0);CHECK(income>earned);
  CHECK(CargoPacket::GetNumItems()==initial_packets);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground signal programs - independent layers and native management commands")
+{
+	const auto tile = TileXY(33, 10);
+	const auto surface = GetExistingTraceRestrictProgram(tile, TRACK_X);
+	const auto owner = _current_company.base();
+	const auto heads = static_cast<uint16_t>(TrackdirToTrackdirBits(TRACKDIR_X_SW));
+	for (const int16_t level : {-1, -3}) {
+		REQUIRE(_buried_tracks.try_emplace({level, tile}, BuriedTrack{tile, level, 0, TRACK_BIT_X, owner, DiagDirection::Invalid, heads}).second);
+	}
+	const auto cleanup = scope_guard([&] {
+		for (const int16_t level : {-1, -3}) {
+			auto &rail = _buried_tracks.at({level, tile});
+			RemoveBuriedSignalProgram(rail, TRACK_X);
+			_buried_tracks.erase({level, tile});
+		}
+	});
+	const auto at = [&](int level) { return GetBuriedSignalProgram(_buried_tracks.at({level, tile}), TRACK_X); };
+	const auto manage = [&](int16_t level, TraceRestrictMgmtDoCommandType mode, int16_t source = INT16_MIN) {
+		return CmdManageLayeredSignal(DoCommandFlag::Execute, tile, level, TRACK_X, mode, tile, source, TRACK_X);
+	};
+	TraceRestrictInstructionItem deny{};
+	deny.SetType(TRIT_PF_DENY);
+	REQUIRE(CmdProgramBuriedSignal({}, tile, -1, TRACK_X, TRDCT_INSERT_ITEM, 0, deny.base(), "").Succeeded());
+	CHECK(at(-1) == nullptr);
+	REQUIRE(CmdProgramBuriedSignal(DoCommandFlag::Execute, tile, -1, TRACK_X, TRDCT_INSERT_ITEM, 0, deny.base(), "").Succeeded());
+	REQUIRE(at(-1) != nullptr);
+	CHECK(at(-3) == nullptr);
+	CHECK(GetExistingTraceRestrictProgram(tile, TRACK_X) == surface);
+
+	REQUIRE(manage(-3, TRMDCT_PROG_COPY, -1).Succeeded());
+	REQUIRE(at(-3) != nullptr);
+	CHECK(at(-3) != at(-1));
+	CHECK(at(-3)->items == at(-1)->items);
+
+	REQUIRE(manage(-3, TRMDCT_PROG_SHARE, -1).Succeeded());
+	CHECK(at(-1) == at(-3));
+	CHECK(at(-1)->GetReferenceCount() == 2);
+	TraceRestrictInstructionItem penalty{};
+	penalty.SetType(TRIT_PF_PENALTY);
+	penalty.SetValue(6000);
+	REQUIRE(CmdProgramBuriedSignal(DoCommandFlag::Execute, tile, -3, TRACK_X, TRDCT_MODIFY_ITEM, 0, penalty.base(), "").Succeeded());
+	CHECK(at(-1)->items.front().base() == penalty.base());
+	REQUIRE(manage(-3, TRMDCT_PROG_UNSHARE).Succeeded());
+	CHECK(at(-3) != at(-1));
+	REQUIRE(manage(-3, TRMDCT_PROG_COPY_APPEND, -1).Succeeded());
+	CHECK(at(-3)->GetInstructionCount() == 2);
+	REQUIRE(manage(-3, TRMDCT_PROG_RESET).Succeeded());
+	CHECK(at(-3) == nullptr);
+	CHECK(at(-1)->GetInstructionCount() == 1);
+
+	REQUIRE(manage(INT16_MIN, TRMDCT_PROG_SHARE, -1).Succeeded());
+	CHECK(GetExistingTraceRestrictProgram(tile, TRACK_X) == at(-1));
+	REQUIRE(manage(-1, TRMDCT_PROG_RESET).Succeeded());
+	CHECK(at(-1) == nullptr);
+	const auto *retained = GetExistingTraceRestrictProgram(tile, TRACK_X);
+	REQUIRE(retained != nullptr);
+	CHECK(retained->items.front().base() == penalty.base());
+	CHECK(retained->GetReferenceCount() == 1);
+	CHECK(manage(-2, TRMDCT_PROG_RESET).Failed());
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground signal programs - a buried clear instruction leaves the surface yield membership intact")
+{
+	const auto tile = TileXY(27, 10);
+	const auto *clear = GetExistingTraceRestrictProgram(tile, TRACK_X);
+	REQUIRE(clear != nullptr);
+	REQUIRE(membership->Occupy(slow));
+	TraceRestrictProgramInput input(tile, TRACKDIR_X_SW, nullptr, nullptr);
+	input.buried_signal_owner = slow->owner;
+	input.permitted_slot_operations = TRPISP_RELEASE_BACK;
+	TraceRestrictProgramResult result;
+	clear->Execute(slow, input, result);
+	CHECK(membership->IsOccupant(slow->index));
+	input.buried_signal_owner = INVALID_OWNER;
+	clear->Execute(slow, input, result);
+	CHECK_FALSE(membership->IsOccupant(slow->index));
+}
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Underground track - a lower track and a descending upper floor cannot overlap")
+{
+	const TileIndex tile = TileXY(30, 30);
+	company->avail_railtypes.Set(RAILTYPE_RAIL);
+	for (uint x = 28; x <= 33; ++x) {
+		for (uint y = 29; y <= 31; ++y) SetTileHeight(TileXY(x, y), 3);
+	}
+	AutoRestoreBackup terraform_limit(company->terraform_limit, uint32_t{10} << 16);
+	auto cleanup = scope_guard([] {
+		_buried_tracks.clear();
+		_underground_corners.clear();
+	});
+	const auto build = [&](DoCommandFlags flags) {
+		return CmdBuriedTrack(flags, tile, tile, RAILTYPE_RAIL, TRACK_X, -1, false);
+	};
+
+	REQUIRE(build({}).Succeeded());
+	_underground_corners[{0, tile}] = -1;
+	CHECK(build({}).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(build(DoCommandFlag::Execute).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(_buried_tracks.empty());
+	const TileIndex start = TileXY(28, 30), end = TileXY(32, 30);
+	const auto drag = [&](DoCommandFlags flags) {
+		return CmdBuriedTrack(flags, end, start, RAILTYPE_RAIL, TRACK_X, -1, false);
+	};
+	CHECK(drag({}).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(drag(DoCommandFlag::Execute).GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(_buried_tracks.empty());
+	_underground_corners.clear();
+	REQUIRE(drag({}).Succeeded());
+	REQUIRE(drag(DoCommandFlag::Execute).Succeeded());
+	CHECK(_buried_tracks.size() == 5);
+	REQUIRE(FindBuriedTile(-1, tile) != _buried_tracks.end());
+	const auto lower = CmdLevelUnderground(DoCommandFlag::Execute, tile, tile, false, LevelMode::Lower, 0);
+	CHECK(lower.GetErrorMessage() == STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+	CHECK(_underground_corners.empty());
+	CHECK(FindBuriedTile(-1, tile) != _buried_tracks.end());
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground route geometry - a portal on a different level does not interrupt the railway below")
+{
+	const auto entrance = TileXY(10, 10);
+	const auto exit = TileXY(20, 10);
+	const auto overlay = TileXY(15, 10);
+	for (uint x = 10; x <= 21; ++x) {
+		for (uint y : {10u, 11u}) SetTileHeight(TileXY(x, y), x > 10 && x <= 20 ? 1 : 0);
+	}
+	REQUIRE(GetInclinedSlopeDirection(GetTileSlope(entrance)) == DiagDirection::SW);
+	REQUIRE(GetInclinedSlopeDirection(GetTileSlope(exit)) == DiagDirection::NE);
+	const uint32_t label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	for (const TileIndex portal : {entrance, overlay, exit}) _unfinished_portals.emplace(portal, label);
+	const auto cleanup = scope_guard([&] {
+		for (const TileIndex portal : {entrance, overlay, exit}) _unfinished_portals.erase(portal);
+		for (uint x = 11; x < 20; ++x) {
+			for (const int level : {-1, 0}) _buried_tracks.erase({level, TileXY(x, 10)});
+		}
+	});
+	for (uint x = 11; x < 20; ++x) {
+		const auto tile = TileXY(x, 10);
+		const int16_t low = x >= 12 && x <= 18 ? -1 : 0;
+		const auto uphill = x == 12 ? DiagDirection::NE : x == 18 ? DiagDirection::SW : DiagDirection::Invalid;
+		_buried_tracks.emplace(std::pair{int(low), tile}, BuriedTrack{tile, low, label, TRACK_BIT_X, _current_company.base(), uphill});
+	}
+
+	std::vector<UndergroundRouteStep> route;
+	REQUIRE(FindUndergroundConnections(entrance, exit, &route, slow).exits.contains(exit));
+	REQUIRE(route.size() == 9);
+	CHECK(std::ranges::equal(route | std::views::transform(&UndergroundRouteStep::tile),
+			std::views::iota(11u, 20u) | std::views::transform([](uint x) { return TileXY(x, 10); })));
+	const auto &below = route[4];
+	CHECK(below.tile == overlay);
+	CHECK(below.entry_level == -1);
+	CHECK_FALSE(IsBuriedPortal(below));
+	CHECK(below.MatchesPosition(overlay, -int(TILE_HEIGHT)));
+	CHECK_FALSE(below.MatchesPosition(overlay, int(TILE_HEIGHT)));
+	CHECK(route[1].MatchesPosition(TileXY(12, 10), -int(TILE_HEIGHT / 2)));
+	CHECK(IsBuriedPortalExit({exit, TRACKDIR_X_SW, 0, 0}));
+	CHECK_FALSE(IsBuriedPortalExit({exit, TRACKDIR_X_SW, -1, -1}));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Rail tunnel construction requires explicit permission for native structures")
+{
+	const auto entrance = TileXY(10, 18), exit = TileXY(20, 18);
+	const auto native_in = TileXY(10, 24), native_out = TileXY(20, 24);
+	for (uint x = 11; x <= 20; ++x) {
+		for (uint y : {18u, 19u, 24u, 25u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	Town::Create()->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto cleanup = scope_guard([] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Company::Get(_current_company)->clear_limit = 20u << 16;
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup allowed(_settings_game.construction.allow_legacy_rail_tunnels, false);
+	AutoRestoreBackup tunnel_limit(_settings_game.construction.max_tunnel_length, uint16_t{20});
+	const auto exec = DoCommandFlag::Execute;
+	CHECK(CmdBuildLegacyRailTunnel({}, native_in, RAILTYPE_RAIL).Failed());
+	CHECK(CmdBuildLegacyRailTunnel(exec, native_in, RAILTYPE_RAIL).Failed());
+	CHECK(Tunnel::GetNumItems() == 0);
+	CHECK(_unfinished_portals.empty());
+	CHECK(_buried_tracks.empty());
+
+	_settings_game.construction.allow_legacy_rail_tunnels = true;
+	REQUIRE(CmdBuildLegacyRailTunnel({}, native_in, RAILTYPE_RAIL).Succeeded());
+	CHECK(Tunnel::GetNumItems() == 0);
+	REQUIRE(CmdBuildLegacyRailTunnel(exec, native_in, RAILTYPE_RAIL).Succeeded());
+	REQUIRE(IsRailTunnelTile(native_in));
+	CHECK(GetOtherTunnelEnd(native_in) == native_out);
+	CHECK(_buried_tracks.empty());
+	CHECK(_unfinished_portals.empty());
+
+	const CommandCost preview = CmdBuildTunnel({}, entrance, TransportType::Rail, RAILTYPE_RAIL);
+	REQUIRE(preview.Succeeded());
+	CHECK(_buried_tracks.empty());
+	CHECK(_unfinished_portals.empty());
+	const CommandCost built = CmdBuildTunnel(exec, entrance, TransportType::Rail, RAILTYPE_RAIL);
+	REQUIRE(built.Succeeded());
+	CHECK(built.GetCost() == preview.GetCost());
+	CHECK(Tunnel::GetNumItems() == 1);
+	CHECK(IsRailTunnelTile(native_in));
+	REQUIRE(FindUndergroundConnections(entrance).exits.contains(exit));
+	REQUIRE(_buried_tracks.size() == 9);
+	CHECK(_unfinished_portals.size() == 2);
+
+	/* Disabling the tool preserves the native tunnel already built. */
+	_settings_game.construction.allow_legacy_rail_tunnels = false;
+	CHECK(CmdBuildLegacyRailTunnel({}, native_in, RAILTYPE_RAIL).Failed());
+	CHECK(Tunnel::GetByTile(native_in)->keep_native);
+	MigrateLegacyRailTunnels();
+	REQUIRE(IsRailTunnelTile(native_in));
+	CHECK(GetOtherTunnelEnd(native_in) == native_out);
+	CHECK(FindUndergroundConnections(entrance).exits.contains(exit));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Surface rail cannot consume an underground portal")
+{
+	const TileIndex entrance = TileXY(10, 18), exit = TileXY(20, 18);
+	for (uint x = 11; x <= 20; ++x) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	Town::Create()->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto cleanup = scope_guard([] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Company::Get(_current_company)->clear_limit = 20u << 16;
+	AutoRestoreBackup label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup slopes(_settings_game.construction.build_on_slopes, true);
+	AutoRestoreBackup tunnel_limit(_settings_game.construction.max_tunnel_length, uint16_t{20});
+	const DoCommandFlags exec = DoCommandFlag::Execute;
+	REQUIRE(CmdUndergroundPortal(exec, entrance, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+	REQUIRE(CmdUndergroundPortal(exec, exit, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+	REQUIRE(_unfinished_portals.contains(entrance));
+	REQUIRE(IsObjectType(entrance, OBJECT_OWNED_LAND));
+	const uint32_t portal_label = _unfinished_portals.at(entrance);
+	const auto build = [&](DoCommandFlags flags) {
+		return CmdBuildSingleRail(flags, entrance, RAILTYPE_RAIL, TRACK_X, BuildRailTrackFlags::None);
+	};
+	CHECK(build(exec | DoCommandFlag::Auto).GetErrorMessage() == STR_ERROR_OBJECT_IN_THE_WAY);
+	CHECK_FALSE(build(exec | DoCommandFlag::Auto).Succeeded());
+	CHECK(_unfinished_portals.contains(entrance));
+	CHECK(_unfinished_portals.at(entrance) == portal_label);
+	CHECK(IsObjectType(entrance, OBJECT_OWNED_LAND));
+	CHECK_FALSE(IsPlainRailTile(entrance));
+	/* Leaving the portal alone keeps it available for buried track construction. */
+	REQUIRE(CmdBuriedTrack(exec, TileXY(19, 18), TileXY(11, 18), RAILTYPE_RAIL, TRACK_X, 0, false).Succeeded());
+	REQUIRE(FindUndergroundConnections(entrance).exits.contains(exit));
+	REQUIRE(CmdUndergroundRail(exec, entrance, exit, RAILTYPE_RAIL).Succeeded());
+	CHECK(IsRailTunnelTile(entrance));
+	CHECK(GetOtherTunnelEnd(entrance) == exit);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground portals respect overhead bridge clearance")
+{
+	const Axis tunnel_axis = GENERATE(Axis::X, Axis::Y);
+	const auto along_tunnel = [tunnel_axis](uint along, uint across) {
+		return tunnel_axis == Axis::X ? TileXY(along, across) : TileXY(across, along);
+	};
+	const TileIndex entrance = along_tunnel(10, 18), exit = along_tunnel(20, 18);
+	for (uint along = 11; along <= 20; ++along) {
+		for (uint across : {18u, 19u}) SetTileHeight(along_tunnel(along, across), 1);
+	}
+	const Axis bridge_axis = tunnel_axis == Axis::X ? Axis::Y : Axis::X;
+	const TileIndex north = along_tunnel(10, 15), south = along_tunnel(10, 22);
+	const auto bridge_dir = AxisToDiagDir(bridge_axis);
+	MakeRailBridgeRamp(north, _current_company, 0, bridge_dir, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(south, _current_company, 0, ReverseDiagDir(bridge_dir), RAILTYPE_RAIL, false);
+	for (uint across = 16; across < 22; ++across) SetBridgeMiddle(along_tunnel(10, across), bridge_axis);
+	AutoRestoreBackup bridge_spec(_bridge[0], _bridge[0]);
+	_bridge[0].ctrl_flags = 0;
+	std::ranges::fill(_bridge[0].pillar_flags, 0);
+	Town::Create()->xy = along_tunnel(8, 24);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto cleanup = scope_guard([] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Company::Get(_current_company)->clear_limit = 20u << 16;
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup tunnel_limit(_settings_game.construction.max_tunnel_length, uint16_t{20});
+	const auto exec = DoCommandFlag::Execute;
+	CHECK(CmdUndergroundPortal({}, entrance, RAILTYPE_RAIL, INT16_MIN).Failed());
+	CHECK(CmdUndergroundPortal(exec, entrance, RAILTYPE_RAIL, INT16_MIN).Failed());
+	CHECK(CmdUndergroundRail({}, entrance, exit, RAILTYPE_RAIL).Failed());
+	CHECK(_unfinished_portals.empty());
+	CHECK(_buried_tracks.empty());
+
+	const auto raise_ramp = [&](uint across, uint height) {
+		for (uint a : {10u, 11u}) for (uint b : {across, across + 1}) SetTileHeight(along_tunnel(a, b), height);
+	};
+	for (uint height : {1u, 3u}) {
+		raise_ramp(15, height);
+		raise_ramp(22, height);
+		CHECK(CmdUndergroundPortal({}, entrance, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+		CHECK(CmdUndergroundRail({}, entrance, exit, RAILTYPE_RAIL).Succeeded());
+		CHECK(_unfinished_portals.empty());
+	}
+	std::ranges::fill(_bridge[0].pillar_flags, tunnel_axis == Axis::X ? BPPF_EDGE_NE : BPPF_EDGE_NW);
+	CHECK(CmdUndergroundPortal(exec, entrance, RAILTYPE_RAIL, INT16_MIN).Failed());
+	CHECK(_unfinished_portals.empty());
+	std::ranges::fill(_bridge[0].pillar_flags, BPPF_CORNER_N);
+	REQUIRE(CmdUndergroundPortal(exec, entrance, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+	REQUIRE(CmdUndergroundPortal(exec, exit, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+	const Track track = tunnel_axis == Axis::X ? TRACK_X : TRACK_Y;
+	REQUIRE(CmdBuriedTrack(exec, along_tunnel(19, 18), along_tunnel(11, 18), RAILTYPE_RAIL, track, 0, false).Succeeded());
+	CHECK(FindUndergroundConnections(entrance).exits.contains(exit));
+	CHECK(FindUndergroundConnections(exit).exits.contains(entrance));
+	REQUIRE(CmdUndergroundRail(exec, entrance, exit, RAILTYPE_RAIL).Succeeded());
+	CHECK(IsRailTunnelTile(entrance));
+	CHECK(GetOtherTunnelEnd(entrance) == exit);
+	CHECK(IsBridgeAbove(entrance));
+	CHECK(GetOtherBridgeEnd(north) == south);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "A tunnel release retries migration between periodic passes")
+{
+	const auto entrance = TileXY(10, 18), exit = TileXY(14, 18);
+	const auto approach = TileXY(9, 18);
+	for (uint x = 11; x <= 14; ++x) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	auto *town = Town::Create();
+	town->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto cleanup = scope_guard([] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	AutoRestoreBackup label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup tick(_scaled_tick_counter, ScaledTickCounter{1});
+	const auto id = Tunnel::Create(entrance, exit, 0, false)->index;
+	MakeRailTunnel(entrance, _current_company, id, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(exit, _current_company, id, DiagDirection::NE, RAILTYPE_RAIL);
+	MakeRailNormal(approach, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	AddRailTunnelBridgeInfrastructure(entrance, exit);
+	MigrateLegacyRailTunnels(false);
+	REQUIRE(Tunnel::IsValidID(id));
+
+	Place(slow, TileX(exit), TileY(exit));
+	QueueLegacyTunnelMigrationOnRailRelease(exit);
+	MigrateLegacyRailTunnels(false);
+	REQUIRE(Tunnel::IsValidID(id));
+	Place(slow, 7, 10);
+
+	REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+	QueueLegacyTunnelMigrationOnRailRelease(entrance);
+	MigrateLegacyRailTunnels(false);
+	REQUIRE(Tunnel::IsValidID(id));
+	CHECK(HasTunnelReservation(exit));
+	REQUIRE(TryReserveRailTrack(approach, TRACK_X));
+	UnreserveRailTrack(exit, TRACK_X);
+	CHECK(_legacy_tunnel_migration_retries.empty());
+	QueueLegacyTunnelMigrationOnRailRelease(exit);
+	MigrateLegacyRailTunnels(false);
+	REQUIRE(Tunnel::IsValidID(id));
+	CHECK(HasReservedTracks(approach, TRACK_BIT_X));
+
+	UnreserveRailTrack(approach, TRACK_X);
+	CHECK(_legacy_tunnel_migration_retries.empty());
+	QueueLegacyTunnelMigrationOnRailRelease(exit);
+	REQUIRE(_legacy_tunnel_migration_retries.size() == 1);
+	{
+		AutoRestoreBackup format(_savegame_format, std::string{"none"});
+		AutoRestoreBackup cursor(_cursor.sprites, std::vector<CursorSprite>{{0, 0, 0, 0}});
+		auto snapshot = std::make_shared<CoupleSnapshotCapture>();
+		REQUIRE(SaveWithFilter(snapshot, false, SMF_NET_SERVER) == SaveLoadResult::Ok);
+		const std::string chunk = "UTMR";
+		CHECK(std::search(snapshot->bytes.begin(), snapshot->bytes.end(), chunk.begin(), chunk.end()) != snapshot->bytes.end());
+	}
+	MigrateLegacyRailTunnels(false);
+	CHECK_FALSE(Tunnel::IsValidID(id));
+	CHECK(_legacy_tunnel_migration_retries.empty());
+	CHECK(_unfinished_portals.contains(entrance));
+	CHECK(_unfinished_portals.contains(exit));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Adjacent legacy signal heads keep their underground connection and shared restriction")
+{
+	const auto entrance = TileXY(10, 18);
+	const auto exit = TileXY(11, 18);
+	for (uint y : {18u, 19u}) SetTileHeight(TileXY(11, y), 1);
+	REQUIRE(GetInclinedSlopeDirection(GetTileSlope(entrance)) == DiagDirection::SW);
+	REQUIRE(GetInclinedSlopeDirection(GetTileSlope(exit)) == DiagDirection::NE);
+	auto *town = Town::Create();
+	town->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto cleanup = scope_guard([&] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	AutoRestoreBackup<RailTypeLabel> rail_label{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL};
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	_unfinished_portals.emplace(entrance, label);
+	_unfinished_portals.emplace(exit, label);
+	CHECK_FALSE(FindUndergroundConnections(entrance).exits.contains(exit));
+	_unfinished_portals.erase(entrance);
+	_unfinished_portals.erase(exit);
+
+	const auto id = Tunnel::Create(entrance, exit, 0, false)->index;
+	MakeRailTunnel(entrance, _current_company, id, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(exit, _current_company, id, DiagDirection::NE, RAILTYPE_RAIL);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+	SetTunnelBridgePBS(exit, true);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 10);
+	const auto ref = MakeTraceRestrictRefId(entrance, TRACK_X);
+	auto *program = GetTraceRestrictProgram(ref, true);
+	REQUIRE(program != nullptr);
+	auto *permit = TraceRestrictSlot::Create(_current_company);
+	permit->max_occupancy = 1;
+	REQUIRE(permit->Occupy(slow));
+	TraceRestrictInstructionItem release{};
+	release.SetType(TRIT_SLOT);
+	release.SetCombinedAuxCondOpField(TRSCOF_RELEASE_BACK);
+	release.SetValue(permit->index.base());
+	TraceRestrictInstructionItem reserve{};
+	reserve.SetType(TRIT_RESERVE_THROUGH);
+	program->items = {reserve.AsProgramItem(), release.AsProgramItem()};
+	REQUIRE(program->Validate().Succeeded());
+	const auto shared = MakeTraceRestrictRefId(TileXY(33, 10), TRACK_X);
+	TraceRestrictRemoveProgramMapping(shared);
+	TraceRestrictCreateProgramMapping(shared, program);
+
+	const auto permitted_items = program->items;
+	TraceRestrictInstructionItem condition{}, endif{};
+	condition.SetType(TRIT_COND_AUTO_YIELD_FASTER);
+	condition.SetValue(permit->index.base());
+	endif.SetType(TRIT_COND_ENDIF);
+	program->items.insert(program->items.begin(), condition.AsProgramItem());
+	program->items.push_back(endif.AsProgramItem());
+	REQUIRE(program->Validate().Succeeded());
+	MigrateLegacyRailTunnels();
+	REQUIRE(Tunnel::GetIfValid(id) != nullptr);
+	CHECK(_buried_tracks.empty());
+	CHECK(program->GetReferenceCount() == 2);
+	CHECK(permit->IsOccupant(slow->index));
+	program->items = permitted_items;
+	REQUIRE(program->Validate().Succeeded());
+
+	MigrateLegacyRailTunnels();
+	REQUIRE(Tunnel::GetIfValid(id) == nullptr);
+	REQUIRE(_buried_tracks.size() == 2);
+	CHECK_FALSE(_tracerestrictprogram_mapping.contains(ref));
+	CHECK(GetBuriedSignalProgram(_buried_tracks.at({0, entrance}), TRACK_X) == program);
+	CHECK(GetExistingTraceRestrictProgram(TileXY(33, 10), TRACK_X) == program);
+	CHECK(program->GetReferenceCount() == 2);
+	std::vector<UndergroundRouteStep> route;
+	REQUIRE(FindUndergroundConnections(entrance, exit, &route, slow).exits.at(exit) == 1);
+	CHECK(route.empty());
+	CHECK_FALSE(FindUndergroundConnections(exit, entrance, nullptr, slow).exits.contains(entrance));
+	AddUndergroundPortalSteps(route, entrance, exit);
+	REQUIRE(route.size() == 2);
+	CHECK(route.back().Continues(route.front()));
+	SECTION("a booked entrance announces a non-blocking slot once, independently of rear release")
+	{
+		auto *arrivals = TraceRestrictSlot::Create(_current_company);
+		TraceRestrictInstructionItem arrival{};
+		arrival.SetType(TRIT_SLOT);
+		arrival.SetCombinedAuxCondOpField(TRSCOF_ACQUIRE_TRY);
+		arrival.SetValue(arrivals->index.base());
+		program->items = {arrival.AsProgramItem()};
+		REQUIRE(program->Validate().Succeeded());
+		REQUIRE(_underground_reservations.TryReserve(slow->index, route));
+		SECTION("a following express can hold a siding departure without occupying the detector slot")
+		{
+			RecordBlockedDetectorApproach(fast, route);
+			auto cleanup = scope_guard([&] { _underground_detector_approaches.erase(fast->index); });
+			REQUIRE(IsPredictedDetectorTarget(fast, arrivals->index));
+			CHECK(arrivals->occupants.empty());
+			auto *siding = TraceRestrictSlot::Create(_current_company);
+			REQUIRE(siding->Occupy(medium));
+			CHECK_FALSE(IsPredictedDetectorTarget(fast, siding->index));
+			TraceRestrictInstructionItem hold{}, occupied{}, wait{};
+			hold.SetType(TRIT_SLOT);
+			hold.SetCombinedAuxCondOpField(TRSCOF_ACQUIRE_WAIT);
+			hold.SetValue(siding->index.base());
+			occupied.SetType(TRIT_COND_SLOT_OCCUPANCY);
+			occupied.SetValue(arrivals->index.base());
+			occupied.SetCondOp(TRCO_GT);
+			wait.SetType(TRIT_WAIT_AT_PBS);
+			auto *exit_rule = GetTraceRestrictProgram(MakeTraceRestrictRefId(TileXY(32, 10), TRACK_X), true);
+			REQUIRE(exit_rule != nullptr);
+			exit_rule->items = {hold.AsProgramItem(), occupied.AsProgramItem(), TraceRestrictProgramItem{0}, wait.AsProgramItem(), endif.AsProgramItem()};
+			REQUIRE(exit_rule->Validate().Succeeded());
+			RecordBlockedDetectorApproach(fast, route);
+			REQUIRE(IsPredictedDetectorTarget(fast, arrivals->index));
+			TraceRestrictProgramInput input(TileXY(32, 10), TRACKDIR_X_SW, nullptr, nullptr);
+			TraceRestrictProgramResult result;
+			exit_rule->Execute(medium, input, result);
+			CHECK((result.flags & TRPRF_WAIT_AT_PBS) != 0);
+			CHECK(arrivals->occupants.empty());
+			auto old_target = fast->dest_tile;
+			fast->dest_tile = TileXY(31, 10);
+			TraceRestrictProgramResult rerouted;
+			exit_rule->Execute(medium, input, rerouted);
+			CHECK((rerouted.flags & TRPRF_WAIT_AT_PBS) == 0);
+			fast->dest_tile = old_target;
+		}
+		AnnounceBuriedPortalReservation(slow, route.front());
+		REQUIRE(arrivals->IsOccupant(slow->index));
+		arrivals->VacateByID(slow->index);
+		AnnounceBuriedPortalReservation(slow, route.front());
+		CHECK_FALSE(arrivals->IsOccupant(slow->index));
+		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, route.size()));
+		program->items = permitted_items;
+		REQUIRE(program->Validate().Succeeded());
+	}
+	Place(slow, TileX(entrance), TileY(entrance));
+	slow->direction = DiagDirToDir(DiagDirection::SW);
+	slow->gcache.cached_weight = 80;
+	slow->gcache.cached_power = 900;
+	slow->vehstatus.Set(VehState::Hidden);
+	for (uint x = 12; x <= 16; ++x) MakeRailNormal(TileXY(x, 18), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	const auto next_signal = TileXY(13, 18);
+	SB(_m[next_signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(next_signal, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(next_signal, TRACK_X, SignalType::Path);
+	REQUIRE(_underground_reservations.TryReserve(slow->index, route));
+	CHECK(_underground_reservations.Claims().at(slow->index).end == 1);
+	SECTION("an old signed portal prefix remains protected until its last independent reference is gone")
+	{
+		const TileIndex first = TileXY(12, 18);
+		MakeRailNormal(next_signal, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		SB(_m[first].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(first, SignalAlongTrackdir(TRACKDIR_X_SW));
+		SetSignalType(first, TRACK_X, SignalType::Path);
+		SetSignalStateByTrackdir(first, TRACKDIR_X_SW, SignalState::Green);
+		REQUIRE(TryReserveRailTrack(first, TRACK_X));
+		REQUIRE(TryReserveRailTrack(next_signal, TRACK_X));
+		auto old_preview = std::move(medium->lookahead);
+		medium->lookahead = std::make_unique<TrainReservationLookAhead>();
+		medium->lookahead->reservation_end_tile = next_signal;
+		RecoverDetachedPortalPrefix(slow);
+		CHECK(HasReservedTracks(first, TRACK_BIT_X));
+		CHECK(HasReservedTracks(next_signal, TRACK_BIT_X));
+		CHECK(GetSignalStateByTrackdir(first, TRACKDIR_X_SW) == SignalState::Green);
+		medium->lookahead = std::move(old_preview);
+		RecoverDetachedPortalPrefix(slow);
+		CHECK_FALSE(HasReservedTracks(first, TRACK_BIT_X));
+		CHECK_FALSE(HasReservedTracks(next_signal, TRACK_BIT_X));
+		CHECK(GetSignalStateByTrackdir(first, TRACKDIR_X_SW) == SignalState::Red);
+		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, route.size()));
+		return;
+	}
+	SECTION("a detached plain prefix requires two open boundaries and no vehicle or preview")
+	{
+		const auto first = TileXY(12, 18);
+		MakeRailNormal(next_signal, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(first, TRACK_X));
+		REQUIRE(_underground_reservations.Restore(medium->index, {route.back()}, 0));
+		RecoverDetachedPortalPrefix(slow);
+		CHECK(HasReservedTracks(first, TRACK_BIT_X));
+		REQUIRE(_underground_reservations.ReleaseThrough(medium->index, 1));
+		auto before = std::move(medium->lookahead);
+		medium->lookahead = std::make_unique<TrainReservationLookAhead>();
+		medium->lookahead->reservation_end_tile = first;
+		RecoverDetachedPortalPrefix(slow);
+		CHECK(HasReservedTracks(first, TRACK_BIT_X));
+		medium->lookahead.reset();
+		MakeRailNormal(next_signal, _current_company, TRACK_BIT_X | TRACK_BIT_UPPER, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(next_signal, TRACK_UPPER));
+		RecoverDetachedPortalPrefix(slow);
+		CHECK(HasReservedTracks(first, TRACK_BIT_X));
+		CHECK(HasReservedTracks(next_signal, TRACK_BIT_UPPER));
+		UnreserveRailTrack(next_signal, TRACK_UPPER);
+		RecoverDetachedPortalPrefix(slow);
+		CHECK_FALSE(HasReservedTracks(first, TRACK_BIT_X));
+		/* An occupied side connection prevents recovery through a booked
+		 * turnout, even if its straight exit and the portal are free. */
+		auto side_dir = TrackdirToExitdir(TrackToTrackdir(TRACK_UPPER));
+		if (DiagDirToAxis(side_dir) == Axis::X) side_dir = TrackdirToExitdir(ReverseTrackdir(TrackToTrackdir(TRACK_UPPER)));
+		const TileIndex side = TileAddByDiagDir(next_signal, side_dir);
+		MakeRailNormal(side, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(first, TRACK_X));
+		REQUIRE(TryReserveRailTrack(next_signal, TRACK_X));
+		REQUIRE(TryReserveRailTrack(side, TRACK_Y));
+		RecoverDetachedPortalPrefix(slow);
+		CHECK(HasReservedTracks(first, TRACK_BIT_X));
+		CHECK(HasReservedTracks(next_signal, TRACK_BIT_X));
+		CHECK(HasReservedTracks(side, TRACK_BIT_Y));
+		UnreserveRailTrack(side, TRACK_Y);
+		RecoverDetachedPortalPrefix(slow);
+		CHECK_FALSE(HasReservedTracks(first, TRACK_BIT_X));
+		CHECK_FALSE(HasReservedTracks(next_signal, TRACK_BIT_X));
+		medium->lookahead = std::move(before);
+		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, route.size()));
+		return;
+	}
+	REQUIRE(_underground_reservations.Restore(medium->index, {route.back()}, 0));
+	CHECK_FALSE(_underground_reservations.ExtendAtSignal(slow->index));
+	REQUIRE(_underground_reservations.ReleaseThrough(medium->index, 1));
+	REQUIRE(_underground_reservations.ExtendAtSignal(slow->index));
+	const auto exit_x = TileX(exit) * TILE_SIZE;
+	const auto exit_y = TileY(exit) * TILE_SIZE + TILE_SIZE / 2;
+	_underground_reservations.ObserveTail(slow->index, exit_x + 1, exit_y, TILE_SIZE);
+	CHECK(permit->IsOccupant(slow->index));
+	_underground_reservations.ObserveTail(slow->index, exit_x + TILE_SIZE / 2, exit_y, TILE_SIZE);
+	CHECK_FALSE(permit->IsOccupant(slow->index));
+	REQUIRE(_underground_reservations.ReleaseThrough(slow->index, 2));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy rail tunnel upgrades only after complete preflight")
+{
+	const auto entrance = TileXY(10, 18);
+	const auto exit = TileXY(20, 18);
+	const auto middle = TileXY(15, 18);
+	for (uint x = 10; x <= 21; ++x) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), x > 10 && x <= 20 ? 1 : 0);
+	}
+	Town *town = Town::Create();
+	town->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Company::Get(_current_company)->clear_limit = 20u << 16;
+	const auto cleanup = scope_guard([&] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	AutoRestoreBackup<RailTypeLabel> rail_label{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL};
+	AutoRestoreBackup tunnel_limit{_settings_game.construction.max_tunnel_length, decltype(_settings_game.construction.max_tunnel_length){20}};
+	const auto mode = GENERATE(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11);
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	if (mode == 0) {
+		const auto preview = CmdUndergroundRail({}, entrance, exit, RAILTYPE_RAIL);
+		CAPTURE(preview.Failed() ? preview.GetErrorMessage().base() : 0);
+		REQUIRE(preview.Succeeded());
+		CHECK(_buried_tracks.empty());
+		CHECK(_unfinished_portals.empty());
+		REQUIRE(CmdUndergroundRail(DoCommandFlag::Execute, entrance, exit, RAILTYPE_RAIL).Succeeded());
+		/* Use the target branch's existing builder to provide the legacy
+		 * structure that will be encountered by the migration loader. */
+		REQUIRE(IsRailTunnelTile(entrance));
+		REQUIRE(GetOtherTunnelEnd(entrance) == exit);
+		MigrateLegacyRailTunnels();
+	} else {
+		std::vector<TileIndex> laid;
+		if (mode == 4) {
+			for (uint x = 11; x < 20; ++x) {
+				const auto tile = TileXY(x, 18);
+				laid.push_back(tile);
+				_buried_tracks.emplace(std::pair{0, tile}, BuriedTrack{tile, 0, label, TRACK_BIT_X, _current_company.base()});
+			}
+			_buried_tracks.at({0, middle}).signals = 1u << TRACKDIR_X_SW;
+		}
+		const auto *legacy = Tunnel::Create(entrance, exit, 0, false, std::move(laid));
+		MakeRailTunnel(entrance, _current_company, legacy->index, DiagDirection::SW, RAILTYPE_RAIL);
+		MakeRailTunnel(exit, _current_company, legacy->index, DiagDirection::NE, RAILTYPE_RAIL);
+		if (mode >= 7 && mode <= 9) {
+			const auto entry = mode == 8 ? exit : entrance;
+			const auto outlet = mode == 8 ? entrance : exit;
+			const auto travel = GetTunnelBridgeEntranceTrackdir(entry);
+			SetTunnelBridgeSignalSimulationEntrance(entry);
+			SetTunnelBridgeSignalSimulationExit(outlet);
+			SetTunnelBridgeEntranceSignalState(entry, SignalState::Green);
+			SetTunnelBridgePBS(outlet, true);
+			SetTunnelBridgeSignalSimulationSpacing(entry, 3);
+			SetTunnelBridgeSemaphore(entry, true);
+			if (mode == 9) {
+				SetTunnelBridgeSignalSimulationExit(entry);
+				SetTunnelBridgeSignalSimulationEntrance(outlet);
+				SetTunnelBridgeEntranceSignalState(outlet, SignalState::Green);
+				SetTunnelBridgePBS(entry, true);
+				SetTunnelBridgeSignalSimulationSpacing(outlet, 3);
+				SetTunnelBridgeSemaphore(outlet, true);
+			}
+			const SignalSpeedKey old_speed{entry, 0x100, travel};
+			_signal_speeds[old_speed] = {87, _state_ticks};
+			const auto signal_tile = TileXY(mode == 8 ? 17 : 13, 18);
+			const SignalSpeedKey converted_speed{signal_tile, GetBuriedSignalSpeedKey(0, TRACK_X), travel};
+			const auto speed_cleanup = scope_guard([&] {
+				_signal_speeds.erase(old_speed);
+				_signal_speeds.erase(converted_speed);
+			});
+			const TileIndex shared_tile = TileXY(4, 18);
+			MakeRailNormal(shared_tile, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+			SB(_m[shared_tile].m5, 6, 2, to_underlying(RailTileType::Signals));
+			SetPresentSignals(shared_tile, SignalAlongTrackdir(TRACKDIR_X_SW));
+			SetSignalType(shared_tile, TRACK_X, SignalType::Path);
+			const auto ref = MakeTraceRestrictRefId(entry, TRACK_X);
+			const auto shared_ref = MakeTraceRestrictRefId(shared_tile, TRACK_X);
+			auto *program = GetTraceRestrictProgram(ref, true);
+			REQUIRE(program != nullptr);
+			TraceRestrictInstructionItem penalty{};
+			penalty.SetType(TRIT_PF_PENALTY);
+			penalty.SetValue(523);
+			program->items = {penalty.AsProgramItem()};
+			REQUIRE(program->Validate().Succeeded());
+			TraceRestrictCreateProgramMapping(shared_ref, program);
+			auto *exit_program = GetTraceRestrictProgram(MakeTraceRestrictRefId(outlet, TRACK_X), true);
+			REQUIRE(exit_program != nullptr);
+			auto *permit = TraceRestrictSlot::Create(_current_company);
+			permit->max_occupancy = 1;
+			TraceRestrictInstructionItem acquire{};
+			acquire.SetType(TRIT_SLOT);
+			acquire.SetCombinedAuxCondOpField(TRSCOF_ACQUIRE_WAIT);
+			acquire.SetValue(permit->index.base());
+			exit_program->items = {acquire.AsProgramItem()};
+			REQUIRE(exit_program->Validate().Succeeded());
+			const auto id = legacy->index;
+			AutoRestoreBackup tick{_scaled_tick_counter, static_cast<ScaledTickCounter>(id.base() % 8) * 128 + 1024};
+			AutoRestoreBackup adaptation{_settings_game.vehicle.train_speed_adaptation, false};
+			AddRailTunnelBridgeInfrastructure(entrance, exit);
+			if (mode == 9) {
+				REQUIRE(_buried_tracks.emplace(std::pair{0, outlet}, BuriedTrack{outlet, 0, label, TRACK_BIT_Y, _current_company.base()}).second);
+				MigrateLegacyRailTunnels(false);
+				REQUIRE(Tunnel::GetIfValid(id) == legacy);
+				REQUIRE(_buried_tracks.size() == 1);
+				CHECK(_buried_tracks.at({0, outlet}).bits == TRACK_BIT_Y);
+				CHECK(GetExistingTraceRestrictProgram(entry, TRACK_X) == program);
+				CHECK(program->GetReferenceCount() == 2);
+				CHECK(_signal_speeds.contains(old_speed));
+				CHECK(!_signal_speeds.contains(converted_speed));
+				_buried_tracks.erase({0, outlet});
+			}
+			MigrateLegacyRailTunnels(false);
+			REQUIRE(Tunnel::GetIfValid(id) == nullptr);
+			CHECK(_buried_tracks.size() == 11);
+			CHECK_FALSE(_tracerestrictprogram_mapping.contains(ref));
+			CHECK(GetBuriedSignalProgram(_buried_tracks.at({0, entry}), TRACK_X) == program);
+			CHECK(GetExistingTraceRestrictProgram(shared_tile, TRACK_X) == program);
+			CHECK(program->GetReferenceCount() == 2);
+			CHECK(_signal_speeds.find(old_speed) == _signal_speeds.end());
+			REQUIRE(_signal_speeds.find(converted_speed) != _signal_speeds.end());
+			CHECK(_signal_speeds.find(converted_speed)->second.train_speed == 87);
+			std::vector<TileIndex> heads;
+			for (const auto &[key, rail] : _buried_tracks) {
+				if (HasBit(rail.signals, travel)) heads.push_back(rail.tile);
+			}
+			CHECK(heads == (mode != 8 ? std::vector{entrance, TileXY(13, 18), TileXY(16, 18), TileXY(19, 18), exit} :
+					std::vector{entrance, TileXY(11, 18), TileXY(14, 18), TileXY(17, 18), exit}));
+			CHECK(HasBit(_buried_tracks.at({0, entry}).semaphore, TRACK_X));
+			std::vector<UndergroundRouteStep> route;
+			const auto connection = FindUndergroundConnections(entry, outlet, &route, slow);
+			REQUIRE(connection.exits.contains(outlet));
+			CHECK(connection.exit_penalty.at(outlet) == 523);
+			std::vector<UndergroundRouteStep> reverse;
+			CHECK(FindUndergroundConnections(outlet, entry, &reverse, medium).exits.contains(entry) == (mode == 9));
+			if (mode == 9) {
+				const auto reverse_td = ReverseTrackdir(travel);
+				reverse.insert(reverse.begin(), {outlet, reverse_td, 0, 0});
+				reverse.push_back({entry, reverse_td, 0, 0});
+			}
+			const auto out_dir = TrackdirToExitdir(travel);
+			const auto approach = TileAddByDiagDir(outlet, out_dir);
+			for (auto tile = approach; DistanceManhattan(tile, outlet) <= 5; tile = TileAddByDiagDir(tile, out_dir)) {
+				MakeRailNormal(tile, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+			}
+			const auto ahead_signal = TileAddByDiagDir(approach, out_dir);
+			SB(_m[ahead_signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+			SetPresentSignals(ahead_signal, SignalAlongTrackdir(travel));
+			SetSignalType(ahead_signal, TRACK_X, SignalType::Path);
+			route.insert(route.begin(), {entry, travel, 0, 0});
+			route.push_back({outlet, travel, 0, 0});
+			REQUIRE(_underground_reservations.TryReserve(slow->index, route));
+			const auto &claim = _underground_reservations.Claims().at(slow->index);
+			CHECK(claim.end == 3);
+			if (mode == 9) CHECK_FALSE(_underground_reservations.TryReserve(medium->index, reverse));
+			Place(slow, TileX(route[1].tile), 18);
+			slow->direction = DiagDirToDir(out_dir);
+			slow->vehstatus.Set(VehState::Hidden);
+			slow->gcache.cached_weight = 80;
+			slow->gcache.cached_power = 900;
+			while (claim.end < route.size() - 1) REQUIRE(_underground_reservations.ExtendAtSignal(slow->index));
+			REQUIRE(TryReserveRailTrack(approach, TRACK_X));
+			CHECK_FALSE(_underground_reservations.ExtendAtSignal(slow->index));
+			CHECK(_underground_reservations.GetSignalAspect(outlet, 0, travel) == 0);
+			CHECK(HasReservedTracks(approach, TRACK_BIT_X));
+			CHECK_FALSE(permit->IsOccupant(slow->index));
+			UnreserveRailTrack(approach, TRACK_X);
+			REQUIRE(_underground_reservations.ExtendAtSignal(slow->index));
+			CHECK(_underground_reservations.GetSignalAspect(outlet, 0, travel) > 0);
+			CHECK(HasReservedTracks(approach, TRACK_BIT_X));
+			CHECK(permit->IsOccupant(slow->index));
+			REQUIRE(_underground_reservations.ReleaseThrough(slow->index, claim.end));
+			if (mode == 9) {
+				REQUIRE(_underground_reservations.TryReserve(medium->index, reverse));
+				REQUIRE(_underground_reservations.ReleaseThrough(medium->index, reverse.size()));
+			}
+			TraceRestrictInstructionItem deny{};
+			deny.SetType(TRIT_PF_DENY);
+			program->items = {deny.AsProgramItem()};
+			REQUIRE(program->Validate().Succeeded());
+			CHECK_FALSE(FindUndergroundConnections(entry, outlet, nullptr, slow).exits.contains(outlet));
+			CHECK(FindUndergroundConnections(entry, outlet, nullptr, nullptr).exits.contains(outlet));
+			MigrateLegacyRailTunnels();
+			CHECK(_buried_tracks.size() == 11);
+			return;
+		}
+		if (mode == 2) SetTunnelReservation(entrance, true);
+		if (mode == 6 || mode == 10 || mode == 11) {
+			SetTunnelReservation(entrance, true);
+			SetTunnelReservation(exit, true);
+			Train *tail = nullptr;
+			Train *at_entrance = nullptr;
+			const auto approach = TileAddByDiagDir(entrance, DiagDirection::NE);
+			if (mode == 10) {
+				MakeRailNormal(approach, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+				REQUIRE(TryReserveRailTrack(approach, TRACK_X));
+				at_entrance = MakeActor(TileX(entrance), TileY(entrance), 80);
+				at_entrance->ClearFrontEngine();
+				at_entrance->SetWagon();
+				tail = MakeActor(TileX(approach), TileY(approach), 80);
+				tail->ClearFrontEngine();
+				tail->SetWagon();
+				slow->SetNext(at_entrance);
+				at_entrance->SetNext(tail);
+			}
+			slow->tile = entrance;
+			slow->x_pos = TileX(middle) * TILE_SIZE + TILE_SIZE / 2;
+			slow->y_pos = TileY(middle) * TILE_SIZE + TILE_SIZE / 2;
+			slow->z_pos = 0;
+			slow->direction = Direction::SW;
+			slow->track = TRACK_BIT_WORMHOLE;
+			slow->vehstatus.Set(VehState::Hidden);
+			slow->cur_speed = 80;
+			slow->UpdatePosition();
+			const auto state = std::tuple{slow->index, slow->x_pos, slow->y_pos, slow->z_pos, slow->direction,
+					slow->cur_speed, slow->current_order.GetType(), slow->dest_tile};
+			const auto id = legacy->index;
+			if (mode == 11) {
+				/* Inject a conflicting underground reservation to fail the final
+				 * PBS transfer after the replacement track has been staged. */
+				REQUIRE(_underground_reservations.Restore(medium->index, {{middle, TRACKDIR_Y_SE, 0, 0}}, 0));
+				MigrateLegacyRailTunnels();
+				REQUIRE(Tunnel::GetIfValid(id) == legacy);
+				CHECK(_buried_tracks.empty());
+				CHECK(_unfinished_portals.empty());
+				CHECK(HasTunnelReservation(entrance));
+				CHECK(HasTunnelReservation(exit));
+				CHECK(IsTrainInsideRailTunnel(slow));
+				CHECK(state == std::tuple{slow->index, slow->x_pos, slow->y_pos, slow->z_pos, slow->direction,
+						slow->cur_speed, slow->current_order.GetType(), slow->dest_tile});
+				CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+				CHECK(_underground_reservations.IsDirectionReserved(middle, 0, TRACKDIR_Y_SE));
+				REQUIRE(_underground_reservations.ReleaseThrough(medium->index, 1));
+			}
+			MigrateLegacyRailTunnels();
+			REQUIRE(Tunnel::GetIfValid(id) == nullptr);
+			REQUIRE(IsTrainOnBuriedRail(slow));
+			CHECK(state == std::tuple{slow->index, slow->x_pos, slow->y_pos, slow->z_pos, slow->direction,
+					slow->cur_speed, slow->current_order.GetType(), slow->dest_tile});
+			const auto &claim = _underground_reservations.Claims().at(slow->index);
+			REQUIRE(claim.route[claim.first].tile == (tail == nullptr ? middle : entrance));
+			CHECK(claim.route.back().tile == exit);
+			CHECK(claim.end == claim.route.size());
+			CHECK(_underground_reservations.IsDirectionReserved(middle, 0, TRACKDIR_X_SW));
+			CHECK(_underground_reservations.IsDirectionReserved(exit, 0, TRACKDIR_X_SW));
+			if (tail != nullptr) {
+				CHECK(at_entrance->tile == entrance);
+				CHECK(IsTrainOnBuriedRail(at_entrance));
+				CHECK(tail->tile == approach);
+				CHECK_FALSE(tail->vehstatus.Test(VehState::Hidden));
+				CHECK(tail->First() == slow);
+				CHECK(HasReservedTracks(approach, TRACK_BIT_X));
+				CHECK(_underground_reservations.IsDirectionReserved(entrance, 0, TRACKDIR_X_SW));
+			}
+			MigrateLegacyRailTunnels();
+			CHECK(_underground_reservations.Claims().size() == 1);
+			REQUIRE(_underground_reservations.ReleaseThrough(slow->index, claim.end));
+			return;
+		}
+		if (mode == 3) _buried_tracks.emplace(std::pair{0, middle}, BuriedTrack{middle, 0, label, TRACK_BIT_Y, _current_company.base()});
+		TraceRestrictProgram *program = nullptr;
+		if (mode == 5) {
+			program = GetTraceRestrictProgram(MakeTraceRestrictRefId(TileXY(3, 10), TRACK_X), false);
+			REQUIRE(program != nullptr);
+			TraceRestrictInstructionItem previous_signal{};
+			previous_signal.SetType(TRIT_COND_PBS_ENTRY_SIGNAL);
+			program->items = {TraceRestrictProgramItem{previous_signal.base()}, TraceRestrictProgramItem{entrance.base()}};
+		}
+		MigrateLegacyRailTunnels();
+		if (mode == 2 || mode == 3 || mode == 5) {
+			REQUIRE(IsRailTunnelTile(entrance));
+			CHECK(Tunnel::GetByTile(entrance) == legacy);
+			CHECK(GetOtherTunnelEnd(entrance) == exit);
+			if (program != nullptr) CHECK(program->items.at(1).base() == entrance.base());
+			CHECK(_unfinished_portals.empty());
+			CHECK(_buried_tracks.size() == (mode == 3 ? 1u : 0u));
+			if (mode == 2) {
+				const auto id = legacy->index;
+				const auto tick = static_cast<ScaledTickCounter>(id.base() % 8) * 128 + 1024;
+				AutoRestoreBackup tick_backup{_scaled_tick_counter, tick};
+				AddRailTunnelBridgeInfrastructure(entrance, exit);
+				const auto infrastructure = Company::Get(_current_company)->infrastructure.rail[RAILTYPE_RAIL];
+				REQUIRE(infrastructure != 0);
+				MigrateLegacyRailTunnels(false);
+				CHECK(Tunnel::GetIfValid(id) == legacy);
+				CHECK(HasTunnelReservation(entrance));
+				CHECK(Company::Get(_current_company)->infrastructure.rail[RAILTYPE_RAIL] == infrastructure);
+
+				/* Model the native tail having released the last reservation. */
+				SetTunnelReservation(entrance, false);
+				++_scaled_tick_counter;
+				MigrateLegacyRailTunnels(false);
+				CHECK(Tunnel::GetIfValid(id) == legacy);
+				_scaled_tick_counter = tick + 1024;
+				MigrateLegacyRailTunnels(false);
+				CHECK(Tunnel::GetIfValid(id) == nullptr);
+				CHECK(_unfinished_portals.contains(entrance));
+				CHECK(_unfinished_portals.contains(exit));
+				CHECK(_buried_tracks.size() == 9);
+				CHECK(Company::Get(_current_company)->infrastructure.rail[RAILTYPE_RAIL] == 0);
+			}
+			return;
+		}
+	}
+
+	CHECK(Tunnel::GetNumItems() == 0);
+	CHECK(_unfinished_portals.at(entrance) == label);
+	CHECK(_unfinished_portals.at(exit) == label);
+	CHECK(_buried_tracks.size() == 9);
+	if (mode == 4) CHECK(HasBit(_buried_tracks.at({0, middle}).signals, TRACKDIR_X_SW));
+	std::vector<UndergroundRouteStep> route;
+	REQUIRE(FindUndergroundConnections(entrance, exit, &route, slow).exits.contains(exit));
+	CHECK(route.size() == 9);
+	REQUIRE(FindUndergroundConnections(exit, entrance, &route, slow).exits.contains(entrance));
+	CHECK(route.size() == 9);
+	if (mode == 0) {
+		const auto outward = TRACKDIR_X_SW;
+		const auto approach = TileAddByDiagDir(entrance, DiagDirection::NE);
+		const auto beyond_exit = TileAddByDiagDir(exit, DiagDirection::SW);
+		MakeRailNormal(approach, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		MakeRailNormal(beyond_exit, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		const TileIndex depot = TileAddByDiagDir(beyond_exit, DiagDirection::SW);
+		MakeRailDepot(depot, _current_company, DepotID{0}, DiagDirection::NE, RAILTYPE_RAIL);
+		slow->current_order.MakeGoToDepot(DepotID{0}, {});
+		slow->SetDestTile(depot);
+		const auto to_depot = YapfTrainPlanRoute(slow, approach, outward, 1000);
+		REQUIRE(to_depot.complete);
+		CHECK(to_depot.path.back().tile == depot);
+		slow->current_order.MakeGoToStation(StationID{0});
+		CHECK_FALSE(IsSafeWaitingPosition(slow, approach, outward, true, false));
+		REQUIRE(FindUndergroundConnections(entrance, exit, &route, slow).exits.contains(exit));
+		AddUndergroundPortalSteps(route, entrance, exit);
+		REQUIRE(_underground_reservations.TryReserve(slow->index, route));
+		auto release = scope_guard([&] { _underground_reservations.ReleaseThrough(slow->index, route.size()); });
+		CHECK_FALSE(IsSafeWaitingPosition(slow, exit, outward, false, false));
+		SB(_m[beyond_exit].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(beyond_exit, SignalAlongTrackdir(outward));
+		SetSignalType(beyond_exit, TRACK_X, SignalType::Path);
+		CHECK(IsSafeWaitingPosition(slow, exit, outward, false, false));
+		CHECK(IsWaitingPositionFree(slow, exit, outward, false));
+		CHECK_FALSE(TryReserveRailTrackdir(medium, beyond_exit, ReverseTrackdir(outward)));
+		CHECK(TryReserveRailTrackdir(slow, beyond_exit, outward));
+		CHECK_FALSE(IsWaitingPositionFree(medium, exit, outward, false));
+		uint length = 0;
+		CHECK(GetReservedUndergroundExit(approach, outward, slow, length) == INVALID_TILE);
+		slow->lookahead = std::make_unique<TrainReservationLookAhead>();
+		slow->lookahead->reservation_end_tile = beyond_exit;
+		slow->lookahead->reservation_end_trackdir = outward;
+		CHECK_FALSE(BuriedExitReservationPassesThroughTrackdir(slow, beyond_exit, outward));
+		_underground_reservations.SetJoinedExit(slow->index, exit);
+		CHECK(BuriedExitReservationPassesThroughTrackdir(slow, beyond_exit, outward));
+		CHECK_FALSE(BuriedExitReservationPassesThroughTrackdir(slow, beyond_exit, ReverseTrackdir(outward)));
+		CHECK(GetReservedUndergroundExit(approach, outward, slow, length) == exit);
+		CHECK(length == route.size());
+		CHECK(GetReservedUndergroundExit(approach, outward, medium, length) == INVALID_TILE);
+		CHECK(GetReservedUndergroundExit(beyond_exit, ReverseTrackdir(outward), nullptr, length) == entrance);
+		/* A second train waiting on the opposite approach owns its own track.
+		 * It must not be reported as the owner of the first train's signed outlet. */
+		Place(medium, TileX(approach), TileY(approach));
+		medium->track = TRACK_BIT_X;
+		REQUIRE(TryReserveRailTrack(approach, TRACK_X));
+		CHECK(GetTrainForReservation(beyond_exit, TRACK_X) == slow);
+		CHECK(GetTrainForReservation(approach, TRACK_X) == medium);
+		medium->direction = TrackdirToDirection(outward);
+		CHECK_FALSE(TrainReservationPassesThroughTrackdir(medium, beyond_exit, outward));
+
+		/* A legacy joined-exit record can outlive ownership of the surface
+		 * approach. The other train's physical reservation takes priority. */
+		Place(medium, TileX(beyond_exit), TileY(beyond_exit));
+		medium->direction = TrackdirToDirection(ReverseTrackdir(outward));
+		Place(slow, TileX(approach), TileY(approach));
+		slow->track = TRACK_BIT_X;
+		slow->direction = TrackdirToDirection(outward);
+		REQUIRE(GetTrainForReservation(beyond_exit, TRACK_X) == medium);
+		CHECK_FALSE(TrainReservationPassesThroughTrackdir(slow, beyond_exit, outward));
+		CHECK(HasReservedTracks(beyond_exit, TRACK_BIT_X));
+		medium->lookahead = std::make_unique<TrainReservationLookAhead>();
+		medium->lookahead->reservation_end_tile = beyond_exit;
+		medium->lookahead->reservation_end_trackdir = ReverseTrackdir(outward);
+		ReconcileLoadedPortalExitReservations();
+		CHECK_FALSE(_underground_reservations.Claims().at(slow->index).HasJoinedExit(exit));
+		CHECK(_underground_reservations.IsDirectionReserved(middle, 0, outward));
+		CHECK(GetTrainForReservation(beyond_exit, TRACK_X) == medium);
+		ReconcileLoadedPortalExitReservations();
+		CHECK(HasReservedTracks(beyond_exit, TRACK_BIT_X));
+	}
+	MigrateLegacyRailTunnels();
+	CHECK(_unfinished_portals.size() == 2);
+	CHECK(_buried_tracks.size() == 9);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Cancelling a layered route selects the exit at the train's height")
+{
+	const TileIndex crossing = TileXY(12, 18);
+	const TileIndex low_exit = TileXY(15, 18);
+	const TileIndex high_exit = TileXY(12, 22);
+	const TileIndex low_surface = TileXY(16, 18);
+	const TileIndex high_surface = TileXY(12, 23);
+	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
+
+	SetTileHeight(low_exit, 1);
+	SetTileHeight(TileXY(15, 19), 1);
+	SetTileHeight(high_exit, 2);
+	SetTileHeight(TileXY(13, 22), 2);
+	SetTileHeight(high_surface, 1);
+	SetTileHeight(TileXY(13, 23), 1);
+	SetTileHeight(TileXY(12, 24), 1);
+	SetTileHeight(TileXY(13, 24), 1);
+	_unfinished_portals.emplace(low_exit, label);
+	_unfinished_portals.emplace(high_exit, label);
+	MakeRailNormal(low_surface, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(high_surface, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(low_surface, TRACK_X));
+	REQUIRE(TryReserveRailTrack(high_surface, TRACK_Y));
+
+	const std::vector<UndergroundRouteStep> route{
+		{crossing, TRACKDIR_X_SW, 0, 0},
+		{low_exit, TRACKDIR_X_SW, 0, 0},
+		{crossing, TRACKDIR_Y_SE, 1, 1},
+		{high_exit, TRACKDIR_Y_SE, 1, 1},
+	};
+	REQUIRE(IsBuriedPortalExit(route[1]));
+	REQUIRE(IsBuriedPortalExit(route[3]));
+	REQUIRE(_underground_reservations.Restore(slow->index, route, 0));
+	_underground_reservations.SetJoinedExit(slow->index, low_exit);
+	_underground_reservations.SetJoinedExit(slow->index, high_exit);
+
+	Place(slow, TileX(crossing), TileY(crossing));
+	slow->direction = Direction::SE;
+	slow->track = TRACK_BIT_Y;
+	slow->z_pos = TILE_HEIGHT;
+	slow->vehstatus.Set(VehState::Hidden);
+	slow->lookahead = std::make_unique<TrainReservationLookAhead>();
+	slow->lookahead->flags.Set(TrainReservationLookAheadFlag::BuriedExitApproach);
+	FreeTrainTrackReservation(slow);
+
+	const auto &claim = _underground_reservations.Claims().at(slow->index);
+	CHECK(claim.HasJoinedExit(low_exit));
+	CHECK_FALSE(claim.HasJoinedExit(high_exit));
+	CHECK(HasReservedTracks(low_surface, TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(high_surface, TRACK_BIT_Y));
+	CHECK(_underground_reservations.IsDirectionReserved(crossing, 0, TRACKDIR_X_SW));
+	CHECK(_underground_reservations.IsDirectionReserved(crossing, 1, TRACKDIR_Y_SE));
+	REQUIRE(_underground_reservations.ReleaseThrough(slow->index, route.size()));
+	_unfinished_portals.erase(low_exit);
+	_unfinished_portals.erase(high_exit);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Failed portal exit rolls back only its own new native bookings")
+{
+	const TileIndex existing = TileXY(12, 18), next = TileXY(13, 18);
+	for (TileIndex tile : {existing, next}) MakeRailNormal(tile, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrackdir(medium, existing, TRACKDIR_X_SW));
+	{
+		PortalExitReservationAttempt attempt(slow);
+		CHECK_FALSE(TryReserveRailTrackdir(slow, existing, TRACKDIR_X_SW));
+		REQUIRE(TryReserveRailTrackdir(slow, next, TRACKDIR_X_SW));
+	}
+	CHECK(HasReservedTracks(existing, TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(next, TRACK_BIT_X));
+	{
+		PortalExitReservationAttempt outer(slow);
+		REQUIRE(TryReserveRailTrackdir(slow, next, TRACKDIR_X_SW));
+		UnreserveRailTrackdir(next, TRACKDIR_X_SW);
+		PortalExitReservationAttempt inner(medium);
+		REQUIRE(TryReserveRailTrackdir(medium, next, TRACKDIR_X_NE));
+		inner.Commit();
+	}
+	CHECK(HasReservedTracks(next, TRACK_BIT_X));
+	UnreserveRailTrackdir(next, TRACKDIR_X_NE);
+
+	{
+		PortalExitReservationAttempt attempt(slow);
+		REQUIRE(TryReserveRailTrackdir(slow, next, TRACKDIR_X_SW));
+		UnreserveRailTrackdir(next, TRACKDIR_X_SW);
+		/* Rebooking via the native track API has no transaction owner. */
+		REQUIRE(TryReserveRailTrack(next, TRACK_X));
+	}
+	CHECK(HasReservedTracks(next, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Expert braking does not use signals behind a surface gap between tunnels")
+{
+	AutoRestoreBackup aspect_limit(_settings_game.vehicle.realistic_braking_aspect_limited, uint8_t{TRBALM_ON});
+	AutoRestoreBackup aspects(_extra_aspects, uint8_t{2});
+	AutoRestoreBackup style_aspects(_default_signal_style_lookahead_extra_aspects, uint8_t{0});
+	AutoRestoreBackup style_masks(_signal_style_masks, decltype(_signal_style_masks){});
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->tcache.cached_max_curve_speed = 500;
+	slow->gcache.cached_max_track_speed = 500;
+	slow->tcache.cached_deceleration = slow->tcache.cached_uncapped_decel = 20;
+	Place(slow, 20, 10);
+	slow->vehstatus.Set(VehState::Hidden);
+	const auto step = [](uint x) { return UndergroundRouteStep{TileXY(x, 10), TRACKDIR_X_SW, 0, 0}; };
+	const auto add_signal = [&](uint x) {
+		const auto tile = step(x).tile;
+		auto [it, inserted] = _buried_tracks.emplace(std::pair{0, tile},
+				BuriedTrack{tile, 0, FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL), TRACK_BIT_X, _current_company.base()});
+		REQUIRE(inserted);
+		SetBit(it->second.signals, TRACKDIR_X_SW);
+	};
+	const auto cleanup = scope_guard([&] {
+		for (uint x : {10u, 19u, 23u, 25u}) _buried_tracks.erase({0, step(x).tile});
+	});
+	add_signal(10);
+	add_signal(19);
+	add_signal(23);
+	add_signal(25);
+	const auto speed_limit = [&](uint previous_x) {
+		std::vector<UndergroundRouteStep> route;
+		if (previous_x != 0) route.push_back(step(previous_x));
+		for (uint x = 20; x <= 32; ++x) route.push_back(step(x));
+		REQUIRE(_underground_reservations.Restore(slow->index, route, 0));
+		const auto limit = slow->GetCurrentMaxSpeedInfo().advisory_max_speed;
+		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, route.size()));
+		return limit;
+	};
+	const int current_tunnel_only = speed_limit(0);
+	CHECK(speed_limit(10) == current_tunnel_only);
+	CHECK(speed_limit(19) < current_tunnel_only);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Braking follows a booked surface link from one tunnel to the next")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	auto *rail_type = const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL));
+	AutoRestoreBackup rail_label(rail_type->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup rail_speed(rail_type->max_speed, uint16_t{0});
+	const bool intermediate = GENERATE(false, true);
+	const auto tile = [](uint x) { return TileXY(x, 18); };
+	constexpr Trackdir td = TRACKDIR_X_SW;
+	const uint32_t label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	const uint final_entry = intermediate ? 31 : 24;
+	for (uint x : {17u, 18u, 25u, intermediate ? 26u : 25u, final_entry + 1}) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	for (uint x : {16u, 18u, 24u}) _unfinished_portals.emplace(tile(x), label);
+	if (intermediate) {
+		_unfinished_portals.emplace(tile(26), label);
+		_unfinished_portals.emplace(tile(final_entry), label);
+		_buried_tracks.emplace(std::pair{0, tile(25)}, BuriedTrack{tile(25), 0, label, TRACK_BIT_X, _current_company.base()});
+	}
+	for (uint x = 15; x < final_entry; ++x) {
+		if ((x >= 16 && x <= 18) || (x >= 24 && x <= 26)) continue;
+		MakeRailNormal(tile(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(tile(x), TRACK_X));
+	}
+	std::vector<UndergroundRouteStep> route;
+	for (uint x : {16u, 17u, 18u, 24u, 25u, 26u}) route.push_back({tile(x), td, 0, 0});
+	if (intermediate) {
+		for (uint x = final_entry; x < final_entry + 4; ++x) route.push_back({tile(x), td, 0, 0});
+	}
+	const auto cleanup = scope_guard([&] {
+		if (_underground_reservations.Claims().contains(slow->index)) _underground_reservations.ReleaseThrough(slow->index, route.size());
+		for (uint x : {16u, 18u, 24u, 26u, final_entry}) _unfinished_portals.erase(tile(x));
+		_buried_tracks.erase({0, tile(25)});
+	});
+	REQUIRE(GetUndergroundApproach(tile(15), td) == tile(16));
+	REQUIRE(GetUndergroundApproach(tile(23), td) == tile(24));
+	REQUIRE(IsBuriedPortalExit(route[2]));
+	if (intermediate) {
+		REQUIRE(IsBuriedPortalExit(route[5]));
+		REQUIRE(GetUndergroundApproach(tile(final_entry - 1), td) == tile(final_entry));
+	}
+	REQUIRE(_underground_reservations.Restore(slow->index, route, 0));
+	_underground_reservations.SetJoinedExit(slow->index, tile(18));
+	if (intermediate) _underground_reservations.SetJoinedExit(slow->index, tile(26));
+
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->tcache.cached_max_curve_speed = 500;
+	slow->gcache.cached_max_track_speed = 500;
+	slow->tcache.cached_deceleration = slow->tcache.cached_uncapped_decel = 20;
+	slow->gcache.cached_weight = 80;
+	slow->gcache.cached_power = 900;
+	Place(slow, 15, 18);
+	FillTrainReservationLookAhead(slow);
+	REQUIRE(slow->lookahead != nullptr);
+	REQUIRE(slow->lookahead->reservation_end_tile == tile(final_entry - 1));
+	REQUIRE(BuriedExitReservationPassesThroughTrackdir(slow, tile(19), td, tile(18)));
+	const int advance = slow->lookahead->current_position + 2 * TILE_SIZE;
+	Place(slow, 17, 18);
+	slow->tile = tile(16);
+	slow->vehstatus.Set(VehState::Hidden);
+	slow->lookahead->current_position = advance;
+	REQUIRE(IsTrainOnBuriedRail(slow));
+
+	CHECK(BuriedReservationReachesLookAhead(slow, tile(18)));
+	if (intermediate) {
+		/* The native endpoint sits beyond the second tunnel and the first
+		 * outlet's local proof must stop at the intermediate mouth. */
+		CHECK_FALSE(BuriedExitReservationPassesThroughTrackdir(slow, tile(final_entry - 1), td, tile(18)));
+		const auto gap = tile(21);
+		UnreserveRailTrack(gap, TRACK_X);
+		CHECK_FALSE(BuriedReservationReachesLookAhead(slow, tile(18)));
+		REQUIRE(TryReserveRailTrack(gap, TRACK_X));
+		_underground_reservations.ForgetJoinedExit(slow->index, tile(26));
+		CHECK_FALSE(BuriedReservationReachesLookAhead(slow, tile(18)));
+		_underground_reservations.SetJoinedExit(slow->index, tile(26));
+		slow->lookahead->reservation_end_trackdir = ReverseTrackdir(td);
+		CHECK_FALSE(BuriedReservationReachesLookAhead(slow, tile(18)));
+		slow->lookahead->reservation_end_trackdir = td;
+
+		/* The native follower can skip a platform in one step. A reserved
+		 * far tile alone does not prove a route over its missing middle. */
+		auto *platform = Station::Create(tile(20));
+		platform->owner = _current_company;
+		platform->facilities = {StationFacility::Train};
+		platform->train_station = TileArea(tile(20), 3, 1);
+		for (uint x : {20u, 21u, 22u}) {
+			MakeRailStation(tile(x), _current_company, platform->index, Axis::X, 0, RAILTYPE_RAIL);
+			SetRailStationReservation(tile(x), true);
+		}
+		CHECK(BuriedReservationReachesLookAhead(slow, tile(18)));
+		SetRailStationReservation(tile(21), false);
+		CHECK_FALSE(BuriedReservationReachesLookAhead(slow, tile(18)));
+		for (uint x : {20u, 21u, 22u}) {
+			MakeRailNormal(tile(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+			REQUIRE(TryReserveRailTrack(tile(x), TRACK_X));
+		}
+	}
+
+	const int connected = slow->GetCurrentMaxSpeedInfo().strict_max_speed;
+	if (intermediate) {
+		_underground_reservations.ForgetJoinedExit(slow->index, tile(26));
+		CHECK(slow->GetCurrentMaxSpeedInfo().strict_max_speed < connected);
+		_underground_reservations.SetJoinedExit(slow->index, tile(26));
+		auto *electric_rail = const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_ELECTRIC));
+		AutoRestoreBackup electric_label(electric_rail->label, RAILTYPE_LABEL_ELECTRIC);
+		AutoRestoreBackup electric_speed(electric_rail->max_speed, uint16_t{25});
+		AutoRestoreBackup buried_label(_buried_tracks.at({0, tile(25)}).label, FlattenNewGRFLabel(RAILTYPE_LABEL_ELECTRIC));
+		CHECK(slow->GetCurrentMaxSpeedInfo().strict_max_speed < connected);
+	}
+	/* A preview with the same endpoint but no committed outlet must still
+	 * enforce the earlier stopping boundary. */
+	_underground_reservations.ForgetJoinedExit(slow->index, tile(18));
+	CHECK(slow->GetCurrentMaxSpeedInfo().strict_max_speed < connected);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "A surface approach cannot use a lower crossing as its portal reservation")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const auto tile = [](uint x) { return TileXY(x, 18); };
+	constexpr Trackdir td = TRACKDIR_X_SW;
+	const auto mouth = tile(24);
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	for (uint y : {18u, 19u}) {
+		for (uint x : {23u, 24u}) SetTileHeight(TileXY(x, y), 1);
+		for (uint x : {25u, 26u, 27u}) SetTileHeight(TileXY(x, y), 2);
+	}
+	_unfinished_portals.emplace(mouth, label);
+	for (const auto &[level, rail] : {std::pair{0, mouth}, std::pair{0, tile(25)}, std::pair{1, tile(25)}}) {
+		_buried_tracks.emplace(std::pair{level, rail}, BuriedTrack{rail, static_cast<int16_t>(level), label, TRACK_BIT_X, _current_company.base()});
+	}
+	const auto cleanup = scope_guard([&] {
+		if (_underground_reservations.Claims().contains(slow->index)) _underground_reservations.ReleaseThrough(slow->index, 4);
+		_unfinished_portals.erase(mouth);
+		_buried_tracks.erase({0, mouth});
+		_buried_tracks.erase({0, tile(25)});
+		_buried_tracks.erase({1, tile(25)});
+	});
+	MakeRailNormal(tile(23), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(tile(23), TRACK_X));
+	REQUIRE(GetUndergroundApproach(tile(23), td) == mouth);
+	Place(slow, 23, 18);
+	slow->z_pos = TILE_HEIGHT;
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->tcache.cached_max_curve_speed = 500;
+	slow->gcache.cached_max_track_speed = 500;
+	slow->tcache.cached_deceleration = slow->tcache.cached_uncapped_decel = 20;
+	slow->gcache.cached_weight = 80;
+	slow->gcache.cached_power = 900;
+	FillTrainReservationLookAhead(slow);
+	REQUIRE(slow->lookahead != nullptr);
+	REQUIRE(slow->lookahead->reservation_end_tile == tile(23));
+	const int surface_limit = slow->GetCurrentMaxSpeedInfo().strict_max_speed;
+
+	const std::vector<UndergroundRouteStep> lower{{mouth, td, 0, 0}, {tile(25), td, 0, 0}};
+	REQUIRE_FALSE(IsBuriedPortal(lower.front()));
+	REQUIRE(_underground_reservations.Restore(slow->index, lower, 0));
+	CHECK(slow->GetCurrentMaxSpeedInfo().strict_max_speed == surface_limit);
+	REQUIRE(_underground_reservations.ReleaseThrough(slow->index, lower.size()));
+
+	const std::vector<UndergroundRouteStep> upper{{mouth, td, 1, 1}, {tile(25), td, 1, 1}};
+	REQUIRE(IsBuriedPortal(upper.front()));
+	REQUIRE(_underground_reservations.Restore(slow->index, upper, 0));
+	CHECK(slow->GetCurrentMaxSpeedInfo().strict_max_speed > surface_limit);
+	REQUIRE(_underground_reservations.ReleaseThrough(slow->index, upper.size()));
+
+	SetBit(_buried_tracks.at({0, mouth}).signals, td);
+	SetBit(_buried_tracks.at({1, tile(25)}).signals, td);
+	std::vector<UndergroundRouteStep> combined = lower;
+	combined.insert(combined.end(), upper.begin(), upper.end());
+	REQUIRE(_underground_reservations.Restore(slow->index, combined, 0));
+	TrainReservationLookAhead crossing;
+	CHECK(AddBookedUndergroundLookAhead(crossing, slow, tile(23), td, 2) == 2 * TILE_SIZE);
+	const auto signal = std::ranges::find_if(crossing.items, [](const auto &item) { return item.type == TRLIT_SIGNAL; });
+	REQUIRE(signal != crossing.items.end());
+	CHECK(signal->start == TILE_SIZE);
+	CHECK(signal->z_pos == TILE_HEIGHT);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Migrated legacy mouth rules keep their reservation and tail execution contexts")
+{
+	AutoRestoreBackup rail_label{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL};
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup limited(_settings_game.vehicle.realistic_braking_aspect_limited, GENERATE(uint8_t{TRBALM_OFF}, uint8_t{TRBALM_ON}));
+	const bool conditional_endpoint = GENERATE(false, true);
+	const bool bidirectional = GENERATE(false, true);
+	const bool reverse = bidirectional && GENERATE(false, true);
+	const bool self_reference = bidirectional && !conditional_endpoint;
+	CAPTURE(bidirectional, reverse);
+	const auto tile = [reverse](uint x) { return TileXY(reverse ? 24 - x : x, 18); };
+	const auto approach = tile(9), entry = tile(10), outlet = tile(14);
+	const auto td = reverse ? TRACKDIR_X_NE : TRACKDIR_X_SW;
+	const auto cleanup = scope_guard([&] {
+		auto claim = _underground_reservations.Claims().find(slow->index);
+		if (claim != _underground_reservations.Claims().end()) _underground_reservations.ReleaseThrough(slow->index, claim->second.route.size());
+		for (uint x = 10; x <= 14; ++x) _buried_tracks.erase({0, tile(x)});
+		_unfinished_portals.erase(entry);
+		_unfinished_portals.erase(outlet);
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	for (uint x = 11; x <= 14; ++x) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	Town::Create()->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto id = Tunnel::Create(reverse ? outlet : entry, reverse ? entry : outlet, 0, false)->index;
+	MakeRailTunnel(entry, _current_company, id, TrackdirToExitdir(td), RAILTYPE_RAIL);
+	MakeRailTunnel(outlet, _current_company, id, TrackdirToExitdir(ReverseTrackdir(td)), RAILTYPE_RAIL);
+	SetTunnelBridgeSignalSimulationEntrance(entry);
+	SetTunnelBridgeEntranceSignalState(entry, SignalState::Green);
+	SetTunnelBridgeSignalSimulationSpacing(entry, 4);
+	SetTunnelBridgeSignalSimulationExit(outlet);
+	SetTunnelBridgePBS(outlet, true);
+	if (bidirectional) {
+		SetTunnelBridgeSignalSimulationExit(entry);
+		SetTunnelBridgeSignalSimulationEntrance(outlet);
+		SetTunnelBridgeEntranceSignalState(outlet, SignalState::Green);
+		SetTunnelBridgeSignalSimulationSpacing(outlet, 4);
+		SetTunnelBridgePBS(entry, true);
+	}
+
+	for (uint x : {5u, 8u, 9u, 15u, 16u, 17u, 18u, 19u}) MakeRailNormal(tile(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (uint x : {5u, 8u, 18u}) {
+		SB(_m[tile(x)].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(tile(x), SignalAlongTrackdir(td));
+		SetSignalType(tile(x), TRACK_X, SignalType::Path);
+	}
+	auto *station = Station::Create(tile(20));
+	station->owner = _current_company;
+	station->facilities = {StationFacility::Train};
+	station->train_station = TileArea(station->xy, 1, 1);
+	station->rect.BeforeAddTile(station->xy, StationRect::ADD_FORCE);
+	MakeRailStation(station->xy, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	slow->current_order.MakeGoToStation(station->index);
+	slow->SetDestTile(station->xy);
+	Place(slow, TileX(tile(8)), 18);
+	slow->direction = TrackdirToDirection(td);
+
+	auto *end_slot = TraceRestrictSlot::Create(_current_company);
+	auto *pass_slot = TraceRestrictSlot::Create(_current_company);
+	auto *entry_slot = TraceRestrictSlot::Create(_current_company);
+	auto *entry_program = GetTraceRestrictProgram(MakeTraceRestrictRefId(entry, TRACK_X), true);
+	auto *exit_program = GetTraceRestrictProgram(MakeTraceRestrictRefId(outlet, TRACK_X), true);
+	if (!self_reference) TraceRestrictCreateProgramMapping(MakeTraceRestrictRefId(tile(5), TRACK_X), exit_program);
+	TraceRestrictInstructionItem take{}, condition{}, pass{}, release{}, endif{};
+	take.SetType(TRIT_SLOT);
+	take.SetCombinedAuxCondOpField(TRSCOF_PBS_RES_END_ACQ_WAIT);
+	take.SetValue(end_slot->index.base());
+	entry_program->items = {take.AsProgramItem()};
+	condition.SetType(TRIT_COND_PBS_ENTRY_SIGNAL);
+	condition.SetCondOp(TRCO_ISNOT);
+	condition.SetValue(EncodeTraceRestrictPreviousSignal(td));
+	pass.SetType(TRIT_SLOT);
+	pass.SetCombinedAuxCondOpField(TRSCOF_ACQUIRE_WAIT);
+	release.SetType(TRIT_SLOT);
+	release.SetCombinedAuxCondOpField(TRSCOF_RELEASE_BACK);
+	pass.SetValue(pass_slot->index.base());
+	release.SetValue(pass_slot->index.base());
+	endif.SetType(TRIT_COND_ENDIF);
+	exit_program->items = {condition.AsProgramItem(), TraceRestrictProgramItem{(self_reference ? outlet : tile(8)).base()},
+			pass.AsProgramItem(), release.AsProgramItem(), endif.AsProgramItem()};
+	if (conditional_endpoint) {
+		auto at_predecessor = condition;
+		at_predecessor.SetCondOp(TRCO_IS);
+		auto at_reservation = pass;
+		at_reservation.SetValue(entry_slot->index.base());
+		entry_program->items = {at_predecessor.AsProgramItem(), TraceRestrictProgramItem{tile(8).base()},
+				take.AsProgramItem(), at_reservation.AsProgramItem(), endif.AsProgramItem()};
+	}
+	REQUIRE(entry_program->Validate().Succeeded());
+	REQUIRE(exit_program->Validate().Succeeded());
+	TraceRestrictInstructionItem deny{};
+	deny.SetType(TRIT_PF_DENY);
+	if (bidirectional) {
+		/* The outlet sees itself during route selection. A live callback
+		 * must not treat its missing predecessor as a pathfinding decision. */
+		TraceRestrictInstructionItem outcome{};
+		outcome.SetType(TRIT_PF_PENALTY);
+		outcome.SetValue(70);
+		exit_program->items.insert(exit_program->items.end() - 1, self_reference ? deny.AsProgramItem() : outcome.AsProgramItem());
+		REQUIRE(exit_program->Validate().Succeeded());
+	}
+	auto configured_exit_items = exit_program->items;
+	if (self_reference) {
+		TraceRestrictInstructionItemRef(configured_exit_items.front().edit_base()).SetValue(EncodeTraceRestrictPreviousSignal(td, 0));
+	}
+
+	for (const auto endpoint : {entry, approach}) {
+		CAPTURE(endpoint);
+		const bool migrated = endpoint == approach;
+		if (migrated) {
+			MigrateLegacyRailTunnels();
+			REQUIRE(Tunnel::GetIfValid(id) == nullptr);
+			CHECK(GetBuriedSignalProgram(_buried_tracks.at({0, entry}), TRACK_X) == entry_program);
+			CHECK(GetBuriedSignalProgram(_buried_tracks.at({0, outlet}), TRACK_X) == exit_program);
+			CHECK(GetExistingTraceRestrictProgram(tile(5), TRACK_X) == (self_reference ? nullptr : exit_program));
+			CHECK(exit_program->GetReferenceCount() == (self_reference ? 1 : 2));
+			CHECK(exit_program->items == configured_exit_items);
+			CHECK(GetBuriedLegacySignal({entry, td, 0, 0}) == BuriedLegacySignal::EntranceEnd);
+			CHECK(GetBuriedLegacySignal({outlet, td, 0, 0}) == BuriedLegacySignal::PbsOutlet);
+			if (bidirectional) {
+				CHECK(GetBuriedLegacySignal({entry, ReverseTrackdir(td), 0, 0}) == BuriedLegacySignal::PbsOutlet);
+				CHECK(GetBuriedLegacySignal({outlet, ReverseTrackdir(td), 0, 0}) == BuriedLegacySignal::EntranceEnd);
+				CHECK(GetBuriedLegacySignal({outlet, td, 1, 1}) == BuriedLegacySignal::None);
+			}
+		}
+		REQUIRE(end_slot->Occupy(medium));
+		CHECK_FALSE(IsWaitingPositionFree(slow, endpoint, td));
+		CHECK_FALSE(end_slot->IsOccupant(slow->index));
+		end_slot->Vacate(medium);
+		PBSWaitingPositionRestrictedSignalState waiting;
+		REQUIRE(IsWaitingPositionFree(slow, endpoint, td, false, &waiting));
+		CHECK(waiting.prog == entry_program);
+		CHECK_FALSE(end_slot->IsOccupant(slow->index));
+		{
+			TraceRestrictSlotReservation aborted(slow->index);
+			waiting.TraceRestrictExecuteResEndSlot(slow);
+			CHECK(end_slot->IsOccupant(slow->index));
+		}
+		CHECK_FALSE(end_slot->IsOccupant(slow->index));
+		CHECK_FALSE(entry_slot->IsOccupant(slow->index));
+		waiting.TraceRestrictExecuteResEndSlot(slow);
+		CHECK(end_slot->IsOccupant(slow->index));
+		CHECK(entry_slot->IsOccupant(slow->index) == conditional_endpoint);
+		end_slot->Vacate(slow);
+		entry_slot->Vacate(slow);
+	}
+
+	REQUIRE(YapfTrainPlanRoute(slow, approach, td, 1000).complete);
+	if (bidirectional) {
+		if (self_reference) {
+			TraceRestrictInstructionItemRef(exit_program->items.front().edit_base()).SetCondOp(TRCO_IS);
+		} else {
+			exit_program->items[4] = deny.AsProgramItem();
+		}
+		REQUIRE(exit_program->Validate().Succeeded());
+		CHECK_FALSE(YapfTrainPlanRoute(slow, approach, td, 1000).complete);
+		CHECK_FALSE(pass_slot->IsOccupant(slow->index));
+		exit_program->items = configured_exit_items;
+		REQUIRE(exit_program->Validate().Succeeded());
+	}
+	CHECK_FALSE(pass_slot->IsOccupant(slow->index));
+	CHECK_FALSE(end_slot->IsOccupant(slow->index));
+	const UndergroundRouteStep exit_step{outlet, td, 0, 0};
+	std::vector<UndergroundRouteStep> route;
+	for (uint x = 10; x <= 14; ++x) route.push_back({tile(x), td, 0, 0});
+	REQUIRE(TryReserveRailTrack(tile(8), TRACK_X));
+	REQUIRE(TryReserveRailTrack(approach, TRACK_X));
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->tcache.cached_deceleration = 20;
+	slow->gcache.cached_weight = 80;
+	slow->gcache.cached_power = 800;
+	FillTrainReservationLookAhead(slow);
+	REQUIRE(slow->lookahead != nullptr);
+	REQUIRE(slow->lookahead->reservation_end_tile == approach);
+	REQUIRE(_underground_reservations.TryReserve(slow->index, route));
+	REQUIRE(ReserveBuriedSignalProgram(slow->index, route.front()));
+	CHECK_FALSE(entry_slot->IsOccupant(slow->index));
+	PBSWaitingPositionRestrictedSignalState after_entry;
+	CHECK(IsWaitingPositionFree(slow, approach, td, false, &after_entry, true));
+	CHECK(after_entry.prog == nullptr);
+	REQUIRE(TryReserveRailTrackdir(medium, tile(15), td));
+	CHECK_FALSE(_underground_reservations.ExtendAtSignal(slow->index));
+	CHECK_FALSE(pass_slot->IsOccupant(slow->index));
+	CHECK(HasReservedTracks(tile(15), TRACK_BIT_X));
+	UnreserveRailTrack(tile(15), TRACK_X);
+	REQUIRE(_underground_reservations.ExtendAtSignal(slow->index));
+	CHECK(pass_slot->IsOccupant(slow->index));
+	ReleaseBuriedSignalAtTail(slow->index, exit_step);
+	CHECK_FALSE(pass_slot->IsOccupant(slow->index));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy simulated PBS exit references follow the physical signal")
+{
+	const auto tile = [](uint x) { return TileXY(x, 18); };
+	const auto entry = tile(10), outlet = tile(20);
+	constexpr Trackdir td = TRACKDIR_X_SW;
+	const bool move_program = GENERATE(false, true);
+	const auto original_value = GENERATE(uint16_t{0}, EncodeTraceRestrictPreviousSignal(td));
+	for (uint x = 11; x <= 20; ++x) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	const auto cleanup = scope_guard([&] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	Town::Create()->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	AutoRestoreBackup rail_label{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL};
+	AutoRestoreBackup signal_lookahead{_settings_game.pf.yapf.rail_look_ahead_max_signals, uint32_t{10}};
+	const auto tunnel = Tunnel::Create(entry, outlet, 0, false)->index;
+	MakeRailTunnel(entry, _current_company, tunnel, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(outlet, _current_company, tunnel, DiagDirection::NE, RAILTYPE_RAIL);
+	SetTunnelBridgeSignalSimulationEntrance(entry);
+	SetTunnelBridgeEntranceSignalState(entry, SignalState::Green);
+	SetTunnelBridgeSignalSimulationSpacing(entry, 3);
+	SetTunnelBridgeSignalSimulationExit(outlet);
+	SetTunnelBridgePBS(outlet, true);
+	SetTunnelBridgeExitSignalState(outlet, SignalState::Green);
+	for (uint x : {4u, 7u, 8u, 9u, 21u, 22u, 23u}) MakeRailNormal(tile(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (uint x : {4u, 8u, 23u}) {
+		SB(_m[tile(x)].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(tile(x), SignalAlongTrackdir(td));
+		SetSignalType(tile(x), TRACK_X, SignalType::Path);
+		SetSignalStateByTrackdir(tile(x), td, SignalState::Green);
+	}
+	MakeRailDepot(tile(24), _current_company, DepotID{0}, DiagDirection::NE, RAILTYPE_RAIL);
+	Place(slow, move_program ? 7 : 8, 18);
+	slow->current_order.MakeGoToDepot(DepotID{0}, {});
+	slow->SetDestTile(tile(24));
+	const auto can_route = [&] { return YapfTrainPlanRoute(slow, tile(move_program ? 7 : 9), td, 1000).complete; };
+	REQUIRE(can_route());
+
+	const TileIndex program_tile = move_program ? entry : tile(23);
+	const TileIndex referenced_head = move_program ? tile(8) : outlet;
+	auto *program = GetTraceRestrictProgram(MakeTraceRestrictRefId(program_tile, TRACK_X), true);
+	REQUIRE(program != nullptr);
+	TraceRestrictCreateProgramMapping(MakeTraceRestrictRefId(tile(4), TRACK_X), program);
+	TraceRestrictInstructionItem condition{}, deny{}, endif{};
+	condition.SetType(TRIT_COND_PBS_ENTRY_SIGNAL);
+	condition.SetValue(original_value);
+	deny.SetType(TRIT_PF_DENY);
+	endif.SetType(TRIT_COND_ENDIF);
+	program->items = {condition.AsProgramItem(), TraceRestrictProgramItem{referenced_head.base()}, deny.AsProgramItem(), endif.AsProgramItem()};
+	REQUIRE(program->Validate().Succeeded());
+	CHECK_FALSE(can_route());
+	if (move_program) {
+		SetSignalType(referenced_head, TRACK_X, SignalType::Block);
+		YapfNotifyTrackLayoutChange(referenced_head, TRACK_X);
+		CHECK(can_route());
+		SetSignalType(referenced_head, TRACK_X, SignalType::Path);
+		YapfNotifyTrackLayoutChange(referenced_head, TRACK_X);
+	}
+
+	/* A live reservation action has different visibility of the simulated interior. */
+	TraceRestrictInstructionItem wait{};
+	wait.SetType(TRIT_WAIT_AT_PBS);
+	wait.SetValue(TRWAPVF_WAIT_AT_PBS);
+	program->items[2] = wait.AsProgramItem();
+	REQUIRE(program->Validate().Succeeded());
+	MigrateLegacyRailTunnels();
+	REQUIRE(Tunnel::GetIfValid(tunnel) != nullptr);
+	CHECK(TraceRestrictInstructionItem{program->items[0].base()}.GetValue() == original_value);
+	program->items[2] = deny.AsProgramItem();
+	REQUIRE(program->Validate().Succeeded());
+
+	/* Preserve the old reference if the staged footprint cannot be installed. */
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	_buried_tracks.emplace(std::pair{0, outlet}, BuriedTrack{outlet, 0, label, TRACK_BIT_Y, _current_company.base()});
+	const auto old_items = program->items;
+	MigrateLegacyRailTunnels();
+	REQUIRE(Tunnel::GetIfValid(tunnel) != nullptr);
+	CHECK(program->items == old_items);
+	_buried_tracks.erase({0, outlet});
+
+	MigrateLegacyRailTunnels();
+	REQUIRE(Tunnel::GetIfValid(tunnel) == nullptr);
+	CHECK(GetExistingTraceRestrictProgram(tile(4), TRACK_X) == program);
+	if (move_program) {
+		CHECK(GetBuriedSignalProgram(_buried_tracks.at({0, entry}), TRACK_X) == program);
+	} else {
+		CHECK(GetExistingTraceRestrictProgram(tile(23), TRACK_X) == program);
+	}
+	CHECK(program->GetReferenceCount() == 2);
+	CHECK(program->items[1] == old_items[1]);
+	CHECK(program->items[2] == old_items[2]);
+	const auto expected = move_program ? original_value : EncodeTraceRestrictPreviousSignal(td, 0);
+	CHECK(TraceRestrictInstructionItem{program->items[0].base()}.GetValue() == expected);
+	CHECK_FALSE(can_route());
+	if (move_program) {
+		SetSignalType(referenced_head, TRACK_X, SignalType::Block);
+		YapfNotifyTrackLayoutChange(referenced_head, TRACK_X);
+		CHECK(can_route());
+		SetSignalType(referenced_head, TRACK_X, SignalType::Path);
+		YapfNotifyTrackLayoutChange(referenced_head, TRACK_X);
+	}
+	MigrateLegacyRailTunnels();
+	CHECK(TraceRestrictInstructionItem{program->items[0].base()}.GetValue() == expected);
+	for (auto value : {EncodeTraceRestrictPreviousSignal(td, -1), EncodeTraceRestrictPreviousSignal(ReverseTrackdir(td), 0)}) {
+		TraceRestrictInstructionItemRef{program->items[0].edit_base()}.SetValue(value);
+		CHECK(can_route());
+	}
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Exact previous signal validation reads the reference before the next instruction")
+{
+	TraceRestrictInstructionItem condition{}, penalty{}, endif{};
+	condition.SetType(TRIT_COND_PBS_ENTRY_SIGNAL);
+	condition.SetValue(EncodeTraceRestrictPreviousSignal(TRACKDIR_X_SW, 3));
+	penalty.SetType(TRIT_PF_PENALTY);
+	penalty.SetValue(5000);
+	endif.SetType(TRIT_COND_ENDIF);
+	auto *program = TraceRestrictProgram::Create();
+	const auto cleanup = scope_guard([&] { delete program; });
+	program->items = {condition.AsProgramItem(), TraceRestrictProgramItem{TileXY(21, 18).base()}, penalty.AsProgramItem(), endif.AsProgramItem()};
+	CHECK(program->Validate().Succeeded());
+
+	/* A valid instruction after the condition must not mask an invalid reference. */
+	penalty.SetValue(10);
+	program->items[1] = TraceRestrictProgramItem{INVALID_TILE.base()};
+	program->items[2] = penalty.AsProgramItem();
+	CHECK(program->Validate().Failed());
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Previous signal restrictions retain track, direction and level across a portal")
+{
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup<uint32_t> native_lookahead(_settings_game.pf.yapf.rail_look_ahead_max_signals, 10);
+	const auto tile = [](uint x) { return TileXY(x, 18); };
+	constexpr Trackdir td = TRACKDIR_X_SW;
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	const auto entrance = tile(20), exit = tile(24);
+	for (uint x = 21; x <= 24; ++x) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	_unfinished_portals.emplace(entrance, label);
+	_unfinished_portals.emplace(exit, label);
+	const auto cleanup = scope_guard([&] {
+		_unfinished_portals.erase(entrance);
+		_unfinished_portals.erase(exit);
+		for (uint x : {21u, 22u, 23u}) _buried_tracks.erase({0, tile(x)});
+		_buried_tracks.erase({-1, tile(21)});
+	});
+	for (uint x : {21u, 22u, 23u}) {
+		_buried_tracks.emplace(std::pair{0, tile(x)}, BuriedTrack{tile(x), 0, label, TRACK_BIT_X, _current_company.base()});
+	}
+	_buried_tracks.emplace(std::pair{-1, tile(21)}, BuriedTrack{tile(21), -1, label, TRACK_BIT_X, _current_company.base()});
+	SetBit(_buried_tracks.at({-1, tile(21)}).signals, td);
+	SetBit(_buried_tracks.at({0, tile(21)}).signals, td);
+	SetBit(_buried_tracks.at({0, tile(22)}).signals, td);
+	for (uint x : {18u, 19u, 25u}) MakeRailNormal(tile(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	SB(_m[tile(18)].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(tile(18), SignalAlongTrackdir(td));
+	SetSignalType(tile(18), TRACK_X, SignalType::Path);
+	Place(slow, 18, 18);
+
+	auto *program = TraceRestrictProgram::Create();
+	const auto set_reference = [&](TileIndex target, Trackdir direction, int level, bool legacy = false) {
+		TraceRestrictInstructionItem condition{}, deny{}, endif{};
+		condition.SetType(TRIT_COND_PBS_ENTRY_SIGNAL);
+		condition.SetValue(legacy ? 0 : EncodeTraceRestrictPreviousSignal(direction, level));
+		deny.SetType(TRIT_PF_DENY);
+		endif.SetType(TRIT_COND_ENDIF);
+		program->items = {condition.AsProgramItem(), TraceRestrictProgramItem{target.base()}, deny.AsProgramItem(), endif.AsProgramItem()};
+		REQUIRE(program->Validate().Succeeded());
+	};
+	_buried_tracks.at({0, tile(22)}).signal_programs[TRACK_X] = program->index.base() + 1;
+	set_reference(tile(21), td, 0);
+	CHECK_FALSE(FindUndergroundConnections(entrance, exit, nullptr, slow).exits.contains(exit));
+	set_reference(tile(21), td, -1);
+	CHECK(FindUndergroundConnections(entrance, exit, nullptr, slow).exits.contains(exit));
+	set_reference(tile(21), ReverseTrackdir(td), 0);
+	CHECK(FindUndergroundConnections(entrance, exit, nullptr, slow).exits.contains(exit));
+	set_reference(tile(21), td, 0, true);
+	CHECK(FindUndergroundConnections(entrance, exit, nullptr, slow).exits.contains(exit));
+
+	/* The first underground signal can refer to the incoming native signal. */
+	_buried_tracks.at({0, tile(22)}).signal_programs[TRACK_X] = 0;
+	_buried_tracks.at({0, tile(21)}).signal_programs[TRACK_X] = program->index.base() + 1;
+	set_reference(tile(18), td, INT16_MIN);
+	for (SignalState state : {SignalState::Red, SignalState::Green}) {
+		SetSignalStateByTrackdir(tile(18), td, state);
+		CHECK_FALSE(FindUndergroundConnections(entrance, exit, nullptr, slow).exits.contains(exit));
+	}
+	set_reference(tile(18), td, INT16_MIN, true);
+	CHECK_FALSE(FindUndergroundConnections(entrance, exit, nullptr, slow).exits.contains(exit));
+
+	/* A ground program evaluating a train inside reads the head on its owned layer. */
+	const std::vector<UndergroundRouteStep> claim{{entrance, td, 0, 0}, {tile(21), td, 0, 0}, {tile(22), td, 0, 0}};
+	REQUIRE(_underground_reservations.Restore(slow->index, claim, 0));
+	Place(slow, 21, 18);
+	slow->tile = entrance;
+	slow->vehstatus.Set(VehState::Hidden);
+	const auto previous = VehiclePosTraceRestrictPreviousSignalCallback(slow, nullptr, TRPESAF_VEH_POS);
+	CHECK(previous == TraceRestrictPreviousSignal{tile(21), td, 0});
+	TraceRestrictProgramInput input(tile(25), td, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
+	const auto denies = [&] {
+		TraceRestrictProgramResult result;
+		program->Execute(slow, input, result);
+		return (result.flags & TRPRF_DENY) != 0;
+	};
+	set_reference(tile(21), td, -1);
+	CHECK_FALSE(denies());
+	set_reference(tile(21), td, 0);
+	CHECK(denies());
+	REQUIRE(_underground_reservations.ReleaseThrough(slow->index, claim.size()));
+
+	/* A native route search can evaluate the surface signal beyond a tunnel
+	 * before either the crossing or its outlet is reserved. */
+	_buried_tracks.at({0, tile(21)}).signal_programs[TRACK_X] = 0;
+	Place(slow, 18, 18);
+	slow->vehstatus.Reset(VehState::Hidden);
+	SB(_m[tile(25)].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(tile(25), SignalAlongTrackdir(td));
+	SetSignalType(tile(25), TRACK_X, SignalType::Path);
+	SetSignalStateByTrackdir(tile(25), td, SignalState::Green);
+	const auto depot = tile(26);
+	MakeRailDepot(depot, _current_company, DepotID{0}, DiagDirection::NE, RAILTYPE_RAIL);
+	slow->current_order.MakeGoToDepot(DepotID{0}, {});
+	slow->SetDestTile(depot);
+	REQUIRE(FindUndergroundConnections(entrance, exit, nullptr, slow).exits.contains(exit));
+	const auto unprogrammed = YapfTrainPlanRoute(slow, tile(19), td, 1000);
+	CAPTURE(int(unprogrammed.reason), unprogrammed.path.size());
+	REQUIRE(unprogrammed.complete);
+	TraceRestrictCreateProgramMapping(MakeTraceRestrictRefId(tile(25), TRACK_X), program);
+	set_reference(tile(22), td, -1);
+	CHECK(YapfTrainPlanRoute(slow, tile(19), td, 1000).complete);
+	set_reference(tile(22), td, 0);
+	CHECK_FALSE(YapfTrainPlanRoute(slow, tile(19), td, 1000).complete);
+
+	/* A matching underground program also contributes its penalty to the
+	 * native route cost across the underground arc. */
+	set_reference(tile(22), td, -1);
+	auto *buried_penalty = TraceRestrictProgram::Create();
+	TraceRestrictInstructionItem condition{}, penalty{}, endif{};
+	condition.SetType(TRIT_COND_PBS_ENTRY_SIGNAL);
+	condition.SetValue(EncodeTraceRestrictPreviousSignal(td, 0));
+	penalty.SetType(TRIT_PF_PENALTY);
+	penalty.SetValue(523);
+	endif.SetType(TRIT_COND_ENDIF);
+	buried_penalty->items = {condition.AsProgramItem(), TraceRestrictProgramItem{tile(21).base()}, penalty.AsProgramItem(), endif.AsProgramItem()};
+	REQUIRE(buried_penalty->Validate().Succeeded());
+	const auto plain = YapfTrainPlanRoute(slow, tile(19), td, 1000);
+	REQUIRE(plain.complete);
+	_buried_tracks.at({0, tile(22)}).signal_programs[TRACK_X] = buried_penalty->index.base() + 1;
+	const auto restricted = YapfTrainPlanRoute(slow, tile(19), td, 1000);
+	REQUIRE(restricted.complete);
+	CHECK(restricted.destination_cost == plain.destination_cost + 523);
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "An out-of-sight tunnel outlet does not request an extra surface block")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup aspect_limit(_settings_game.vehicle.realistic_braking_aspect_limited, uint8_t{TRBALM_ON});
+	AutoRestoreBackup aspects(_extra_aspects, uint8_t{2});
+	AutoRestoreBackup style_aspects(_default_signal_style_lookahead_extra_aspects, uint8_t{1});
+	AutoRestoreBackup style_masks(_signal_style_masks, decltype(_signal_style_masks){});
+	const auto tile = [](uint x) { return TileXY(x, 18); };
+	const auto entry = tile(20), outlet = tile(22);
+	constexpr Trackdir direction = TRACKDIR_X_SW;
+	for (uint x : {21u, 22u}) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	_unfinished_portals.emplace(entry, label);
+	_unfinished_portals.emplace(outlet, label);
+	const auto cleanup = scope_guard([&] {
+		if (auto claim = _underground_reservations.Claims().find(slow->index); claim != _underground_reservations.Claims().end()) {
+			_underground_reservations.ReleaseThrough(slow->index, claim->second.route.size());
+		}
+		_unfinished_portals.erase(entry);
+		_unfinished_portals.erase(outlet);
+		_buried_tracks.erase({0, tile(21)});
+		_buried_tracks.erase({0, outlet});
+	});
+	_buried_tracks.emplace(std::pair{0, tile(21)}, BuriedTrack{tile(21), 0, label, TRACK_BIT_X, _current_company.base()});
+	auto &outlet_rail = _buried_tracks.emplace(std::pair{0, outlet}, BuriedTrack{outlet, 0, label, TRACK_BIT_X, _current_company.base()}).first->second;
+	SetBit(outlet_rail.signals, direction);
+	for (uint x = 14; x <= 33; ++x) {
+		if (x < 20 || x > 22) MakeRailNormal(tile(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	}
+	for (uint x : {25u, 29u}) {
+		SB(_m[tile(x)].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(tile(x), SignalAlongTrackdir(direction));
+		SetSignalType(tile(x), TRACK_X, SignalType::Path);
+	}
+	auto *station = Station::Create(tile(33));
+	station->owner = _current_company;
+	station->facilities = {StationFacility::Train};
+	station->train_station = TileArea(station->xy, 1, 1);
+	station->rect.BeforeAddTile(station->xy, StationRect::ADD_FORCE);
+	MakeRailStation(station->xy, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	slow->current_order.MakeGoToStation(station->index);
+	slow->dest_tile = station->xy;
+	const std::vector<UndergroundRouteStep> route{{entry, direction, 0, 0}, {tile(21), direction, 0, 0}, {outlet, direction, 0, 0}};
+	REQUIRE(IsBuriedPortalExit(route.back()));
+	REQUIRE(GetUndergroundApproach(tile(19), direction) == entry);
+	Place(slow, 14, 18);
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->tcache.cached_deceleration = slow->tcache.cached_uncapped_decel = 20;
+	slow->gcache.cached_weight = 80;
+	slow->gcache.cached_power = 900;
+	slow->cur_speed = 30;
+	for (uint x = 14; x <= 19; ++x) REQUIRE(TryReserveRailTrack(tile(x), TRACK_X));
+	FillTrainReservationLookAhead(slow);
+	REQUIRE(slow->lookahead->reservation_end_tile == tile(19));
+	REQUIRE(slow->lookahead->reservation_end_position > 24);
+	REQUIRE(_underground_reservations.TryReserve(slow->index, route));
+	const auto &claim = _underground_reservations.Claims().at(slow->index);
+	REQUIRE(claim.end == 2);
+	REQUIRE(_underground_reservations.ExtendAtSignal(slow->index));
+	CHECK(claim.HasJoinedExit(outlet));
+	CHECK(HasReservedTracks(tile(19), TRACK_BIT_X));
+	CHECK(HasReservedTracks(tile(24), TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(tile(25), TRACK_BIT_X));
+	REQUIRE(slow->lookahead != nullptr);
+	CHECK(slow->lookahead->reservation_end_tile == tile(19));
+}
+
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "A no-stop outlet must acquire the native block in the same transaction")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup aspect_limit(_settings_game.vehicle.realistic_braking_aspect_limited, GENERATE(uint8_t{TRBALM_OFF}, uint8_t{TRBALM_ON}));
+	AutoRestoreBackup aspects(_extra_aspects, uint8_t{2});
+	AutoRestoreBackup style_aspects(_default_signal_style_lookahead_extra_aspects, uint8_t{1});
+	AutoRestoreBackup style_masks(_signal_style_masks, decltype(_signal_style_masks){});
+	const auto tile = [](uint x) { return TileXY(x, 18); };
+	const auto entry = tile(20), outlet = tile(22);
+	constexpr Trackdir direction = TRACKDIR_X_SW;
+	for (uint x : {21u, 22u}) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	_unfinished_portals.emplace(entry, label);
+	_unfinished_portals.emplace(outlet, label);
+	const auto cleanup = scope_guard([&] {
+		if (auto claim = _underground_reservations.Claims().find(slow->index); claim != _underground_reservations.Claims().end()) {
+			_underground_reservations.ReleaseThrough(slow->index, claim->second.route.size());
+		}
+		_unfinished_portals.erase(entry);
+		_unfinished_portals.erase(outlet);
+		_buried_tracks.erase({0, tile(21)});
+		_buried_tracks.erase({0, outlet});
+	});
+	_buried_tracks.emplace(std::pair{0, tile(21)}, BuriedTrack{tile(21), 0, label, TRACK_BIT_X, _current_company.base()});
+	auto &outlet_rail = _buried_tracks.emplace(std::pair{0, outlet}, BuriedTrack{outlet, 0, label, TRACK_BIT_X, _current_company.base()}).first->second;
+	SetBit(outlet_rail.signals, direction);
+	for (uint x = 14; x <= 33; ++x) {
+		if (x < 20 || x > 22) MakeRailNormal(tile(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	}
+	for (uint x : {25u, 29u}) {
+		SB(_m[tile(x)].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(tile(x), SignalAlongTrackdir(direction));
+		SetSignalType(tile(x), TRACK_X, SignalType::Path);
+	}
+	auto *station = Station::Create(tile(33));
+	station->owner = _current_company;
+	station->facilities = {StationFacility::Train};
+	station->train_station = TileArea(station->xy, 1, 1);
+	station->rect.BeforeAddTile(station->xy, StationRect::ADD_FORCE);
+	MakeRailStation(station->xy, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	slow->current_order.MakeGoToStation(station->index);
+	slow->dest_tile = station->xy;
+	const std::vector<UndergroundRouteStep> route{{entry, direction, 0, 0}, {tile(21), direction, 0, 0}, {outlet, direction, 0, 0}};
+	REQUIRE(IsBuriedPortalExit(route.back()));
+	REQUIRE(GetUndergroundApproach(tile(19), direction) == entry);
+	Place(slow, 14, 18);
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->tcache.cached_deceleration = slow->tcache.cached_uncapped_decel = 20;
+	slow->gcache.cached_weight = 80;
+	slow->gcache.cached_power = 900;
+	slow->cur_speed = 30;
+	for (uint x = 14; x <= 19; ++x) REQUIRE(TryReserveRailTrack(tile(x), TRACK_X));
+	FillTrainReservationLookAhead(slow);
+	REQUIRE(slow->lookahead->reservation_end_tile == tile(19));
+	REQUIRE(slow->lookahead->reservation_end_position > 24);
+	auto *slot = TraceRestrictSlot::Create(_current_company);
+	auto *program = TraceRestrictProgram::Create();
+	TraceRestrictInstructionItem no_stop{}, obtain{};
+	no_stop.SetType(TRIT_WAIT_AT_PBS);
+	no_stop.SetValue(TRWAPVF_PBS_RES_END_WAIT);
+	obtain.SetType(TRIT_SLOT);
+	obtain.SetCombinedAuxCondOpField(TRSCOF_ACQUIRE_WAIT);
+	obtain.SetValue(slot->index.base());
+	program->items = {no_stop.AsProgramItem(), obtain.AsProgramItem()};
+	REQUIRE(program->Validate().Succeeded());
+	outlet_rail.signal_programs[TRACK_X] = program->index.base() + 1;
+	/* An unchanged look-ahead endpoint is insufficient after losing
+	 * an intermediate approach reservation. */
+	UnreserveRailTrack(tile(18), TRACK_X);
+	CHECK_FALSE(_underground_reservations.TryReserve(slow->index, route));
+	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+	CHECK_FALSE(slot->IsOccupant(slow->index));
+	REQUIRE(TryReserveRailTrack(tile(18), TRACK_X));
+	const auto outside = tile(23);
+	REQUIRE(TryReserveRailTrackdir(medium, outside, direction));
+	const auto original_end = slow->lookahead->reservation_end_tile;
+	CHECK_FALSE(_underground_reservations.TryReserve(slow->index, route));
+	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+	CHECK_FALSE(slot->IsOccupant(slow->index));
+	CHECK(HasReservedTracks(outside, TRACK_BIT_X));
+	CHECK(slow->lookahead->reservation_end_tile == original_end);
+	UnreserveRailTrack(outside, TRACK_X);
+
+	/* A rule can refuse passage after the outlet's temporary slot exists. */
+	SB(_m[outside].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(outside, SignalAlongTrackdir(direction));
+	SetSignalType(outside, TRACK_X, SignalType::Path);
+	SetSignalStateByTrackdir(outside, direction, SignalState::Red);
+	auto *veto = GetTraceRestrictProgram(MakeTraceRestrictRefId(outside, TRACK_X), true);
+	TraceRestrictInstructionItem condition{}, wait{}, endif{};
+	condition.SetType(TRIT_COND_TRAIN_IN_SLOT);
+	condition.SetValue(slot->index.base());
+	wait.SetType(TRIT_WAIT_AT_PBS);
+	wait.SetValue(TRWAPVF_WAIT_AT_PBS);
+	endif.SetType(TRIT_COND_ENDIF);
+	veto->items = {condition.AsProgramItem(), wait.AsProgramItem(), endif.AsProgramItem()};
+	REQUIRE(veto->Validate().Succeeded());
+	CHECK_FALSE(_underground_reservations.TryReserve(slow->index, route));
+	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+	CHECK_FALSE(slot->IsOccupant(slow->index));
+	CHECK_FALSE(HasReservedTracks(outside, TRACK_BIT_X));
+	CHECK(HasReservedTracks(tile(19), TRACK_BIT_X));
+
+	veto->items.clear();
+	REQUIRE(veto->Validate().Succeeded());
+	REQUIRE(_underground_reservations.TryReserve(slow->index, route));
+	const auto &claim = _underground_reservations.Claims().at(slow->index);
+	CHECK(claim.end == route.size());
+	CHECK(claim.HasJoinedExit(outlet));
+	CHECK(slot->IsOccupant(slow->index));
+	CHECK(HasReservedTracks(tile(19), TRACK_BIT_X));
+	CHECK(HasReservedTracks(tile(24), TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(tile(25), TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Buried PBS reservation end uses its directed wait program")
+{
+	AutoRestoreBackup brake(_settings_game.vehicle.realistic_braking_aspect_limited, GENERATE(uint8_t{TRBALM_OFF}, uint8_t{TRBALM_ON}));
+	constexpr Trackdir td = TRACKDIR_X_SW;
+	const auto tile = [](uint x) { return TileXY(x, 18); };
+	const auto base = tile(19), entry = tile(20), limit = tile(22), next_limit = tile(24), exit = tile(26);
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	_unfinished_portals.emplace(entry, label);
+	_unfinished_portals.emplace(exit, label);
+	const auto cleanup = scope_guard([&] {
+		for (const auto *train : {slow, medium}) {
+			const auto claim = _underground_reservations.Claims().find(train->index);
+			if (claim != _underground_reservations.Claims().end()) _underground_reservations.ReleaseThrough(train->index, claim->second.route.size());
+		}
+		for (uint x = 20; x <= 26; ++x) _buried_tracks.erase({0, tile(x)});
+		_unfinished_portals.erase(entry);
+		_unfinished_portals.erase(exit);
+	});
+	std::vector<UndergroundRouteStep> route;
+	for (uint x = 20; x <= 26; ++x) {
+		_buried_tracks.emplace(std::pair{0, tile(x)}, BuriedTrack{tile(x), 0, label, TRACK_BIT_X, _current_company.base()});
+		route.push_back({tile(x), td, 0, 0});
+	}
+	auto *old_permit = TraceRestrictSlot::Create(_current_company);
+	auto *pass_permit = TraceRestrictSlot::Create(_current_company);
+	auto *end_permit = TraceRestrictSlot::Create(_current_company);
+	for (auto *slot : {old_permit, pass_permit, end_permit}) slot->max_occupancy = 1;
+	REQUIRE(old_permit->Occupy(slow));
+	REQUIRE(end_permit->Occupy(medium));
+	auto make_slot_action = [](TraceRestrictSlotSubtypeField subtype, const TraceRestrictSlot *slot) {
+		TraceRestrictInstructionItem item{};
+		item.SetType(TRIT_SLOT);
+		item.SetCombinedAuxCondOpField(subtype);
+		item.SetValue(slot->index.base());
+		return item.AsProgramItem();
+	};
+	auto install = [&](TileIndex t, std::vector<TraceRestrictProgramItem> items) {
+		auto *program = TraceRestrictProgram::Create();
+		program->items = std::move(items);
+		REQUIRE(program->Validate().Succeeded());
+		auto &head = _buried_tracks.at({0, t});
+		SetBit(head.signals, td);
+		head.signal_programs[TRACK_X] = program->index.base() + 1;
+		return program;
+	};
+	TraceRestrictInstructionItem wait{};
+	wait.SetType(TRIT_WAIT_AT_PBS);
+	wait.SetValue(TRWAPVF_PBS_RES_END_WAIT);
+	auto *first = install(limit, {wait.AsProgramItem(), make_slot_action(TRSCOF_ACQUIRE_WAIT, pass_permit),
+			make_slot_action(TRSCOF_RELEASE_ON_RESERVE, old_permit)});
+	auto *second = install(next_limit, {make_slot_action(TRSCOF_PBS_RES_END_ACQ_WAIT, end_permit)});
+	MakeRailNormal(base, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	Place(slow, 19, 18);
+	REQUIRE_FALSE(IsWaitingPositionFreeTraceRestrictExecute(first, slow, limit, td));
+	REQUIRE_FALSE(IsWaitingPositionFreeTraceRestrictExecute(second, slow, next_limit, td));
+
+	const auto reserved = [&](TileIndex t) { return _underground_reservations.IsDirectionReserved(t, 0, td); };
+	/* Reaching the first prohibited signal is possible, but a conflicting
+	 * reservation after the second candidate makes the whole attempt fail. */
+	REQUIRE(_underground_reservations.Restore(medium->index, {route[5]}, 0));
+	const bool acquired = _underground_reservations.TryReserve(slow->index, route);
+	if (acquired) {
+		const auto reserved_end = _underground_reservations.Claims().at(slow->index).end;
+		CAPTURE(reserved_end);
+		FAIL("A conflicting continuation was reserved");
+	}
+	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+	CHECK_FALSE(reserved(entry));
+	CHECK(reserved(tile(25)));
+	CHECK(old_permit->IsOccupant(slow->index));
+	CHECK_FALSE(pass_permit->IsOccupant(slow->index));
+	CHECK(end_permit->IsOccupant(medium->index));
+	REQUIRE(_underground_reservations.ReleaseThrough(medium->index, 1));
+	/* Still a legal move: the second signal may be passed without taking
+	 * its full reservation-end slot. */
+	REQUIRE(_underground_reservations.TryReserve(slow->index, route));
+	CHECK(_underground_reservations.Claims().at(slow->index).end == route.size());
+	CHECK(pass_permit->IsOccupant(slow->index));
+	CHECK_FALSE(old_permit->IsOccupant(slow->index));
+	CHECK_FALSE(end_permit->IsOccupant(slow->index));
+	REQUIRE(_underground_reservations.ReleaseThrough(slow->index, route.size()));
+
+	end_permit->Vacate(medium);
+	pass_permit->Vacate(slow);
+	REQUIRE(old_permit->Occupy(slow));
+	const std::vector<UndergroundRouteStep> previous{{tile(15), td, 0, 0}, {tile(16), td, 0, 0}};
+	REQUIRE(_underground_reservations.Restore(slow->index, previous, 0));
+	_underground_reservations.SetJoinedExit(slow->index, previous.back().tile);
+	_underground_reservations.MarkEntryAnnounced(slow->index, previous.front().tile);
+	{
+		TraceRestrictSlotReservation approach(slow->index);
+		REQUIRE(_underground_reservations.TryReserveFollowingPortal(slow->index, route));
+		CHECK(end_permit->IsOccupant(slow->index));
+		CHECK_FALSE(old_permit->IsOccupant(slow->index));
+		/* Model the native half of the same approach rejecting the booking. */
+		_underground_reservations.RollbackFollowingPortal(slow->index, route.size());
+	}
+	const auto &claim = _underground_reservations.Claims().at(slow->index);
+	CHECK(claim.end == previous.size());
+	CHECK(claim.HasJoinedExit(previous.back().tile));
+	CHECK(claim.announced_entries == std::vector{previous.front().tile});
+	CHECK(reserved(previous.back().tile));
+	CHECK_FALSE(reserved(entry));
+	CHECK(old_permit->IsOccupant(slow->index));
+	CHECK_FALSE(pass_permit->IsOccupant(slow->index));
+	CHECK_FALSE(end_permit->IsOccupant(slow->index));
+	REQUIRE(_underground_reservations.Restore(medium->index, {route[0]}, 0));
+	CHECK_FALSE(_underground_reservations.TryReserveFollowingPortal(slow->index, route));
+	CHECK(reserved(entry));
+	REQUIRE(_underground_reservations.ReleaseThrough(medium->index, 1));
+	REQUIRE(_underground_reservations.TryReserveFollowingPortal(slow->index, route));
+	CHECK(claim.end == previous.size() + 4);
+	CHECK(claim.route[claim.end].tile == next_limit);
+	CHECK(end_permit->IsOccupant(slow->index));
+	CHECK_FALSE(old_permit->IsOccupant(slow->index));
+	CHECK(pass_permit->IsOccupant(slow->index));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Native PBS veto reverts staged underground end slot actions")
+{
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup<uint32_t> native_lookahead(_settings_game.pf.yapf.rail_look_ahead_max_signals, 10);
+	const bool outlet_no_stop = GENERATE(false, true);
+	const auto tile = [](uint x) { return TileXY(x, 18); };
+	constexpr Trackdir td = TRACKDIR_X_SW;
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	for (uint x = 21; x <= 25; ++x) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	_unfinished_portals.emplace(tile(20), label);
+	_unfinished_portals.emplace(tile(25), label);
+	const auto cleanup = scope_guard([&] {
+		const auto claim = _underground_reservations.Claims().find(slow->index);
+		if (claim != _underground_reservations.Claims().end()) _underground_reservations.ReleaseThrough(slow->index, claim->second.route.size());
+		_unfinished_portals.erase(tile(20));
+		_unfinished_portals.erase(tile(25));
+		for (uint x = 21; x <= 25; ++x) _buried_tracks.erase({0, tile(x)});
+	});
+	for (uint x = 21; x <= 25; ++x) {
+		_buried_tracks.emplace(std::pair{0, tile(x)}, BuriedTrack{tile(x), 0, label, TRACK_BIT_X, _current_company.base()});
+	}
+	for (uint x : {15u, 16u, 17u, 18u, 19u, 26u, 27u}) MakeRailNormal(tile(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	auto *station = Station::Create(tile(28));
+	station->owner = _current_company;
+	station->facilities = {StationFacility::Train};
+	station->train_station = TileArea(station->xy, 1, 1);
+	station->rect.BeforeAddTile(station->xy, StationRect::ADD_FORCE);
+	MakeRailStation(station->xy, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+	SB(_m[tile(17)].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(tile(17), SignalAlongTrackdir(td));
+	SetSignalType(tile(17), TRACK_X, SignalType::Path);
+	SetSignalStateByTrackdir(tile(17), td, SignalState::Green);
+	auto *native = GetTraceRestrictProgram(MakeTraceRestrictRefId(tile(17), TRACK_X), true);
+	auto *permit = TraceRestrictSlot::Create(_current_company);
+	TraceRestrictInstructionItem through{}, condition{}, hold{}, endif{};
+	through.SetType(TRIT_RESERVE_THROUGH);
+	hold.SetType(TRIT_WAIT_AT_PBS);
+	hold.SetValue(TRWAPVF_WAIT_AT_PBS);
+	condition.SetType(TRIT_COND_TRAIN_IN_SLOT);
+	condition.SetValue(permit->index.base());
+	endif.SetType(TRIT_COND_ENDIF);
+	native->items = {through.AsProgramItem(), condition.AsProgramItem(), hold.AsProgramItem(), endif.AsProgramItem()};
+	REQUIRE(native->Validate().Succeeded());
+	SetSignalAlwaysReserveThrough(tile(17), TRACK_X, true);
+	auto *buried = TraceRestrictProgram::Create();
+	TraceRestrictInstructionItem acquire{};
+	acquire.SetType(TRIT_SLOT);
+	acquire.SetCombinedAuxCondOpField(outlet_no_stop ? TRSCOF_ACQUIRE_WAIT : TRSCOF_PBS_RES_END_ACQ_WAIT);
+	acquire.SetValue(permit->index.base());
+	buried->items = {acquire.AsProgramItem()};
+	REQUIRE(buried->Validate().Succeeded());
+	if (outlet_no_stop) {
+		TraceRestrictInstructionItem through_only{};
+		through_only.SetType(TRIT_WAIT_AT_PBS);
+		through_only.SetValue(TRWAPVF_PBS_RES_END_WAIT);
+		buried->items.push_back(through_only.AsProgramItem());
+		REQUIRE(buried->Validate().Succeeded());
+	}
+	auto &head = _buried_tracks.at({0, tile(outlet_no_stop ? 25 : 23)});
+	SetBit(head.signals, td);
+	head.signal_programs[TRACK_X] = buried->index.base() + 1;
+	Place(slow, 15, 18);
+	slow->current_order.MakeGoToStation(station->index);
+	slow->SetDestTile(tile(28));
+	REQUIRE(YapfTrainPlanRoute(slow, tile(16), td, 1000).complete);
+
+	const auto reserve = [&] {
+		bool found = false;
+		PBSTileInfo target{};
+		TileIndex dest = INVALID_TILE;
+		YapfTrainChooseTrack(slow, tile(16), DiagDirection::SW, TRACK_BIT_X, found, true, &target, &dest);
+		return target.okay;
+	};
+	reserve();
+	CHECK_FALSE(permit->IsOccupant(slow->index));
+	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+	CHECK_FALSE(HasReservedTracks(tile(17), TRACK_BIT_X));
+
+	/* A short surface reservation before the veto is a legal fallback. */
+	if (HasReservedTracks(tile(16), TRACK_BIT_X)) UnreserveRailTrack(tile(16), TRACK_X);
+	native->items.resize(1);
+	REQUIRE(native->Validate().Succeeded());
+	REQUIRE(reserve());
+	REQUIRE(_underground_reservations.Claims().contains(slow->index));
+	const auto &claim = _underground_reservations.Claims().at(slow->index);
+	if (outlet_no_stop) {
+		CHECK(claim.end == claim.route.size());
+		CHECK(claim.HasJoinedExit(tile(25)));
+		CHECK(HasReservedTracks(tile(26), TRACK_BIT_X));
+	} else {
+		REQUIRE(claim.end < claim.route.size());
+		CHECK(claim.route[claim.end].tile == tile(23));
+	}
+	CHECK(permit->IsOccupant(slow->index));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Following a portal - native veto preserves the previous underground block")
+{
+	const VehicleID owner{1};
+	const VehicleID other{2};
+	const auto step = [](uint x, int16_t level) {
+		return UndergroundRouteStep{TileXY(x, 10), TRACKDIR_X_SW, level, level};
+	};
+	const std::vector<UndergroundRouteStep> previous{step(10, 0), step(11, 0), step(12, 0), step(13, 0)};
+	const std::vector<UndergroundRouteStep> following{step(15, 0), step(16, 0)};
+	const std::vector<UndergroundRouteStep> lower{step(15, -1)};
+	for (uint x : {13u, 16u}) {
+		SetTileHeight(TileXY(x, 10), 1);
+		SetTileHeight(TileXY(x, 11), 1);
+		_unfinished_portals.emplace(TileXY(x, 10), FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL));
+	}
+	const auto cleanup = scope_guard([&] {
+		for (uint x : {13u, 16u}) _unfinished_portals.erase(TileXY(x, 10));
+	});
+	REQUIRE(IsBuriedPortalExit(previous.back()));
+	REQUIRE(IsBuriedPortalExit(following.back()));
+	UndergroundReservations reservations;
+	REQUIRE(reservations.TryReserve(owner, previous));
+	reservations.SetJoinedExit(owner, previous.back().tile);
+	REQUIRE(reservations.ReleaseThrough(owner, 2));
+	REQUIRE(reservations.TryReserve(other, lower));
+	REQUIRE(reservations.TryReserveFollowingPortal(owner, following));
+	reservations.RollbackFollowingPortal(owner, following.size());
+	const auto &claim = reservations.Claims().at(owner);
+	CHECK(claim.joined_exit == previous.back().tile);
+	CHECK(claim.end - claim.first == 2);
+	CHECK(reservations.GetReservedTracks(previous.back().tile, 0) == TRACK_BIT_X);
+	CHECK(reservations.GetReservedTracks(following.front().tile, 0) == TRACK_BIT_NONE);
+	CHECK(reservations.GetReservedTracks(lower.front().tile, -1) == TRACK_BIT_X);
+	CHECK(reservations.TryReserveFollowingPortal(owner, following));
+	reservations.SetJoinedExit(owner, following.back().tile);
+	CHECK(claim.HasJoinedExit(previous.back().tile));
+	CHECK(claim.HasJoinedExit(following.back().tile));
+	REQUIRE(reservations.ReleaseThrough(owner, claim.end - following.size()));
+	CHECK_FALSE(claim.HasJoinedExit(previous.back().tile));
+	CHECK(claim.HasJoinedExit(following.back().tile));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Releasing a lower rail preserves portal records on the same coordinates")
+{
+	const auto entrance = TileXY(20, 18);
+	const auto exit = TileXY(22, 18);
+	for (uint y : {18u, 19u}) {
+		SetTileHeight(TileXY(21, y), 1);
+		SetTileHeight(TileXY(22, y), 1);
+	}
+	for (TileIndex tile : {entrance, exit}) _unfinished_portals.emplace(tile, FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL));
+	const auto cleanup = scope_guard([&] {
+		_unfinished_portals.erase(entrance);
+		_unfinished_portals.erase(exit);
+	});
+	constexpr Trackdir td = TRACKDIR_X_SW;
+	const std::vector<UndergroundRouteStep> upper{{entrance, td, 0, 0}, {TileXY(21, 18), td, 0, 0}, {exit, td, 0, 0}};
+	const std::vector<UndergroundRouteStep> lower{{entrance, td, -1, -1}, {TileXY(21, 18), td, -1, -1}, {exit, td, -1, -1}};
+	REQUIRE(IsBuriedPortal(upper.front()));
+	REQUIRE(IsBuriedPortalExit(upper.back()));
+	REQUIRE_FALSE(IsBuriedPortal(lower.front()));
+	REQUIRE_FALSE(IsBuriedPortalExit(lower.back()));
+	const bool rollback = GENERATE(false, true);
+	auto route = rollback ? upper : lower;
+	const auto &other = rollback ? lower : upper;
+	route.insert(route.end(), other.begin(), other.end());
+	UndergroundReservations reservations;
+	REQUIRE(reservations.Restore(slow->index, route, 0));
+	reservations.SetJoinedExit(slow->index, exit);
+	reservations.MarkEntryAnnounced(slow->index, entrance);
+	if (rollback) {
+		reservations.RollbackFollowingPortal(slow->index, lower.size());
+	} else {
+		REQUIRE(reservations.ReleaseThrough(slow->index, lower.size()));
+	}
+	const auto &claim = reservations.Claims().at(slow->index);
+	CHECK(claim.HasJoinedExit(exit));
+	CHECK(claim.announced_entries == std::vector{entrance});
+	CHECK(reservations.GetReservedTracks(exit, -1) == TRACK_BIT_NONE);
+	CHECK(reservations.GetReservedTracks(exit, 0) == TRACK_BIT_X);
+	if (!rollback) {
+		REQUIRE(reservations.ReleaseThrough(slow->index, lower.size() + 1));
+		CHECK(claim.announced_entries.empty());
+		CHECK(claim.HasJoinedExit(exit));
+	}
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground route geometry - PBS permits overlapping coordinates only on independent rails")
+{
+	const TileIndex same_position = TileXY(12, 10);
+	const UndergroundRouteStep upper{same_position, TRACKDIR_X_SW, -1, -1};
+	const UndergroundRouteStep lower{same_position, TRACKDIR_X_NE, -2, -2};
+	const UndergroundRouteStep crossing{same_position, TRACKDIR_Y_SE, -1, -1};
+	const UndergroundRouteStep ramp{same_position, TRACKDIR_X_NE, -2, -1};
+	UndergroundReservations reservations;
+	REQUIRE(reservations.Restore(slow->index, {upper}, 0));
+	REQUIRE(reservations.Restore(medium->index, {lower}, 0));
+	CHECK_FALSE(reservations.Restore(fast->index, {crossing}, 0));
+	CHECK_FALSE(reservations.Restore(fast->index, {ramp}, 0));
+	CHECK(reservations.IsDirectionReserved(same_position, -1, upper.direction));
+	CHECK(reservations.IsDirectionReserved(same_position, -2, lower.direction));
+	REQUIRE(reservations.ReleaseThrough(slow->index, 1));
+	CHECK(reservations.IsDirectionReserved(same_position, -2, lower.direction));
+	CHECK_FALSE(reservations.IsDirectionReserved(same_position, -1, upper.direction));
+}
+
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground yielding - stacked signal identities and detector transactions")
+{
+	const uint32_t label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	const std::array<int16_t, 2> levels{-1, -3};
+	std::array<TraceRestrictSlot *, 2> groups{};
+	auto cleanup = scope_guard([&] {
+		for (auto it = _buried_tracks.begin(); it != _buried_tracks.end();) {
+			RemoveBuriedSignalProgram(it->second, TRACK_X);
+			it = _buried_tracks.erase(it);
+		}
+		FlushAutoYieldAreaUpdates();
+	});
+	for (size_t i = 0; i < levels.size(); ++i) {
+		const int16_t level = levels[i];
+		groups[i] = TraceRestrictSlot::Create(_current_company);
+		groups[i]->max_occupancy = 16;
+		for (uint y : {10u, 11u, 12u}) {
+			for (uint x = 2; x <= 30; ++x) {
+				const TileIndex tile = TileXY(x, y);
+				if (!IsPlainRailTile(tile)) continue;
+				_buried_tracks.emplace(std::pair{int(level), tile},
+						BuriedTrack{tile, level, label, GetTrackBits(tile), _current_company.base()});
+			}
+		}
+		const auto marker = [&](uint x, uint y, AutoYieldRole role) {
+			const auto tile = TileXY(x, y);
+			_buried_tracks.at({level, tile}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+			TraceRestrictInstructionItem item{};
+			item.SetType(role == AutoYieldRole::Clear ? TRIT_AUTO_YIELD_CLEAR : TRIT_AUTO_YIELD_AREA);
+			if (role != AutoYieldRole::Clear) item.SetAuxField(to_underlying(role));
+			item.SetValue(groups[i]->index);
+			REQUIRE(CmdProgramBuriedSignal(DoCommandFlag::Execute, tile, level, TRACK_X, TRDCT_INSERT_ITEM, 0, item.base(), "").Succeeded());
+		};
+		marker(3, 10, AutoYieldRole::Approach);
+		marker(10, 10, AutoYieldRole::Main);
+		marker(10, 12, AutoYieldRole::Siding);
+		marker(18, 12, AutoYieldRole::Exit);
+		marker(27, 10, AutoYieldRole::Clear);
+	}
+	const auto resource = [&](size_t layer, uint32_t ref, bool targets = false) -> TraceRestrictSlot * {
+		for (auto *slot : TraceRestrictSlot::Iterate()) {
+			if (slot->automatic_yield_area == groups[layer]->index.base() + 1 && slot->automatic_yield_signal == ref &&
+					slot->flags.Test(TraceRestrictSlot::Flag::AutoYieldTargets) == targets) return slot;
+		}
+		return nullptr;
+	};
+	const auto detector = TileXY(3, 10);
+	const auto clear = TileXY(27, 10);
+	const auto lane = MakeTraceRestrictRefId(TileXY(10, 12), TRACK_X);
+	for (size_t i = 0; i < levels.size(); ++i) {
+		REQUIRE(resource(i, lane) != nullptr);
+		CHECK(resource(i, lane)->automatic_yield_level == levels[i]);
+		REQUIRE(resource(i, lane, true) != nullptr);
+		CHECK(resource(i, lane, true)->automatic_yield_level == levels[i]);
+		REQUIRE(resource(i, AUTO_YIELD_PENDING_REF) != nullptr);
+	}
+
+	SECTION("committed detectors and tail clearance stay on their own layer") {
+		REQUIRE(ReserveBuriedSignalProgram(slow->index, {detector, TRACKDIR_X_SW, -1, -1}));
+		CHECK(groups[0]->IsOccupant(slow->index));
+		CHECK_FALSE(groups[1]->IsOccupant(slow->index));
+		CHECK(resource(0, AUTO_YIELD_PENDING_REF)->IsOccupant(slow->index));
+		REQUIRE(ReserveBuriedSignalProgram(slow->index, {detector, TRACKDIR_X_SW, -3, -3}));
+		CHECK(groups[1]->IsOccupant(slow->index));
+		CHECK(ReserveBuriedSignalProgram(fast->index, {detector, TRACKDIR_X_NE, -3, -3}));
+		CHECK_FALSE(groups[1]->IsOccupant(fast->index));
+		ReleaseBuriedSignalAtTail(slow->index, {clear, TRACKDIR_X_SW, -1, -1});
+		CHECK_FALSE(groups[0]->IsOccupant(slow->index));
+		CHECK_FALSE(resource(0, AUTO_YIELD_PENDING_REF)->IsOccupant(slow->index));
+		CHECK(groups[1]->IsOccupant(slow->index));
+	}
+	SECTION("a denied block reverts detector membership and pending slot") {
+		TraceRestrictInstructionItem deny{};
+		deny.SetType(TRIT_PF_DENY);
+		REQUIRE(CmdProgramBuriedSignal(DoCommandFlag::Execute, detector, -1, TRACK_X, TRDCT_INSERT_ITEM, 1, deny.base(), "").Succeeded());
+		CHECK_FALSE(ReserveBuriedSignalProgram(slow->index, {detector, TRACKDIR_X_SW, -1, -1}));
+		CHECK_FALSE(groups[0]->IsOccupant(slow->index));
+		CHECK_FALSE(resource(0, AUTO_YIELD_PENDING_REF)->IsOccupant(slow->index));
+	}
+	SECTION("disconnecting the lower track leaves the upper layout and surface registry intact") {
+		const auto cut = TileXY(24, 10);
+		_buried_tracks.erase({-3, cut});
+		InvalidateAutoYieldAreas();
+		FlushAutoYieldAreaUpdates();
+		CHECK(resource(1, lane) == nullptr);
+		CHECK(resource(0, lane) != nullptr);
+		CHECK(Resource(lane) != nullptr);
+	}
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Redirecting beyond a held portal preserves its detector and joined exit")
+{
+	const auto t = [](uint x) { return TileXY(x, 18); };
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	for (uint y : {18u, 19u}) {
+		SetTileHeight(TileXY(21, y), 1);
+		SetTileHeight(TileXY(22, y), 1);
+	}
+	_unfinished_portals.emplace(t(20), label);
+	_unfinished_portals.emplace(t(22), label);
+	const auto cleanup = scope_guard([&] {
+		_unfinished_portals.erase(t(20));
+		_unfinished_portals.erase(t(22));
+	});
+	const auto step = [&](uint x) { return UndergroundRouteStep{t(x), TRACKDIR_X_SW, 0, 0}; };
+	const std::vector<UndergroundRouteStep> current{step(20), step(21), step(22)};
+	const std::vector<UndergroundRouteStep> suffix{step(23)};
+	UndergroundReservations reservations;
+	REQUIRE(IsBuriedPortal(current.front()));
+	REQUIRE(IsBuriedPortalExit(current.back()));
+	REQUIRE(reservations.Restore(slow->index, current, 0));
+	reservations.MarkEntryAnnounced(slow->index, t(20));
+	reservations.SetJoinedExit(slow->index, t(22));
+	REQUIRE(reservations.Restore(fast->index, suffix, 0));
+	CHECK_FALSE(reservations.RedirectAhead(slow->index, 2, suffix));
+	CHECK(reservations.Claims().at(slow->index).announced_entries == std::vector{t(20)});
+	CHECK(reservations.Claims().at(slow->index).HasJoinedExit(t(22)));
+	CHECK(reservations.Claims().at(slow->index).route.size() == current.size());
+	CHECK(reservations.IsDirectionReserved(t(23), 0, TRACKDIR_X_SW));
+	REQUIRE(reservations.ReleaseThrough(fast->index, 1));
+	REQUIRE(reservations.RedirectAhead(slow->index, 2, suffix));
+	CHECK(reservations.Claims().at(slow->index).announced_entries == std::vector{t(20)});
+	CHECK(reservations.Claims().at(slow->index).HasJoinedExit(t(22)));
+	CHECK(reservations.Claims().at(slow->index).route.size() == current.size() + suffix.size());
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Underground yielding - failed siding block keeps the owned prefix and original plan")
+{
+	using Step = UndergroundRouteStep;
+	constexpr int16_t z = -2;
+	const std::vector<Step> normal{
+		{TileXY(7, 10), TRACKDIR_X_SW, z, z},
+		{TileXY(8, 10), TRACKDIR_X_SW, z, z},
+		{TileXY(9, 10), TRACKDIR_X_SW, z, z},
+	};
+	const auto turn = TrackEnterdirToTrackdir(TRACK_RIGHT, DiagDirection::SW);
+	const std::vector<Step> siding{
+		{TileXY(8, 10), turn, z, z},
+		{TileXY(8, 11), TrackEnterdirToTrackdir(TRACK_Y, DiagDirection::SE), z, z},
+		{TileXY(8, 12), TrackEnterdirToTrackdir(TRACK_LEFT, DiagDirection::SE), z, z},
+		{TileXY(9, 12), TRACKDIR_X_SW, z, z},
+	};
+	UndergroundReservations reservations;
+	REQUIRE(siding.front().Continues(normal.front()));
+	REQUIRE(reservations.Restore(slow->index, normal, 0, 1));
+	REQUIRE(reservations.Restore(fast->index, {siding[1]}, 0));
+	CHECK_FALSE(reservations.TryReplaceUnreservedSuffixAndExtend(slow->index, siding));
+	const auto &claim = reservations.Claims().at(slow->index);
+	CHECK(claim.end == 1);
+	CHECK(std::ranges::equal(claim.route, normal, [](const Step &a, const Step &b) {
+		return std::tie(a.tile, a.direction, a.entry_level, a.exit_level) == std::tie(b.tile, b.direction, b.entry_level, b.exit_level);
+	}));
+	CHECK(reservations.IsDirectionReserved(normal.front().tile, z, TRACKDIR_X_SW));
+	REQUIRE(reservations.ReleaseThrough(fast->index, 1));
+	CHECK(reservations.TryReplaceUnreservedSuffixAndExtend(slow->index, siding));
+	CHECK(claim.end == siding.size() + 1);
+	CHECK(claim.route.back().tile == siding.back().tile);
 }

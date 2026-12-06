@@ -158,6 +158,17 @@ public:
 		this->CYapfDestinationRailBase::SetDestination(v);
 	}
 
+	bool ReachedBuriedFacility(const Node &n)
+	{
+		if (n.underground_entrance == INVALID_TILE) {
+			const Train *train = Yapf().GetVehicle();
+			return train->current_order.IsBaseStationOrder() && train->current_order.GetDestination().ToStationID() == this->dest_station_id &&
+					!UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty();
+		}
+		const auto *st = BaseStation::GetIfValid(this->dest_station_id);
+		return st != nullptr && st->buried_level != INT16_MIN && UndergroundRouteVisits(n.underground_entrance, n.underground_exit, st->index.base(), Yapf().GetVehicle());
+	}
+
 	/** Set the destination to a specific station or waypoint with rail facilities. */
 	void SetDestinationStation(const Train *v, StationID station, TileIndex near_tile, StationType station_type = StationType::Rail)
 	{
@@ -226,6 +237,7 @@ public:
 	inline bool PfDetectDestination(Node &n)
 	{
 		if (!this->HasDestination() || !Yapf().RailRouteRequiredPointSatisfied(n)) return false;
+		if (this->ReachedBuriedFacility(n)) return true;
 		if (this->couple_dest) {
 			/* Plain-track couple partner: it stands mid-block, so the
 			 * destination must be detected on any tile of the segment. */
@@ -248,6 +260,21 @@ public:
 	{
 		if (!this->HasDestination()) return false;
 		if (this->dest_station_id != StationID::Invalid()) {
+			if (IsTileType(tile, TileType::TunnelBridge) && !this->couple_station_dest) {
+				const auto *wp = Waypoint::GetIfValid(this->dest_station_id);
+				if (wp != nullptr && wp->IsInUse() && wp->bridge_ramp != INVALID_TILE && IsRailBridgeHeadTile(tile) &&
+						wp->bridge_ramp == std::min(tile, GetOtherBridgeEnd(tile))) return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile);
+				const Station *st = Station::GetIfValid(this->dest_station_id);
+				if (st != nullptr && st->platform_bridge != INVALID_TILE && IsBridge(tile) &&
+						!GetBridgePlatformArea(tile, st).IsEmpty()) {
+					/* A bridge-head one-way signal forbids entering from this side. The
+					 * normal signal cost applies when the follower continues past the
+					 * head, but reaching the station is decided here first, so honour
+					 * it explicitly or the wrong side counts as a valid destination. */
+					if (HasOnewaySignalBlockingTrackdir(tile, td)) return false;
+					return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile);
+				}
+			}
 			if (!HasStationTileRail(tile) || GetStationIndex(tile) != this->dest_station_id) return false;
 			if (GetRailStationTrack(tile) != TrackdirToTrack(td)) return false;
 			/* For a goto-couple order only the partner's own continuous
@@ -267,6 +294,10 @@ public:
 	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
 	inline bool PfCalcEstimate(Node &n)
 	{
+		if (const auto *st = BaseStation::GetIfValid(this->dest_station_id); st != nullptr && st->buried_level != INT16_MIN) {
+			n.estimate = n.cost;
+			return true;
+		}
 		/* The cheap tile-based check only: the segment-scanning couple
 		 * detection runs when the node is evaluated as the best node. */
 		if (!this->HasDestination()) return false;
@@ -275,6 +306,16 @@ public:
 			return true;
 		}
 
+		if (const auto *wp = Waypoint::GetIfValid(this->dest_station_id); wp != nullptr && wp->bridge_ramp != INVALID_TILE) {
+			n.estimate = n.cost;
+			return true;
+		}
+		/* A deck station has two possible destination ramps. Distance to a tile
+		 * beneath the span could overestimate the cost of reaching either ramp. */
+		if (const Station *st = Station::GetIfValid(this->dest_station_id); st != nullptr && st->platform_bridge != INVALID_TILE) {
+			n.estimate = n.cost;
+			return true;
+		}
 		n.estimate = n.cost + OctileDistanceCost(n.GetLastTile(), n.GetLastTrackdir(), this->dest_tile);
 		assert(n.estimate >= n.parent->estimate);
 		return true;
@@ -366,24 +407,27 @@ public:
 		/* Non-station tiles: require reservation as usual. */
 		TrackdirBits tdb = TrackdirToTrackdirBits(td);
 		if (!HasReservedTracks(tile, TrackdirBitsToTrackBits(tdb))) return nullptr;
-		Train *t = GetTrainForReservation(tile, TrackdirToTrack(td));
 		/* Reservation ownership may resolve a distant train. Only its physical
-		 * presence on this track proves that the search has reached it. */
-		const Train *occupant = nullptr;
-		if (t != nullptr) {
-			for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
-				if (part->Primary() != t->Primary() || part->vehstatus.Test(VehState::Crashed)) continue;
-				if (part->track & TRACK_BIT_WORMHOLE) {
-					if (!IsTileType(tile, TileType::TunnelBridge) || !IsTrackAcrossTunnelBridge(tile, TrackdirToTrack(td)) ||
-							TileVirtXY(part->x_pos, part->y_pos) != tile) continue;
-				} else if ((part->track & TrackdirBitsToTrackBits(tdb)) == TRACK_BIT_NONE) {
-					continue;
-				}
-				if (occupant == nullptr || part->index < occupant->index) occupant = part;
+		 * presence on this track proves that the search has reached it. Walk the
+		 * reservation only if a waiting train actually occupies the tile. */
+		const Train *owner = nullptr;
+		for (Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+			const Train *primary = part->Primary();
+			if (!primary->current_order.IsType(OT_WAIT_COUPLE) || part->vehstatus.Test(VehState::Crashed) ||
+					(this->couple_target_filter != nullptr && primary != this->couple_target_filter)) continue;
+			if (part->track & TRACK_BIT_WORMHOLE) {
+				if (!IsTileType(tile, TileType::TunnelBridge) || !IsTrackAcrossTunnelBridge(tile, TrackdirToTrack(td)) ||
+						TileVirtXY(part->x_pos, part->y_pos) != tile) continue;
+			} else if ((part->track & TrackdirBitsToTrackBits(tdb)) == TRACK_BIT_NONE) {
+				continue;
 			}
+			if (owner == nullptr) {
+				owner = GetTrainForReservation(tile, TrackdirToTrack(td));
+				if (owner == nullptr) return nullptr;
+			}
+			if (owner->Primary() == primary) return ValidateCoupleCandidate(Yapf().GetVehicle(), part->First(), tile, true, claim_cost, &this->dest_order);
 		}
-		if (occupant == nullptr || (this->couple_target_filter != nullptr && t->Primary() != this->couple_target_filter)) return nullptr;
-		return ValidateCoupleCandidate(Yapf().GetVehicle(), t->First(), tile, true, claim_cost, &this->dest_order);
+		return nullptr;
 	}
 
 	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */

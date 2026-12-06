@@ -34,6 +34,10 @@ void InitializeWindowViewport(Window *w, int x, int y, int width, int height, ui
 Viewport *IsPtInWindowViewport(const Window *w, int x, int y);
 Point TranslateXYToTileCoord(const Viewport *vp, int x, int y, bool clamp_to_map = true);
 Point GetTileBelowCursor();
+TileIndex GetRailBridgeDeckBelowCursor();
+TileIndex GetBridgeDeckBelowCursor(TransportType transport_type);
+struct Waypoint;
+void DrawBridgeWaypointSelection(const TileInfo &deck, const Waypoint *wp);
 void UpdateNextViewportPosition(Window *w, uint32_t delta_ms);
 /** Retarget or detach every viewport following this pool ID. */
 void ChangeVehicleViewports(VehicleID from_index, VehicleID to_index);
@@ -188,5 +192,16 @@ void MarkBridgeOrTunnelDirtyOnReservationChange(TileIndex tile, ViewportMarkDirt
 bool IsViewportMouseHoverActive();
 
 void UpdateRouteStepSpriteSize();
+
+/** A label box drawn by SetViewportClientRoute() above a stop. */
+struct ViewportRouteLabel {
+	StationID station = StationID::Invalid();
+	std::vector<std::string> lines;
+	Colours colour = Colours::White; ///< Label and outgoing line colour; white uses the route's colour.
+};
+
+/** Draw a client route: one line between each pair of stops, and a label box at each labelled stop. */
+void SetViewportClientRoute(const std::vector<StationID> &stations, const std::vector<ViewportRouteLabel> &labels, Colours colour = Colours::White);
+void RemoveViewportClientRoute();
 
 #endif /* VIEWPORT_FUNC_H */

@@ -8,6 +8,8 @@
 /** @file economy.cpp Handling of the economy. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
+#include "viewport_func.h"
 #include "external_city.h"
 #include "company_cmd.h"
 #include "company_func.h"
@@ -40,6 +42,7 @@
 #include "subsidy_base.h"
 #include "subsidy_func.h"
 #include "station_base.h"
+#include "station_func.h"
 #include "roadveh_transport.h"
 #include "waypoint_base.h"
 #include "economy_base.h"
@@ -73,6 +76,7 @@
 
 #include <ranges>
 
+#include "passenger_journey.h"
 #include "safeguards.h"
 
 
@@ -359,6 +363,18 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 	 * the client. This is needed as it needs to know whether "you" really
 	 * are the current local company. */
 	AutoRestoreBackup cur_company(_current_company, old_owner);
+	for (auto it = _buried_tracks.begin(); it != _buried_tracks.end();) {
+		if (it->second.owner == old_owner.base()) {
+			if (new_owner == INVALID_OWNER) {
+				for (Track tr = TRACK_BEGIN; tr < TRACK_END; ++tr) RemoveBuriedSignalProgram(it->second, tr);
+				it = _buried_tracks.erase(it);
+				continue;
+			}
+			it->second.owner = new_owner.base();
+		}
+		++it;
+	}
+	if (!_buried_tracks.empty() || new_owner == INVALID_OWNER) MarkAllViewportMapLandscapesDirty();
 	/* In all cases, make spectators of clients connected to that company */
 	if (_networking) NetworkClientsToSpectators(old_owner);
 	if (old_owner == _local_company) {
@@ -535,6 +551,7 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 				}
 
 				v->owner = new_owner;
+				v->passenger_tariff.template_id = 0;
 
 				/* Owner changes, clear cache */
 				v->colourmap = PAL_NONE;
@@ -1081,13 +1098,16 @@ Money GetPrice(Price index, uint cost_factor, const GRFFile *grf_file, int shift
 	return cost;
 }
 
-Money GetTransportedGoodsIncome(uint num_pieces, uint dist, uint16_t transit_periods, CargoType cargo_type)
+Money GetTransportedGoodsIncome(uint num_pieces, uint dist, uint16_t transit_periods, CargoType cargo_type, int32_t payment)
 {
 	const CargoSpec *cs = CargoSpec::Get(cargo_type);
 	if (!cs->IsValid()) {
 		/* User changed newgrfs and some vehicle still carries some cargo which is no longer available. */
 		return 0;
 	}
+	/* Callers can price a cargo differently from its own rate, for example a
+	 * passenger fare set by the operator instead of per cargo. */
+	if (payment < 0) payment = cs->current_payment;
 
 	/* Scale transit periods according to the game setting. We also pass this scaled value to the NewGRF callback. */
 	transit_periods = ScaleByPercentage<uint16_t, uint32_t>(transit_periods, _settings_game.economy.cargo_aging_rate);
@@ -1105,7 +1125,7 @@ Money GetTransportedGoodsIncome(uint num_pieces, uint dist, uint16_t transit_per
 			/* "The result should be a signed multiplier that gets multiplied
 			 * by the amount of cargo moved and the price factor, then gets
 			 * divided by 8192." */
-			return result * num_pieces * cs->current_payment / 8192;
+			return result * num_pieces * payment / 8192;
 		}
 	}
 
@@ -1140,10 +1160,10 @@ Money GetTransportedGoodsIncome(uint num_pieces, uint dist, uint16_t transit_per
 	 */
 	if (periods_over_max > 0) {
 		const int time_factor = std::max(2 * MIN_TIME_FACTOR * TIME_FACTOR_FRAC * TIME_FACTOR_FRAC / (periods_over_max + 2 * TIME_FACTOR_FRAC), 1); // MIN_TIME_FACTOR / (x/(2 * TIME_FACTOR_FRAC) + 1) + 1, expressed as fixed point with TIME_FACTOR_FRAC_BITS.
-		return BigMulS(dist * time_factor * num_pieces, cs->current_payment, 21 + TIME_FACTOR_FRAC_BITS);
+		return BigMulS(dist * time_factor * num_pieces, payment, 21 + TIME_FACTOR_FRAC_BITS);
 	} else {
 		const int time_factor = std::max(MAX_TIME_FACTOR - periods_over_periods1 - periods_over_periods2, MIN_TIME_FACTOR);
-		return BigMulS(dist * time_factor * num_pieces, cs->current_payment, 21);
+		return BigMulS(dist * time_factor * num_pieces, payment, 21);
 	}
 }
 
@@ -1327,7 +1347,7 @@ static uint DeliverGoodsToIndustry(const Station *st, CargoType cargo_type, uint
  * @return Revenue for delivering cargo
  * @note The cargo is just added to the stockpile of the industry. It is due to the caller to trigger the industry's production machinery
  */
-static Money DeliverGoods(int num_pieces, CargoType cargo_type, StationID dest, uint distance, uint16_t periods_in_transit, Company *company, Source src)
+static Money DeliverGoods(int num_pieces, CargoType cargo_type, StationID dest, uint distance, uint16_t periods_in_transit, Company *company, Source src, uint *through_ticket_deliveries)
 {
 	assert(num_pieces > 0);
 
@@ -1355,11 +1375,14 @@ static Money DeliverGoods(int num_pieces, CargoType cargo_type, StationID dest, 
 		st->town->GetOrCreateCargoAccepted(cargo_type).history[THIS_MONTH].accepted += accepted_total - accepted_ind;
 	}
 
-	/* Determine profit */
-	Money profit = GetTransportedGoodsIncome(accepted_total, distance, periods_in_transit, cargo_type);
-
 	/* Update the cargo monitor. */
 	AddCargoDelivery(cargo_type, company->index, accepted_total - accepted_ind, src, st);
+
+	if (through_ticket_deliveries != nullptr) {
+		*through_ticket_deliveries = accepted_total;
+		return 0;
+	}
+	Money profit = GetTransportedGoodsIncome(accepted_total, distance, periods_in_transit, cargo_type);
 
 	/* Modify profit if a subsidy is in effect */
 	if (CheckSubsidised(cargo_type, company->index, src, st))  {
@@ -1427,7 +1450,7 @@ CargoPayment::~CargoPayment()
 
 	this->front->cargo_payment = nullptr;
 
-	if (this->visual_profit == 0 && this->visual_transfer == 0) return;
+	if (this->route_profit == 0 && this->visual_profit == 0 && this->visual_transfer == 0) return;
 
 	AutoRestoreBackup cur_company(_current_company, this->front->owner);
 
@@ -1435,7 +1458,7 @@ CargoPayment::~CargoPayment()
 	this->front->profit_this_year += (this->visual_profit + this->visual_transfer) << 8;
 
 	const Vehicle *moving_front = this->front->GetMovingFront();
-	if (this->route_profit != 0 && IsLocalCompany() && !PlayVehicleSound(this->front, VSE_LOAD_UNLOAD)) {
+	if (this->route_profit > 0 && IsLocalCompany() && !PlayVehicleSound(this->front, VSE_LOAD_UNLOAD)) {
 		SndPlayVehicleFx(SND_14_CASHTILL, this->front);
 	}
 
@@ -1460,7 +1483,15 @@ CargoPayment::~CargoPayment()
 void CargoPayment::PayFinalDelivery(CargoType cargo, CargoPacket *cp, uint count, TileIndex current_tile)
 {
 	/* Handle end of route payment */
-	Money profit = DeliverGoods(count, cargo, this->current_station, cp->GetDistance(current_tile), cp->GetPeriodsInTransit(), Company::Get(this->front->owner), cp->GetSource());
+	uint accepted = 0;
+	const bool through_fare = cp->HasThroughFare();
+	Money profit = DeliverGoods(count, cargo, this->current_station, cp->GetDistance(current_tile), cp->GetPeriodsInTransit(), Company::Get(this->front->owner), cp->GetSource(), through_fare ? &accepted : nullptr);
+	if (through_fare) {
+		profit = cp->SettleThroughFare(accepted, *this->front, current_tile);
+		this->route_profit += profit;
+		this->visual_profit += profit;
+		return;
+	}
 
 	profit -= cp->GetFeederShare(count);
 
@@ -1482,6 +1513,7 @@ void CargoPayment::PayFinalDelivery(CargoType cargo, CargoPacket *cp, uint count
  */
 Money CargoPayment::PayTransfer(CargoType cargo, CargoPacket *cp, uint count, TileIndex current_tile)
 {
+	if (cp->HasThroughFare()) return 0; // Settled per leg when these passengers physically transfer.
 	/* Pay transfer vehicle the difference between the payment for the journey from
 	 * the source to the current point, and the sum of the previous transfer payments */
 	Money profit = -cp->GetFeederShare(count) + GetTransportedGoodsIncome(
@@ -1762,6 +1794,7 @@ struct ReturnCargoAction
  */
 struct FinalizeRefitAction
 {
+	PassengerBoarding *boarding;
 	CargoArray &consist_capleft;  ///< Capacities left in the consist.
 	Station *st;                  ///< Station to reserve cargo from.
 	const CargoStationIDVectorSet &next_station; ///< Next hops to reserve cargo for.
@@ -1776,7 +1809,8 @@ struct FinalizeRefitAction
 	 * @param do_reserve If we should reserve cargo or just add up the capacities.
 	 * @param cargo_type_loading Non-null if vehicle should reserve if the cargo type of the vehicle is a cargo-specific full-load order using this pointer
 	 */
-	FinalizeRefitAction(CargoArray &consist_capleft, Station *st, const CargoStationIDVectorSet &next_station, bool do_reserve, Vehicle *cargo_type_loading) :
+	FinalizeRefitAction(CargoArray &consist_capleft, Station *st, const CargoStationIDVectorSet &next_station, bool do_reserve, Vehicle *cargo_type_loading, PassengerBoarding *boarding) :
+		boarding(boarding),
 		consist_capleft(consist_capleft), st(st), next_station(next_station), do_reserve(do_reserve), cargo_type_loading(cargo_type_loading) {}
 
 	/**
@@ -1789,7 +1823,7 @@ struct FinalizeRefitAction
 	{
 		if (this->do_reserve || (cargo_type_loading == nullptr || IsFullLoadOrderLoadType(cargo_type_loading->current_order.GetCargoLoadTypeRaw(v->cargo_type)))) {
 			this->st->goods[v->cargo_type].CreateData().cargo.Reserve(v->cargo_cap - v->cargo.RemainingCount(),
-					&v->cargo, this->next_station.Get(v->cargo_type), v->GetCargoTile());
+					&v->cargo, this->next_station.Get(v->cargo_type), v->GetCargoTile(), v, boarding);
 		}
 		this->consist_capleft[v->cargo_type] += v->cargo_cap - v->cargo.RemainingCount();
 		return true;
@@ -1805,7 +1839,7 @@ struct FinalizeRefitAction
  * @param next_station Possible next stations the vehicle can travel to.
  * @param new_cargo_type Target cargo for refit.
  */
-static void HandleStationRefit(Vehicle *v, Vehicle *v_start, CargoArray &consist_capleft, Station *st, CargoStationIDVectorSet next_station, CargoType new_cid, bool external_terminal = false)
+static void HandleStationRefit(Vehicle *v, Vehicle *v_start, CargoArray &consist_capleft, Station *st, CargoStationIDVectorSet next_station, CargoType new_cid, bool external_terminal = false, PassengerBoarding *boarding = nullptr)
 {
 	/* Ship holds are virtual parts, not ground-vehicle articulated parts. */
 	auto for_parts = [&](auto action) {
@@ -1897,7 +1931,7 @@ static void HandleStationRefit(Vehicle *v, Vehicle *v_start, CargoArray &consist
 	}
 	for_parts(FinalizeRefitAction(consist_capleft, st, next_station,
 			is_auto_refit || v->Primary()->current_order.IsFullLoadOrder(),
-			(v->Primary()->current_order.GetLoadType() == OrderLoadType::CargoTypeLoad) ? v->Primary() : nullptr));
+			(v->Primary()->current_order.GetLoadType() == OrderLoadType::CargoTypeLoad) ? v->Primary() : nullptr, boarding));
 }
 
 /** Use native station refitting for complete, empty units stopped in a city. */
@@ -1934,12 +1968,14 @@ static bool MayLoadUnderExclusiveRights(const Station *st, const Vehicle *v)
 }
 
 struct ReserveCargoAction {
+	PassengerBoarding *boarding;
 	Station *st;
 	const CargoStationIDVectorSet &next_station;
 	Vehicle *cargo_type_loading;
 	bool through_load;
 
-	ReserveCargoAction(Station *st, const CargoStationIDVectorSet &next_station, Vehicle *cargo_type_loading, bool through_load) :
+	ReserveCargoAction(Station *st, const CargoStationIDVectorSet &next_station, Vehicle *cargo_type_loading, bool through_load, PassengerBoarding *boarding) :
+		boarding(boarding),
 		st(st), next_station(next_station), cargo_type_loading(cargo_type_loading), through_load(through_load) {}
 
 	bool operator()(Vehicle *v)
@@ -1954,7 +1990,7 @@ struct ReserveCargoAction {
 		}
 		if (v->cargo_cap > v->cargo.RemainingCount() && MayLoadUnderExclusiveRights(st, v)) {
 			st->goods[v->cargo_type].CreateData().cargo.Reserve(v->cargo_cap - v->cargo.RemainingCount(),
-					&v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile());
+					&v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile(), v, boarding);
 		}
 
 		return true;
@@ -1973,7 +2009,7 @@ struct ReserveCargoAction {
  * @param through_load through load mode
  */
 static void ReserveConsist(Station *st, Vehicle *u, CargoArray *consist_capleft, const CargoStationIDVectorSet &next_station,
-		bool cargo_type_loading, bool through_load)
+		bool cargo_type_loading, bool through_load, PassengerBoarding *boarding)
 {
 	/* If there is a cargo payment not all vehicles of the consist have tried to do the refit.
 	 * In that case, only reserve if it's a fixed refit and the equivalent of "articulated chain"
@@ -1990,9 +2026,9 @@ static void ReserveConsist(Station *st, Vehicle *u, CargoArray *consist_capleft,
 				(v->type != VehicleType::Train || !Train::From(v)->IsRearDualheaded()) &&
 				(v->type != VehicleType::Aircraft || Aircraft::From(v)->IsNormalAircraft()) &&
 				(must_reserve || u->current_order.GetRefitCargo() == v->cargo_type)) {
-			IterateVehicleParts(v, ReserveCargoAction(st, next_station, cargo_type_loading ? u : nullptr, through_load), through_load);
+			IterateVehicleParts(v, ReserveCargoAction(st, next_station, cargo_type_loading ? u : nullptr, through_load, boarding), through_load);
 		} else if (through_load && v->type == VehicleType::Train && Train::From(v)->IsRearDualheaded()) {
-			ReserveCargoAction(st, next_station, cargo_type_loading ? u : nullptr, through_load)(v);
+			ReserveCargoAction(st, next_station, cargo_type_loading ? u : nullptr, through_load, boarding)(v);
 		}
 		if (consist_capleft == nullptr || v->cargo_cap == 0) continue;
 		if (cargo_type_loading) {
@@ -2030,7 +2066,7 @@ static void UpdateLoadUnloadTicks(Vehicle *front, const Station *st, int ticks, 
  * Loads/unload the vehicle if possible.
  * @param front the vehicle to be (un)loaded
  */
-static void LoadUnloadVehicle(Vehicle *front)
+static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 {
 	assert(front->current_order.IsType(OT_LOADING));
 
@@ -2078,10 +2114,16 @@ static void LoadUnloadVehicle(Vehicle *front)
 			}
 		}
 	}
+	const TileArea layered_platform = front->type == VehicleType::Train ? GetLayeredRailPlatformArea(Train::From(station_vehicle), st) : TileArea{};
+	const bool on_layered_platform = !layered_platform.IsEmpty();
+	if (on_layered_platform) pull_through_mode = false;
 	int platform_length_left = 0;
-	if (pull_through_mode) {
+	if (on_layered_platform) {
+		const Axis axis = DiagDirToAxis(DirToDiagDir(station_vehicle->GetMovingDirection()));
+		platform_length_left = (axis == Axis::X ? layered_platform.w : layered_platform.h) * TILE_SIZE - front->GetGroundVehicleCache()->cached_total_length;
+	} else if (pull_through_mode) {
 		platform_length_left = st->GetPlatformLength(station_tile, ReverseDiagDir(DirToDiagDir(station_vehicle->GetMovingDirection()))) * TILE_SIZE - GetTileMarginInFrontOfTrain(Train::From(station_vehicle));
-	} else if (front->type == VehicleType::Train) {
+	} else if (front->type == VehicleType::Train && IsRailStationTile(station_tile)) {
 		platform_length_left = st->GetPlatformLength(station_tile) * TILE_SIZE - front->GetGroundVehicleCache()->cached_total_length;
 	}
 
@@ -2105,7 +2147,7 @@ static void LoadUnloadVehicle(Vehicle *front)
 				(use_autorefit && front->load_unload_ticks != 0) ? &consist_capleft : nullptr,
 				next_station,
 				reserve_consist_cargo_type_loading,
-				pull_through_mode);
+				pull_through_mode, boarding);
 	}
 
 	/* We have not waited enough time till the next round of loading/unloading */
@@ -2134,7 +2176,7 @@ static void LoadUnloadVehicle(Vehicle *front)
 		}
 	}
 
-	if (front->type == VehicleType::Train && (!IsTileType(station_tile, TileType::Station) || GetStationIndex(station_tile) != st->index)) {
+	if (front->type == VehicleType::Train && !on_layered_platform && (!IsTileType(station_tile, TileType::Station) || GetStationIndex(station_tile) != st->index)) {
 		/* The train reversed in the station. Take the "easy" way
 		 * out and let the train just leave as it always did. */
 		front->vehicle_flags.Set(VehicleFlag::LoadingFinished);
@@ -2302,7 +2344,7 @@ static void LoadUnloadVehicle(Vehicle *front)
 				suppress_artic_load = true;
 				continue;
 			}
-			HandleStationRefit(v, v_start, consist_capleft, st, next_station, front->current_order.GetRefitCargo());
+			HandleStationRefit(v, v_start, consist_capleft, st, next_station, front->current_order.GetRefitCargo(), false, boarding);
 			ge = &st->goods[v->cargo_type];
 			ged = &ge->CreateData();
 		}
@@ -2353,7 +2395,7 @@ static void LoadUnloadVehicle(Vehicle *front)
 				if (v->cargo.StoredCount() == 0) TriggerVehicleRandomisation(v, VehicleRandomTrigger::NewCargo);
 				if (_settings_game.order.gradual_loading) cap_left = std::min(cap_left, GetLoadAmount(v));
 
-				uint loaded = ged->cargo.Load(cap_left, &v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile());
+				uint loaded = ged->cargo.Load(cap_left, &v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile(), v, boarding);
 				if (v->cargo.ActionCount(VehicleCargoList::MoveToAction::Load) > 0) {
 					/* Remember if there are reservations left so that we don't stop
 					 * loading before they're loaded. */
@@ -2403,7 +2445,7 @@ static void LoadUnloadVehicle(Vehicle *front)
 	}
 
 	if (anything_loaded || anything_unloaded) {
-		if (front->type == VehicleType::Train) {
+		if (front->type == VehicleType::Train && !on_layered_platform) {
 			TriggerStationRandomisation(st, station_tile, StationRandomTrigger::VehicleLoads);
 			TriggerStationAnimation(st, station_tile, StationAnimationTrigger::VehicleLoads);
 		} else if (front->type == VehicleType::Road) {
@@ -2632,8 +2674,17 @@ static void DropStrandedLoadingVehicles(Station *st)
  * they entered.
  * @param st the station to do the loading/unloading for
  */
-void LoadUnloadStation(Station *st)
+void LoadUnloadStation(Station *st, bool passenger_sale)
 {
+	if (_settings_game.linkgraph.AssignPassengerDestinations() && ((_scaled_tick_counter + st->index.base()) & 255) == 0) {
+		const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
+		if (cargo != INVALID_CARGO && st->goods[cargo].data && _settings_game.linkgraph.GetDistributionType(cargo) != DistributionType::Manual) {
+			st->goods[cargo].data->cargo.RetryPassengerDestinations(*st, cargo, (_scaled_tick_counter + st->index.base()) >> 8);
+		}
+	}
+
+	if (passenger_sale) SellWaitingPassengerTickets(*st);
+
 	/* No vehicle is here... */
 	if (st->loading_vehicles.empty()) return;
 
@@ -2658,9 +2709,30 @@ void LoadUnloadStation(Station *st)
 	 * load_unload_ticks is still not 0.
 	 */
 	if (last_loading == nullptr) return;
+	/* An overdue interchange need not wait its turn in the map-wide queue
+	 * while an actual train is opening its doors. Run one sale for the platform
+	 * before its coaches claim seats, using the usual route and issue order. */
+	if (!passenger_sale && _settings_game.linkgraph.passenger_ticketing && st->next_passenger_sale <= _scaled_tick_counter) {
+		const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+		if (pax != INVALID_CARGO && st->goods[pax].ConstCargoList().AvailableCount() > 0) {
+			for (const Vehicle *v : st->loading_vehicles) {
+				if (v->load_unload_ticks != 0 ||
+						(v->type != VehicleType::Train && v->type != VehicleType::Aircraft && v->type != VehicleType::Ship) ||
+						!PassengerLoadingOpen(*v) ||
+						v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || !v->current_order.IsType(OT_LOADING) ||
+						v->current_order.GetCargoLoadType(pax) == OrderLoadType::NoLoad) continue;
+				const Vehicle *part = v->First();
+				while (part != nullptr && !(part->cargo_type == pax && part->cargo_cap > part->cargo.RemainingCount())) part = part->Next();
+				if (part == nullptr) continue;
+				SellWaitingPassengerTickets(*st, false);
+				break;
+			}
+		}
+	}
+	PassengerBoarding boarding(st->index);
 
 	for (Vehicle *v : st->loading_vehicles) {
-		if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) LoadUnloadVehicle(v);
+		if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) LoadUnloadVehicle(v, &boarding);
 		if (v == last_loading) break;
 	}
 

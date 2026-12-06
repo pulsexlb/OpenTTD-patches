@@ -10,6 +10,9 @@
 #include "stdafx.h"
 #include "external_city.h"
 #include "gui.h"
+#include "textbuf_gui.h"
+#include <charconv>
+#include "error.h"
 #include "station_base.h"
 #include "waypoint_base.h"
 #include "window_gui.h"
@@ -17,6 +20,7 @@
 #include "station_gui.h"
 #include "terraform_gui.h"
 #include "viewport_func.h"
+#include "viewport_type.h"
 #include "command_func.h"
 #include "waypoint_cmd.h"
 #include "waypoint_func.h"
@@ -50,6 +54,7 @@
 #include "scope.h"
 #include "tile_track_func.h"
 #include "rail_map.h"
+#include "bridge_map.h"
 
 #include "station_map.h"
 #include "tunnelbridge_map.h"
@@ -60,6 +65,7 @@
 
 #include <variant>
 
+#include "underground_rail.h"
 #include "safeguards.h"
 
 
@@ -244,16 +250,35 @@ void CcRailDepot(const CommandCost &result, TileIndex tile, RailType railtype, D
  */
 static void PlaceRail_Waypoint(TileIndex tile)
 {
+	const TileIndex deck = GetRailBridgeDeckBelowCursor();
+	if (deck != INVALID_TILE) {
+		const Axis axis = GetBridgeAxis(deck);
+		VpStartPlaceSizing(deck, axis == Axis::X ? VPM_FIX_Y : VPM_FIX_X,
+				_remove_button_clicked ? DDSP_REMOVE_STATION : DDSP_BUILD_STATION, GetNorthernBridgeEnd(deck));
+		return;
+	}
 	if (_remove_button_clicked) {
 		VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_REMOVE_STATION);
 		return;
 	}
 
-	Axis axis = GetAxisForNewWaypoint(tile);
+	const bool buried = _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level;
+	Axis axis = Axis::Invalid;
+	if (buried) {
+		const auto rail = FindBuriedTile(_rail_slice_level, tile);
+		if (rail != _buried_tracks.end()) {
+			if (rail->second.bits == TRACK_BIT_X) axis = Axis::X;
+			if (rail->second.bits == TRACK_BIT_Y) axis = Axis::Y;
+		}
+	} else {
+		axis = GetAxisForNewWaypoint(tile);
+	}
 	if (IsValidAxis(axis)) {
 		/* Valid tile for waypoints */
 		VpStartPlaceSizing(tile, axis == Axis::X ? VPM_X_LIMITED : VPM_Y_LIMITED, DDSP_BUILD_STATION);
 		VpSetPlaceSizingLimit(_settings_game.station.station_spread);
+	} else if (buried) {
+		Command<Commands::BuriedFacility>::Post(STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT, tile, tile, int16_t(_rail_slice_level), Axis::X, _waypoint_gui.sel_class, _waypoint_gui.sel_type, _cur_railtype, StationID::Invalid(), false);
 	} else {
 		/* Tile where we can't build rail waypoints. This is always going to fail,
 		 * but provides the user with a proper error message. */
@@ -274,8 +299,78 @@ void CcStation(const CommandCost &result, TileIndex tile)
  * Place a rail station.
  * @param tile Position to place or start dragging a station.
  */
+static bool _build_bridge_platform = false;
+
+static void PlaceBridgePlatform(TileIndex tile, uint8_t length, bool remove, uint8_t tracks = 1)
+{
+	const bool adjacent = _ctrl_pressed;
+	const auto selection = _station_gui;
+	auto place = [=](bool test, StationID join) {
+		if (test) return Command<Commands::BridgePlatform>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BridgePlatform>()), tile, length, remove, join, adjacent, selection.sel_class, selection.sel_type, tracks).Succeeded();
+		return Command<Commands::BridgePlatform>::Post(remove ? STR_ERROR_CAN_T_REMOVE_PART_OF_STATION : STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, tile, length, remove, join, adjacent, selection.sel_class, selection.sel_type, tracks);
+	};
+	if (remove || (!IsBridgeAbove(tile) && !IsRailBridgeHeadTile(tile))) {
+		place(false, StationID::Invalid());
+		return;
+	}
+	const TileIndex ramp = IsBridgeAbove(tile) ? GetNorthernBridgeEnd(tile) : std::min(tile, GetOtherBridgeEnd(tile));
+	const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(ramp));
+	const TileIndex other = GetOtherBridgeEnd(ramp);
+	if (length == 0 || DistanceManhattan(ramp, other) <= length) {
+		place(false, StationID::Invalid());
+		return;
+	}
+	TileIndex first = tile == ramp ? ramp + TileOffsByAxis(axis) : tile == other ? other - TileOffsByAxis(axis) * length : tile;
+	ShowSelectStationIfNeeded(TileArea(first, axis == Axis::X ? length : tracks, axis == Axis::Y ? length : tracks), place);
+}
+
+static void PlaceBridgeWaypoint(TileIndex tile, uint8_t length, bool remove)
+{
+	const bool adjacent = _ctrl_pressed;
+	const auto selection = _waypoint_gui;
+	auto place = [=](bool test, StationID join) {
+		const auto cls = remove ? STAT_CLASS_WAYP : selection.sel_class;
+		const auto spec = remove ? 0 : selection.sel_type;
+		if (test) return Command<Commands::BridgePlatform>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BridgePlatform>()),
+				tile, length, remove, join, adjacent, cls, spec, 1).Succeeded();
+		return Command<Commands::BridgePlatform>::Post(remove ? STR_ERROR_CAN_T_REMOVE_RAIL_WAYPOINT : STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT,
+				CommandCallback::PlaySound_CONSTRUCTION_RAIL, tile, length, remove, join, adjacent, cls, spec, 1);
+	};
+	if (remove) {
+		place(false, StationID::Invalid());
+	} else {
+		const Axis axis = GetBridgeAxis(tile);
+		ShowSelectRailWaypointIfNeeded(TileArea(tile, axis == Axis::X ? length : 1, axis == Axis::Y ? length : 1),
+				place, INT16_MIN, GetNorthernBridgeEnd(tile));
+	}
+}
+
 static void PlaceRail_Station(TileIndex tile)
 {
+	if (_build_bridge_platform) {
+		if (_remove_button_clicked) {
+			if (GetBridgePlatform(tile) != nullptr) {
+				const Axis axis = GetBridgeAxis(tile);
+				VpStartPlaceSizing(tile, axis == Axis::X ? VPM_FIX_Y : VPM_FIX_X, DDSP_REMOVE_STATION);
+			} else {
+				PlaceBridgePlatform(tile, 1, true);
+			}
+			return;
+		}
+		if (_settings_client.gui.station_dragdrop && (IsBridgeAbove(tile) || IsRailBridgeHeadTile(tile))) {
+			const TileIndex north = IsBridgeAbove(tile) ? GetNorthernBridgeEnd(tile) : std::min(tile, GetOtherBridgeEnd(tile));
+			const TileIndex south = GetOtherBridgeEnd(north);
+			if (GetTunnelBridgeTransportType(north) == TransportType::Rail && DistanceManhattan(north, south) > 1) {
+				const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(north));
+				const TileIndex first = north + TileOffsByAxis(axis), last = south - TileOffsByAxis(axis);
+				VpStartPlaceSizing(std::clamp(tile, first, last), VPM_X_AND_Y_LIMITED, DDSP_BUILD_STATION);
+				VpSetPlaceSizingLimit(_settings_game.station.station_spread);
+				return;
+			}
+		}
+		PlaceBridgePlatform(tile, _settings_client.gui.station_platlength, false, _settings_client.gui.station_numtracks);
+		return;
+	}
 	if (_remove_button_clicked) {
 		VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_REMOVE_STATION);
 		VpSetPlaceSizingLimit(-1);
@@ -430,6 +525,22 @@ void CcBuildRailTunnel(const CommandCost &result, TileIndex tile)
 	}
 }
 
+/** Open the underground view at a given terrain elevation. */
+static void EnterUndergroundViewAt(int level)
+{
+	SetUndergroundRailView(true, std::clamp(level, -16, int(_settings_game.construction.map_height_limit)));
+	ShowUndergroundView(true);
+}
+
+/** Command callback for adding an underground portal. */
+void CcBuildUndergroundPortal(const CommandCost &result, TileIndex tile, [[maybe_unused]] uint8_t type, int16_t level)
+{
+	if (result.Failed()) return;
+	if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
+	/* A surface portal continues at the elevation of its sloped tile. */
+	EnterUndergroundViewAt(level == INT16_MIN ? int(GetTileZ(tile)) : int(level));
+}
+
 /**
  * Toggles state of the Remove button of Build rail toolbar
  * @param w window the button belongs to
@@ -515,12 +626,24 @@ static RailTrackCommandContainer DoRailroadTrackCmd(TileIndex start_tile, TileIn
 	}
 }
 
+int ClassifyUndergroundRailDrag(TileIndex start, TileIndex end, Track track, int level);
+
 static void HandleAutodirPlacement()
 {
 	Track track = (Track)(_thd.drawstyle & HT_DIR_MASK); // 0..5
 	TileIndex start_tile = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
 	TileIndex end_tile = TileVirtXY(_thd.selend.x, _thd.selend.y);
 
+	if (_underground_rail_view) {
+		if (_thd.drawstyle & HT_RAIL) start_tile = end_tile;
+		const int terrain = ClassifyUndergroundRailDrag(start_tile, end_tile, track, _rail_slice_level);
+		if (terrain < 0) { ShowErrorMessage(GetEncodedString(STR_UNDERGROUND_MIXED_TRACK), {}, WarningLevel::Error); return; }
+		if (terrain == 0) {
+			if (Command<Commands::BuriedTrack>::Post(STR_ERROR_CAN_T_BUILD_RAILROAD_TRACK, end_tile, start_tile, _cur_railtype, track, _rail_slice_level, _remove_button_clicked) &&
+					!_shift_pressed && !_remove_button_clicked) StoreRailPlacementEndpoints(start_tile, end_tile, track, true);
+			return;
+		}
+	}
 	RailTrackCommandContainer cmd = (_thd.drawstyle & HT_RAIL) ?
 			RailTrackCommandContainer(GenericPlaceRailCmd(end_tile, track)) : // one tile case
 			RailTrackCommandContainer(DoRailroadTrackCmd(start_tile, end_tile, track)); // multitile selection
@@ -550,6 +673,42 @@ static void HandleAutoSignalPlacement()
 {
 	Track track = (Track)GB(_thd.drawstyle, 0, 3); // 0..5
 
+	const TileIndex selection = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
+	if (_underground_rail_view && FindBuriedTile(_rail_slice_level, selection) != _buried_tracks.end()) {
+		const TileIndex start = selection;
+		const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
+		if (start == end) {
+			const auto rail = FindBuriedTile(_rail_slice_level, end);
+			if (rail == _buried_tracks.end()) return;
+			TrackBits bits = static_cast<TrackBits>(rail->second.bits);
+			if ((bits & TRACK_BIT_VERT) == TRACK_BIT_VERT) bits &= (_tile_fract_coords.x <= _tile_fract_coords.y) ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
+			if ((bits & TRACK_BIT_HORZ) == TRACK_BIT_HORZ) bits &= (_tile_fract_coords.x + _tile_fract_coords.y <= 15) ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
+			track = FindFirstTrack(bits);
+		}
+		const bool picker = FindWindowById(WindowClass::BuildSignal, 0) != nullptr;
+		if (picker && !_remove_button_clicked && _trace_restrict_button && start == end && IsValidTrack(track)) {
+			const auto &rail = FindBuriedTile(_rail_slice_level, end)->second;
+			if (HasBit(rail.signals | (rail.signals >> 8), track)) ShowTraceRestrictProgramWindow(end, track, rail.level);
+			else ShowErrorMessage(GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), {}, WarningLevel::Error);
+			return;
+		}
+		if (picker && !_remove_button_clicked && (_trace_restrict_button || _program_signal_button ||
+				(_cur_signal_type != SignalType::Path && _cur_signal_type != SignalType::PathOneWay))) {
+			ShowErrorMessage(GetEncodedString(STR_ERROR_BURIED_PATH_SIGNAL), {}, WarningLevel::Error);
+			return;
+		}
+		Command<Commands::BuriedSignal>::Post(_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_SIGNALS_FROM : STR_ERROR_CAN_T_BUILD_SIGNALS_HERE,
+				CommandCallback::PlaySound_CONSTRUCTION_RAIL, end, start, _rail_slice_level, track, to_underlying(picker && !_remove_button_clicked ? _cur_signal_type : SignalType::Path),
+				to_underlying(picker ? _cur_signal_variant : SignalVariant::Electric), _settings_client.gui.drag_signals_density, _remove_button_clicked, picker ? _cur_signal_style : 0, picker && _convert_signal_button,
+				(start != end && _ctrl_pressed ? SignalDragFlags::Autofill : SignalDragFlags{}) |
+				(_settings_client.gui.drag_signals_skip_stations ? SignalDragFlags::SkipOverStations : SignalDragFlags{}) |
+				(!_settings_client.gui.drag_signals_fixed_distance ? SignalDragFlags::MinimiseGaps : SignalDragFlags{}));
+		return;
+	}
+	if (_underground_rail_view && ClassifyUndergroundRailDrag(selection, TileVirtXY(_thd.selend.x, _thd.selend.y), track, _rail_slice_level) != 1) {
+		ShowErrorMessage(GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), {}, WarningLevel::Error);
+		return;
+	}
 	if ((_thd.drawstyle & HT_DRAG_MASK) == HT_RECT) { // one tile case
 		GenericPlaceSignals(TileVirtXY(_thd.selend.x, _thd.selend.y));
 		return;
@@ -590,6 +749,8 @@ static void HandleAutoSignalPlacement()
 
 
 /** Rail toolbar management class. */
+void CloseLinkedUndergroundView();
+
 struct BuildRailToolbarWindow : Window {
 	RailType railtype = INVALID_RAILTYPE; ///< Rail type to build.
 	WidgetID last_user_action = INVALID_WIDGET; ///< Last started user action.
@@ -612,6 +773,7 @@ struct BuildRailToolbarWindow : Window {
 	{
 		if (this->IsWidgetLowered(WID_RAT_BUILD_STATION)) SetViewportCatchmentStation(nullptr, true);
 		if (this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT)) SetViewportCatchmentWaypoint(nullptr, true);
+		CloseLinkedUndergroundView();
 		if (_settings_client.gui.link_terraform_toolbar) CloseWindowById(WindowClass::ScenarioGenerateLandscape, 0, false);
 		CloseWindowById(WindowClass::JoinStation, 0);
 		this->Window::Close();
@@ -653,6 +815,12 @@ struct BuildRailToolbarWindow : Window {
 
 		bool can_build = CanBuildVehicleInfrastructure(VehicleType::Train);
 		for (const WidgetID widget : can_build_widgets) this->SetWidgetDisabledState(widget, !can_build);
+		if (_underground_rail_view) {
+			for (WidgetID id = WID_RAT_DEMOLISH + 1; id < WID_RAT_BUILD_BRIDGE; ++id) if (id != WID_RAT_BUILD_DEPOT && id != WID_RAT_BUILD_SIGNALS && id != WID_RAT_BUILD_STATION && id != WID_RAT_BUILD_WAYPOINT) this->DisableWidget(id);
+
+		} else {
+			this->EnableWidget(WID_RAT_DEMOLISH);
+		}
 		if (!can_build) {
 			CloseWindowById(WindowClass::BuildSignal, TransportType::Rail);
 			CloseWindowById(WindowClass::BuildStation, TransportType::Rail);
@@ -814,6 +982,7 @@ struct BuildRailToolbarWindow : Window {
 	void OnClick(Point pt, WidgetID widget, int click_count) override
 	{
 		if (widget < WID_RAT_BUILD_NS) return;
+		if (_underground_rail_view && (widget > WID_RAT_DEMOLISH && widget < WID_RAT_BUILD_BRIDGE && widget != WID_RAT_BUILD_DEPOT && widget != WID_RAT_BUILD_SIGNALS && widget != WID_RAT_BUILD_STATION && widget != WID_RAT_BUILD_WAYPOINT)) return;
 
 		_remove_button_clicked = false;
 
@@ -865,7 +1034,6 @@ struct BuildRailToolbarWindow : Window {
 
 		this->last_user_action = widget;
 		bool started = HandlePlacePushButton(this, widget, this->GetCursorForWidget(widget), this->GetHighLightStyleForWidget(widget));
-
 		switch (widget) {
 			case WID_RAT_BUILD_DEPOT:
 				if (started) {
@@ -875,6 +1043,7 @@ struct BuildRailToolbarWindow : Window {
 
 			case WID_RAT_BUILD_WAYPOINT:
 				if (started) {
+					_thd.prefer_bridge_deck = true;
 					ShowBuildWaypointPicker(this);
 				}
 				break;
@@ -965,6 +1134,10 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_DEPOT:
+				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+					Command<Commands::BuriedRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, tile, int16_t(_rail_slice_level), _build_depot_direction, _cur_railtype);
+					break;
+				}
 				Command<Commands::BuildRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, CommandCallback::RailDepot, tile, _cur_railtype, _build_depot_direction);
 				break;
 
@@ -973,6 +1146,11 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_STATION:
+				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+					VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_BUILD_STATION);
+					VpSetPlaceSizingLimit(_settings_game.station.station_spread);
+					break;
+				}
 				PlaceRail_Station(tile);
 				break;
 
@@ -985,8 +1163,14 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_TUNNEL:
-				Command<Commands::BuildTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRailTunnel, tile, TransportType::Rail, _cur_railtype);
+				if (this->UseLegacyTunnelPlacement()) {
+					Command<Commands::BuildLegacyRailTunnel>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildRailTunnel, tile, _cur_railtype);
+				} else {
+					Command<Commands::UndergroundPortal>::Post(STR_ERROR_CAN_T_BUILD_TUNNEL_HERE, CommandCallback::BuildUndergroundPortal, tile, _cur_railtype,
+							_underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN);
+				}
 				break;
+
 
 			case WID_RAT_CONVERT_RAIL:
 				if (_thd.place_mode & HT_RAIL) {
@@ -1005,6 +1189,34 @@ struct BuildRailToolbarWindow : Window {
 		/* no dragging if you have pressed the convert button */
 		if (FindWindowById(WindowClass::BuildSignal, 0) != nullptr && _convert_signal_button && this->IsWidgetLowered(WID_RAT_BUILD_SIGNALS)) return;
 
+		if ((select_proc == DDSP_BUILD_STATION || select_proc == DDSP_REMOVE_STATION) && (select_method == VPM_FIX_X || select_method == VPM_FIX_Y) && pt.x >= 0) {
+			const TileIndex start = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
+			if (!IsBridgeAbove(start)) return;
+			const TileIndex north = GetNorthernBridgeEnd(start), south = GetOtherBridgeEnd(north);
+			const bool along_x = select_method == VPM_FIX_Y;
+			const auto coordinate = [along_x](TileIndex t) -> int { return along_x ? TileX(t) : TileY(t); };
+			const int reach = _settings_game.station.station_spread - 1;
+			int low = std::max(coordinate(north) + 1, coordinate(start) - reach);
+			int high = std::min(coordinate(south) - 1, coordinate(start) + reach);
+			if (this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT)) {
+				const TileIndex deck = GetRailBridgeDeckBelowCursor();
+				if (deck == INVALID_TILE || GetNorthernBridgeEnd(deck) != north) return;
+				if (select_proc == DDSP_REMOVE_STATION) {
+					low = coordinate(north) + 1;
+					high = coordinate(south) - 1;
+				}
+				pt = {int(TileX(deck) * TILE_SIZE + TILE_SIZE / 2), int(TileY(deck) * TILE_SIZE + TILE_SIZE / 2)};
+			} else if (select_proc == DDSP_REMOVE_STATION) {
+				const Station *station = GetBridgePlatform(start);
+				if (station == nullptr) return;
+				const TileArea area = GetBridgePlatformArea(start, station);
+				low = coordinate(area.tile);
+				high = low + std::max(area.w, area.h) - 1;
+			}
+			if (low > high) return;
+			int &position = along_x ? pt.x : pt.y;
+			position = std::clamp<int>(position, low * TILE_SIZE, (high + 1) * TILE_SIZE - 1);
+		}
 		VpSelectTilesWithMethod(pt.x, pt.y, select_method);
 	}
 
@@ -1019,6 +1231,13 @@ struct BuildRailToolbarWindow : Window {
 			switch (select_proc) {
 				default: NOT_REACHED();
 				case DDSP_BUILD_BRIDGE:
+					if (_underground_rail_view) {
+						if (start_tile == end_tile || (TileX(start_tile) != TileX(end_tile) && TileY(start_tile) != TileY(end_tile))) return;
+						if (GetTileMaxZ(start_tile) > _rail_slice_level || GetTileMaxZ(end_tile) > _rail_slice_level) {
+							ShowErrorMessage(GetEncodedString(STR_UNDERGROUND_BRIDGE_HEIGHT), {}, WarningLevel::Error);
+							return;
+						}
+					}
 					if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
 					ShowBuildBridgeWindow(start_tile, end_tile, TransportType::Rail, _cur_railtype);
 					break;
@@ -1036,17 +1255,67 @@ struct BuildRailToolbarWindow : Window {
 					break;
 
 				case DDSP_CONVERT_RAIL:
+					if (_underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
+						Command<Commands::ConvertBuriedRail>::Post(STR_ERROR_CAN_T_CONVERT_RAIL, CommandCallback::PlaySound_CONSTRUCTION_RAIL, end_tile, start_tile, _cur_railtype, int16_t(_rail_slice_level), INVALID_TRACK, _ctrl_pressed);
+						break;
+					}
 					Command<Commands::ConvertRail>::Post(STR_ERROR_CAN_T_CONVERT_RAIL, CommandCallback::PlaySound_CONSTRUCTION_RAIL, end_tile, start_tile, _cur_railtype, _ctrl_pressed);
 					break;
 
 				case DDSP_CONVERT_RAIL_TRACK: {
 					Track track = (Track)(_thd.drawstyle & HT_DIR_MASK); // 0..5
+					if (_underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
+						Command<Commands::ConvertBuriedRail>::Post(STR_ERROR_CAN_T_CONVERT_RAIL, CommandCallback::PlaySound_CONSTRUCTION_RAIL, end_tile, (_thd.drawstyle & HT_RAIL) ? end_tile : start_tile, _cur_railtype, int16_t(_rail_slice_level), track, false);
+						break;
+					}
 					Command<Commands::ConvertRailTrack>::Post(STR_ERROR_CAN_T_CONVERT_RAIL, CommandCallback::PlaySound_CONSTRUCTION_RAIL, end_tile, (_thd.drawstyle & HT_RAIL) ? end_tile : start_tile, track, _cur_railtype);
 					break;
 				}
 
 				case DDSP_REMOVE_STATION:
 				case DDSP_BUILD_STATION:
+					if (_underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
+						if (_remove_button_clicked) {
+							Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, int16_t(_rail_slice_level), this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT), end_tile, !_ctrl_pressed);
+							break;
+						}
+						const auto it = FindBuriedTile(_rail_slice_level, start_tile);
+						const bool wp = this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT);
+						const Axis axis = wp && it != _buried_tracks.end() ? (it->second.bits == TRACK_BIT_X ? Axis::X : Axis::Y) : _station_gui.axis;
+						const auto cls = wp ? _waypoint_gui.sel_class : _station_gui.sel_class;
+						const auto spec = wp ? _waypoint_gui.sel_type : _station_gui.sel_type;
+						const RailType rt = _cur_railtype;
+						const int16_t level = _rail_slice_level;
+						const bool adjacent = _ctrl_pressed;
+						auto place = [=](bool test, StationID join) {
+							if (test) return Command<Commands::BuriedFacility>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuriedFacility>()), start_tile, end_tile, level, axis, cls, spec, rt, join, adjacent).Succeeded();
+							return Command<Commands::BuriedFacility>::Post(wp ? STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT : STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, level, axis, cls, spec, rt, join, adjacent);
+						};
+						if (wp) ShowSelectRailWaypointIfNeeded(TileArea(start_tile, end_tile), place, level);
+						else ShowSelectStationIfNeeded(TileArea(start_tile, end_tile), place, level);
+						break;
+					}
+					if (select_proc == DDSP_BUILD_STATION && _build_bridge_platform && this->IsWidgetLowered(WID_RAT_BUILD_STATION) && select_method == VPM_X_AND_Y_LIMITED) {
+						if (!IsBridgeAbove(start_tile)) break;
+						const TileArea area(start_tile, end_tile);
+						const Axis axis = GetBridgeAxis(start_tile);
+						if (area.w <= UINT8_MAX && area.h <= UINT8_MAX) {
+							PlaceBridgePlatform(area.tile, axis == Axis::X ? area.w : area.h, false, axis == Axis::X ? area.h : area.w);
+						}
+						break;
+					}
+					if (select_method == VPM_FIX_X || select_method == VPM_FIX_Y) {
+						if (!IsBridgeAbove(start_tile) || !IsBridgeAbove(end_tile) || GetNorthernBridgeEnd(start_tile) != GetNorthernBridgeEnd(end_tile)) break;
+						const uint length = DistanceManhattan(start_tile, end_tile) + 1;
+						if (length <= UINT8_MAX && (select_proc == DDSP_REMOVE_STATION || length <= _settings_game.station.station_spread)) {
+							if (this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT)) {
+								PlaceBridgeWaypoint(std::min(start_tile, end_tile), length, select_proc == DDSP_REMOVE_STATION);
+							} else {
+								PlaceBridgePlatform(std::min(start_tile, end_tile), length, select_proc == DDSP_REMOVE_STATION);
+							}
+						}
+						break;
+					}
 					if (this->IsWidgetLowered(WID_RAT_BUILD_STATION)) {
 						/* Station */
 						if (_remove_button_clicked) {
@@ -1098,10 +1367,28 @@ struct BuildRailToolbarWindow : Window {
 		CloseWindowByClass(WindowClass::BuildBridge);
 	}
 
+	bool UseLegacyTunnelPlacement() const
+	{
+		return !_underground_rail_view && _settings_game.construction.allow_legacy_rail_tunnels && !_ctrl_pressed;
+	}
+
 	void OnPlacePresize([[maybe_unused]] Point pt, TileIndex tile) override
 	{
-		Command<Commands::BuildTunnel>::Do(DoCommandFlag::Auto, tile, TransportType::Rail, _cur_railtype);
-		VpSetPresizeRange(tile, _build_tunnel_endtile == INVALID_TILE ? tile : _build_tunnel_endtile);
+		if (!this->IsWidgetLowered(WID_RAT_BUILD_TUNNEL)) return;
+		TileIndex preview_end = tile;
+		bool valid = false;
+		if (IsValidTile(tile)) {
+			if (this->UseLegacyTunnelPlacement()) {
+				valid = Command<Commands::BuildLegacyRailTunnel>::Do(DoCommandFlag::Auto, tile, _cur_railtype).Succeeded();
+				if (_build_tunnel_endtile != INVALID_TILE) preview_end = _build_tunnel_endtile;
+			} else {
+				valid = Command<Commands::UndergroundPortal>::Do(DoCommandFlag::Auto, tile, _cur_railtype, _underground_rail_view ? int16_t(_rail_slice_level) : INT16_MIN).Succeeded();
+			}
+		}
+		/* A hover preview belongs to the placement tool, not to an error window. */
+		const PaletteID palette = valid ? PAL_NONE : PALETTE_SEL_TILE_RED;
+		if (_thd.square_palette != palette) SetSelectionPalette(palette);
+		VpSetPresizeRange(tile, preview_end);
 	}
 
 	EventState OnCTRLStateChange() override
@@ -1251,12 +1538,210 @@ Window *ShowBuildRailToolbar(RailType railtype)
 	Window *w = BringWindowToFrontById(WindowClass::BuildToolbar, TransportType::Rail);
 	if (w != nullptr) {
 		w->OnInvalidateData();
+		ShowUndergroundView(false);
 		return w;
 	}
 
 	CloseWindowByClass(WindowClass::BuildToolbar);
 	_remove_button_clicked = false;
-	return new BuildRailToolbarWindow(_build_rail_desc, railtype);
+	w = new BuildRailToolbarWindow(_build_rail_desc, railtype);
+	ShowUndergroundView(false);
+	return w;
+}
+
+/** Elevation of a tile, or of a portal standing on it, for the height picker. */
+static int GetUndergroundViewLevel(TileIndex tile)
+{
+	if (!IsValidTile(tile)) return _rail_slice_level;
+	if (_unfinished_portals.contains(tile)) return int(GetTileZ(tile));
+
+	int best = INT_MIN;
+	for (const auto &[position, track] : _buried_tracks) {
+		if (position.second != tile || !track.portal_mouth) continue;
+		const int distance = track.level > _rail_slice_level ? track.level - _rail_slice_level : _rail_slice_level - track.level;
+		if (best == INT_MIN) {
+			best = track.level;
+		} else {
+			const int best_distance = best > _rail_slice_level ? best - _rail_slice_level : _rail_slice_level - best;
+			if (distance < best_distance) best = track.level;
+		}
+	}
+	return best == INT_MIN ? int(GetTileZ(tile)) : best;
+}
+
+/** View controls remain open independently of the construction tool in use. */
+struct UndergroundViewWindow : Window {
+	bool linked;
+	bool picking_height = false;
+
+	UndergroundViewWindow(WindowDesc &desc, bool activate) : Window(desc), linked(!activate)
+	{
+		if (!_underground_rail_view) {
+			const Viewport *vp = GetMainWindow()->viewport;
+			const Point centre = TranslateXYToTileCoord(vp, vp->left + vp->width / 2, vp->top + vp->height / 2);
+			if (centre.x >= 0 && centre.y >= 0) _rail_slice_level = GetTileZ(TileVirtXY(centre.x, centre.y));
+		}
+		this->InitNested(0);
+		if (activate) this->Activate();
+	}
+
+	void Activate()
+	{
+		if (_underground_rail_view) return;
+		ResetObjectToPlace();
+		SetUndergroundRailView(true, _rail_slice_level);
+	}
+
+	void Close(int = 0) override
+	{
+		if (this->picking_height) ResetObjectToPlace();
+		if (_underground_rail_view) ResetObjectToPlace();
+		SetUndergroundRailView(false, _rail_slice_level);
+		this->Window::Close();
+	}
+
+	Point OnInitialPosition(int16_t sm_width, [[maybe_unused]] int16_t sm_height, [[maybe_unused]] int window_number) override
+	{
+		Point pt = GetToolbarAlignedWindowPosition(sm_width);
+		if (FindWindowByClass(WindowClass::BuildToolbar) != nullptr && !_settings_client.gui.link_terraform_toolbar) pt.y += sm_height;
+		return pt;
+	}
+
+	std::string GetWidgetString(WidgetID widget, StringID id) const override
+	{
+		if (widget == WID_RAT_SLICE_INPUT && !_underground_rail_view) return GetString(STR_RAIL_SLICE_SURFACE);
+		if (widget == WID_RAT_SLICE_INPUT) return GetString(STR_RAIL_SLICE_ELEVATION, _rail_slice_level * TILE_HEIGHT_STEP);
+		return Window::GetWidgetString(widget, id);
+	}
+
+	void OnClick(Point, WidgetID widget, int) override
+	{
+		if (widget == WID_RAT_VIEW_SURFACE) {
+			if (!_underground_rail_view) return;
+			ResetObjectToPlace();
+			SetUndergroundRailView(false, _rail_slice_level);
+		} else if (widget == WID_RAT_SLICE_INPUT) {
+			ShowQueryString(std::to_string(_rail_slice_level * TILE_HEIGHT_STEP), STR_RAIL_SLICE_PROMPT, 8, this, CS_NUMERAL_SIGNED, QueryStringFlag::AcceptUnchanged);
+		} else if (widget == WID_RAT_SLICE_DOWN || widget == WID_RAT_SLICE_UP) {
+			ResetObjectToPlace();
+			const int level = std::clamp(_rail_slice_level + (widget == WID_RAT_SLICE_UP ? 1 : -1), -16, int(_settings_game.construction.map_height_limit));
+			SetUndergroundRailView(true, level);
+		} else if (widget == WID_RAT_PICK_HEIGHT) {
+			if (this->picking_height) {
+				ResetObjectToPlace();
+				return;
+			}
+			this->picking_height = true;
+			this->LowerWidget(widget);
+			this->SetWidgetDirty(widget);
+			SetObjectToPlaceWnd(ANIMCURSOR_PICKSTATION, PAL_NONE, HT_RECT, this);
+		}
+	}
+
+	void OnPlaceObject(Point, TileIndex tile) override
+	{
+		if (!this->picking_height) return;
+		this->picking_height = false;
+		this->RaiseWidget(WID_RAT_PICK_HEIGHT);
+		this->SetWidgetDirty(WID_RAT_PICK_HEIGHT);
+		const int level = std::clamp(GetUndergroundViewLevel(tile), -16, int(_settings_game.construction.map_height_limit));
+		SetUndergroundRailView(true, level);
+		ResetObjectToPlace();
+	}
+
+	void OnPlaceObjectAbort() override
+	{
+		if (!this->picking_height) return;
+		this->picking_height = false;
+		this->RaiseWidget(WID_RAT_PICK_HEIGHT);
+		this->SetWidgetDirty(WID_RAT_PICK_HEIGHT);
+	}
+
+	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, [[maybe_unused]] Dimension &fill, [[maybe_unused]] Dimension &resize) override
+	{
+		if (widget == WID_RAT_SLICE_INPUT) size.width = std::max(size.width, GetStringBoundingBox(GetString(STR_RAIL_SLICE_ELEVATION, -12750)).width + padding.width);
+	}
+
+	void OnQueryTextFinished(std::optional<std::string> value) override
+	{
+		if (!value || value->empty()) return;
+		int metres = 0;
+		auto [end, err] = std::from_chars(value->data(), value->data() + value->size(), metres);
+		if (err != std::errc() || end != value->data() + value->size() || metres % TILE_HEIGHT_STEP != 0 ||
+				metres < -16 * TILE_HEIGHT_STEP || metres > int(_settings_game.construction.map_height_limit) * TILE_HEIGHT_STEP) {
+			ShowErrorMessage(GetEncodedString(STR_RAIL_SLICE_INVALID), {}, WarningLevel::Error);
+			return;
+		}
+		ResetObjectToPlace();
+		SetUndergroundRailView(true, metres / TILE_HEIGHT_STEP);
+	}
+
+};
+
+static constexpr std::initializer_list<NWidgetPart> _underground_view_widgets = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::DarkGreen),
+		NWidget(WWT_CAPTION, Colours::DarkGreen), SetStringTip(STR_UNDERGROUND_MODE, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
+		NWidget(WWT_STICKYBOX, Colours::DarkGreen),
+	EndContainer(),
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_VIEW_SURFACE), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_IMG_SHOW_COUNTOURS, STR_RAIL_SLICE_SURFACE),
+		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_PICK_HEIGHT), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_GOTO_LOCATION, STR_RAIL_SLICE_PICK_TOOLTIP),
+		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_SLICE_DOWN), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_ARROW_DOWN, STR_RAIL_SLICE_HELP),
+		NWidget(WWT_TEXTBTN, Colours::DarkGreen, WID_RAT_SLICE_INPUT), SetToolbarMinimalSize(1), SetStringTip(STR_RAIL_SLICE_INPUT, STR_RAIL_SLICE_PROMPT), SetFill(1, 1),
+		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_SLICE_UP), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_ARROW_UP, STR_RAIL_SLICE_HELP),
+	EndContainer(),
+};
+
+static WindowDesc _underground_view_desc(__FILE__, __LINE__, WindowPosition::Manual, "toolbar_underground", 0, 0,
+	WindowClass::UndergroundView, WindowClass::None, {}, _underground_view_widgets);
+
+void ShowUndergroundView(bool activate)
+{
+	auto *w = static_cast<UndergroundViewWindow *>(FindWindowById(WindowClass::UndergroundView, 0));
+	if (w == nullptr) {
+		w = new UndergroundViewWindow(_underground_view_desc, activate);
+		if (!activate) {
+			/* The linked toolbar need not be the rail one: the road toolbar also
+			 * opens this window. Anchor to whichever construction toolbar exists. */
+			Window *rail = FindWindowById(WindowClass::BuildToolbar, TransportType::Rail);
+			if (rail == nullptr) rail = FindWindowById(WindowClass::BuildToolbar, TransportType::Road);
+			Window *terrain = _settings_client.gui.link_terraform_toolbar ? FindWindowById(WindowClass::ScenarioGenerateLandscape, 0) : nullptr;
+			if (rail != nullptr) {
+				const int available = GetMainWindow()->width;
+				const int total = rail->width + w->width + (terrain == nullptr ? 0 : terrain->width);
+				const bool rtl = _current_text_dir == TD_RTL;
+				int x = std::clamp(rail->left, 0, std::max(0, available - total));
+				if (rtl) x += std::min(total, available);
+				int y = rail->top, row_height = 0;
+				for (Window *tool : {rail, static_cast<Window *>(w), terrain}) {
+					if (tool == nullptr) continue;
+					const int needed = tool == w && terrain != nullptr && w->width + terrain->width <= available ? w->width + terrain->width : tool->width;
+					if (row_height > 0 && (rtl ? x < needed : x + needed > available)) {
+						x = rtl ? available : 0;
+						y += row_height;
+						row_height = 0;
+					}
+					tool->SetDirty();
+					tool->left = rtl ? x - tool->width : x;
+					tool->top = y;
+					tool->SetDirty();
+					x += rtl ? -tool->width : tool->width;
+					row_height = std::max(row_height, tool->height);
+				}
+			}
+		}
+	} else if (activate) {
+		BringWindowToFrontById(WindowClass::UndergroundView, 0);
+		w->linked = false;
+		w->Activate();
+	}
+}
+
+void CloseLinkedUndergroundView()
+{
+	auto *w = static_cast<UndergroundViewWindow *>(FindWindowById(WindowClass::UndergroundView, 0));
+	if (w != nullptr && w->linked) w->Close();
 }
 
 /* TODO: For custom stations, respect their allowed platforms/lengths bitmasks!
@@ -1427,7 +1912,7 @@ private:
 	 */
 	void SetSelectedSize()
 	{
-		if (_settings_client.gui.station_dragdrop) {
+		if (_build_bridge_platform || _settings_client.gui.station_dragdrop) {
 			SetTileSelectSize(1, 1);
 		} else {
 			int x = _settings_client.gui.station_numtracks;
@@ -1452,6 +1937,7 @@ public:
 
 	void OnInit() override
 	{
+		this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, _build_bridge_platform);
 		this->LowerWidget(WID_BRAS_PLATFORM_DIR_X + to_underlying(_station_gui.axis));
 		if (_settings_client.gui.station_dragdrop) {
 			this->LowerWidget(WID_BRAS_PLATFORM_DRAG_N_DROP);
@@ -1660,6 +2146,13 @@ public:
 				break;
 			}
 
+			case WID_BRAS_BRIDGE_PLATFORM:
+				_build_bridge_platform = !_build_bridge_platform;
+				this->SetWidgetLoweredState(widget, _build_bridge_platform);
+				this->SetSelectedSize();
+				this->SetDirty();
+				break;
+
 			case WID_BRAS_PLATFORM_DRAG_N_DROP: {
 				_settings_client.gui.station_dragdrop ^= true;
 
@@ -1786,6 +2279,7 @@ static constexpr std::initializer_list<NWidgetPart> _nested_station_builder_widg
 						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_HIGHLIGHT_OFF), SetMinimalSize(60, 12), SetStringTip(STR_STATION_BUILD_COVERAGE_OFF, STR_STATION_BUILD_COVERAGE_AREA_OFF_TOOLTIP),
 						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_HIGHLIGHT_ON), SetMinimalSize(60, 12), SetStringTip(STR_STATION_BUILD_COVERAGE_ON, STR_STATION_BUILD_COVERAGE_AREA_ON_TOOLTIP),
 					EndContainer(),
+					NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_BRIDGE_PLATFORM), SetStringTip(STR_BUILD_BRIDGE_PLATFORM, STR_BUILD_BRIDGE_PLATFORM_TIP), SetFill(1, 0),
 					NWidget(WWT_EMPTY, Colours::Invalid, WID_BRAS_COVERAGE_TEXTS), SetFill(1, 1), SetResize(1, 0), SetMinimalTextLines(2, 0),
 				EndContainer(),
 			EndContainer(),

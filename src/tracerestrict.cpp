@@ -9,6 +9,8 @@
 
 #include "stdafx.h"
 #include "tracerestrict.h"
+#include "underground_rail.h"
+#include "underground_detector.h"
 #include "tracerestrict_overtaking.h"
 #include "tracerestrict_backup.h"
 #include "tracerestrict_cmd.h"
@@ -33,6 +35,7 @@
 #include "scope_info.h"
 #include "scope.h"
 #include "vehicle_func.h"
+#include "infrastructure_func.h"
 #include "date_func.h"
 #include "strings_func.h"
 #include "programmable_signals_cmd.h"
@@ -42,6 +45,7 @@
 
 #include <vector>
 #include <algorithm>
+#include <charconv>
 
 #include "safeguards.h"
 
@@ -516,6 +520,30 @@ static const Order *TraceRestrictGetNextGotoOrder(const Train *v)
  */
 void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out) const
 {
+	this->Execute(v, input, out, nullptr);
+	if (_underground_detector_approaches.empty() || (out.flags & TRPRF_WAIT_AT_PBS) ||
+			!(this->actions_used_flags & TRPAUF_WAIT_AT_PBS) || !(this->actions_used_flags & TRPAUF_SLOT_CONDITIONALS)) return;
+	/* Only a train already holding its siding protection can be held by an
+	 * approaching detector target. Re-evaluate just the wait result: generic
+	 * occupancy, available capacity, path penalties and slot actions stay real. */
+	for (const auto &op : this->IterateInstructions()) {
+		const auto item = op.Instruction();
+		if (item.GetType() != TRIT_SLOT || item.GetCombinedAuxCondOpField() != TRSCOF_ACQUIRE_WAIT) continue;
+		const auto *slot = TraceRestrictSlot::GetIfValid(item.GetValue());
+		if (slot == nullptr || !slot->IsOccupant(v->index)) continue;
+		auto probe_input = input;
+		probe_input.permitted_slot_operations = TRPISP_NONE;
+		probe_input.bridge_yield_exits = nullptr;
+		TraceRestrictProgramResult result;
+		TraceRestrictWaitPrediction probe;
+		this->Execute(v, probe_input, result, &probe);
+		out.flags |= result.flags & TRPRF_WAIT_AT_PBS;
+		break;
+	}
+}
+
+void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out, TraceRestrictWaitPrediction *prediction) const
+{
 	TraceRestrictCondStack condstack;
 	bool ignore_pathfinder_penalty = false;
 
@@ -523,7 +551,7 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 	static TraceRestrictSlotTemporaryState pbs_res_end_acq_dry_slot_temporary_state;
 
 	uint8_t have_previous_signal = 0;
-	TileIndex previous_signal_tile[3];
+	TraceRestrictPreviousSignal previous_signal[3];
 
 	for (auto iter : this->IterateInstructions()) {
 		const TraceRestrictInstructionItem item = iter.Instruction();
@@ -563,8 +591,9 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 					case TRIT_COND_AUTO_YIELD_FULL:
 					case TRIT_COND_AUTO_YIELD_EVACUATE:
 					case TRIT_COND_AUTO_YIELD_LEAVE:
-						/* An absent membership disables both positive and negated yield conditions. */
-						result = EvaluateAutoYield(v, item.GetValue(), static_cast<AutoYieldCondition>(type - TRIT_COND_AUTO_YIELD_FASTER), condop == TRCO_ISNOT);
+						/* Native yield areas still identify their signals by surface tile and track. */
+						result = input.buried_signal_owner == INVALID_OWNER &&
+								EvaluateAutoYield(v, item.GetValue(), static_cast<AutoYieldCondition>(type - TRIT_COND_AUTO_YIELD_FASTER), condop == TRCO_ISNOT);
 						break;
 
 					case TRIT_COND_MAX_SPEED:
@@ -630,19 +659,25 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 								break;
 
 							case TRDTSV_FRONT:
-								direction_match = (IsTileType(input.tile, TileType::Railway) && HasSignalOnTrackdir(input.tile, input.trackdir)) || IsTileType(input.tile, TileType::TunnelBridge);
+								direction_match = input.buried_signal_owner != INVALID_OWNER ? input.buried_signal_facing :
+										(IsTileType(input.tile, TileType::Railway) && HasSignalOnTrackdir(input.tile, input.trackdir)) || IsTileType(input.tile, TileType::TunnelBridge);
 								break;
 
 							case TRDTSV_BACK:
-								direction_match = IsTileType(input.tile, TileType::Railway) && !HasSignalOnTrackdir(input.tile, input.trackdir);
+								direction_match = input.buried_signal_owner != INVALID_OWNER ? !input.buried_signal_facing :
+										IsTileType(input.tile, TileType::Railway) && !HasSignalOnTrackdir(input.tile, input.trackdir);
 								break;
 
 							case TRDTSV_TUNBRIDGE_ENTER:
-								direction_match = IsTunnelBridgeSignalSimulationEntranceTile(input.tile) && TrackdirEntersTunnelBridge(input.tile, input.trackdir);
+								direction_match = input.buried_signal_owner != INVALID_OWNER ?
+										GetBuriedLegacySignal({input.tile, input.trackdir, input.buried_signal_level, input.buried_signal_level}) == BuriedLegacySignal::EntranceEnd :
+										IsTunnelBridgeSignalSimulationEntranceTile(input.tile) && TrackdirEntersTunnelBridge(input.tile, input.trackdir);
 								break;
 
 							case TRDTSV_TUNBRIDGE_EXIT:
-								direction_match = IsTunnelBridgeSignalSimulationExitTile(input.tile) && TrackdirExitsTunnelBridge(input.tile, input.trackdir);
+								direction_match = input.buried_signal_owner != INVALID_OWNER ?
+										GetBuriedLegacySignal({input.tile, input.trackdir, input.buried_signal_level, input.buried_signal_level}) == BuriedLegacySignal::PbsOutlet :
+										IsTunnelBridgeSignalSimulationExitTile(input.tile) && TrackdirExitsTunnelBridge(input.tile, input.trackdir);
 								break;
 
 							default:
@@ -657,17 +692,17 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 						/* TRIT_COND_PBS_ENTRY_SIGNAL value type uses the next slot */
 						TraceRestrictPBSEntrySignalAuxField mode = static_cast<TraceRestrictPBSEntrySignalAuxField>(item.GetAuxField());
 						assert(mode == TRPESAF_VEH_POS || mode == TRPESAF_RES_END || mode == TRPESAF_RES_END_TILE);
-						uint32_t signal_tile = iter.Secondary();
+						const TileIndex signal_tile{iter.Secondary()};
 						if (!HasBit(have_previous_signal, mode)) {
 							if (input.previous_signal_callback) {
-								previous_signal_tile[mode] = input.previous_signal_callback(v, input.previous_signal_ptr, mode);
-							} else {
-								previous_signal_tile[mode] = INVALID_TILE;
+								previous_signal[mode] = input.previous_signal_callback(v, input.previous_signal_ptr, mode);
 							}
 							SetBit(have_previous_signal, mode);
 						}
-						bool match = (signal_tile != INVALID_TILE)
-								&& (previous_signal_tile[mode] == signal_tile);
+						const bool match = signal_tile != INVALID_TILE && previous_signal[mode].tile == signal_tile &&
+								(IsExactTraceRestrictPreviousSignal(item.GetValue()) ?
+										previous_signal[mode] == DecodeTraceRestrictPreviousSignal(signal_tile, item.GetValue()) :
+										previous_signal[mode].level == INT16_MIN);
 						result = TestBinaryConditionCommon(item, match);
 						break;
 					}
@@ -685,7 +720,7 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 
 					case TRIT_COND_TRAIN_IN_SLOT_GROUP: {
 						const TraceRestrictSlotGroup *sg = TraceRestrictSlotGroup::GetIfValid(item.GetValue());
-						bool member = (sg != nullptr) && TraceRestrictIsVehicleInSlotGroup(sg, GetTileOwner(input.tile), v);
+						bool member = (sg != nullptr) && TraceRestrictIsVehicleInSlotGroup(sg, (input.buried_signal_owner == INVALID_OWNER ? GetTileOwner(input.tile) : input.buried_signal_owner), v);
 						result = TestBinaryConditionCommon(item, member);
 						break;
 					}
@@ -697,6 +732,14 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 						switch (static_cast<TraceRestrictSlotOccupancyCondAuxField>(item.GetAuxField())) {
 							case TRSOCAF_OCCUPANTS:
 								result = TestCondition(slot != nullptr ? static_cast<uint>(slot->occupants.size()) : 0, condop, value);
+								if (!result && prediction != nullptr && prediction->detector_slot == TraceRestrictSlotID::Invalid() &&
+										slot != nullptr && (((condop == TRCO_GT || condop == TRCO_ISNOT) && value == 0) ||
+										(condop == TRCO_GTE && value == 1))) {
+									for (const auto &[id, approach] : _underground_detector_approaches) {
+										const auto *target = Train::GetIfValid(id);
+										if (target != nullptr && id != v->index && IsPredictedDetectorTarget(target, slot->index)) { result = true; break; }
+									}
+								}
 								break;
 
 							case TRSOCAF_REMAINING:
@@ -951,6 +994,13 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 				switch(type) {
 					case TRIT_AUTO_YIELD_AREA:
 					case TRIT_AUTO_YIELD_CLEAR:
+						if (prediction != nullptr) break;
+						if (input.bridge_yield_exits != nullptr) {
+							if (type == TRIT_AUTO_YIELD_AREA && item.GetAuxField() == to_underlying(AutoYieldRole::Exit)) {
+								input.bridge_yield_exits->push_back(item.GetValue());
+							}
+							break;
+						}
 						ExecuteAutoYield(v, input, out, item.GetValue(), type == TRIT_AUTO_YIELD_CLEAR ? AutoYieldRole::Clear : static_cast<AutoYieldRole>(item.GetAuxField()), ignore_pathfinder_penalty);
 						break;
 
@@ -1035,6 +1085,8 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 						break;
 
 					case TRIT_SLOT: {
+						if (prediction != nullptr && item.GetCombinedAuxCondOpField() == TRSCOF_ACQUIRE_TRY &&
+								prediction->detector_slot == static_cast<TraceRestrictSlotID>(item.GetValue())) prediction->matched = true;
 						if (!input.permitted_slot_operations) break;
 						TraceRestrictSlot *slot = TraceRestrictSlot::GetIfValid(item.GetValue());
 						if (slot == nullptr || slot->vehicle_type != v->type) break;
@@ -1072,7 +1124,9 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 								break;
 
 							case TRSCOF_PBS_RES_END_ACQ_WAIT:
-								if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQUIRE) {
+								if (input.permitted_slot_operations & TRPISP_PBS_RES_END_TEMP) {
+									if (!slot->OccupyUsingTemporaryState(v->index, TraceRestrictSlotTemporaryState::GetCurrent())) out.flags |= TRPRF_PBS_RES_END_WAIT;
+								} else if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQUIRE) {
 									if (!slot->Occupy(v)) out.flags |= TRPRF_PBS_RES_END_WAIT;
 								} else if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQ_DRY) {
 									if (this->actions_used_flags & TRPAUF_PBS_RES_END_SIMULATE) {
@@ -1084,7 +1138,9 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 								break;
 
 							case TRSCOF_PBS_RES_END_ACQ_TRY:
-								if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQUIRE) {
+								if (input.permitted_slot_operations & TRPISP_PBS_RES_END_TEMP) {
+									slot->OccupyUsingTemporaryState(v->index, TraceRestrictSlotTemporaryState::GetCurrent());
+								} else if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQUIRE) {
 									slot->Occupy(v);
 								} else if ((input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQ_DRY) && (this->actions_used_flags & TRPAUF_PBS_RES_END_SIMULATE)) {
 									slot->OccupyUsingTemporaryState(v->index, &pbs_res_end_acq_dry_slot_temporary_state);
@@ -1092,7 +1148,9 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 								break;
 
 							case TRSCOF_PBS_RES_END_RELEASE:
-								if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQUIRE) {
+								if (input.permitted_slot_operations & TRPISP_PBS_RES_END_TEMP) {
+									slot->VacateUsingTemporaryState(v->index, TraceRestrictSlotTemporaryState::GetCurrent());
+								} else if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQUIRE) {
 									slot->Vacate(v);
 								} else if ((input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQ_DRY) && (this->actions_used_flags & TRPAUF_PBS_RES_END_SIMULATE)) {
 									slot->VacateUsingTemporaryState(v->index, &pbs_res_end_acq_dry_slot_temporary_state);
@@ -1112,7 +1170,7 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 						if (sg == nullptr || sg->vehicle_type != v->type) break;
 
 						auto vacate_slot_group = [&]() {
-							TraceRestrictVacateSlotGroup(sg, GetTileOwner(input.tile), v);
+							TraceRestrictVacateSlotGroup(sg, (input.buried_signal_owner == INVALID_OWNER ? GetTileOwner(input.tile) : input.buried_signal_owner), v);
 						};
 
 						switch (static_cast<TraceRestrictSlotSubtypeField>(item.GetCombinedAuxCondOpField())) {
@@ -1120,7 +1178,7 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 								if (input.permitted_slot_operations & TRPISP_ACQUIRE) {
 									vacate_slot_group();
 								} else if (input.permitted_slot_operations & TRPISP_ACQUIRE_TEMP_STATE) {
-									IterateSlotGroupSlotsWithFilters(sg, GetTileOwner(input.tile), v, TraceRestrictSlotTemporaryState::GetChangeStack(), [&](TraceRestrictSlot *slot) {
+									IterateSlotGroupSlotsWithFilters(sg, (input.buried_signal_owner == INVALID_OWNER ? GetTileOwner(input.tile) : input.buried_signal_owner), v, TraceRestrictSlotTemporaryState::GetChangeStack(), [&](TraceRestrictSlot *slot) {
 										slot->VacateUsingTemporaryState(v->index, TraceRestrictSlotTemporaryState::GetCurrent());
 										return false;
 									});
@@ -1136,11 +1194,17 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 								break;
 
 							case TRSCOF_PBS_RES_END_RELEASE:
-								if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQUIRE) {
+								if (input.permitted_slot_operations & TRPISP_PBS_RES_END_TEMP) {
+									const auto owner = input.buried_signal_owner == INVALID_OWNER ? GetTileOwner(input.tile) : input.buried_signal_owner;
+									IterateSlotGroupSlotsWithFilters(sg, owner, v, TraceRestrictSlotTemporaryState::GetChangeStack(), [&](TraceRestrictSlot *slot) {
+										slot->VacateUsingTemporaryState(v->index, TraceRestrictSlotTemporaryState::GetCurrent());
+										return false;
+									});
+								} else if (input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQUIRE) {
 									vacate_slot_group();
 								} else if ((input.permitted_slot_operations & TRPISP_PBS_RES_END_ACQ_DRY) && (this->actions_used_flags & TRPAUF_PBS_RES_END_SIMULATE)) {
 									std::array<const TraceRestrictSlotTemporaryState * const, 1> change_stack{ &pbs_res_end_acq_dry_slot_temporary_state };
-									IterateSlotGroupSlotsWithFilters(sg, GetTileOwner(input.tile), v, change_stack, [&](TraceRestrictSlot *slot) {
+									IterateSlotGroupSlotsWithFilters(sg, (input.buried_signal_owner == INVALID_OWNER ? GetTileOwner(input.tile) : input.buried_signal_owner), v, change_stack, [&](TraceRestrictSlot *slot) {
 										slot->VacateUsingTemporaryState(v->index, &pbs_res_end_acq_dry_slot_temporary_state);
 										return false;
 									});
@@ -1284,7 +1348,7 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
  * Decrement ref count, only use when removing a mapping.
  * This may delete this if there are no references remaining.
  */
-void TraceRestrictProgram::DecrementRefCount(TraceRestrictRefId ref_id) {
+void TraceRestrictProgram::DecrementRefCount(TraceRestrictSignalRef ref_id, Owner backup_owner) {
 	const size_t old_ref_count = this->references.size();
 	assert(old_ref_count != 0);
 
@@ -1296,7 +1360,7 @@ void TraceRestrictProgram::DecrementRefCount(TraceRestrictRefId ref_id) {
 			_viewport_highlight_tracerestrict_program = nullptr;
 			InvalidateWindowClassesData(WindowClass::TraceRestrict);
 		}
-		if (TraceRestrictTryRegisterBackup(this, GetTileOwner(GetTraceRestrictRefIdTileIndex(ref_id)))) {
+		if (TraceRestrictTryRegisterBackup(this, backup_owner == INVALID_OWNER ? GetTileOwner(GetTraceRestrictRefIdTileIndex(ref_id.ref)) : backup_owner)) {
 			/* Backup has taken responsibility for this program, do not delete. */
 			return;
 		}
@@ -1304,7 +1368,7 @@ void TraceRestrictProgram::DecrementRefCount(TraceRestrictRefId ref_id) {
 		return;
 	}
 
-	TraceRestrictRefId *data = this->references.data();
+	TraceRestrictSignalRef *data = this->references.data();
 	for (size_t i = 0; i < old_ref_count - 1; i++) {
 		if (data[i] == ref_id) {
 			data[i] = data[old_ref_count - 1];
@@ -1481,6 +1545,12 @@ CommandCost TraceRestrictProgram::Validate(const std::span<const TraceRestrictPr
 
 				case TRIT_COND_PBS_ENTRY_SIGNAL:
 					if (invalid_binary_condition()) return unknown_instruction();
+					if (IsExactTraceRestrictPreviousSignal(item.GetValue())) {
+						/* The double-item check has advanced i to the referenced tile. */
+						const auto expected = DecodeTraceRestrictPreviousSignal(TileIndex{items[i].base()}, item.GetValue());
+						if (item.GetAuxField() == TRPESAF_RES_END_TILE || expected.tile >= MAX_MAP_TILES ||
+								!IsValidTrackdir(expected.direction) || expected.level > 255) return unknown_instruction();
+					}
 					switch (static_cast<TraceRestrictPBSEntrySignalAuxField>(item.GetAuxField())) {
 						case TRPESAF_VEH_POS:
 						case TRPESAF_RES_END:
@@ -2286,6 +2356,16 @@ void TraceRestrictCreateProgramMapping(TraceRestrictRefId ref, TraceRestrictProg
  * Remove a program mapping
  * @return true if a mapping was actually removed
  */
+static void RemoveSignalProgram(TraceRestrictSignalRef signal)
+{
+	if (!signal.IsBuried()) {
+		TraceRestrictRemoveProgramMapping(signal.ref);
+		return;
+	}
+	auto &rail = _buried_tracks.at({signal.level, GetTraceRestrictRefIdTileIndex(signal.ref)});
+	RemoveBuriedSignalProgram(rail, GetTraceRestrictRefIdTrack(signal.ref));
+}
+
 bool TraceRestrictRemoveProgramMapping(TraceRestrictRefId ref)
 {
 	InvalidateAutoYieldAreas();
@@ -2311,7 +2391,7 @@ bool TraceRestrictRemoveProgramMapping(TraceRestrictRefId ref)
 		YapfNotifyTrackLayoutChange(tile, track);
 
 		if (remove_other_mapping) {
-			TraceRestrictRemoveProgramMapping(prog->GetReferences()[0]);
+			RemoveSignalProgram(prog->GetReferences().front());
 		}
 
 		if (update_reserve_through && IsTileType(tile, TileType::Railway)) {
@@ -2328,10 +2408,13 @@ bool TraceRestrictRemoveProgramMapping(TraceRestrictRefId ref)
 
 void TraceRestrictCheckRefreshSignals(const TraceRestrictProgram *prog, size_t old_size, TraceRestrictProgramActionsUsedFlags old_actions_used_flags)
 {
+	if (std::ranges::any_of(prog->GetReferences(), &TraceRestrictSignalRef::IsBuried)) CSegmentCostCacheBase::NotifyTrackLayoutChange();
 	InvalidateAutoYieldAreas();
 	UpdateAutoYieldAreas();
 	if (((old_actions_used_flags ^ prog->actions_used_flags) & TRPAUF_RESERVE_THROUGH_ALWAYS)) {
-		for (TraceRestrictRefId ref : prog->GetReferences()) {
+		for (const auto &signal : prog->GetReferences()) {
+			if (signal.IsBuried()) continue;
+			const TraceRestrictRefId ref = signal.ref;
 			TileIndex tile = GetTraceRestrictRefIdTileIndex(ref);
 			Track track = GetTraceRestrictRefIdTrack(ref);
 			if (IsTileType(tile, TileType::Railway)) UpdateSignalReserveThroughBit(tile, track, true);
@@ -2339,7 +2422,9 @@ void TraceRestrictCheckRefreshSignals(const TraceRestrictProgram *prog, size_t o
 	}
 
 	if (((old_actions_used_flags ^ prog->actions_used_flags) & TRPAUF_SPECIAL_ASPECT_PROPAGATION_FLAG_MASK)) {
-		for (TraceRestrictRefId ref : prog->GetReferences()) {
+		for (const auto &signal : prog->GetReferences()) {
+			if (signal.IsBuried()) continue;
+			const TraceRestrictRefId ref = signal.ref;
 			TileIndex tile = GetTraceRestrictRefIdTileIndex(ref);
 			Track track = GetTraceRestrictRefIdTrack(ref);
 			UpdateSignalSpecialPropagationFlag(tile, track, prog, true);
@@ -2352,8 +2437,8 @@ void TraceRestrictCheckRefreshSignals(const TraceRestrictProgram *prog, size_t o
 
 	if (old_size == 0 && prog->GetReferenceCount() == 1) return; // Program is new, no need to refresh again
 
-	for (TraceRestrictRefId ref : prog->GetReferences()) {
-		MarkTileDirtyByTile(GetTraceRestrictRefIdTileIndex(ref), VMDF_NOT_MAP_MODE);
+	for (const auto &signal : prog->GetReferences()) {
+		MarkTileDirtyByTile(GetTraceRestrictRefIdTileIndex(signal.ref), VMDF_NOT_MAP_MODE);
 	}
 }
 
@@ -2692,16 +2777,35 @@ bool TraceRestrictProgramDuplicateItemAtDryRun(const std::vector<TraceRestrictPr
  * @param text Label text for TRDCT_SET_TEXT
  * @return the cost of this operation (which is free), or an error
  */
-CommandCost CmdProgramSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, Track track, TraceRestrictDoCommandType type, uint32_t offset, uint32_t data, const std::string &text)
+TraceRestrictProgram *GetBuriedSignalProgram(const BuriedTrack &rail, Track track)
 {
-	CommandCost ret = TraceRestrictCheckTileIsUsable(tile, track);
-	if (ret.Failed()) {
-		return ret;
+	if (!IsValidTrack(track) || rail.signal_programs[track] == 0) return nullptr;
+	return TraceRestrictProgram::GetIfValid(TraceRestrictProgramID{rail.signal_programs[track] - 1});
+}
+
+void RemoveBuriedSignalProgram(BuriedTrack &rail, Track track)
+{
+	auto *prog = GetBuriedSignalProgram(rail, track);
+	if (prog == nullptr) return;
+	const bool remove_other_mapping = prog->GetReferenceCount() == 2 && prog->items.empty();
+	rail.signal_programs[track] = 0;
+	if (rail.legacy_signal != BuriedLegacySignal::None &&
+			std::ranges::none_of(rail.signal_programs, [](uint32_t program) { return program != 0; })) {
+		rail.legacy_signal = BuriedLegacySignal::None;
 	}
+	prog->DecrementRefCount({MakeTraceRestrictRefId(rail.tile, track), rail.level}, static_cast<Owner>(rail.owner));
+	InvalidateAutoYieldAreas();
+	if (remove_other_mapping) RemoveSignalProgram(prog->GetReferences().front());
+	CSegmentCostCacheBase::NotifyTrackLayoutChange();
+	MarkTileDirtyByTile(rail.tile, VMDF_NOT_MAP_MODE);
+}
+
+static CommandCost EditSignalProgram(DoCommandFlags flags, TileIndex tile, Track track, TraceRestrictDoCommandType type, uint32_t offset, uint32_t data, const std::string &text, BuriedTrack *rail)
+{
 
 	const bool need_existing = (type != TRDCT_INSERT_ITEM);
 	const bool can_make_new = !need_existing && flags.Test(DoCommandFlag::Execute);
-	TraceRestrictProgram *prog = GetTraceRestrictProgram(MakeTraceRestrictRefId(tile, track), can_make_new);
+	TraceRestrictProgram *prog = rail == nullptr ? GetTraceRestrictProgram(MakeTraceRestrictRefId(tile, track), can_make_new) : GetBuriedSignalProgram(*rail, track);
 	if (need_existing && prog == nullptr) {
 		return CommandCost(STR_TRACE_RESTRICT_ERROR_NO_PROGRAM);
 	}
@@ -2794,6 +2898,9 @@ CommandCost CmdProgramSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, 
 			/* insert/erase above can invalidate the vector iterator. Reacquire it
 			 * before normalising an automatic-yield secondary word. */
 			old_iter = TraceRestrictInstructionIteratorAt(items, offset);
+			if (item.GetType() == TRIT_COND_PBS_ENTRY_SIGNAL && item.GetAuxField() == TRPESAF_RES_END_TILE) {
+				old_iter.InstructionRef().SetValue(0);
+			}
 			if (item.GetType() == TRIT_AUTO_YIELD_AREA && item.GetAuxField() == to_underlying(AutoYieldRole::Approach) &&
 					(old_item_value.GetType() != TRIT_AUTO_YIELD_AREA || old_item_value.GetAuxField() != to_underlying(AutoYieldRole::Approach))) {
 				old_iter.SecondaryRef() = AUTO_YIELD_DEFAULT_CONFIG; // A newly selected detector starts at 5% and rail speed.
@@ -2813,6 +2920,30 @@ CommandCost CmdProgramSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, 
 				return CMD_ERROR;
 			}
 			old_iter.SecondaryRef() = data;
+			if (old_iter.Instruction().GetType() == TRIT_COND_PBS_ENTRY_SIGNAL) old_iter.InstructionRef().SetValue(0);
+			break;
+		}
+
+		case TRDCT_SET_PREVIOUS_SIGNAL: {
+			auto iter = TraceRestrictInstructionIteratorAt(items, offset);
+			if (iter.Instruction().GetType() != TRIT_COND_PBS_ENTRY_SIGNAL || iter.Instruction().GetAuxField() == TRPESAF_RES_END_TILE) return CMD_ERROR;
+			uint16_t value{};
+			const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+			if (error != std::errc{} || end != text.data() + text.size() || !IsExactTraceRestrictPreviousSignal(value)) return CMD_ERROR;
+			const auto target = DecodeTraceRestrictPreviousSignal(TileIndex{data}, value);
+			if (!IsValidTile(target.tile) || !IsValidTrackdir(target.direction)) return CMD_ERROR;
+			if (target.level == INT16_MIN) {
+				if (!IsInfraTileUsageAllowed(VehicleType::Train, _current_company, target.tile)) return CMD_ERROR;
+				if (!HasPbsSignalOnTrackdir(target.tile, target.direction) &&
+						!(IsRailTunnelBridgeTile(target.tile) && IsTunnelBridgeSignalSimulationExit(target.tile) &&
+							IsTunnelBridgeEffectivelyPBS(target.tile) && target.direction == GetTunnelBridgeExitTrackdir(target.tile))) return CMD_ERROR;
+			} else {
+				const auto target_rail = _buried_tracks.find({target.level, target.tile});
+				if (target_rail == _buried_tracks.end() || !HasBit(target_rail->second.signals, target.direction) ||
+						CheckOwnership(Owner{target_rail->second.owner}).Failed()) return CMD_ERROR;
+			}
+			iter.InstructionRef().SetValue(value);
+			iter.SecondaryRef() = data;
 			break;
 		}
 
@@ -2863,6 +2994,11 @@ CommandCost CmdProgramSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, 
 	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
+		if (prog == nullptr && rail != nullptr) {
+			prog = TraceRestrictProgram::Create();
+			rail->signal_programs[track] = prog->index.base() + 1;
+			prog->IncrementRefCount({MakeTraceRestrictRefId(tile, track), rail->level});
+		}
 		assert(prog != nullptr);
 
 		size_t old_size = prog->items.size();
@@ -2875,9 +3011,13 @@ CommandCost CmdProgramSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, 
 		if (prog->items.size() == 0 && prog->GetReferenceCount() == 1) {
 			/* Program is empty, and this tile is the only reference to it,
 			 * so delete it, as it's redundant */
+			if (rail != nullptr) {
+				RemoveBuriedSignalProgram(*rail, track);
+			} else {
 			TraceRestrictCheckRefreshSingleSignal(prog, MakeTraceRestrictRefId(tile, track), old_actions_used_flags);
 			TraceRestrictRemoveProgramMapping(MakeTraceRestrictRefId(tile, track));
 			FlushAutoYieldAreaUpdates();
+			}
 		} else {
 			TraceRestrictCheckRefreshSignals(prog, old_size, old_actions_used_flags);
 
@@ -2902,6 +3042,22 @@ CommandCost CmdProgramSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, 
 	return CommandCost();
 }
 
+CommandCost CmdProgramSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, Track track, TraceRestrictDoCommandType type, uint32_t offset, uint32_t data, const std::string &text)
+{
+	auto ret = TraceRestrictCheckTileIsUsable(tile, track);
+	if (ret.Failed()) return ret;
+	return EditSignalProgram(flags, tile, track, type, offset, data, text, nullptr);
+}
+
+CommandCost CmdProgramBuriedSignal(DoCommandFlags flags, TileIndex tile, int16_t level, Track track, TraceRestrictDoCommandType type, uint32_t offset, uint32_t data, const std::string &text)
+{
+	auto rail = _buried_tracks.find({level, tile});
+	if (!IsValidTrack(track) || rail == _buried_tracks.end() || !HasBit(rail->second.signals | (rail->second.signals >> 8), track)) return CommandCost(STR_ERROR_THERE_ARE_NO_SIGNALS);
+	auto ret = CheckOwnership(static_cast<Owner>(rail->second.owner));
+	if (ret.Failed()) return ret;
+	return EditSignalProgram(flags, tile, track, type, offset, data, text, &rail->second);
+}
+
 static void TraceRestrictUpdateLabelInstructionsFromSource(std::span<TraceRestrictProgramItem> instructions, TraceRestrictProgram *prog, std::span<const std::string> source_labels)
 {
 	for (auto iter : TraceRestrictInstructionIterateWrapper(instructions)) {
@@ -2922,30 +3078,69 @@ static void TraceRestrictUpdateLabelInstructionsFromSource(std::span<TraceRestri
  * @param source_track Source track, for share/copy operations
  * @return the cost of this operation (which is free), or an error
  */
-CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex tile, Track track, TraceRestrictMgmtDoCommandType type, TileIndex source_tile, Track source_track)
+static CommandCost CheckTraceRestrictSignal(TraceRestrictSignalRef signal, bool check_owner = true)
 {
-	TraceRestrictRefId self = MakeTraceRestrictRefId(tile, track);
-	TraceRestrictRefId source = MakeTraceRestrictRefId(source_tile, source_track);
-
-	CommandCost ret = TraceRestrictCheckTileIsUsable(tile, track);
-	if (ret.Failed()) {
-		return ret;
+	const TileIndex tile = GetTraceRestrictRefIdTileIndex(signal.ref);
+	const Track track = GetTraceRestrictRefIdTrack(signal.ref);
+	if (!IsValidTile(tile) || !IsValidTrack(track)) return CMD_ERROR;
+	if (!signal.IsBuried()) return TraceRestrictCheckTileIsUsable(tile, track, check_owner);
+	const auto rail = _buried_tracks.find({signal.level, tile});
+	if (rail == _buried_tracks.end() || !HasBit(rail->second.signals | (rail->second.signals >> 8), track)) {
+		return CommandCost(STR_ERROR_THERE_ARE_NO_SIGNALS);
 	}
+	return check_owner ? CheckOwnership(static_cast<Owner>(rail->second.owner)) : CommandCost();
+}
+
+static void AttachSignalProgram(TraceRestrictSignalRef signal, TraceRestrictProgram *program)
+{
+	if (signal.IsBuried()) {
+		const TileIndex tile = GetTraceRestrictRefIdTileIndex(signal.ref);
+		auto &rail = _buried_tracks.at({signal.level, tile});
+		rail.signal_programs[GetTraceRestrictRefIdTrack(signal.ref)] = program->index.base() + 1;
+		program->IncrementRefCount(signal);
+		CSegmentCostCacheBase::NotifyTrackLayoutChange();
+		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+	} else {
+		TraceRestrictCreateProgramMapping(signal.ref, program);
+	}
+}
+
+static TraceRestrictProgram *GetSignalProgram(TraceRestrictSignalRef signal, bool create)
+{
+	if (!signal.IsBuried()) return GetTraceRestrictProgram(signal.ref, create);
+	const auto &rail = _buried_tracks.at({signal.level, GetTraceRestrictRefIdTileIndex(signal.ref)});
+	auto *program = GetBuriedSignalProgram(rail, GetTraceRestrictRefIdTrack(signal.ref));
+	if (program == nullptr && create && TraceRestrictProgram::CanAllocateItem()) {
+		program = TraceRestrictProgram::Create();
+		AttachSignalProgram(signal, program);
+	}
+	return program;
+}
+
+static void RefreshSignalProgram(TraceRestrictSignalRef signal, const TraceRestrictProgram *program)
+{
+	if (!signal.IsBuried()) TraceRestrictCheckRefreshSingleSignal(program, signal.ref, TRPAUF_NONE);
+}
+
+static CommandCost ManageSignalProgram(DoCommandFlags flags, TileIndex tile, Track track, int16_t level,
+		TraceRestrictMgmtDoCommandType type, TileIndex source_tile, Track source_track, int16_t source_level)
+{
+	if (!IsValidTile(tile) || !IsValidTrack(track)) return CMD_ERROR;
+	const TraceRestrictSignalRef self{MakeTraceRestrictRefId(tile, track), level};
+	const TraceRestrictSignalRef source{MakeTraceRestrictRefId(source_tile, source_track), source_level};
+	CommandCost ret = CheckTraceRestrictSignal(self);
+	if (ret.Failed()) return ret;
 
 	if (type == TRMDCT_PROG_SHARE || type == TRMDCT_PROG_SHARE_IF_UNMAPPED || type == TRMDCT_PROG_COPY) {
-		if (self == source) {
-			return CommandCost(STR_TRACE_RESTRICT_ERROR_SOURCE_SAME_AS_TARGET);
-		}
+		if (self == source) return CommandCost(STR_TRACE_RESTRICT_ERROR_SOURCE_SAME_AS_TARGET);
 	}
 	if (type == TRMDCT_PROG_SHARE || type == TRMDCT_PROG_SHARE_IF_UNMAPPED || type == TRMDCT_PROG_COPY || type == TRMDCT_PROG_COPY_APPEND) {
-		bool check_owner = type != TRMDCT_PROG_COPY && type != TRMDCT_PROG_COPY_APPEND;
-		ret = TraceRestrictCheckTileIsUsable(source_tile, source_track, check_owner);
-		if (ret.Failed()) {
-			return ret;
-		}
+		if (!IsValidTile(source_tile) || !IsValidTrack(source_track)) return CMD_ERROR;
+		ret = CheckTraceRestrictSignal(source, type != TRMDCT_PROG_COPY && type != TRMDCT_PROG_COPY_APPEND);
+		if (ret.Failed()) return ret;
 	}
 
-	if (type == TRMDCT_PROG_SHARE_IF_UNMAPPED && GetTraceRestrictProgram(self, false) != nullptr) {
+	if (type == TRMDCT_PROG_SHARE_IF_UNMAPPED && GetSignalProgram(self, false) != nullptr) {
 		return CommandCost(STR_TRACE_RESTRICT_ERROR_TARGET_ALREADY_HAS_PROGRAM);
 	}
 
@@ -2962,11 +3157,11 @@ CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex ti
 		case TRMDCT_PROG_COPY: {
 			if (!flags.Test(DoCommandFlag::Execute)) return CommandCost();
 
-			TraceRestrictRemoveProgramMapping(self);
+			RemoveSignalProgram(self);
 
-			TraceRestrictProgram *source_prog = GetTraceRestrictProgram(source, false);
+			TraceRestrictProgram *source_prog = GetSignalProgram(source, false);
 			if (source_prog != nullptr && !source_prog->items.empty()) {
-				TraceRestrictProgram *prog = GetTraceRestrictProgram(self, true);
+				TraceRestrictProgram *prog = GetSignalProgram(self, true);
 				if (prog == nullptr) {
 					/* Allocation failed */
 					return CMD_ERROR;
@@ -2984,12 +3179,12 @@ CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex ti
 		case TRMDCT_PROG_COPY_APPEND: {
 			if (!flags.Test(DoCommandFlag::Execute)) return CommandCost();
 
-			TraceRestrictProgram *source_prog = GetTraceRestrictProgram(source, false);
+			TraceRestrictProgram *source_prog = GetSignalProgram(source, false);
 			if (source_prog != nullptr && !source_prog->items.empty()) {
 				/* Shared mappings can make the source and destination the same program. */
 				const std::vector<TraceRestrictProgramItem> source_items = source_prog->items;
 				const std::vector<std::string> source_labels = source_prog->texts != nullptr ? source_prog->texts->labels : std::vector<std::string>{};
-				TraceRestrictProgram *prog = GetTraceRestrictProgram(self, true);
+				TraceRestrictProgram *prog = GetSignalProgram(self, true);
 				if (prog == nullptr) {
 					/* Allocation failed */
 					return CMD_ERROR;
@@ -3015,15 +3210,15 @@ CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex ti
 		case TRMDCT_PROG_SHARE_IF_UNMAPPED: {
 			if (!flags.Test(DoCommandFlag::Execute)) return CommandCost();
 
-			TraceRestrictRemoveProgramMapping(self);
-			TraceRestrictProgram *source_prog = GetTraceRestrictProgram(source, true);
+			RemoveSignalProgram(self);
+			TraceRestrictProgram *source_prog = GetSignalProgram(source, true);
 			if (source_prog == nullptr) {
 				/* Allocation failed */
 				return CMD_ERROR;
 			}
 
-			TraceRestrictCreateProgramMapping(self, source_prog);
-			TraceRestrictCheckRefreshSingleSignal(source_prog, self, TRPAUF_NONE);
+			AttachSignalProgram(self, source_prog);
+			RefreshSignalProgram(self, source_prog);
 			break;
 		}
 
@@ -3032,17 +3227,17 @@ CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex ti
 
 			std::vector<TraceRestrictProgramItem> items;
 			std::unique_ptr<TraceRestrictProgramTexts> texts;
-			if (const TraceRestrictProgram *prog = GetTraceRestrictProgram(self, false)) {
+			if (const TraceRestrictProgram *prog = GetSignalProgram(self, false)) {
 				/* Copy the complete program before removing its last possible reference. */
 				items = prog->items;
 				if (prog->texts != nullptr) texts = std::make_unique<TraceRestrictProgramTexts>(*prog->texts);
 			}
 			/* Remove old program */
-			TraceRestrictRemoveProgramMapping(self);
+			RemoveSignalProgram(self);
 
 			if (items.size() > 0) {
 				/* If prog is non-empty, create new program and move temporary in */
-				TraceRestrictProgram *new_prog = GetTraceRestrictProgram(self, true);
+				TraceRestrictProgram *new_prog = GetSignalProgram(self, true);
 				if (new_prog == nullptr) {
 					/* Allocation failed */
 					return CMD_ERROR;
@@ -3051,7 +3246,7 @@ CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex ti
 				new_prog->items.swap(items);
 				new_prog->texts = std::move(texts);
 				new_prog->Validate();
-				TraceRestrictCheckRefreshSingleSignal(new_prog, self, TRPAUF_NONE);
+				RefreshSignalProgram(self, new_prog);
 			}
 			break;
 		}
@@ -3059,12 +3254,12 @@ CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex ti
 		case TRMDCT_PROG_RESET: {
 			if (!flags.Test(DoCommandFlag::Execute)) return CommandCost();
 
-			TraceRestrictRemoveProgramMapping(self);
+			RemoveSignalProgram(self);
 			break;
 		}
 
 		case TRMDCT_PROG_CREATE_BACKUP: {
-			const TraceRestrictProgram *prog = GetTraceRestrictProgram(self, false);
+			const TraceRestrictProgram *prog = GetSignalProgram(self, false);
 			if (prog == nullptr || prog->items.empty()) return CommandCost(STR_TRACE_RESTRICT_ERROR_NO_PROGRAM);
 
 			if (!flags.Test(DoCommandFlag::Execute)) return CommandCost();
@@ -3081,6 +3276,17 @@ CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex ti
 	InvalidateWindowClassesData(WindowClass::TraceRestrict);
 
 	return CommandCost();
+}
+
+CommandCost CmdProgramSignalTraceRestrictMgmt(DoCommandFlags flags, TileIndex tile, Track track, TraceRestrictMgmtDoCommandType type, TileIndex source_tile, Track source_track)
+{
+	return ManageSignalProgram(flags, tile, track, INT16_MIN, type, source_tile, source_track, INT16_MIN);
+}
+
+CommandCost CmdManageLayeredSignal(DoCommandFlags flags, TileIndex tile, int16_t level, Track track,
+		TraceRestrictMgmtDoCommandType type, TileIndex source_tile, int16_t source_level, Track source_track)
+{
+	return ManageSignalProgram(flags, tile, track, level, type, source_tile, source_track, source_level);
 }
 
 /** Install an independent blueprint snapshot; never overwrite an existing restriction. */
@@ -3119,9 +3325,9 @@ CommandCost ApplyTraceRestrictProgramSnapshot(DoCommandFlags flags, TileIndex ti
  * @param backup_index backup index
  * @return the cost of this operation (which is free), or an error
  */
-CommandCost CmdRestoreSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, Track track, uint32_t backup_index)
+static CommandCost RestoreSignalProgram(DoCommandFlags flags, TraceRestrictSignalRef signal, uint32_t backup_index)
 {
-	CommandCost ret = TraceRestrictCheckTileIsUsable(tile, track);
+	CommandCost ret = CheckTraceRestrictSignal(signal);
 	if (ret.Failed()) {
 		return ret;
 	}
@@ -3138,7 +3344,7 @@ CommandCost CmdRestoreSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, 
 	}
 	if (backup_program_id == TraceRestrictProgramID::Invalid()) return CMD_ERROR;
 
-	TraceRestrictProgram *prog = GetTraceRestrictProgram(MakeTraceRestrictRefId(tile, track), flags.Test(DoCommandFlag::Execute));
+	TraceRestrictProgram *prog = GetSignalProgram(signal, flags.Test(DoCommandFlag::Execute));
 	if (prog == nullptr && !TraceRestrictProgram::CanAllocateItem()) return CMD_ERROR;
 
 	if (!flags.Test(DoCommandFlag::Execute)) return CommandCost();
@@ -3169,6 +3375,19 @@ CommandCost CmdRestoreSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, 
 
 	return CommandCost();
 }
+
+CommandCost CmdRestoreSignalTraceRestrict(DoCommandFlags flags, TileIndex tile, Track track, uint32_t backup_index)
+{
+	if (!IsValidTile(tile) || !IsValidTrack(track)) return CMD_ERROR;
+	return RestoreSignalProgram(flags, MakeTraceRestrictRefId(tile, track), backup_index);
+}
+
+CommandCost CmdRestoreLayeredSignal(DoCommandFlags flags, TileIndex tile, int16_t level, Track track, uint32_t backup_index)
+{
+	if (!IsValidTile(tile) || !IsValidTrack(track)) return CMD_ERROR;
+	return RestoreSignalProgram(flags, {MakeTraceRestrictRefId(tile, track), level}, backup_index);
+}
+
 
 int GetTraceRestrictTimeDateValue(TraceRestrictTimeDateValueField type)
 {
@@ -4534,6 +4753,15 @@ CommandCost TraceRestrictFollowUpCmdData::ExecuteWithValue(uint16_t value, DoCom
 			break;
 		}
 
+		case Commands::ProgramBuriedSignal: {
+			using Payload = CmdPayload<Commands::ProgramBuriedSignal>;
+			if (const auto *src = cmd.payload->AsType<Payload>()) {
+				Payload payload = *src;
+				TraceRestrictInstructionItemRef(payload.GetValue<4>()).SetValue(value);
+				return DoCommand<Commands::ProgramBuriedSignal>(cmd.tile, payload, flags);
+			}
+			break;
+		}
 		case Commands::ProgpresigModifyInstruction: {
 			using Payload = CmdPayload<Commands::ProgpresigModifyInstruction>;
 			if (const Payload *src = this->cmd.payload->AsType<Payload>(); src != nullptr) {
@@ -4639,6 +4867,7 @@ const char *GetTraceRestrictDoCommandTypeName(TraceRestrictDoCommandType type)
 		case TRDCT_INSERT_ITEM: return "insert";
 		case TRDCT_MODIFY_ITEM: return "modify";
 		case TRDCT_MODIFY_DUAL_ITEM: return "modify_dual";
+		case TRDCT_SET_PREVIOUS_SIGNAL: return "set_previous_signal";
 		case TRDCT_REMOVE_ITEM: return "remove";
 		case TRDCT_SHALLOW_REMOVE_ITEM: return "shallow_remove";
 		case TRDCT_MOVE_ITEM: return "move";

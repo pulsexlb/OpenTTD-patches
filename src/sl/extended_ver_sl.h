@@ -245,7 +245,13 @@ enum SlXvFeatureIndex {
 	XSLFI_AIRCRAFT_ROLLING_RESERVATION,           ///< Directed taxi routes, exclusive rolling occupancy and pushback state.
 	XSLFI_EXTERNAL_CONNECTIONS,                   ///< Timed external journeys and order action.
 	XSLFI_AIRCRAFT_LANDING_BRAKE,                 ///< Aircraft landing rolls follow a quadratic braking profile.
+	XSLFI_PASSENGER_DESTINATIONS,
+	XSLFI_BRIDGE_PLATFORMS,
+	XSLFI_UNDERGROUND_RAIL,
 	XSLFI_AIRPORT_GRF_TILES,                      ///< Custom airport materials: v1 station-wide source IDs, v2 per-tile identities, v3 saved fallback state.
+	XSLFI_RAIL_TUNNEL_MIGRATION_STARTED,           ///< Remaining native tunnels are on the simulation's migration retry schedule.
+	XSLFI_UNDERGROUND_ROAD,                        ///< Buried road, its surface mouths and underground road stops.
+	XSLFI_BRIDGE_ROAD_STOP,                        ///< Drive-through bus and truck stops on the deck of a road bridge.
 	XSLFI_SIZE,                                   ///< Total count of features, including null feature
 };
 

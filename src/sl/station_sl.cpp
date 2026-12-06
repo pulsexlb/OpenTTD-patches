@@ -8,10 +8,14 @@
 /** @file station_sl.cpp Code handling saving and loading of stations. */
 
 #include "../stdafx.h"
+#include "../waypoint_func.h"
+#include "../underground_rail.h"
+#include "../underground_road.h"
 #include "../command_type.h"
 #include "../station_base.h"
 #include "../waypoint_base.h"
 #include "../roadstop_base.h"
+#include "../roadveh.h"
 #include "../vehicle_base.h"
 #include "../newgrf_station.h"
 #include "../newgrf_roadstop.h"
@@ -22,6 +26,10 @@
 #include "saveload_buffer.h"
 #include "table/strings.h"
 
+#include "../bridge_map.h"
+#include "../tunnelbridge.h"
+#include "../tunnelbridge_map.h"
+#include "../map_func.h"
 #include "../safeguards.h"
 
 /* Helper for constexpr cpp_offsetof for BaseStation, which is abstract. */
@@ -123,6 +131,41 @@ void MoveBuoysToWaypoints()
 
 void AfterLoadStations()
 {
+	for (auto *st : BaseStation::Iterate()) st->buried_levels.clear();
+	std::set<uint16_t> rail_buried_stations;
+	for (const auto &[key, rail] : _buried_tracks) {
+		if (rail.facility == UINT16_MAX) continue;
+		auto *st = BaseStation::GetIfValid(StationID{rail.facility});
+		if (st == nullptr || !st->train_station.Contains(rail.tile)) SlErrorCorrupt("invalid underground platform owner");
+		st->buried_levels.insert(rail.level);
+		rail_buried_stations.insert(st->index.base());
+	}
+	for (Waypoint *wp : Waypoint::Iterate()) {
+		if (wp->bridge_ramp == INVALID_TILE) continue;
+		if (!wp->IsInUse() && wp->bridge_waypoint_tiles.empty() && wp->bridge_waypoint_styles.empty()) continue;
+		const auto &area = wp->train_station;
+		if (!IsValidTile(wp->bridge_ramp) || !IsRailBridgeHeadTile(wp->bridge_ramp) || wp->bridge_ramp >= GetOtherBridgeEnd(wp->bridge_ramp) ||
+				!IsValidTile(area.tile) || area.w == 0 || area.h == 0 || TileAddWrap(area.tile, area.w - 1, area.h - 1) == INVALID_TILE ||
+				!wp->facilities.Test(StationFacility::Train)) SlErrorCorrupt("invalid bridge waypoint");
+		const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(wp->bridge_ramp));
+		if ((axis == Axis::X ? area.h : area.w) != 1) SlErrorCorrupt("invalid bridge waypoint axis");
+		auto &tiles = wp->bridge_waypoint_tiles;
+		if (SlXvIsFeatureMissing(XSLFI_BRIDGE_PLATFORMS, 7)) {
+			for (TileIndex part : area) tiles.push_back(part);
+			wp->bridge_waypoint_styles.resize(tiles.size());
+		}
+		if (tiles.empty() || tiles.size() != wp->bridge_waypoint_styles.size() ||
+				tiles.front() != area.tile || tiles.back() != TileAddXY(area.tile, area.w - 1, area.h - 1) ||
+				!std::ranges::is_sorted(tiles) || std::ranges::adjacent_find(tiles) != tiles.end()) SlErrorCorrupt("invalid bridge waypoint extent");
+		for (size_t i = 0; i < tiles.size(); ++i) {
+			const TileIndex part = tiles[i];
+			const uint spec = wp->bridge_waypoint_styles[i] >> 8;
+			if (!area.Contains(part) || !IsBridgeAbove(part) || GetNorthernBridgeEnd(part) != wp->bridge_ramp ||
+					GetBridgeWaypoint(part) != nullptr || (spec != 0 && spec >= wp->speclist.size())) SlErrorCorrupt("invalid bridge waypoint tile");
+		}
+		wp->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
+		wp->IndexBridgeWaypoint(true);
+	}
 	/* Update the speclists of all stations to point to the currently loaded custom stations. */
 	for (BaseStation *st : BaseStation::Iterate()) {
 		for (uint i = 0; i < st->speclist.size(); i++) {
@@ -138,30 +181,160 @@ void AfterLoadStations()
 
 		if (Station::IsExpected(st)) {
 			Station *sta = Station::From(st);
+			if (sta->platform_bridge != INVALID_TILE) {
+				const TileArea &deck = sta->train_station;
+				if (!IsValidTile(sta->platform_bridge) || !IsRailBridgeHeadTile(sta->platform_bridge) ||
+						!IsValidTile(deck.tile) || deck.w == 0 || deck.h == 0 ||
+						TileAddWrap(deck.tile, deck.w - 1, deck.h - 1) == INVALID_TILE) SlErrorCorrupt("invalid bridge platform");
+				if (SlXvIsFeatureMissing(XSLFI_BRIDGE_PLATFORMS, 3)) {
+					for (TileIndex tile : deck) sta->bridge_platform_tiles.push_back(tile);
+				}
+				const auto &tiles = sta->bridge_platform_tiles;
+				if (SlXvIsFeatureMissing(XSLFI_BRIDGE_PLATFORMS, 4)) sta->bridge_platform_styles.resize(tiles.size());
+				if (sta->bridge_platform_styles.size() != tiles.size()) SlErrorCorrupt("invalid bridge platform styles");
+				for (uint16_t style : sta->bridge_platform_styles) {
+					if ((style >> 8) != 0 && (style >> 8) >= sta->speclist.size()) SlErrorCorrupt("invalid bridge platform spec");
+				}
+				if (tiles.empty() || !std::is_sorted(tiles.begin(), tiles.end()) || std::adjacent_find(tiles.begin(), tiles.end()) != tiles.end()) SlErrorCorrupt("invalid bridge platform list");
+				for (TileIndex tile : tiles) {
+					if (!IsValidTile(tile) || !deck.Contains(tile) || !IsBridgeAbove(tile) || !IsRailBridgeHeadTile(GetNorthernBridgeEnd(tile)) ||
+							(GetBridgePlatform(tile) != nullptr || GetBridgeWaypoint(tile) != nullptr)) SlErrorCorrupt("invalid bridge platform tile");
+				}
+				if (GetNorthernBridgeEnd(tiles.front()) != sta->platform_bridge) SlErrorCorrupt("invalid bridge platform ramp");
+				sta->IndexBridgePlatform(true);
+				for (TileIndex part : tiles) ClearBridgeMiddleSignalsAtPlatform(GetNorthernBridgeEnd(part), part);
+				const TileArea &area = sta->train_station;
+				sta->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
+			}
 			for (const RoadStop *rs = sta->bus_stops; rs != nullptr; rs = rs->next) sta->bus_station.Add(rs->xy);
 			for (const RoadStop *rs = sta->truck_stops; rs != nullptr; rs = rs->next) sta->truck_station.Add(rs->xy);
 		}
 
+		/* buried_level is the legacy field for underground railway facilities.
+		 * Older saves may carry it on a buried road stop, which owns no rail
+		 * platform and must not enter the railway validation below. Recover the
+		 * rail level from _buried_tracks, and clear the field when the station
+		 * only owns buried road stops. */
+		if (rail_buried_stations.contains(st->index.base())) {
+			st->buried_level = *st->buried_levels.begin();
+		} else if (st->buried_level != INT16_MIN) {
+			bool has_buried_road = false;
+			for (const auto &[key, road] : _buried_roads) {
+				if (road.facility == st->index.base()) {
+					has_buried_road = true;
+					break;
+				}
+			}
+			if (has_buried_road) st->buried_level = INT16_MIN;
+		}
+		if (st->buried_level != INT16_MIN) {
+			const auto &area = st->train_station;
+			if (area.IsEmpty() || !IsValidTile(area.tile) || TileAddWrap(area.tile, area.w - 1, area.h - 1) == INVALID_TILE) SlErrorCorrupt("invalid underground facility");
+			TileArea occupied;
+			for (TileIndex t : area) {
+				if (st->TileBelongsToRailStation(t) || GetBridgePlatform(t) == st) occupied.Add(t);
+			}
+			for (auto level : st->buried_levels) for (TileIndex part : area) {
+				const auto it = _buried_tracks.find({level, part});
+				if (it == _buried_tracks.end() || it->second.facility != st->index.base()) continue;
+				occupied.Add(part);
+				if (it->second.owner != st->owner.base() ||
+						((it->second.style >> 8) != 0 && (it->second.style >> 8) >= st->speclist.size())) SlErrorCorrupt("invalid underground platform tile");
+			}
+			if (occupied.tile != area.tile || occupied.w != area.w || occupied.h != area.h) SlErrorCorrupt("invalid underground facility bounds");
+			st->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
+		}
+		if (Station::IsExpected(st)) {
+			auto *station = Station::From(st);
+			if (station->platform_bridge != INVALID_TILE && !SlXvIsFeaturePresent(XSLFI_BRIDGE_PLATFORMS, 5)) RefreshLayeredPlatformLayouts(station, false);
+			if (station->buried_level != INT16_MIN && !SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 9)) RefreshLayeredPlatformLayouts(station, true);
+		}
 		StationUpdateCachedTriggers(st);
 		StationUpdateRoadStopCachedTriggers(st);
 	}
 }
+
+static void RebuildBridgeRoadStops();
 
 /**
  * (Re)building of road stop caches after loading a savegame.
  */
 void AfterLoadRoadStops()
 {
-	/* First construct the drive through entries */
+	/* Deck stops first: they are recognised by the bridge they belong to, and their
+	 * entries are built here because they have no station tile to read the axis from. */
+	RebuildBridgeRoadStops();
+
+	/* Then construct the drive through entries of the surface and buried stops */
 	for (RoadStop *rs : RoadStop::Iterate()) {
-		if (IsDriveThroughStopTile(rs->xy)) rs->MakeDriveThrough();
+		if (rs->IsDeckStop()) continue;
+		if (rs->IsBuried()) {
+			if (rs->buried_drive_through) rs->MakeBuriedDriveThrough();
+		} else if (IsDriveThroughStopTile(rs->xy)) {
+			rs->MakeDriveThrough();
+		}
 	}
 	/* And then rebuild the data in those entries */
 	for (RoadStop *rs : RoadStop::Iterate()) {
+		/* A deck stop owns a single tile, so there is no run of tiles to count. */
+		if (rs->IsBuried() || rs->IsDeckStop()) continue;
 		if (!rs->status.Test(RoadStop::RoadStopStatusFlag::BaseEntry)) continue;
 
 		rs->GetEntry(DiagDirection::NE).Rebuild(rs);
 		rs->GetEntry(DiagDirection::NW).Rebuild(rs);
+	}
+	/* Buried drive-through stops have no surface tile to run Entry::Rebuild()
+	 * over, but a vehicle saved mid-stop still carries the stop state and will
+	 * call Leave() on the entry. Recover the occupancy from the vehicles so the
+	 * leave does not underflow a freshly zeroed entry. */
+	for (RoadStop *rs : RoadStop::Iterate()) {
+		if (!rs->IsBuried() || !rs->IsDriveThroughStop()) continue;
+		if (!rs->status.Test(RoadStop::RoadStopStatusFlag::BaseEntry)) continue;
+		rs->GetEntry(DiagDirection::NE).AdjustOccupation(-static_cast<int>(rs->GetEntry(DiagDirection::NE).GetOccupied()));
+		rs->GetEntry(DiagDirection::NW).AdjustOccupation(-static_cast<int>(rs->GetEntry(DiagDirection::NW).GetOccupied()));
+		for (const RoadVehicle *rv : RoadVehicle::Iterate()) {
+			if (!rv->IsPrimaryVehicle() || !IsInsideMM(rv->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END)) continue;
+			if (GetRoadStopForVehicle(rv) != rs) continue;
+			rs->GetEntry(rv).AdjustOccupation(static_cast<int>(rv->gcache.cached_total_length));
+		}
+	}
+	/* Buried road stops are not on a road tile, so their owner links are rebuilt
+	 * from the buried road tiles rather than from the map. */
+	RebuildBuriedRoadFacilities();
+}
+
+/**
+ * Restore which bridge each deck road stop stands on from the station it serves,
+ * then index the stops again for the vehicle and drawing lookups.
+ */
+static void RebuildBridgeRoadStops()
+{
+	for (RoadStop *rs : RoadStop::Iterate()) rs->deck_ramp = INVALID_TILE;
+	for (BaseStation *bst : BaseStation::Iterate()) {
+		if (!Station::IsExpected(bst)) continue;
+		Station *st = Station::From(bst);
+		if (st->bridge_road_stop_tiles.empty()) continue;
+		std::map<TileIndex, RoadStop *> stops;
+		for (auto [list, type] : {std::pair{st->bus_stops, RoadStopType::Bus}, std::pair{st->truck_stops, RoadStopType::Truck}}) {
+			for (RoadStop *rs = list; rs != nullptr; rs = rs->next) {
+				stops[rs->xy] = rs;
+				rs->deck_stop_type = to_underlying(type);
+			}
+		}
+		std::vector<TileIndex> tiles;
+		for (TileIndex tile : st->bridge_road_stop_tiles) {
+			const auto it = stops.find(tile);
+			if (it == stops.end()) continue;
+			if (!IsBridgeAbove(tile) || GetTunnelBridgeTransportType(GetNorthernBridgeEnd(tile)) != TransportType::Road) continue;
+			it->second->deck_ramp = GetNorthernBridgeEnd(tile);
+			tiles.push_back(tile);
+		}
+		st->bridge_road_stop_tiles = std::move(tiles);
+		st->IndexBridgeRoadStop(true);
+	}
+	/* A deck stop is a one-tile drive-through like a buried one. */
+	for (RoadStop *rs : RoadStop::Iterate()) {
+		if (rs->IsDeckStop()) rs->MakeBuriedDriveThrough();
 	}
 }
 
@@ -592,6 +765,7 @@ struct StationWaitingTriggersStructHandler final : public TypedSaveLoadStructHan
 };
 
 static const NamedSaveLoad _base_station_desc[] = {
+	NSL("buried_level", SLE_CONDVAR_X(BaseStation, buried_level, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 7))),
 	NSL("xy",                                     SLE_VAR(BaseStation, xy,                        SLE_UINT32)),
 	NSL("town",                                   SLE_REF(BaseStation, town,                      REF_TOWN)),
 	NSL("string_id",                              SLE_VAR(BaseStation, string_id,                 SLE_STRINGID)),
@@ -764,6 +938,38 @@ struct StationCargoHistoryStructHandler final : public TypedSaveLoadStructHandle
 
 static OldPersistentStorage _old_st_persistent_storage;
 
+struct PassengerRouteHandler final : TypedSaveLoadStructHandler<PassengerRouteHandler, Station> {
+	NamedSaveLoadTable GetDescription() const override
+	{
+		static const NamedSaveLoad desc[] = {
+			NSL("destination", SLE_VAR(PassengerRouteHint, destination, SLE_UINT16)),
+			NSL("tick", SLE_VAR(PassengerRouteHint, tick, SLE_UINT64)),
+			NSL("legs", SLE_VAR(PassengerRouteHint, legs, SLE_UINT8)),
+			NSL("vehicle", SLE_ARR(PassengerRouteHint, vehicle, SLE_UINT32, 2)),
+			NSL("schedule", SLE_ARR(PassengerRouteHint, schedule, SLE_UINT16, 2)),
+			NSL("cursor", SLE_ARR(PassengerRouteHint, cursor, SLE_UINT16, 2)),
+			NSL("board", SLE_ARR(PassengerRouteHint, board, SLE_UINT16, 2)),
+			NSL("leave", SLE_ARR(PassengerRouteHint, leave, SLE_UINT16, 2)),
+		};
+		return desc;
+	}
+	void Save(Station *st) const override
+	{
+		SlSetStructListLength(st->passenger_routes.size());
+		for (auto &[destination, hint] : st->passenger_routes) SlObject(&hint, this->GetLoadDescription());
+	}
+	void Load(Station *st) const override
+	{
+		size_t count = SlGetStructListLength(128);
+		for (size_t i = 0; i < count; ++i) {
+			PassengerRouteHint hint{};
+			SlObject(&hint, this->GetLoadDescription());
+			if (hint.legs == 0 || hint.legs > 2) SlErrorCorrupt("Invalid passenger itinerary length");
+			st->passenger_routes.emplace(hint.destination, hint);
+		}
+	}
+};
+
 struct SavedAirportTileGraphics {
 	TileIndex tile;
 	AirportTileAppearance appearance;
@@ -813,6 +1019,10 @@ static const NamedSaveLoad _station_desc[] = {
 	NSL("", SLE_INCLUDE(IncludeBaseStationDescription)),
 	NSLT_STRUCT<BaseStationStructHandler>("base"),
 
+	NSL("bridge_platform_styles", SLE_CONDVARVEC_X(Station, bridge_platform_styles, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 4))),
+	NSL("bridge_platform_tiles", SLE_CONDVARVEC_X(Station, bridge_platform_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 3))),
+	NSL("platform_bridge", SLE_CONDVAR_X(Station, platform_bridge, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS))),
+	NSL("bridge_road_stop_tiles", SLE_CONDVARVEC_X(Station, bridge_road_stop_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_ROAD_STOP))),
 	NSL("train_station.tile",                     SLE_VAR(Station, train_station.tile,            SLE_UINT32)),
 	NSL("train_station.w",                        SLE_VAR(Station, train_station.w,               SLE_FILE_U8 | SLE_VAR_U16)),
 	NSL("train_station.h",                        SLE_VAR(Station, train_station.h,               SLE_FILE_U8 | SLE_VAR_U16)),
@@ -859,6 +1069,8 @@ static const NamedSaveLoad _station_desc[] = {
 
 	NSL("",                                 SLE_CONDVAR_X(Station, station_cargo_history_cargoes, SLE_FILE_U64 | SLE_VAR_U128, SL_MIN_VERSION,        SL_MAX_VERSION,      SlXvFeatureTest(XSLFTO_AND, XSLFI_STATION_CARGO_HISTORY))),
 	NSLT_STRUCTLIST<StationGoodsStructHandler>("goods"),
+	NSLT_STRUCTLIST<PassengerRouteHandler>("passenger_routes", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7)),
+	NSL("next_passenger_sale", SLE_CONDVAR_X(Station, next_passenger_sale, SLE_UINT64, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7))),
 	NSLT_STRUCT<StationCargoHistoryStructHandler>("cargo_history"),
 };
 
@@ -867,6 +1079,9 @@ static const NamedSaveLoad _waypoint_desc[] = {
 	NSL("", SLE_INCLUDE(IncludeBaseStationDescription)),
 	NSLT_STRUCT<BaseStationStructHandler>("base"),
 
+	NSL("bridge_ramp", SLE_CONDVAR_X(Waypoint, bridge_ramp, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 6))),
+	NSL("bridge_waypoint_tiles", SLE_CONDVARVEC_X(Waypoint, bridge_waypoint_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 7))),
+	NSL("bridge_waypoint_styles", SLE_CONDVARVEC_X(Waypoint, bridge_waypoint_styles, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 7))),
 	NSL("town_cn",                                SLE_VAR(Waypoint, town_cn,                      SLE_UINT16)),
 
 	NSL("train_station.tile",                 SLE_CONDVAR(Waypoint, train_station.tile,           SLE_UINT32,                  SLV_124,               SL_MAX_VERSION)),

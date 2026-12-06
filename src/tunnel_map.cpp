@@ -14,13 +14,57 @@
 #include "3rdparty/robin_hood/robin_hood.h"
 #include "3rdparty/cpp-btree/btree_map.h"
 
+#include "underground_reservation.h"
+#include "underground_road.h"
+#include "legacy_tunnel_migration.h"
+#include "underground_detector.h"
+#include "viewport_func.h"
+#include "settings_type.h"
 #include "safeguards.h"
 
 /** All tunnel portals tucked away in a pool. */
+UndergroundReservations _underground_reservations;
+void MarkUndergroundReservationDirty(const UndergroundRouteStep &piece)
+{
+	const bool show_reservation = _settings_client.gui.show_track_reservation;
+	if (!_underground_rail_view && !(show_reservation && _unfinished_portals.contains(piece.tile))) return;
+	const int level = std::min(piece.entry_level, piece.exit_level);
+	if (!show_reservation) {
+		const auto rail = FindBuriedTile(level, piece.tile);
+		if (rail == _buried_tracks.end() || rail->second.signals == 0) return;
+	}
+	MarkTileDirtyByTile(piece.tile, VMDF_NOT_MAP_MODE, 0, level);
+}
+
+BuriedTrackMap _buried_tracks;
+std::map<std::pair<int, TileIndex>, int16_t> _underground_corners;
+
+int GetUndergroundCorner(int level, TileIndex tile)
+{
+	auto it = _underground_corners.find({level, tile});
+	return it == _underground_corners.end() ? level : it->second;
+}
+
+std::pair<Slope, int> GetUndergroundGround(int level, TileIndex tile)
+{
+	if (_underground_corners.empty()) return {SLOPE_FLAT, level};
+	return GetTileSlopeGivenHeight(GetUndergroundCorner(level, tile), GetUndergroundCorner(level, TileAddXY(tile, 1, 0)),
+			GetUndergroundCorner(level, TileAddXY(tile, 0, 1)), GetUndergroundCorner(level, TileAddXY(tile, 1, 1)));
+}
+std::map<TileIndex, uint32_t> _unfinished_portals;
+bool _has_laid_tunnels = false;
+static std::map<std::pair<TileIndex, TileIndex>, uint> _laid_tunnel_lengths;
+
+uint GetLaidTunnelLength(TileIndex begin, TileIndex end)
+{
+	auto it = _laid_tunnel_lengths.find(std::minmax(begin, end));
+	return it == _laid_tunnel_lengths.end() ? 0 : it->second;
+}
 TunnelPool _tunnel_pool("Tunnel");
 INSTANTIATE_POOL_METHODS(Tunnel)
 
 static robin_hood::unordered_map<TileIndex, TunnelID> _tunnel_tile_index_map;
+static robin_hood::unordered_map<uint64_t, Tunnel *> _bent_tunnels;
 static btree::btree_multimap<uint64_t, Tunnel *> _tunnel_axis_height_index;
 
 static uint64_t GetTunnelAxisHeightCacheKey(TileIndex tile, uint8_t height, bool y_axis) {
@@ -43,12 +87,25 @@ static inline uint64_t GetTunnelAxisHeightCacheKey(const Tunnel *t) {
 Tunnel::~Tunnel()
 {
 	if (CleaningPool()) return;
+	_legacy_tunnel_migration_retries.erase(this->index);
 
 	if (this->index >= TUNNEL_ID_MAP_LOOKUP) {
 		_tunnel_tile_index_map.erase(this->tile_n);
 		_tunnel_tile_index_map.erase(this->tile_s);
 	}
 
+	if (!this->laid_route.empty()) {
+		_laid_tunnel_lengths.erase({tile_n, tile_s});
+		_has_laid_tunnels = !_laid_tunnel_lengths.empty();
+		for (size_t i = 0; i < laid_route.size(); ++i) {
+			for (int z : {route_levels.empty() ? int(height) : int(route_levels[i]), route_levels.empty() ? int(height) : int(route_levels[i + 1])}) _bent_tunnels.erase((uint64_t(z) << 32) | laid_route[i].base());
+		}
+		return;
+	}
+	if (HasTunnelBends(tile_n, tile_s)) {
+		UndergroundAlignment(tile_n, tile_s).Walk([&](TileIndex tile) { _bent_tunnels.erase((uint64_t(height) << 32) | tile.base()); return true; });
+		return;
+	}
 	[[maybe_unused]] bool have_erased = false;
 	const auto key = GetTunnelAxisHeightCacheKey(this);
 	for (auto it = _tunnel_axis_height_index.lower_bound(key); it != _tunnel_axis_height_index.end() && it->first == key; ++it) {
@@ -66,11 +123,25 @@ Tunnel::~Tunnel()
  */
 void Tunnel::UpdateIndexes()
 {
+	if (!this->laid_route.empty()) {
+		_laid_tunnel_lengths[{tile_n, tile_s}] = static_cast<uint>(this->laid_route.size());
+		_has_laid_tunnels = true;
+		for (size_t i = 0; i < this->laid_route.size(); ++i) {
+			const auto tile = this->laid_route[i];
+			this->route_positions.emplace(tile, i);
+			for (int z : {route_levels.empty() ? int(height) : int(route_levels[i]), route_levels.empty() ? int(height) : int(route_levels[i + 1])}) _bent_tunnels[(uint64_t(z) << 32) | tile.base()] = this;
+		}
+	}
 	if (this->index >= TUNNEL_ID_MAP_LOOKUP) {
 		_tunnel_tile_index_map[this->tile_n] = this->index;
 		_tunnel_tile_index_map[this->tile_s] = this->index;
 	}
 
+	if (!this->laid_route.empty()) return;
+	if (HasTunnelBends(tile_n, tile_s)) {
+		UndergroundAlignment(tile_n, tile_s).Walk([&](TileIndex tile) { _bent_tunnels[(uint64_t(height) << 32) | tile.base()] = this; return true; });
+		return;
+	}
 	_tunnel_axis_height_index.insert({ GetTunnelAxisHeightCacheKey(this), this });
 }
 
@@ -79,8 +150,19 @@ void Tunnel::UpdateIndexes()
  */
 void Tunnel::PreCleanPool()
 {
+	_legacy_tunnel_migration_retries.clear();
+	_underground_reservations = {};
+	_underground_detector_approaches.clear();
+	_unfinished_portals.clear();
+	_buried_tracks.clear();
+	_unfinished_road_portals.clear();
+	_buried_roads.clear();
+	_underground_corners.clear();
+	_laid_tunnel_lengths.clear();
+	_has_laid_tunnels = false;
 	_tunnel_tile_index_map.clear();
 	_tunnel_axis_height_index.clear();
+	_bent_tunnels.clear();
 }
 
 TunnelID GetTunnelIndexByLookup(TileIndex t)
@@ -101,12 +183,12 @@ TileIndex GetOtherTunnelEnd(TileIndex tile)
 	return Tunnel::GetByTile(tile)->GetOtherEnd(tile);
 }
 
-static inline bool IsTunnelInWaySingleAxis(TileIndex tile, int z, IsTunnelInWayFlags flags, bool y_axis, TileIndexDiff tile_diff)
+static inline bool IsTunnelInWaySingleAxis(TileIndex tile, int z, IsTunnelInWayFlags flags, bool y_axis, TileIndexDiff tile_diff, const Tunnel *except)
 {
 	const auto key = GetTunnelAxisHeightCacheKey(tile, z, y_axis);
 	for (auto it = _tunnel_axis_height_index.lower_bound(key); it != _tunnel_axis_height_index.end() && it->first == key; ++it) {
 		const Tunnel *t = it->second;
-		if (t->tile_n > tile || tile > t->tile_s) continue;
+		if (t == except || t->tile_n > tile || tile > t->tile_s) continue;
 
 		if (!t->is_chunnel && (flags & ITIWF_CHUNNEL_ONLY)) {
 			continue;
@@ -126,12 +208,18 @@ static inline bool IsTunnelInWaySingleAxis(TileIndex tile, int z, IsTunnelInWayF
  * Is there a tunnel in the way in any direction?
  * @param tile the tile to search from.
  * @param z the 'z' to search on.
- * @param chunnel_allowed True if chunnel mid-parts are allowed, used when terraforming.
+ * @param flags Tunnel and underground track types to ignore.
+ * @param except A legacy tunnel being replaced at this position, if any.
  * @return true if and only if there is a tunnel.
  */
-bool IsTunnelInWay(TileIndex tile, int z, IsTunnelInWayFlags flags)
+bool IsTunnelInWay(TileIndex tile, int z, IsTunnelInWayFlags flags, const Tunnel *except)
 {
-	return IsTunnelInWaySingleAxis(tile, z, flags, false, 1) || IsTunnelInWaySingleAxis(tile, z, flags, true, TileOffsByDiagDir(DiagDirection::SE));
+	if (!(flags & (ITIWF_IGNORE_BURIED_TRACK | ITIWF_CHUNNEL_ONLY)) && !_buried_tracks.empty() && FindBuriedTile(z, tile) != _buried_tracks.end()) return true;
+	auto it = _bent_tunnels.find((uint64_t(z) << 32) | tile.base());
+	if (it != _bent_tunnels.end() && it->second != except && !(flags & ITIWF_CHUNNEL_ONLY)) return true;
+	if (z < 0 || z > 255) return false;
+	return IsTunnelInWaySingleAxis(tile, z, flags, false, 1, except) ||
+			IsTunnelInWaySingleAxis(tile, z, flags, true, TileOffsByDiagDir(DiagDirection::SE), except);
 }
 
 void SetTunnelSignalStyle(TileIndex t, uint8_t style)

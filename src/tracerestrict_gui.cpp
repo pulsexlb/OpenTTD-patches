@@ -12,6 +12,7 @@
 
 #include "stdafx.h"
 #include "tracerestrict.h"
+#include "underground_rail.h"
 #include "tracerestrict_overtaking.h"
 #include "tracerestrict_backup.h"
 #include "tracerestrict_cmd.h"
@@ -2337,6 +2338,7 @@ EncodedString TraceRestrictPrepareSlotCounterSelectTooltip(StringID base_str, Ve
 /** Main GUI window class */
 class TraceRestrictWindow : public Window {
 	const TileIndex tile;                                                       ///< tile this window is for
+	const int level;
 	const Track track;                                                          ///< track this window is for
 	int selected_instruction = -1;                                              ///< selected instruction index, this is offset by one due to the display of the "start" item
 	Scrollbar *vscroll = nullptr;                                               ///< scrollbar widget
@@ -2377,6 +2379,10 @@ class TraceRestrictWindow : public Window {
 
 	void PostInstructionCommandAtOffset(uint32_t offset, TraceRestrictDoCommandType type, uint32_t value, StringID error_msg, std::string text = {})
 	{
+		if (this->level != INT16_MIN) {
+			Command<Commands::ProgramBuriedSignal>::Post(error_msg, this->tile, this->level, this->track, type, offset, value, std::move(text));
+			return;
+		}
 		Command<Commands::ProgramTracerestrictSignal>::Post(error_msg, this->tile, this->track, type, offset, value, std::move(text));
 	}
 
@@ -2385,9 +2391,23 @@ class TraceRestrictWindow : public Window {
 		this->PostInstructionCommandAtOffset(this->selected_instruction - 1, type, value, error_msg, std::move(text));
 	}
 
+	void PostManagementCommand(StringID error, TraceRestrictMgmtDoCommandType type, TileIndex other_tile = INVALID_TILE,
+			Track other_track = INVALID_TRACK, int16_t other_level = INT16_MIN)
+	{
+		const bool onto = type == TRMDCT_PROG_SHARE_IF_UNMAPPED;
+		if (this->level != INT16_MIN || other_level != INT16_MIN) {
+			Command<Commands::ManageLayeredSignal>::Post(error, onto ? other_tile : this->tile,
+					onto ? other_level : this->level, onto ? other_track : this->track, type,
+					onto ? this->tile : other_tile, onto ? this->level : other_level, onto ? this->track : other_track);
+		} else {
+			Command<Commands::ManageTracerestrictSignal>::Post(error, onto ? other_tile : this->tile,
+					onto ? other_track : this->track, type, onto ? this->tile : other_tile, onto ? this->track : other_track);
+		}
+	}
+
 public:
-	TraceRestrictWindow(WindowDesc &desc, TileIndex tile, Track track)
-			: Window(desc), tile(tile), track(track)
+	TraceRestrictWindow(WindowDesc &desc, TileIndex tile, Track track, int level)
+			: Window(desc), tile(tile), level(level), track(track)
 	{
 		this->invalidation_policy = WindowInvalidationPolicy::QueueSingle;
 		this->CreateNestedTree();
@@ -2397,7 +2417,7 @@ public:
 		this->GetWidget<NWidgetStacked>(TR_WIDGET_SEL_TOP_LEFT_AUX)->SetDisplayedPlane(SZSP_NONE);
 		this->GetWidget<NWidgetStacked>(TR_WIDGET_EXTRA_PANEL_SEL)->SetDisplayedPlane(SZSP_HORIZONTAL);
 		this->current_left_aux_plane = SZSP_NONE;
-		this->FinishInitNested(MakeTraceRestrictRefId(tile, track));
+		this->FinishInitNested(level == INT16_MIN ? MakeTraceRestrictRefId(tile, track) : UINT32_MAX);
 
 		this->ReloadProgramme();
 	}
@@ -2854,7 +2874,7 @@ public:
 			}
 
 			case TR_WIDGET_RESET: {
-				Command<Commands::ManageTracerestrictSignal>::Post(STR_TRACE_RESTRICT_ERROR_CAN_T_RESET_SIGNAL, this->tile, this->track, TRMDCT_PROG_RESET, INVALID_TILE, INVALID_TRACK);
+				this->PostManagementCommand(STR_TRACE_RESTRICT_ERROR_CAN_T_RESET_SIGNAL, TRMDCT_PROG_RESET);
 				break;
 			}
 
@@ -2886,7 +2906,7 @@ public:
 				break;
 
 			case TR_WIDGET_UNSHARE: {
-				Command<Commands::ManageTracerestrictSignal>::Post(STR_TRACE_RESTRICT_ERROR_CAN_T_UNSHARE_PROGRAM, this->tile, this->track, TRMDCT_PROG_UNSHARE, INVALID_TILE, INVALID_TRACK);
+				this->PostManagementCommand(STR_TRACE_RESTRICT_ERROR_CAN_T_UNSHARE_PROGRAM, TRMDCT_PROG_UNSHARE);
 				break;
 			}
 
@@ -2950,12 +2970,16 @@ public:
 			}
 
 			case TR_WIDGET_BACKUP_RESTORE: {
-				Command<Commands::RestoreTracerestrictSignal>::Post(STR_TRACE_RESTRICT_BACKUP_ERROR_CAN_T_RESTORE, this->tile, this->track, this->selected_backup_index);
+				if (this->level != INT16_MIN) {
+					Command<Commands::RestoreLayeredSignal>::Post(STR_TRACE_RESTRICT_BACKUP_ERROR_CAN_T_RESTORE, this->tile, this->level, this->track, this->selected_backup_index);
+				} else {
+					Command<Commands::RestoreTracerestrictSignal>::Post(STR_TRACE_RESTRICT_BACKUP_ERROR_CAN_T_RESTORE, this->tile, this->track, this->selected_backup_index);
+				}
 				break;
 			}
 
 			case TR_WIDGET_BACKUP_CREATE: {
-				Command<Commands::ManageTracerestrictSignal>::Post(STR_TRACE_RESTRICT_BACKUP_ERROR_CAN_T_CREATE_BACKUP, this->tile, this->track, TRMDCT_PROG_CREATE_BACKUP, INVALID_TILE, INVALID_TRACK);
+				this->PostManagementCommand(STR_TRACE_RESTRICT_BACKUP_ERROR_CAN_T_CREATE_BACKUP, TRMDCT_PROG_CREATE_BACKUP);
 				break;
 			}
 		}
@@ -2991,7 +3015,10 @@ public:
 						data.max_occupancy = *try_value;
 					}
 
-					data.follow_up_cmd = { GetTraceRestrictCommandContainer(this->tile, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base()) };
+					if (this->level != INT16_MIN) {
+						using Payload = CmdPayload<Commands::ProgramBuriedSignal>;
+						data.follow_up_cmd = {BaseCommandContainer<Commands::ProgramBuriedSignal>(StringID{0}, this->tile, Payload::Make(this->level, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base(), {}))};
+					} else data.follow_up_cmd = { GetTraceRestrictCommandContainer(this->tile, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base()) };
 					DoCommandP<Commands::CreateTracerestrictSlot>(data, STR_TRACE_RESTRICT_ERROR_SLOT_CAN_T_CREATE, CommandCallback::CreateTraceRestrictSlot);
 				}
 				return;
@@ -3000,7 +3027,10 @@ public:
 				if (type == TRVT_COUNTER_INDEX_INT) {
 					TraceRestrictCreateCounterCmdData data;
 					data.name = std::move(*str);
-					data.follow_up_cmd = { GetTraceRestrictCommandContainer(this->tile, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base()) };
+					if (this->level != INT16_MIN) {
+						using Payload = CmdPayload<Commands::ProgramBuriedSignal>;
+						data.follow_up_cmd = {BaseCommandContainer<Commands::ProgramBuriedSignal>(StringID{0}, this->tile, Payload::Make(this->level, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base(), {}))};
+					} else data.follow_up_cmd = { GetTraceRestrictCommandContainer(this->tile, this->track, TRDCT_MODIFY_ITEM, this->selected_instruction - 1, item.base()) };
 					DoCommandP<Commands::CreateTracerestrictCounter>(data, STR_TRACE_RESTRICT_ERROR_COUNTER_CAN_T_CREATE, CommandCallback::CreateTraceRestrictCounter);
 				}
 				return;
@@ -3084,7 +3114,7 @@ public:
 				this->PostInstructionCommand(TRDCT_MODIFY_DUAL_ITEM, config & 0xFFFF0000u, STR_TRACE_RESTRICT_ERROR_CAN_T_MODIFY_ITEM);
 			} else if (index == 1) {
 				uint speed = config & 0xFFFF;
-				if (speed == 0) speed = GetRailTypeInfo(GetRailTypeByTrack(this->tile, this->track))->max_speed;
+				if (speed == 0 && this->level == INT16_MIN) speed = GetRailTypeInfo(GetRailTypeByTrack(this->tile, this->track))->max_speed;
 				if (speed == 0) speed = 160;
 				this->TraceRestrictShowQueryString(std::to_string(ConvertIntegerValue(TRVT_SPEED, speed, true)), STR_TRACE_RESTRICT_AUTO_SPEED_CAP_CAPTION, 7, CS_NUMERAL, {}, QSM_AUTO_YIELD_SPEED_CAP);
 			}
@@ -3268,62 +3298,51 @@ public:
 	 */
 	void OnPlaceObjectSignal(Point pt, TileIndex source_tile, WidgetID widget, StringID error_message)
 	{
-		if (!IsPlainRailTile(source_tile) && !IsRailTunnelBridgeTile(source_tile)) {
+		const auto buried = _underground_rail_view ? FindBuriedTile(_rail_slice_level, source_tile) : _buried_tracks.end();
+		const bool surface = buried == _buried_tracks.end();
+		if (surface && ((!IsPlainRailTile(source_tile) && !IsRailTunnelBridgeTile(source_tile)) ||
+				(_underground_rail_view && GetTileMaxZ(source_tile) > _rail_slice_level))) {
 			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
 			return;
 		}
 
-		TrackBits trackbits = TrackdirBitsToTrackBits(GetTileTrackdirBits(source_tile, TransportType::Rail, 0));
-		if (trackbits & TRACK_BIT_VERT) { // N-S direction
+		TrackBits trackbits = surface ? TrackdirBitsToTrackBits(GetTileTrackdirBits(source_tile, TransportType::Rail, 0)) : static_cast<TrackBits>(buried->second.bits);
+		if (trackbits & TRACK_BIT_VERT) {
 			trackbits = (_tile_fract_coords.x <= _tile_fract_coords.y) ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
 		}
-
-		if (trackbits & TRACK_BIT_HORZ) { // E-W direction
+		if (trackbits & TRACK_BIT_HORZ) {
 			trackbits = (_tile_fract_coords.x + _tile_fract_coords.y <= 15) ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
 		}
-		Track source_track = FindFirstTrack(trackbits);
-		if (source_track == INVALID_TRACK) {
+		const Track source_track = FindFirstTrack(trackbits);
+		if (!IsValidTrack(source_track)) {
 			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
 			return;
 		}
 
-		if (IsTileType(source_tile, TileType::Railway)) {
-			if (!HasTrack(source_tile, source_track)) {
-				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
-				return;
-			}
-
-			if (!HasSignalOnTrack(source_tile, source_track)) {
-				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
-				return;
-			}
-		} else {
-			if (!HasTrack(GetTunnelBridgeTrackBits(source_tile), source_track)) {
-				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
-				return;
-			}
-
-			if (!IsTunnelBridgeWithSignalSimulation(source_tile) || !HasTrack(GetAcrossTunnelBridgeTrackBits(source_tile), source_track)) {
-				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
-				return;
-			}
+		const bool has_signal = !surface ? HasBit(buried->second.signals | (buried->second.signals >> 8), source_track) :
+				IsPlainRailTile(source_tile) ? HasSignalOnTrack(source_tile, source_track) :
+				IsTunnelBridgeWithSignalSimulation(source_tile) && HasTrack(GetAcrossTunnelBridgeTrackBits(source_tile), source_track);
+		if (!has_signal) {
+			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
+			return;
 		}
+		const int16_t level = surface ? INT16_MIN : buried->second.level;
 
 		switch (widget) {
 			case TR_WIDGET_COPY:
-				Command<Commands::ManageTracerestrictSignal>::Post(STR_TRACE_RESTRICT_ERROR_CAN_T_COPY_PROGRAM, this->tile, this->track, TRMDCT_PROG_COPY, source_tile, source_track);
+				this->PostManagementCommand(STR_TRACE_RESTRICT_ERROR_CAN_T_COPY_PROGRAM, TRMDCT_PROG_COPY, source_tile, source_track, level);
 				break;
 
 			case TR_WIDGET_COPY_APPEND:
-				Command<Commands::ManageTracerestrictSignal>::Post(STR_TRACE_RESTRICT_ERROR_CAN_T_COPY_APPEND_PROGRAM, this->tile, this->track, TRMDCT_PROG_COPY_APPEND, source_tile, source_track);
+				this->PostManagementCommand(STR_TRACE_RESTRICT_ERROR_CAN_T_COPY_APPEND_PROGRAM, TRMDCT_PROG_COPY_APPEND, source_tile, source_track, level);
 				break;
 
 			case TR_WIDGET_SHARE:
-				Command<Commands::ManageTracerestrictSignal>::Post(STR_TRACE_RESTRICT_ERROR_CAN_T_SHARE_PROGRAM, this->tile, this->track, TRMDCT_PROG_SHARE, source_tile, source_track);
+				this->PostManagementCommand(STR_TRACE_RESTRICT_ERROR_CAN_T_SHARE_PROGRAM, TRMDCT_PROG_SHARE, source_tile, source_track, level);
 				break;
 
 			case TR_WIDGET_SHARE_ONTO:
-				Command<Commands::ManageTracerestrictSignal>::Post(STR_TRACE_RESTRICT_ERROR_CAN_T_SHARE_PROGRAM, source_tile, source_track, TRMDCT_PROG_SHARE_IF_UNMAPPED, this->tile, this->track);
+				this->PostManagementCommand(STR_TRACE_RESTRICT_ERROR_CAN_T_SHARE_PROGRAM, TRMDCT_PROG_SHARE_IF_UNMAPPED, source_tile, source_track, level);
 				break;
 
 			default:
@@ -3341,6 +3360,24 @@ public:
 		if (GetTraceRestrictTypeProperties(item).value_type != TRVT_ORDER) return;
 
 		bool stations_only = (item.GetType() == TRIT_COND_LAST_STATION);
+		const auto rail = _underground_rail_view ? FindBuriedTile(_rail_slice_level, tile) : _buried_tracks.end();
+		if (rail != _buried_tracks.end()) {
+			if (rail->second.facility == UINT16_MAX) return;
+			const StationID id{rail->second.facility};
+			const auto *facility = BaseStation::GetIfValid(id);
+			if (facility == nullptr) return;
+			const bool waypoint = Waypoint::IsExpected(facility);
+			if (stations_only && waypoint) return;
+			if (!IsInfraUsageAllowed(VehicleType::Train, _local_company, static_cast<Owner>(rail->second.owner))) {
+				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_AREA_IS_OWNED_BY_ANOTHER), WarningLevel::Info);
+				return;
+			}
+			item.SetValue(id);
+			item.SetAuxField(waypoint ? TROCAF_WAYPOINT : TROCAF_STATION);
+			this->PostInstructionCommand(TRDCT_MODIFY_ITEM, item.base(), STR_TRACE_RESTRICT_ERROR_CAN_T_MODIFY_ITEM);
+			return;
+		}
+		if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) return;
 
 		if (IsDepotTypeTile(tile, TransportType::Rail)) {
 			if (stations_only) return;
@@ -3376,32 +3413,48 @@ public:
 	 */
 	void OnPlaceObjectSignalTileValue(Point pt, TileIndex tile, WidgetID widget, StringID error_message)
 	{
-		TraceRestrictInstructionItem item = this->GetSelected().instruction;
-		TraceRestrictValueType val_type = GetTraceRestrictTypeProperties(item).value_type;
-		if (val_type != TRVT_TILE_INDEX && val_type != TRVT_TILE_INDEX_THROUGH) return;
-
-		if (!IsInfraTileUsageAllowed(VehicleType::Train, _local_company, tile)) {
+		const auto item = this->GetSelected().instruction;
+		if (item.GetType() != TRIT_COND_PBS_ENTRY_SIGNAL || item.GetAuxField() == TRPESAF_RES_END_TILE) return;
+		const auto buried = _underground_rail_view ? FindBuriedTile(_rail_slice_level, tile) : _buried_tracks.end();
+		const bool surface = buried == _buried_tracks.end();
+		if ((surface && !IsInfraTileUsageAllowed(VehicleType::Train, _local_company, tile)) ||
+				(!surface && Owner{buried->second.owner} != _local_company)) {
 			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_AREA_IS_OWNED_BY_ANOTHER), WarningLevel::Info);
 			return;
 		}
 
-		if (IsRailDepotTile(tile)) {
-			/* OK */
-		} else if (IsTileType(tile, TileType::TunnelBridge) && IsTunnelBridgeWithSignalSimulation(tile)) {
-			/* OK */
-		} else {
-			if (!IsPlainRailTile(tile)) {
-				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
-				return;
-			}
+		if (surface && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) return;
+		if (surface && IsRailDepotTile(tile)) {
+			this->PostInstructionCommand(TRDCT_MODIFY_DUAL_ITEM, tile.base(), error_message);
+			return;
+		}
 
-			if (GetPresentSignals(tile) == 0) {
-				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
-				return;
+		Trackdir selected = INVALID_TRACKDIR;
+		int best_distance = INT_MAX;
+		if (surface && IsRailTunnelBridgeTile(tile) && IsTunnelBridgeSignalSimulationExit(tile) && IsTunnelBridgeEffectivelyPBS(tile)) {
+			selected = GetTunnelBridgeExitTrackdir(tile);
+		} else if (!surface || IsPlainRailTile(tile)) {
+			for (Trackdir direction : SetTrackdirBitIterator(surface ?
+					GetTileTrackdirBits(tile, TransportType::Rail, 0) : TrackdirBits{buried->second.signals})) {
+				if (surface && !HasPbsSignalOnTrackdir(tile, direction)) continue;
+				const auto track = TrackdirToTrack(direction);
+				const auto style = surface ? GetSignalStyle(tile, track) : buried->second.signal_styles[track];
+				uint x, y, z;
+				GetSignalXYZByTrackdir(tile, direction, HasBit(_signal_style_masks.signal_opposite_side, style), x, y, z);
+				const int distance = abs(int(x) - pt.x) + abs(int(y) - pt.y);
+				if (distance < best_distance) {
+					best_distance = distance;
+					selected = direction;
+				}
 			}
 		}
 
-		this->PostInstructionCommand(TRDCT_MODIFY_DUAL_ITEM, tile.base(), STR_TRACE_RESTRICT_ERROR_CAN_T_MODIFY_ITEM);
+		if (selected == INVALID_TRACKDIR) {
+			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
+			return;
+		}
+		const auto value = EncodeTraceRestrictPreviousSignal(selected, surface ? INT16_MIN : buried->second.level);
+		this->PostInstructionCommand(TRDCT_SET_PREVIOUS_SIGNAL, tile.base(), error_message, std::to_string(value));
 	}
 
 	/**
@@ -3700,6 +3753,7 @@ public:
 
 	bool IsNewGRFInspectable() const override
 	{
+		if (this->level != INT16_MIN) return false;
 		return true;
 	}
 
@@ -3738,6 +3792,10 @@ private:
 	 */
 	const TraceRestrictProgram *GetProgram() const
 	{
+		if (this->level != INT16_MIN) {
+			const auto rail = _buried_tracks.find({this->level, this->tile});
+			return rail == _buried_tracks.end() ? nullptr : GetBuriedSignalProgram(rail->second, this->track);
+		}
 		return GetTraceRestrictProgram(MakeTraceRestrictRefId(this->tile, this->track), false);
 	}
 
@@ -3792,6 +3850,10 @@ private:
 	 */
 	Owner GetOwner() const
 	{
+		if (this->level != INT16_MIN) {
+			const auto rail = _buried_tracks.find({this->level, this->tile});
+			return rail == _buried_tracks.end() ? OWNER_NONE : static_cast<Owner>(rail->second.owner);
+		}
 		return GetTileOwner(this->tile);
 	}
 
@@ -4689,13 +4751,18 @@ static WindowDesc _program_desc(__FILE__, __LINE__,
 /**
  * Show or create program window for given @p tile and @p track
  */
-void ShowTraceRestrictProgramWindow(TileIndex tile, Track track)
+void ShowTraceRestrictProgramWindow(TileIndex tile, Track track, int level)
 {
+	if (level != INT16_MIN) {
+		CloseWindowById(WindowClass::TraceRestrict, -1);
+		new TraceRestrictWindow(_program_desc, tile, track, level);
+		return;
+	}
 	if (BringWindowToFrontById(WindowClass::TraceRestrict, MakeTraceRestrictRefId(tile, track)) != nullptr) {
 		return;
 	}
 
-	new TraceRestrictWindow(_program_desc, tile, track);
+	new TraceRestrictWindow(_program_desc, tile, track, level);
 }
 
 /** Slot GUI widget IDs */

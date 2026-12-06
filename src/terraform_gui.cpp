@@ -8,6 +8,9 @@
 /** @file terraform_gui.cpp GUI related to terraforming the map. */
 
 #include "stdafx.h"
+#include "tilearea_type.h"
+#include "error.h"
+#include "station_cmd.h"
 #include "core/backup_type.hpp"
 #include "clear_map.h"
 #include "company_func.h"
@@ -40,6 +43,9 @@
 #include "road_gui.h"
 #include "town.h"
 #include "terraform_cmd.h"
+#include "underground_rail.h"
+#include "underground_road.h"
+#include "tunnelbridge_cmd.h"
 #include "dropdown_common_type.h"
 #include "dropdown_func.h"
 #include "core/geometry_func.hpp"
@@ -174,9 +180,12 @@ static bool IsQueryConfirmImportantStructureInArea(TileIndex start_tile, TileInd
 
 static CommandContainer<Commands::ClearArea> _demolish_area_command;
 
+static std::optional<CommandContainer<Commands::ClearBuriedArea>> _buried_demolish_command;
+
 static void DemolishAreaConfirmationCallback(Window *, bool confirmed) {
 	if (confirmed) {
-		DoCommandPContainer(_demolish_area_command);
+		if (_buried_demolish_command) DoCommandPContainer(*_buried_demolish_command);
+		else DoCommandPContainer(_demolish_area_command);
 	}
 }
 
@@ -258,8 +267,38 @@ static void PlaceRoughGround(TileIndex end, TileIndex start, bool remove)
  */
 bool GUIPlaceProcDragXY(ViewportDragDropSelectionProcess proc, TileIndex start_tile, TileIndex end_tile)
 {
+	if (_underground_rail_view && IsValidTile(start_tile) && GetTileMaxZ(start_tile) > _rail_slice_level &&
+			(proc == DDSP_RAISE_AND_LEVEL_AREA || proc == DDSP_LOWER_AND_LEVEL_AREA || proc == DDSP_LEVEL_AREA)) {
+		const LevelMode mode = proc == DDSP_LEVEL_AREA ? LevelMode::Level : proc == DDSP_RAISE_AND_LEVEL_AREA ? LevelMode::Raise : LevelMode::Lower;
+		return Command<Commands::LevelUnderground>::Post(STR_UNDERGROUND_GRADE_ERROR, end_tile, start_tile, _ctrl_pressed, mode, _rail_slice_level);
+	}
 	switch (proc) {
 		case DDSP_DEMOLISH_AREA: {
+			_buried_demolish_command.reset();
+			if (_underground_rail_view) {
+				bool buried = false, surface = false, confirm = false;
+				for (OrthogonalOrDiagonalTileIterator it(start_tile, end_tile, _ctrl_pressed); *it != INVALID_TILE; ++it) {
+					if (int(GetTileMaxZ(*it)) <= _rail_slice_level) { surface = true; continue; }
+					buried = true;
+					const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, *it).second, *it);
+					if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX) confirm = true;
+					const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, *it).second, *it);
+					if (road != _buried_roads.end() && road->second.facility != UINT16_MAX) confirm = true;
+				}
+				if (buried && surface) {
+					ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_CLEAR_THIS_AREA), GetEncodedString(STR_UNDERGROUND_CLEAR_MIXED), WarningLevel::Error);
+					return false;
+				}
+				if (buried) {
+					_buried_demolish_command.emplace(STR_ERROR_CAN_T_CLEAR_THIS_AREA, end_tile, CmdPayload<Commands::ClearBuriedArea>::Make(start_tile, _rail_slice_level, _ctrl_pressed), CommandCallback::PlaySound_EXPLOSION);
+					if (!_shift_pressed && confirm && _settings_client.gui.demolish_confirm_mode == DCM_INDUSTRY_RAIL_STATION) {
+						ShowQuery(GetEncodedString(STR_QUERY_CLEAR_AREA_CAPTION), GetEncodedString(STR_CLEAR_AREA_CONFIRMATION_TEXT), nullptr, DemolishAreaConfirmationCallback);
+					} else {
+						DemolishAreaConfirmationCallback(nullptr, true);
+					}
+					return true;
+				}
+			}
 			_demolish_area_command = CommandContainer<Commands::ClearArea>(STR_ERROR_CAN_T_CLEAR_THIS_AREA, end_tile,
 					CmdPayload<Commands::ClearArea>::Make(start_tile, _ctrl_pressed), CommandCallback::PlaySound_EXPLOSION);
 
@@ -383,16 +422,15 @@ struct TerraformToolbarWindow : Window {
 		}
 	}
 
-	void OnPlaceObject([[maybe_unused]] Point pt, TileIndex tile) override
+	void OnPlaceObject(Point pt, TileIndex tile) override
 	{
 		switch (this->last_user_action) {
-			case WID_TT_LOWER_LAND: // Lower land button
-				VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_LOWER_AND_LEVEL_AREA);
+			case WID_TT_LOWER_LAND:
+			case WID_TT_RAISE_LAND: {
+				const bool raise = this->last_user_action == WID_TT_RAISE_LAND;
+				VpStartPlaceSizing(tile, VPM_X_AND_Y, raise ? DDSP_RAISE_AND_LEVEL_AREA : DDSP_LOWER_AND_LEVEL_AREA);
 				break;
-
-			case WID_TT_RAISE_LAND: // Raise land button
-				VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_RAISE_AND_LEVEL_AREA);
-				break;
+			}
 
 			case WID_TT_LEVEL_LAND: // Level land button
 				VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_LEVEL_AREA);

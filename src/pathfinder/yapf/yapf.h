@@ -11,6 +11,7 @@
 #define YAPF_H
 
 #include "../../direction_type.h"
+#include "../../waypoint_func.h"
 #include "../../track_type.h"
 #include "../../vehicle_type.h"
 #include "../../ship.h"
@@ -96,6 +97,13 @@ Track YapfTrainCoupleTrack(const Train *v, bool dont_reserve, Train **couple_tar
 FindDepotData YapfRoadVehicleFindNearestDepot(const RoadVehicle *v, int max_penalty);
 
 /**
+ * Find the nearest depot from an explicit surface origin. Used when a buried
+ * road vehicle resumes on the tile beyond a portal; the vehicle's own tile is
+ * a buried road with no surface trackdir to start YAPF from.
+ */
+FindDepotData YapfRoadVehicleFindNearestDepotFrom(const RoadVehicle *v, TileIndex tile, Trackdir td, int max_penalty);
+
+/**
  * Used when user sends train to the nearest depot or if train needs servicing using YAPF.
  * @param v            train that needs to go to some depot
  * @param max_distance max distance (int pathfinder penalty) from the current train position
@@ -103,6 +111,7 @@ FindDepotData YapfRoadVehicleFindNearestDepot(const RoadVehicle *v, int max_pena
  *                     was reached and no depot was seen)
  * @return             the data about the depot
  */
+FindDepotData YapfTrainFindDepotFrom(const Train *v, TileIndex tile, Trackdir td, int max_cost);
 FindDepotData YapfTrainFindNearestDepot(const Train *v, int max_distance);
 
 /**
@@ -110,7 +119,7 @@ FindDepotData YapfTrainFindNearestDepot(const Train *v, int max_distance);
  * @param v the train leaving the station
  * @return true if reversing is better
  */
-bool YapfTrainCheckReverse(const Train *v);
+bool YapfTrainCheckReverse(const Train *v, bool station_departure = false);
 
 bool YapfTrainCheckDepotReverse(const Train *v, TileIndex forward_depot, TileIndex reverse_depot);
 
@@ -159,6 +168,7 @@ struct YapfRailRoute {
 	uint nodes = 0;
 	int cost = -1;
 	std::vector<YapfRailRouteStep> path;
+	int destination_cost = -1; ///< Native best cost when the destination was reached, even if a reversal prevents directed path export.
 };
 
 using YapfRailRouteFilter = std::function<bool(TileIndex, Trackdir)>;

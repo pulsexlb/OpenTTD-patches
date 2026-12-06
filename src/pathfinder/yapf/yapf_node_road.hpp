@@ -21,12 +21,23 @@ struct CYapfRoadNode : CYapfNodeT<CYapfNodeKeyExitDir, CYapfRoadNode> {
 
 	TileIndex segment_last_tile;
 	Trackdir segment_last_td;
+	/** Buried section crossed to reach segment_last_tile, INVALID_TILE when none.
+	 * The buried route is one edge in YAPF: its interior is never expanded. */
+	TileIndex buried_entrance = INVALID_TILE;
+	TileIndex buried_exit = INVALID_TILE;
+	uint16_t buried_distance = 0;
+	/** The buried section ends on its destination: the node stands on a buried stop tile. */
+	bool buried_goal = false;
 
 	void Set(CYapfRoadNode *parent, TileIndex tile, Trackdir td, bool is_choice)
 	{
 		this->base::Set(parent, tile, td, is_choice);
 		this->segment_last_tile = tile;
 		this->segment_last_td = td;
+		this->buried_entrance = INVALID_TILE;
+		this->buried_exit = INVALID_TILE;
+		this->buried_distance = 0;
+		this->buried_goal = false;
 	}
 };
 

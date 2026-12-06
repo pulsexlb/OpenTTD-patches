@@ -240,6 +240,7 @@ void RVTransportGetCarriedVehicles(const Vehicle *carrier, std::vector<const Veh
  * Weight in tonnes of the road vehicles this carrier holds. Added to the carrier's own weight by
  * GroundVehicle::CargoChanged(), so that accelerating, climbing and braking account for them.
  */
+void RVTransportSetVehicleTick(bool active);
 uint32_t RVTransportGetCarriedWeightTonnes(const Vehicle *carrier);
 
 /**

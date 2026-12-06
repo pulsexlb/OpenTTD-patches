@@ -1,3 +1,5 @@
+#include "tunnelbridge_cmd.h"
+#include "underground_reservation.h"
 #include "rail_cmd.h"
 #include "station_cmd.h"
 #include "station_map.h"

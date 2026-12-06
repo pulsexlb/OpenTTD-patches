@@ -31,6 +31,14 @@ enum class StationNaming : uint8_t {
 
 StringID GenerateStationName(Station *st, TileIndex tile, StationNaming name_class, bool force_change = false);
 
+CommandCost FindAdjacentUndergroundStation(TileArea area, int level, CompanyID company, Station *&st);
+
+DEF_CMD_TUPLE(Commands::ClearBuriedArea, CmdClearBuriedArea, {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, bool>)
+DEF_CMD_TUPLE(Commands::BuriedRailDepot, CmdBuriedRailDepot, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, DiagDirection, RailType>)
+DEF_CMD_TUPLE(Commands::RemoveBuriedFacility, CmdRemoveBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool, TileIndex, bool>)
+DEF_CMD_TUPLE(Commands::BuriedFacility, CmdBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, Axis, StationClassID, uint16_t, RailType, StationID, bool>)
+DEF_CMD_TUPLE   (Commands::BridgePlatform, CmdBridgePlatform, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, StationID, bool, StationClassID, uint16_t, uint8_t>)
+DEF_CMD_TUPLE   (Commands::BridgeRoadStop, CmdBridgeRoadStop, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, RoadStopType, StationID, bool>)
 DEF_CMD_TUPLE   (Commands::BuildDock,                      CmdBuildDock,                       CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<StationID, bool>)
 DEF_CMD_TUPLE   (Commands::BuildRailStation,               CmdBuildRailStation, CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<RailType, Axis, uint8_t, uint8_t, StationClassID, uint16_t, StationID, bool>)
 DEF_CMD_TUPLE   (Commands::RemoveFromRailStation,          CmdRemoveFromRailStation,                 {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, bool>)

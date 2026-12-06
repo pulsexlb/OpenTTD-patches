@@ -419,6 +419,24 @@ void RVTransportGetCarriedVehicles(const Vehicle *carrier, std::vector<const Veh
 	}
 }
 
+/* Within a vehicle tick the pool can be large, while the number of carried parts is
+ * usually small. Cache only candidate IDs; ownership, flags and weight are read live. */
+static bool _collect_carried_parts = false;
+static bool _carried_parts_current = false;
+static std::vector<VehicleID> _carried_parts;
+
+void RVTransportSetVehicleTick(bool active)
+{
+	_collect_carried_parts = active;
+	_carried_parts_current = false;
+}
+
+static void RVTransportMarkCarried(Vehicle *v)
+{
+	v->rv_transport_flags |= RVTF_TRANSPORTED;
+	_carried_parts_current = false;
+}
+
 /** Weight in tonnes of the vehicles this carrier holds. */
 uint32_t RVTransportGetCarriedWeightTonnes(const Vehicle *carrier)
 {
@@ -433,14 +451,23 @@ uint32_t RVTransportGetCarriedWeightTonnes(const Vehicle *carrier)
 	}
 	/* Before the post-load rebuild: one pool scan. This window is load-only. */
 	uint32_t weight = 0;
-	for (const Vehicle *v : Vehicle::Iterate()) {
-		if ((v->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) == 0) continue;
-		if (!RVTransportIsOnCarrier(carrier, v)) continue;
-		/* Every member carries the weight it occupies on its host part: a road vehicle the whole
-		 * weight on its front, a train the weight of its carriage on each carriage's first
-		 * vehicle (the rest of the chain records none), so summing every member gives the total. */
-		weight += v->transported_weight;
+	auto accumulate = [&](const Vehicle *v) {
+		if (v != nullptr && (v->rv_transport_flags & RVTF_TRANSPORTED) != 0 && RVTransportIsOnCarrier(carrier, v)) {
+			weight += v->transported_weight;
+		}
+	};
+	if (!_collect_carried_parts) {
+		for (const Vehicle *v : Vehicle::Iterate()) accumulate(v);
+		return weight;
 	}
+	if (!_carried_parts_current) {
+		_carried_parts.clear();
+		for (const Vehicle *v : Vehicle::Iterate()) {
+			if ((v->rv_transport_flags & RVTF_TRANSPORTED) != 0) _carried_parts.push_back(v->index);
+		}
+		_carried_parts_current = true;
+	}
+	for (VehicleID id : _carried_parts) accumulate(Vehicle::GetIfValid(id));
 	return weight;
 }
 
@@ -966,7 +993,7 @@ bool RVTransportAttach(Vehicle *carrier, Vehicle *part, Vehicle *rv, bool force)
 		for (Vehicle *u = rv->First(); u != nullptr; u = u->Next(), i++) {
 			const bool distributed = !carriage_hosts.empty();
 			const Vehicle *host = distributed ? carriage_hosts[i] : part;
-			u->rv_transport_flags |= RVTF_TRANSPORTED;
+			RVTransportMarkCarried(u);
 			u->transported_by = carrier->index;
 			/* The station it is loaded at: the vehicle transport fee is charged on the direct distance
 			 * from there to the station it is put down at again. A waiting vehicle is always at the
@@ -1073,6 +1100,8 @@ void CollectFreeRoadStopTiles(const Station *st, Vehicle *rv, std::vector<RVTran
 			if (GetRoadStopType(t) != wanted) continue;
 			RoadStop *rs = RoadStop::GetByTile(t, wanted);
 			if (rs == nullptr) continue;
+			/* A stop on a bridge deck is reached differently; a vehicle cannot be put down there. */
+			if (rs->IsDeckStop()) continue;
 
 			for (DiagDirection dd = DiagDirection::Begin; dd < DiagDirection::End; dd++) {
 				TileIndex next = TileAddByDiagDir(t, dd);
@@ -1873,7 +1902,7 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 				 * it somewhere it cannot move from, and retry later. */
 				size_t i = 0;
 				for (Vehicle *u = v->First(); u != nullptr; u = u->Next(), i++) {
-					u->rv_transport_flags |= RVTF_TRANSPORTED;
+					RVTransportMarkCarried(u);
 					u->transported_by = carrier->index;
 					RVTransportLinkCarried(u, snap_hosts[i], snap_weights[i]);
 					u->transported_from = transported_from;
@@ -1968,7 +1997,7 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 			 * it half placed (its room was checked above, so this should not happen). */
 			for (Vehicle *u = v->First(); u != nullptr; u = u->Next()) {
 				u->rv_transport_flags &= ~(RVTF_TRANSPORTED | RVTF_PLACED_HELD);
-				u->rv_transport_flags |= RVTF_TRANSPORTED;
+				RVTransportMarkCarried(u);
 				u->transported_by = carrier->index;
 				RVTransportLinkCarried(u, host_part, carried_weight);
 				u->transported_from = transported_from;

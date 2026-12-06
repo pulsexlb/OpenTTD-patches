@@ -20,6 +20,7 @@
 #include "tbtr_template_vehicle_cmd.h"
 #include "timetable_cmd.h"
 #include "tunnelbridge_cmd.h"
+#include "underground_road_cmd.h"
 #include "vehicle_cmd.h"
 #include "waypoint_cmd.h"
 
@@ -136,6 +137,8 @@ DEF_CB_RES_TILE(BuildDocks)
 DEF_CB_RES_TILE(FoundTown)
 DEF_CB_RES_TILE(BuildRoadTunnel)
 DEF_CB_RES_TILE(BuildRailTunnel)
+DEF_CB_RES_TILE_TUPLE(BuildUndergroundPortal, Commands::UndergroundPortal)
+DEF_CB_RES_TILE_TUPLE(BuildRoadUndergroundPortal, Commands::RoadUndergroundPortal)
 DEF_CB_RES_TILE(BuildWagon)
 DEF_CB_RES_TILE_TUPLE(RoadDepot, Commands::BuildRoadDepot)
 DEF_CB_RES_TILE_TUPLE(RailDepot, Commands::BuildRailDepot)

@@ -121,7 +121,29 @@ void DemoBuild()
     _settings_game.vehicle.never_expire_vehicles = true;
     _settings_game.difficulty.vehicle_breakdowns = static_cast<VehicleBreakdowns>(0);
     _pause_mode = {};
-    for (uint x=6;x<=245;x++) DemoRail(x,40,TRACK_X);
+    const bool portal_test = std::getenv("PXP_YIELD_PORTAL") != nullptr;
+    const bool bridge_test = std::getenv("PXP_YIELD_RAIL_BRIDGE") != nullptr;
+    for (uint x = 6; x <= 245; ++x) {
+        if ((!portal_test || x < 84 || x > 89) && (!bridge_test || x < 82 || x > 87)) DemoRail(x,40,TRACK_X);
+    }
+    if (bridge_test) {
+        DemoRequire(CmdBuildBridge(DoCommandFlag::Execute, TileXY(87, 40), TileXY(82, 40), TransportType::Rail,
+            0, RAILTYPE_RAIL, BuildBridgeFlags::None), "shared automatic-yield bridge");
+        for (uint x : {81u, 88u}) {
+            const TileIndex tile = TileXY(x, 40);
+            DemoRequire(CmdBuildSingleSignal(DoCommandFlag::Execute, tile, TRACK_X, SignalType::Path,
+                SignalVariant::Electric, 0, 1, BuildSignalFlags::None, {}, 0, SignalOnTrack(TRACK_X)), "both approach signal faces");
+            SetSignalAlwaysReserveThrough(tile, TRACK_X, true);
+        }
+    }
+    if (portal_test) {
+        const int16_t z = GetTileZ(TileXY(84,40));
+        for (int x = 85; x <= 89; ++x) for (int y = 38; y <= 42; ++y) SetTileHeight(TileXY(x,y), z + 1);
+        const auto flag = DoCommandFlag::Execute;
+        for (int x : {84, 89}) DemoRequire(CmdUndergroundPortal(flag, TileXY(x,40), RAILTYPE_RAIL, INT16_MIN), "layered portal");
+        DemoRequire(CmdBuriedTrack(flag, TileXY(86,40), TileXY(86,40), RAILTYPE_RAIL, TRACK_LEFT, z, false), "buried turnout");
+        DemoRequire(CmdBuriedTrack(flag, TileXY(88,40), TileXY(85,40), RAILTYPE_RAIL, TRACK_X, z, false), "buried main");
+    }
     DemoRail(50,40,TRACK_RIGHT); DemoRail(50,41,TRACK_Y); DemoRail(50,42,TRACK_LEFT);
     for(uint x=51;x<80;x++) DemoRail(x,42,TRACK_X);
     DemoRail(80,42,TRACK_UPPER); DemoRail(80,41,TRACK_Y); DemoRail(80,40,TRACK_LOWER);
@@ -269,9 +291,11 @@ void StockFullTick();
 void TopologyTick();
 void OccupiedTick();
 void MixedTick();
+void ApproachLanesTick(std::string_view mode);
 void AutoYieldDemoTick() {
  if(const char *mode=std::getenv("PXP_STRICT");mode && std::string_view(mode).starts_with("mixed-")){if(!HasModalProgress()&&!_generating_world)MixedTick();return;}
  if(HasModalProgress() || _generating_world)return;
+ if(const char *mode=std::getenv("PXP_STRICT");mode && std::string_view(mode).starts_with("approach-lanes-")){ApproachLanesTick(mode);return;}
  if(const char *mode=std::getenv("PXP_STRICT");mode && std::string_view(mode).starts_with("occupied-")){OccupiedTick();return;}
  if(const char *mode=std::getenv("PXP_STRICT");mode && std::string_view(mode).starts_with("topology-")){TopologyTick();return;}
  if(const char *mode=std::getenv("PXP_STRICT");mode && std::string_view(mode).starts_with("stock-full-")){StockFullTick();return;}
@@ -291,6 +315,7 @@ void AutoYieldDemoTick() {
 #include "topology.inc"
 #include "occupied.inc"
 #include "mixed.inc"
+#include "approach_lanes.inc"
 
 void EmergencyStrictTick() {
  static uint n=0, stopped_ticks=0, pass_stopped_ticks=0, second_pass_stopped_ticks=0, third_pass_stopped_ticks=0, express_min=UINT_MAX;
@@ -347,6 +372,13 @@ void EmergencyStrictTick() {
    if(consecutive)exact(third,250);
   }
  }
+ static bool entered_portal[2]{};
+ if (std::getenv("PXP_YIELD_PORTAL") != nullptr && demo_fast && demo_slow) {
+  for (int i = 0; i < 2; ++i) {
+   const Train *train = i == 0 ? demo_slow : demo_fast;
+   entered_portal[i] |= train->GetMovingFront()->vehstatus.Test(VehState::Hidden) && _underground_reservations.Claims().contains(train->index);
+  }
+ }
  n++;demo_tick=n;
  if(raw_mode=="normal-free-first"&&std::getenv("PXP_STRICT_DEBUG"))_debug_levels[size_t(DebugLevelID::yapf)]=n>=900&&n<1700?7:0;
  if(mode=="reroute"&&std::getenv("PXP_STRICT_DEBUG"))_debug_levels[size_t(DebugLevelID::yapf)]=7;
@@ -362,7 +394,15 @@ void EmergencyStrictTick() {
   * slow train can finish braking before the express passes its held exit. */
  const bool exact_grf=std::getenv("PXP_GRF_EXACT")!=nullptr;
  const bool realistic_braking=_settings_game.vehicle.train_braking_model==TBM_REALISTIC;
- if(!reload && n==((distant_scenario||mode=="normal-free-first")?400u:mode=="tail"?680u:raw_mode=="grf-160-250"?(realistic_braking?500u:300u):exact_grf?(realistic_braking?850u:700u):700u))DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,demo_fast->index,true),"start express");
+ static bool started_tail_express = false;
+ const bool start_express = mode == "tail" ?
+     !started_tail_express && demo_slow->GetMovingFront()->x_pos >= 34 * TILE_SIZE + TILE_SIZE / 2 :
+     n == ((distant_scenario || mode == "normal-free-first") ? 400u : raw_mode == "grf-160-250" ? (realistic_braking ? 500u : 300u) :
+     exact_grf ? (realistic_braking ? 850u : 700u) : 700u);
+ if (!reload && start_express) {
+  DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,demo_fast->index,true),"start express");
+  if (mode == "tail") started_tail_express = true;
+ }
  if(second&&((!distant_scenario&&!reload&&n==(exact_grf?1000u:850u))||(distant_scenario&&second->vehstatus.Test(VehState::Stopped)&&TileY(demo_fast->tile)==40&&TileX(demo_fast->tile)>=54)))DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,second->index,true),"start second express");
  if(third&&!reload&&n==1150)DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,third->index,true),"start third express");
  if(exact_grf&&demo_fast&&TileY(demo_fast->tile)==40&&TileX(demo_fast->tile)>=45&&TileX(demo_fast->tile)<=90)express_min=std::min<uint>(express_min,demo_fast->cur_speed);
@@ -457,6 +497,11 @@ void EmergencyStrictTick() {
   if(exact_grf&&mode=="basic"&&express_min==0){fprintf(demo_log,"FAIL isolated express stopped on main\n");exit(115);}
   for(auto*s:TraceRestrictSlot::Iterate())if(s->automatic_yield_area && !s->occupants.empty()){fprintf(demo_log,"FAIL leaked internal slot\n");exit(37);}
   if(distant_scenario&&!far_resumed){fprintf(demo_log,"FAIL missing far resume\n");exit(41);}
+  if (std::getenv("PXP_YIELD_PORTAL") != nullptr) { assert(entered_portal[0] && entered_portal[1] && demo_slow->GetMovingBack()->x_pos >= 91 * TILE_SIZE && demo_fast->GetMovingBack()->x_pos >= 91 * TILE_SIZE); }
+  if (std::getenv("PXP_YIELD_RAIL_BRIDGE") != nullptr) {
+   assert(demo_slow->GetMovingBack()->x_pos >= 88 * TILE_SIZE && demo_fast->GetMovingBack()->x_pos >= 88 * TILE_SIZE);
+   assert(!HasAcrossTunnelBridgeReservation(TileXY(82,40)) && !HasAcrossTunnelBridgeReservation(TileXY(87,40)));
+  }
   fprintf(demo_log,"STRICT PASS mode=%s entered=%u stopped=%u hold_ticks=%u main_pass=%u released=1 slots_released=1 reload=%u conflict=%u pass_while_stopped=%u second_pass_while_stopped=%u third_pass_while_stopped=%u express_min=%u\n",std::string(distant_scenario?raw_mode:mode).c_str(),entered,stopped,stopped_ticks,main_pass,reload,conflict,pass_stopped_ticks,second_pass_stopped_ticks,third_pass_stopped_ticks,express_min);fflush(demo_log);_exit_game=true;
  }
  if(n>15000){fprintf(demo_log,"FAIL timeout\n");fflush(demo_log);exit(38);}

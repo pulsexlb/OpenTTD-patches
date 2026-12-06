@@ -64,6 +64,7 @@
 #include "engine_override.h"
 #include "core/random_func.hpp"
 #include "rail_gui.h"
+#include "underground_rail.h"
 #include "road_gui.h"
 #include "core/backup_type.hpp"
 #include "hotkeys.h"
@@ -94,6 +95,7 @@
 #include "debug_desync.h"
 #include "event_logs.h"
 #include "worker_thread.h"
+#include "passenger_query.h"
 #include "scope_info.h"
 #include "network/network_survey.h"
 #include "time_chrono.h"
@@ -411,6 +413,7 @@ static void ShutdownGame()
 	DriverFactoryBase::ShutdownDrivers();
 
 	UnInitWindowSystem();
+	StopPassengerQueries();
 
 	/* stop the scripts */
 	AI::Uninitialize(false);

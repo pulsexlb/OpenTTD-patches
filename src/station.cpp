@@ -8,9 +8,15 @@
 /** @file station.cpp Implementation of the station base class. */
 
 #include "stdafx.h"
+#include "waypoint_func.h"
+#include "waypoint_base.h"
+#include "underground_rail.h"
+#include "underground_road.h"
 #include "company_func.h"
 #include "company_base.h"
 #include "roadveh.h"
+#include "train.h"
+#include "station_func.h"
 #include "viewport_func.h"
 #include "viewport_kdtree.h"
 #include "date_func.h"
@@ -37,6 +43,7 @@
 
 #include "table/strings.h"
 
+#include "bridge_map.h"
 #include "safeguards.h"
 
 /** The pool of stations. */
@@ -88,6 +95,246 @@ Station::Station(StationID index, TileIndex tile) :
 	/* this->random_bits is set in Station::AddFacility() */
 }
 
+/** The track on a bridge is addressed by its ramps, its platform graphics by deck tile. */
+static std::map<TileIndex, std::map<TileIndex, Station *>> _bridge_platform_ramps;
+static std::map<TileIndex, Station *> _bridge_platform_tiles;
+
+static std::map<TileIndex, BridgeRoadStopEntry> _bridge_road_stop_tiles;
+static std::set<TileIndex> _bridge_road_stop_ramps;
+
+BridgeRoadStopEntry GetBridgeRoadStop(TileIndex tile)
+{
+	static const BridgeRoadStopEntry none{nullptr, nullptr, RoadStopType::Bus};
+	const auto it = _bridge_road_stop_tiles.find(tile);
+	return it == _bridge_road_stop_tiles.end() ? none : it->second;
+}
+
+/**
+ * Find a road stop of a station on the bridge entered through a ramp.
+ * The track follower skips deck tiles, so ramps are the nodes a pathfinder sees.
+ */
+BridgeRoadStopEntry GetBridgeRoadStopFromRamp(TileIndex ramp, const Station *st)
+{
+	static const BridgeRoadStopEntry none{nullptr, nullptr, RoadStopType::Bus};
+	if (st == nullptr || !IsTileType(ramp, TileType::TunnelBridge) ||
+			GetTunnelBridgeTransportType(ramp) != TransportType::Road) return none;
+	const TileIndex other = GetOtherBridgeEnd(ramp);
+	const DiagDirection dir = GetTunnelBridgeDirection(ramp);
+	TileIndex tile = TileAddByDiagDir(ramp, dir);
+	while (tile != INVALID_TILE && tile != other) {
+		const auto it = _bridge_road_stop_tiles.find(tile);
+		if (it != _bridge_road_stop_tiles.end() && it->second.st == st) return it->second;
+		tile = TileAddByDiagDir(tile, dir);
+	}
+	return none;
+}
+
+/** Whether either end of this ramp leads onto a bridge that carries road stops. */
+bool BridgeHasRoadStop(TileIndex ramp)
+{
+	return _bridge_road_stop_ramps.contains(ramp);
+}
+
+void Station::IndexBridgeRoadStop(bool add)
+{
+	if (this->bridge_road_stop_tiles.empty()) return;
+	if (CleaningPool()) {
+		if (add) return;
+		for (TileIndex tile : this->bridge_road_stop_tiles) {
+			_bridge_road_stop_tiles.erase(tile);
+			_bridge_road_stop_ramps.erase(GetNorthernBridgeEnd(tile));
+			_bridge_road_stop_ramps.erase(GetOtherBridgeEnd(GetNorthernBridgeEnd(tile)));
+		}
+		return;
+	}
+	/* The stop type is only kept by the station's stop lists. */
+	std::map<TileIndex, std::pair<RoadStop *, RoadStopType>> stops;
+	for (auto [list, type] : {std::pair{this->bus_stops, RoadStopType::Bus}, std::pair{this->truck_stops, RoadStopType::Truck}}) {
+		for (const RoadStop *rs = list; rs != nullptr; rs = rs->next) stops.emplace(rs->xy, std::pair{const_cast<RoadStop *>(rs), type});
+	}
+	for (TileIndex tile : this->bridge_road_stop_tiles) {
+		if (add) {
+			const auto it = stops.find(tile);
+			assert(it != stops.end());
+			_bridge_road_stop_tiles[tile] = {it->second.first, this, it->second.second};
+			_bridge_road_stop_ramps.insert(GetNorthernBridgeEnd(tile));
+			_bridge_road_stop_ramps.insert(GetOtherBridgeEnd(GetNorthernBridgeEnd(tile)));
+		} else {
+			_bridge_road_stop_tiles.erase(tile);
+		}
+	}
+	if (!add) {
+		/* Ramps of bridges that still carry a stop of any station stay behind. */
+		_bridge_road_stop_ramps.clear();
+		for (const auto &[tile, entry] : _bridge_road_stop_tiles) {
+			_bridge_road_stop_ramps.insert(GetNorthernBridgeEnd(tile));
+			_bridge_road_stop_ramps.insert(GetOtherBridgeEnd(GetNorthernBridgeEnd(tile)));
+		}
+	}
+}
+
+/** Stations with rail platforms that cannot be discovered from surface station tiles. */
+static btree::btree_set<StationID> _layered_catchment_stations;
+
+Station *GetBridgePlatform(TileIndex tile)
+{
+	auto it = _bridge_platform_tiles.find(tile);
+	return it == _bridge_platform_tiles.end() ? nullptr : it->second;
+}
+
+Station *GetBridgePlatformByRamp(TileIndex ramp)
+{
+	auto it = _bridge_platform_ramps.find(ramp);
+	if (it == _bridge_platform_ramps.end()) return nullptr;
+	const auto &platforms = it->second;
+	return ramp < platforms.begin()->first ? platforms.begin()->second : platforms.rbegin()->second;
+}
+
+static std::map<TileIndex, TileArea> _bridge_platform_areas;
+
+TileArea GetBridgePlatformArea(TileIndex tile, const Station *st)
+{
+	auto ramps = _bridge_platform_ramps.find(tile);
+	if (ramps != _bridge_platform_ramps.end()) {
+		const auto &spans = ramps->second;
+		if (tile < spans.begin()->first) {
+			for (const auto &[first, station] : spans) if (station == st) return _bridge_platform_areas.at(first);
+		} else {
+			for (auto it = spans.rbegin(); it != spans.rend(); ++it) if (it->second == st) return _bridge_platform_areas.at(it->first);
+		}
+	} else if (GetBridgePlatform(tile) == st) {
+		auto it = _bridge_platform_areas.find(tile);
+		if (it != _bridge_platform_areas.end()) return it->second;
+	}
+	return TileArea(INVALID_TILE, 0, 0);
+}
+
+static std::map<TileIndex, Waypoint *> _bridge_waypoint_tiles;
+static std::map<TileIndex, std::map<TileIndex, Waypoint *>> _bridge_waypoint_ramps;
+
+Waypoint *GetBridgeWaypoint(TileIndex tile)
+{
+	const auto it = _bridge_waypoint_tiles.find(tile);
+	return it == _bridge_waypoint_tiles.end() ? nullptr : it->second;
+}
+
+Waypoint *GetBridgeWaypointByRamp(TileIndex ramp)
+{
+	const auto it = _bridge_waypoint_ramps.find(ramp);
+	if (it == _bridge_waypoint_ramps.end()) return nullptr;
+	const auto &waypoints = it->second;
+	return ramp < waypoints.begin()->first ? waypoints.begin()->second : waypoints.rbegin()->second;
+}
+
+const Waypoint *GetTrainBridgeWaypoint(const Train *part)
+{
+	if (part->track != TRACK_BIT_WORMHOLE || !IsRailBridgeHeadTile(part->tile)) return nullptr;
+	const auto *wp = GetBridgeWaypoint(TileVirtXY(part->x_pos, part->y_pos));
+	if (wp == nullptr || wp->bridge_ramp != std::min(part->tile, GetOtherBridgeEnd(part->tile))) return nullptr;
+	return wp;
+}
+
+/** Return the continuous strip containing a waypoint tile. */
+TileArea GetBridgeWaypointArea(TileIndex tile, const Waypoint *wp)
+{
+	const auto &tiles = wp->bridge_waypoint_tiles;
+	auto part = std::ranges::lower_bound(tiles, tile);
+	if (part == tiles.end() || *part != tile) return {};
+	const auto step = TileOffsByAxis(DiagDirToAxis(GetTunnelBridgeDirection(wp->bridge_ramp)));
+	auto first = part, last = part;
+	while (first != tiles.begin() && *std::prev(first) + step == *first) --first;
+	while (std::next(last) != tiles.end() && *last + step == *std::next(last)) ++last;
+	return TileArea(*first, *last);
+}
+
+void Waypoint::IndexBridgeWaypoint(bool add)
+{
+	if (this->bridge_waypoint_tiles.empty()) return;
+	for (TileIndex tile : this->bridge_waypoint_tiles) {
+		if (add) _bridge_waypoint_tiles.emplace(tile, this);
+		else _bridge_waypoint_tiles.erase(tile);
+	}
+	if (CleaningPool()) {
+		_bridge_waypoint_ramps.clear();
+		return;
+	}
+	for (TileIndex ramp : {this->bridge_ramp, GetOtherBridgeEnd(this->bridge_ramp)}) {
+		if (add) {
+			_bridge_waypoint_ramps[ramp].emplace(this->train_station.tile, this);
+		} else {
+			auto it = _bridge_waypoint_ramps.find(ramp);
+			it->second.erase(this->train_station.tile);
+			if (it->second.empty()) _bridge_waypoint_ramps.erase(it);
+		}
+	}
+}
+
+/** Resolve the platform at the vehicle position, or the upcoming platform on its current bridge. */
+TileArea GetLayeredRailPlatformArea(const Train *part, const BaseStation *station, bool approaching)
+{
+	const TileIndex tile = TileVirtXY(part->x_pos, part->y_pos);
+	if (station->buried_level != INT16_MIN && part->vehstatus.Test(VehState::Hidden) &&
+			part->z_pos % int(TILE_HEIGHT) == 0) {
+		return GetBuriedPlatformExtent(part->z_pos / int(TILE_HEIGHT), tile, station->index.base());
+	}
+	if (Waypoint::IsExpected(station) && part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
+		const auto *wp = Waypoint::From(station);
+		const TileIndex north = std::min(part->tile, GetOtherBridgeEnd(part->tile));
+		if (wp->bridge_ramp == north) {
+			auto area = GetBridgeWaypointArea(tile, wp);
+			if (!area.IsEmpty() || !approaching) return area;
+
+			const auto &tiles = wp->bridge_waypoint_tiles;
+			auto next = std::ranges::lower_bound(tiles, tile);
+			if (DirToDiagDir(part->GetMovingDirection()) != GetTunnelBridgeDirection(north)) {
+				return next == tiles.begin() ? TileArea{} : GetBridgeWaypointArea(*std::prev(next), wp);
+			}
+			if (next != tiles.end()) return GetBridgeWaypointArea(*next, wp);
+		}
+	}
+	if (Station::IsExpected(station) && part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
+		const auto *st = Station::From(station);
+		if (st->platform_bridge != INVALID_TILE) {
+			auto area = GetBridgePlatformArea(tile, st);
+			if (area.IsEmpty() && approaching) area = GetBridgePlatformArea(part->tile, st);
+			return area;
+		}
+	}
+	return {};
+}
+
+void Station::IndexBridgePlatform(bool add)
+{
+	for (TileIndex tile : this->bridge_platform_tiles) {
+		const TileIndex north = GetNorthernBridgeEnd(tile);
+		const TileIndexDiff step = TileOffsByAxis(DiagDirToAxis(GetTunnelBridgeDirection(north)));
+		if (std::binary_search(this->bridge_platform_tiles.begin(), this->bridge_platform_tiles.end(), tile - step) &&
+				GetNorthernBridgeEnd(tile - step) == north) continue;
+		TileIndex last = tile;
+		while (std::binary_search(this->bridge_platform_tiles.begin(), this->bridge_platform_tiles.end(), last + step) &&
+				GetNorthernBridgeEnd(last + step) == north) last += step;
+		const TileArea area(tile, last);
+		for (TileIndex ramp : {north, GetOtherBridgeEnd(north)}) {
+			if (add) _bridge_platform_ramps[ramp].emplace(tile, this);
+			else {
+				auto it = _bridge_platform_ramps.find(ramp);
+				assert(it != _bridge_platform_ramps.end());
+				it->second.erase(tile);
+				if (it->second.empty()) _bridge_platform_ramps.erase(it);
+			}
+		}
+		for (TileIndex part : area) {
+			if (add) {
+				_bridge_platform_tiles.emplace(part, this);
+				_bridge_platform_areas.emplace(part, area);
+			} else {
+				_bridge_platform_tiles.erase(part);
+				_bridge_platform_areas.erase(part);
+			}
+		}
+	}
+}
+
 /**
  * Clean up a station by clearing vehicle orders, invalidating windows and
  * removing link stats.
@@ -97,12 +344,43 @@ Station::Station(StationID index, TileIndex tile) :
  */
 Station::~Station()
 {
+	_layered_catchment_stations.erase(this->index);
+	if (!this->bridge_road_stop_tiles.empty()) {
+		if (CleaningPool()) {
+			_bridge_road_stop_tiles.clear();
+			_bridge_road_stop_ramps.clear();
+		} else this->IndexBridgeRoadStop(false);
+	}
+	if (this->platform_bridge != INVALID_TILE) {
+		if (CleaningPool()) {
+			_bridge_platform_tiles.clear();
+			_bridge_platform_areas.clear();
+			_bridge_platform_ramps.clear();
+		} else this->IndexBridgePlatform(false);
+	}
 	if (CleaningPool()) {
 		for (GoodsEntry &ge : this->goods) {
 			if (ge.data != nullptr) ge.data->cargo.OnCleanPool();
 		}
 		return;
 	}
+
+	/* A stop on a bridge deck has no map tile, so clearing tiles never reaches its
+	 * record; the station has to take it with it. */
+	for (RoadStop **list : {&this->bus_stops, &this->truck_stops}) {
+		RoadStop **slot = list;
+		while (*slot != nullptr) {
+			RoadStop *rs = *slot;
+			if (!rs->IsDeckStop()) {
+				slot = &rs->next;
+				continue;
+			}
+			*slot = rs->next;
+			rs->ClearDriveThrough();
+			delete rs;
+		}
+	}
+	this->bridge_road_stop_tiles.clear();
 
 	/* End the station stops of the vehicles still listed here. The list is
 	 * detached first: LeaveStation() removes the vehicle from the station named
@@ -244,9 +522,9 @@ RoadStop *Station::GetPrimaryRoadStop(const RoadVehicle *v) const
 
 	for (; rs != nullptr; rs = rs->next) {
 		/* The vehicle cannot go to this roadstop (different roadtype) */
-		if (!HasTileAnyRoadType(rs->xy, v->compatible_roadtypes)) continue;
+		if (rs->IsBuried() ? !IsBuriedRoadStopUsableBy(rs, v) : !HasTileAnyRoadType(rs->IsDeckStop() ? rs->deck_ramp : rs->xy, v->compatible_roadtypes)) continue;
 		/* The vehicle is articulated and can therefore not go to a standard road stop. */
-		if (IsBayRoadStopTile(rs->xy) && v->HasArticulatedPart()) continue;
+		if (!rs->IsDriveThroughStop() && v->HasArticulatedPart()) continue;
 
 		/* The vehicle can actually go to this road stop. So, return it! */
 		break;
@@ -355,6 +633,11 @@ void Station::MarkTilesDirty(bool cargo_change) const
 	return length;
 }
 
+static uint GetRailCatchmentRadius()
+{
+	return (_settings_game.station.modified_catchment ? CA_TRAIN : CA_UNMODIFIED) + _settings_game.station.catchment_increase;
+}
+
 /**
  * Get the catchment size of an individual station tile.
  * @param tile Station tile to get catchment size of.
@@ -370,7 +653,7 @@ static uint GetTileCatchmentRadius(TileIndex tile, const Station *st)
 
 	if (_settings_game.station.modified_catchment) {
 		switch (GetStationType(tile)) {
-			case StationType::Rail:    return CA_TRAIN + inc;
+			case StationType::Rail:    return GetRailCatchmentRadius();
 			case StationType::Oilrig:  return CA_UNMODIFIED + inc;
 			case StationType::Airport: return st->airport.AirportCatchmentRadius() + inc;
 			case StationType::Truck:   return CA_TRUCK + inc;
@@ -538,6 +821,12 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 	this->industries_near.clear();
 	if (!no_clear_nearby_lists) this->RemoveFromAllNearbyLists();
 
+	if (!this->rect.IsEmpty() && (this->platform_bridge != INVALID_TILE || !this->buried_levels.empty() || !this->bridge_road_stop_tiles.empty())) {
+		_layered_catchment_stations.insert(this->index);
+	} else {
+		_layered_catchment_stations.erase(this->index);
+	}
+
 	if (this->rect.IsEmpty()) {
 		this->catchment_tiles.Reset();
 		return;
@@ -587,6 +876,41 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 		this->catchment_tiles.SetTiles(ta2);
 	}
 
+	/* Each layered platform contributes the rail radius, just like a surface platform. */
+	const uint rail_radius = GetRailCatchmentRadius();
+	if (this->platform_bridge != INVALID_TILE) {
+		this->station_tiles += this->bridge_platform_tiles.size();
+		for (TileIndex tile : this->bridge_platform_tiles) this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(rail_radius));
+	}
+
+	/* Stops on a road bridge deck contribute the normal road catchment radius. */
+	if (!this->bridge_road_stop_tiles.empty()) {
+		const uint road_radius = this->GetCatchmentRadius();
+		this->station_tiles += this->bridge_road_stop_tiles.size();
+		for (TileIndex tile : this->bridge_road_stop_tiles) this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(road_radius));
+	}
+
+	for (auto level : this->buried_levels) {
+		for (TileIndex tile : this->train_station) {
+			auto rail = _buried_tracks.find({level, tile});
+			if (rail == _buried_tracks.end() || rail->second.facility != this->index.base()) continue;
+			++this->station_tiles;
+			this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(rail_radius));
+		}
+		/* Buried road stops contribute the normal road catchment radius. */
+		if (this->buried_road_levels.contains(level)) {
+			const uint road_radius = this->GetCatchmentRadius();
+			for (const TileArea *area : {&this->bus_station, &this->truck_station}) {
+				for (TileIndex tile : *area) {
+					auto road = _buried_roads.find({level, tile});
+					if (road == _buried_roads.end() || road->second.facility != this->index.base() || road->second.stop_kind == 0) continue;
+					++this->station_tiles;
+					this->catchment_tiles.SetTiles(TileArea(tile, 1, 1).Expand(road_radius));
+				}
+			}
+		}
+	}
+
 	/* Search catchment tiles for towns and industries */
 	BitmapTileIterator it(this->catchment_tiles);
 	for (TileIndex tile = it; tile != INVALID_TILE; tile = ++it) {
@@ -617,6 +941,38 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 	for (Town *t : Town::Iterate()) { t->stations_near.clear(); }
 	for (Industry *i : Industry::Iterate()) { i->stations_near.clear(); }
 	for (Station *st : Station::Iterate()) { st->RecomputeCatchment(true); }
+}
+
+void ForAllStationsAroundTilesIntl(const TileArea &ta, ForAllStationsAroundTilesIntlFunc *func, uintptr_t data)
+{
+	/* Not using, or don't have a nearby stations list, so we need to scan. */
+	btree::btree_set<StationID> seen_stations;
+
+	/* Scan an area around the building covering the maximum possible station
+	 * to find the possible nearby stations. */
+	uint max_c = _settings_game.station.modified_catchment ? MAX_CATCHMENT : CA_UNMODIFIED;
+	max_c += _settings_game.station.catchment_increase;
+	TileArea ta_ext = TileArea(ta).Expand(max_c);
+	for (TileIndex tile : ta_ext) {
+		if (IsTileType(tile, TileType::Station)) seen_stations.insert(GetStationIndex(tile));
+	}
+
+	/* Layered rail platforms have no surface station tile. The bitmap's
+	 * bounds narrow the candidates; the callback still tests individual bits. */
+	for (StationID id : _layered_catchment_stations) {
+		const Station *st = Station::Get(id);
+		if (st->catchment_tiles.Intersects(ta)) seen_stations.insert(id);
+	}
+
+	for (StationID stationid : seen_stations) {
+		Station *st = Station::GetIfValid(stationid);
+		if (st == nullptr) continue; /* Waypoint */
+
+		/* Check if station is attached to an industry */
+		if (!_settings_game.station.serve_neutral_industries && st->industry != nullptr) continue;
+
+		func(st, ta, data);
+	}
 }
 
 /************************************************************************/
@@ -710,7 +1066,14 @@ CommandCost StationRect::BeforeAddRect(TileIndex tile, int w, int h, StationRect
 /* static */ bool StationRect::ScanForStationTiles(StationID st_id, int left_a, int top_a, int right_a, int bottom_a)
 {
 	TileArea ta(TileXY(left_a, top_a), TileXY(right_a, bottom_a));
+	const auto *st = BaseStation::Get(st_id);
 	for (TileIndex tile : ta) {
+		for (auto level : st->buried_levels) {
+			auto it = _buried_tracks.find({level, tile});
+			if (it != _buried_tracks.end() && it->second.facility == st_id.base()) return true;
+		}
+		if (const Station *deck = GetBridgePlatform(tile); deck != nullptr && deck->index == st_id) return true;
+		if (const BridgeRoadStopEntry stop = GetBridgeRoadStop(tile); stop.st != nullptr && stop.st->index == st_id) return true;
 		if (IsTileType(tile, TileType::Station) && GetStationIndex(tile) == st_id) return true;
 	}
 

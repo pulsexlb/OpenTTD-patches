@@ -8,6 +8,10 @@
 /** @file order_cmd.cpp Handling of orders. */
 
 #include "stdafx.h"
+#include "waypoint_func.h"
+#include "underground_rail.h"
+#include "company_gui.h"
+#include "passenger_journey.h"
 #include "external_city.h"
 #include <map>
 #include <set>
@@ -248,10 +252,29 @@ void Order::MakeGoToDepot(DestinationID destination, OrderDepotTypeFlags order, 
  * Makes this order a Go To Waypoint order.
  * @param destination the waypoint to go to.
  */
+void Order::RouteToBuriedDepot(StationID facility)
+{
+	assert(this->IsType(OT_GOTO_DEPOT));
+	this->SetXDataHigh(this->flags);
+	this->MakeGoToWaypoint(facility);
+	this->SetWaypointFlags({OrderWaypointFlag::Stop, OrderWaypointFlag::DepotVisit});
+}
+
+void Order::RestoreDepotVisit()
+{
+	assert(this->IsBuriedDepotVisit());
+	const auto depot_flags = this->GetXDataHigh();
+	this->type = OT_GOTO_DEPOT;
+	this->flags = depot_flags;
+	this->SetXDataHigh(0);
+	this->dest = DepotID::Invalid();
+}
+
 void Order::MakeGoToWaypoint(StationID destination)
 {
 	this->type = OT_GOTO_WAYPOINT;
 	this->flags = 0;
+	if (IsUndergroundMaintenanceDepot(destination)) this->SetWaypointFlags(OrderWaypointFlag::Stop);
 	this->dest = destination;
 }
 
@@ -292,6 +315,26 @@ bool Order::UpdateJumpCounter(uint8_t percent, bool dry_run)
 /**
  * Makes this order a Leave Station order.
  */
+void Order::RecordFareDistance(TileIndex from, TileIndex to, uint tiles)
+{
+	this->CheckExtraInfoAlloced();
+	this->extra->fare_from = from;
+	this->extra->fare_to = to;
+	this->extra->fare_tiles = tiles;
+}
+
+void Order::RecordBusDeparture(uint64_t tick)
+{
+	this->CheckExtraInfoAlloced();
+	auto &last = this->extra->last_bus_departure;
+	if (last != 0 && tick > last) {
+		const uint64_t interval = std::min<uint64_t>(tick - last, UINT32_MAX);
+		auto &average = this->extra->bus_headway;
+		average = average == 0 ? interval : (3ULL * average + interval + 2) / 4;
+	}
+	last = tick;
+}
+
 void Order::MakeLeaveStation()
 {
 	this->type = OT_LEAVESTATION;
@@ -326,6 +369,7 @@ void Order::MakeWaitCouple()
 {
 	this->type = OT_WAIT_COUPLE;
 	this->flags = 0;
+	this->SetRequiresSplitPartner(false);
 }
 
 /**
@@ -627,8 +671,15 @@ void CargoStationIDVectorSet::FillNextStoppingStation(const Vehicle *v, const Or
 	}
 }
 
+void OrderList::PostDestructor(size_t index)
+{
+	CloseScheduleTariff(OrderListID{static_cast<uint16_t>(index)});
+}
+
 void OrderList::CopyOrderListContents(const OrderList &other)
 {
+	this->passenger_tariff = other.passenger_tariff;
+	this->legacy_schedule_fare = other.legacy_schedule_fare;
 	this->orders = other.orders;
 	this->route_overlay_colour = other.route_overlay_colour;
 	this->num_manual_orders = other.num_manual_orders;
@@ -807,7 +858,7 @@ bool OrderListIsUsedByOtherCompany(const OrderList *ol)
  * @param ol the order list to query
  * @return the owning company, or #INVALID_OWNER when it cannot be determined
  */
-static Owner GetOrderListReferenceOwner(const OrderList *ol)
+Owner GetOrderListReferenceOwner(const OrderList *ol)
 {
 	if (ol->IsPlayerCreated()) return ol->GetCompany();
 	if (const Vehicle *v = ol->GetFirstSharedVehicle(); v != nullptr) return v->owner;
@@ -2715,6 +2766,7 @@ CommandCost CmdSkipToOrder(DoCommandFlags flags, VehicleID veh_id, VehicleOrderI
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		const OrderListID selected_list = v->orders->index;
+		CancelSkippedPassengerCalls(*v, sel_ord);
 		if (v->current_order.IsAnyLoadingType()) v->LeaveStation();
 		if (v->current_order.IsType(OT_WAITING)) v->HandleWaiting(true);
 
@@ -3227,7 +3279,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			case OT_WAIT_COUPLE:
 				if (mof != MOF_WAIT_COUPLE_STATION && mof != MOF_WAIT_COUPLE_TRACTION && mof != MOF_WAIT_COUPLE_COMPANY && mof != MOF_WAIT_COUPLE_SLOT
 						&& mof != MOF_WAIT_COUPLE_PARTNER_SLOT && mof != MOF_WAIT_COUPLE_PARTNER_SLOT_GROUP && mof != MOF_WAIT_COUPLE_PARTNER_GROUP
-						&& mof != MOF_WAIT_COUPLE_POWER_MODE && mof != MOF_WAIT_COUPLE_POWER_VALUE) return CMD_ERROR;
+						&& mof != MOF_WAIT_COUPLE_POWER_MODE && mof != MOF_WAIT_COUPLE_POWER_VALUE && mof != MOF_WAIT_COUPLE_SPLIT_PARTNER) return CMD_ERROR;
 				break;
 
 			case OT_DECOUPLE:
@@ -3787,6 +3839,10 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			if (!is_list && v->type != VehicleType::Train) return CMD_ERROR;
 			break;
 
+		case MOF_WAIT_COUPLE_SPLIT_PARTNER:
+			if (data > 1 || (!is_list && v->type != VehicleType::Train)) return CMD_ERROR;
+			break;
+
 		case MOF_WAIT_COUPLE_PARTNER_GROUP:
 			/* Encoded as group ID + 1; 0 clears the restriction. Only train groups of the
 			 * waiting consist's own company make sense as a coupling criterion. */
@@ -3855,6 +3911,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			break;
 
 		case MOF_WAYPOINT_FLAGS:
+			if (IsUndergroundMaintenanceDepot(order->GetDestination().ToStationID()) && data != OrderWaypointFlags{OrderWaypointFlag::Stop}.base()) return CMD_ERROR;
 			if (data != (data & OrderWaypointFlags{OrderWaypointFlag::Reverse, OrderWaypointFlag::Stop}.base())) return CMD_ERROR;
 			if (data == OrderWaypointFlags{OrderWaypointFlag::Reverse, OrderWaypointFlag::Stop}.base()) return CMD_ERROR;
 			break;
@@ -4355,6 +4412,9 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			case MOF_WAIT_COUPLE_POWER_MODE:
 				order->SetWaitCouplePowerMode(static_cast<WaitCouplePowerMode>(data));
 				break;
+			case MOF_WAIT_COUPLE_SPLIT_PARTNER:
+				order->SetRequiresSplitPartner(data != 0);
+				break;
 			case MOF_WAIT_COUPLE_POWER_VALUE:
 				order->SetWaitCouplePowerValue(data);
 				break;
@@ -4626,6 +4686,9 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 
 			if (sel_ord == u->cur_real_order_index && u->current_order.IsType(OT_WAIT_COUPLE) && mof == MOF_WAIT_COUPLE_TRACTION) {
 				u->current_order.SetWaitCoupleTraction(order->GetWaitCoupleTraction());
+			}
+			if (sel_ord == u->cur_real_order_index && u->current_order.IsType(OT_WAIT_COUPLE) && mof == MOF_WAIT_COUPLE_SPLIT_PARTNER) {
+				u->current_order.SetRequiresSplitPartner(order->RequiresSplitPartner());
 			}
 			if (sel_ord == u->cur_real_order_index && u->current_order.IsType(OT_WAIT_COUPLE) && mof == MOF_WAIT_COUPLE_SLOT) {
 				u->current_order.SetWaitCoupleSlot(order->GetWaitCoupleSlot());
@@ -5042,6 +5105,8 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 			if (flags.Test(DoCommandFlag::Execute)) {
 				/* Snapshot before deleting destination orders: its old list may be the source's home. */
 				const bool reset_order_indices = ShouldResetOrderIndicesOnOrderCopy(src_orders, dst);
+				const PassengerTariff tariff = src_orders ? src_orders->passenger_tariff : PassengerTariff{};
+			LegacyScheduleFare legacy_fare = src_orders ? src_orders->legacy_schedule_fare : LegacyScheduleFare{};
 				std::vector<Order> dst_orders;
 				std::vector<DispatchSchedule> dispatch_schedules;
 				if (src_orders != nullptr) {
@@ -5068,6 +5133,8 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 				dst->primary_order_index = INVALID_VEH_ORDER_ID;
 
 				/* Copy over scheduled dispatch data */
+				dst->orders->passenger_tariff = tariff;
+				dst->orders->legacy_schedule_fare = std::move(legacy_fare);
 				dst->orders->GetScheduledDispatchScheduleSet() = std::move(dispatch_schedules);
 				for (DispatchSchedule &ds : dst->orders->GetScheduledDispatchScheduleSet()) {
 					ds.ResetStateAfterClone();
@@ -6630,7 +6697,8 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
 					if (pbs_look_ahead && closest_depot.reverse) return false;
 
 					/* Set the order's destination first: SetDestTile derives the target airport from it. */
-					v->current_order.SetDestination(closest_depot.destination);
+					if (closest_depot.buried) v->current_order.RouteToBuriedDepot(closest_depot.destination.ToStationID());
+					else v->current_order.SetDestination(closest_depot.destination);
 					v->SetDestTile(closest_depot.location);
 
 					/* If there is no depot in front, reverse automatically (trains only) */
@@ -6864,6 +6932,10 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
  */
 bool ProcessOrders(Vehicle *v)
 {
+	if (v->current_order.IsBuriedDepotVisit()) {
+		if (IsUndergroundMaintenanceDepot(v->current_order.GetDestination().ToStationID())) return false;
+		v->current_order.MakeDummy();
+	}
 	switch (v->current_order.GetType()) {
 		case OT_GOTO_DEPOT:
 			/* Let a depot order in the orderlist interrupt. */
@@ -6910,8 +6982,19 @@ bool ProcessOrders(Vehicle *v)
 	/* Check if we've reached a 'via' destination. */
 	if (((v->current_order.IsType(OT_GOTO_STATION) && (v->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)) ||
 			(v->current_order.IsType(OT_GOTO_WAYPOINT) && ((!v->current_order.IsWaitTimetabled() && !v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Stop)) || v->type != VehicleType::Train))) &&
-			IsTileType(moving_front->tile, TileType::Station) &&
-			v->current_order.GetDestination() == GetStationIndex(moving_front->tile)) {
+			([&]() {
+				const auto id = v->current_order.GetDestination().ToStationID();
+				if (IsTileType(moving_front->tile, TileType::Station) && GetStationIndex(moving_front->tile) == id) return true;
+				if (v->type == VehicleType::Train) {
+					const auto *wp = GetTrainBridgeWaypoint(Train::From(moving_front));
+					if (wp != nullptr && wp->index == id) return true;
+				}
+				const auto *st = BaseStation::GetIfValid(id);
+				if (v->type != VehicleType::Train || !moving_front->vehstatus.Test(VehState::Hidden) || st == nullptr || st->buried_level == INT16_MIN ||
+						moving_front->z_pos % int(TILE_HEIGHT) != 0) return false;
+				const auto it = _buried_tracks.find({moving_front->z_pos / int(TILE_HEIGHT), TileVirtXY(moving_front->x_pos, moving_front->y_pos)});
+				return it != _buried_tracks.end() && it->second.facility == id.base();
+			})()) {
 		v->DeleteUnreachedImplicitOrders();
 		/* We set the last visited station here because we do not want
 		 * the train to stop at this 'via' station if the next order

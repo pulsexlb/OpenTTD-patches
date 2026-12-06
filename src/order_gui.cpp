@@ -8,6 +8,8 @@
 /** @file order_gui.cpp GUI related to orders. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
+#include "underground_road.h"
 #include "command_func.h"
 #include "viewport_func.h"
 #include "depot_map.h"
@@ -24,12 +26,14 @@
 #include "tilehighlight_func.h"
 #include "network/network.h"
 #include "station_base.h"
+#include "bridge_map.h"
 #include "depot_base.h"
 #include "external_city.h"
 #include "depot_map.h"
 #include "roadveh_transport.h"
 #include "industry.h"
 #include "waypoint_base.h"
+#include "waypoint_func.h"
 #include "core/geometry_func.hpp"
 #include "infrastructure_func.h"
 #include "hotkeys.h"
@@ -1290,6 +1294,7 @@ static StringID GetCoupleCandidateResultString(CoupleCandidateResult result)
 		case CoupleCandidateResult::WaitPartnerSlot: return STR_WAIT_COUPLE_PARTNER_SLOT_MISMATCH;
 		case CoupleCandidateResult::WaitPartnerSlotGroup: return STR_WAIT_COUPLE_PARTNER_SLOT_GROUP_MISMATCH;
 		case CoupleCandidateResult::WaitPartnerPower: return STR_WAIT_COUPLE_POWER_MISMATCH;
+		case CoupleCandidateResult::WaitSplitPartner: return STR_WAIT_COUPLE_SPLIT_PARTNER_MISMATCH;
 		case CoupleCandidateResult::WaitPartnerGroup: return STR_WAIT_COUPLE_PARTNER_GROUP_MISMATCH;
 		case CoupleCandidateResult::ServiceNumber: return STR_COUPLE_DIAGNOSTIC_SERVICE_NUMBER;
 		case CoupleCandidateResult::Station:     return STR_COUPLE_DIAGNOSTIC_STATION;
@@ -1990,6 +1995,7 @@ enum WaitCoupleCriteriaWidgets : WidgetID {
 	WID_WCP_GROUP,               ///< Vehicle group the approaching train must belong to ("载具组").
 	WID_WCP_POWER_MODE,
 	WID_WCP_POWER_VALUE,
+	WID_WCP_SPLIT_PARTNER,
 	WID_WCP_TRACTION_LABEL,      ///< Label of the traction class criterion.
 	WID_WCP_TRACTION,            ///< Traction class criterion (any / steam / diesel / electric).
 	WID_WCP_DIAGNOSTICS,         ///< Show whether a waiting train has been claimed.
@@ -2011,6 +2017,7 @@ private:
 
 	/** Snapshot of the criteria which are shown, to refresh the dropdowns when the order changes. */
 	struct SettingsSnapshot {
+		bool split_partner = false;
 		WaitCouplePowerMode power_mode{};
 		uint16_t power_hp = 0;
 		uint8_t traction = 0;
@@ -2020,7 +2027,7 @@ private:
 
 		bool operator==(const SettingsSnapshot &other) const
 		{
-			return this->power_mode == other.power_mode && this->power_hp == other.power_hp &&
+			return this->split_partner == other.split_partner && this->power_mode == other.power_mode && this->power_hp == other.power_hp &&
 					this->traction == other.traction && this->slot == other.slot && this->slot_group == other.slot_group && this->group == other.group;
 		}
 	};
@@ -2046,6 +2053,7 @@ private:
 	SettingsSnapshot GetSettings() const
 	{
 		SettingsSnapshot s;
+		s.split_partner = this->order->RequiresSplitPartner();
 		s.power_mode = this->order->GetWaitCouplePowerMode();
 		s.power_hp = this->order->GetWaitCouplePowerValue();
 		s.traction = this->order->GetWaitCoupleTraction();
@@ -2064,6 +2072,7 @@ private:
 		this->GetWidget<NWidgetCore>(WID_WCP_SLOT_GROUP)->SetString(STR_ORDER_COUPLE_ANY_GROUP);
 		this->GetWidget<NWidgetCore>(WID_WCP_GROUP)->SetString(STR_ORDER_COUPLE_ANY_VEHICLE_GROUP);
 		this->GetWidget<NWidgetCore>(WID_WCP_POWER_MODE)->SetString(STR_WAIT_COUPLE_POWER_ANY + to_underlying(this->order->GetWaitCouplePowerMode()));
+		this->SetWidgetLoweredState(WID_WCP_SPLIT_PARTNER, this->order->RequiresSplitPartner());
 		this->SetWidgetDisabledState(WID_WCP_POWER_VALUE, this->order->GetWaitCouplePowerMode() == WaitCouplePowerMode::Any);
 		this->GetWidget<NWidgetCore>(WID_WCP_TRACTION)->SetString(STR_WAIT_COUPLE_TRACTION_ANY + this->order->GetWaitCoupleTraction());
 	}
@@ -2187,6 +2196,9 @@ public:
 				ShowDropDownList(this, this->BuildPartnerGroupList(), -1, WID_WCP_GROUP, 0);
 				break;
 
+			case WID_WCP_SPLIT_PARTNER:
+				this->ModifyOrder(MOF_WAIT_COUPLE_SPLIT_PARTNER, !this->order->RequiresSplitPartner());
+				break;
 			case WID_WCP_POWER_MODE: {
 				static constexpr StringID choices[] = {STR_WAIT_COUPLE_POWER_ANY, STR_WAIT_COUPLE_POWER_GREATER, STR_WAIT_COUPLE_POWER_LESS, STR_WAIT_COUPLE_POWER_EQUAL};
 				ShowDropDownMenu(this, choices, to_underlying(this->order->GetWaitCouplePowerMode()), widget, 0, 0);
@@ -2309,6 +2321,9 @@ static constexpr NWidgetPart _nested_wait_couple_options_widgets[] = {
 		NWidget(WWT_STICKYBOX, Colours::Grey),
 	EndContainer(),
 	NWidget(WWT_PANEL, Colours::Grey),
+		NWidget(NWID_HORIZONTAL),
+			NWidget(WWT_TEXTBTN, Colours::Grey, WID_WCP_SPLIT_PARTNER), SetFill(1, 0), SetResize(1, 0), SetStringTip(STR_WAIT_COUPLE_SPLIT_PARTNER, STR_WAIT_COUPLE_SPLIT_PARTNER_TOOLTIP),
+		EndContainer(),
 		NWidget(NWID_HORIZONTAL),
 			NWidget(WWT_TEXT, Colours::Invalid, WID_WCP_SLOT_LABEL), SetFill(1, 0), SetResize(1, 0), SetStringTip(STR_ORDER_WAIT_COUPLE_PARTNER_SLOT_LABEL, STR_NULL),
 			NWidget(WWT_DROPDOWN, Colours::Grey, WID_WCP_SLOT), SetFill(0, 0), SetResize(0, 0),
@@ -3678,6 +3693,7 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 				AppendStringInPlace(line, STR_WAIT_COUPLE_TRACTION_SUFFIX, STR_WAIT_COUPLE_TRACTION_ANY + order->GetWaitCoupleTraction());
 			}
 			if (order->HasWaitCouplePartnerSlot()) AppendStringInPlace(line, STR_WAIT_COUPLE_PARTNER_SLOT_SUFFIX, order->GetWaitCouplePartnerSlot().base());
+			if (order->RequiresSplitPartner()) AppendStringInPlace(line, STR_WAIT_COUPLE_SPLIT_PARTNER_SUFFIX);
 			if (order->HasWaitCouplePartnerSlotGroup()) {
 				const TraceRestrictSlotGroup *sg = TraceRestrictSlotGroup::GetIfValid(order->GetWaitCouplePartnerSlotGroup());
 				if (sg != nullptr) AppendStringInPlace(line, STR_WAIT_COUPLE_PARTNER_SLOT_GROUP_SUFFIX, sg->index.base());
@@ -3769,10 +3785,87 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
  * @param tile Tile being queried.
  * @return The order associated to vehicle v in given tile (or empty order if vehicle can do nothing in the tile).
  */
-static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile)
+static const BaseStation *GetBridgeOrderTarget(TileIndex tile, bool select_deck)
+{
+	if (!select_deck && IsTileType(tile, TileType::Station)) return nullptr;
+	if (select_deck) {
+		if (const auto *wp = GetBridgeWaypoint(tile)) return wp;
+	}
+	if (const Station *st = GetBridgePlatform(tile)) return st;
+	if (const auto *st = GetBridgePlatformByRamp(tile)) return st;
+	return GetBridgeWaypointByRamp(tile);
+}
+
+static Order MakeRailWaypointOrder(StationID id)
+{
+	Order order;
+	order.MakeGoToWaypoint(id);
+	if (_settings_client.gui.new_nonstop != _ctrl_pressed || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+	return order;
+}
+
+
+static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_deck = false)
 {
 	/* Override the index as it is not coming from a pool, so would not be initialised correctly. */
 	Order order;
+	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+		if (v->type == VehicleType::Train) {
+			auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
+				const StationID id{it->second.facility};
+				if (!IsInfraUsageAllowed(v->type, v->owner, BaseStation::Get(id)->owner)) return order;
+				if (Waypoint::IsValidID(id) && !it->second.IsMaintenanceDepot()) return MakeRailWaypointOrder(id);
+				if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
+				else {
+					order.MakeGoToStation(id);
+					if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+					/* Match the surface station path: the configured default
+					 * applies to buried stations too, not just NearEnd. */
+					order.SetStopLocation(_settings_client.gui.stop_location);
+				}
+				if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+				return order;
+			}
+			return order;
+		}
+		if (v->type == VehicleType::Road) {
+			const StationID id = GetBuriedRoadStationAt(tile, GetUndergroundGround(_rail_slice_level, tile).second);
+			if (id == StationID::Invalid()) return order;
+			if (!IsInfraUsageAllowed(v->type, v->owner, Station::Get(id)->owner)) return order;
+			order.MakeGoToStation(id);
+			if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+			if ((_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) && v->IsGroundVehicle()) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+			/* A road vehicle has no choice of stop location; the order default is not valid for it. */
+			order.SetStopLocation(OrderStopLocation::FarEnd);
+			return order;
+		}
+		return order; // Surface stations at this coordinate are above the cut.
+	}
+
+	/* A bus or lorry can be sent to a stop standing on a road bridge deck. */
+	if (v->type == VehicleType::Road) {
+		const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile);
+		if (deck.rs != nullptr && IsInfraUsageAllowed(v->type, v->owner, deck.st->owner)) {
+			order.MakeGoToStation(deck.st->index);
+			if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+			if ((_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) && v->IsGroundVehicle()) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+			/* A road vehicle has no choice of stop location; the order default is not valid for it. */
+			order.SetStopLocation(OrderStopLocation::FarEnd);
+			return order;
+		}
+	}
+
+	/* Clicking either bridge end also selects the elevated station when a
+	 * ground station shares its coordinates. */
+	if (const BaseStation *deck = GetBridgeOrderTarget(tile, select_deck); deck != nullptr && v->type == VehicleType::Train && IsInfraUsageAllowed(v->type, v->owner, deck->owner)) {
+		if (Waypoint::IsExpected(deck)) return MakeRailWaypointOrder(deck->index);
+		order.MakeGoToStation(deck->index);
+		order.SetStopLocation(_settings_client.gui.stop_location);
+		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		return order;
+	}
 
 	/* check depot first */
 	if (IsDepotTypeTile(tile, (TransportType)(uint)v->type) && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {
@@ -3799,9 +3892,7 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile)
 	if (IsRailWaypointTile(tile) &&
 			v->type == VehicleType::Train &&
 			IsInfraTileUsageAllowed(VehicleType::Train, v->owner, tile)) {
-		order.MakeGoToWaypoint(GetStationIndex(tile));
-		if (_settings_client.gui.new_nonstop != _ctrl_pressed || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
-		return order;
+		return MakeRailWaypointOrder(GetStationIndex(tile));
 	}
 
 	/* check road waypoint */
@@ -3858,9 +3949,54 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile)
  * Unlike the vehicle version there is no transport type, so every destination
  * type is accepted and infrastructure permission checks are skipped.
  */
-static Order GetOrderCmdFromTileStandalone(TileIndex tile)
+static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = false)
 {
 	Order order;
+	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+		auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+		if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
+			const StationID id{it->second.facility};
+			if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
+			else {
+				order.MakeGoToStation(id);
+				if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+				/* Match the surface station path: the configured default
+				 * applies to buried stations too, not just NearEnd. */
+				order.SetStopLocation(_settings_client.gui.stop_location);
+			}
+			if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+			return order;
+		}
+		const StationID road_id = GetBuriedRoadStationAt(tile, GetUndergroundGround(_rail_slice_level, tile).second);
+		if (road_id != StationID::Invalid()) {
+			order.MakeGoToStation(road_id);
+			if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+			if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+			order.SetStopLocation(OrderStopLocation::FarEnd);
+			return order;
+		}
+		return order; // Surface stations at this coordinate are above the cut.
+	}
+
+	/* A stop standing on a road bridge deck has no station tile of its own. */
+	if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile); deck.rs != nullptr) {
+		order.MakeGoToStation(deck.st->index);
+		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		order.SetStopLocation(OrderStopLocation::FarEnd);
+		return order;
+	}
+
+	/* Clicking either bridge end also selects the elevated station when a
+	 * ground station shares its coordinates. */
+	if (const BaseStation *deck = GetBridgeOrderTarget(tile, select_deck); deck != nullptr) {
+		if (Waypoint::IsExpected(deck)) return MakeRailWaypointOrder(deck->index);
+		order.MakeGoToStation(deck->index);
+		order.SetStopLocation(_settings_client.gui.stop_location);
+		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		return order;
+	}
 
 	/* check depot first */
 	if (IsRailDepotTile(tile) || IsRoadDepotTile(tile) || IsShipDepotTile(tile) || IsHangarTile(tile)) {
@@ -4064,6 +4200,7 @@ private:
 	int selected_order = -1;
 	VehicleOrderID order_over = INVALID_VEH_ORDER_ID; ///< Order over which another order is dragged, \c INVALID_VEH_ORDER_ID if none.
 	OrderPlaceObjectState goto_type = OPOS_NONE;
+	TileIndex stacked_order_tile = INVALID_TILE;
 	Scrollbar *vscroll = nullptr;
 	Scrollbar *decouple_scroll = nullptr;
 	int current_decouple_plane = SZSP_NONE;
@@ -4130,6 +4267,21 @@ private:
 	TileIndex CmdTile() const { return this->HasVehicle() ? this->vehicle->tile : TileIndex{}; } // TileIndex{} == 0 passes the command tile gate for tile-less commands
 	VehicleType RefType() const { return this->HasVehicle() ? this->vehicle->type : VehicleType::Train; }
 	const OrderList *Target() const { return this->GetTargetOrders(); }
+
+	const Order *SelectedExecuteSchedule() const
+	{
+		const Order *order = this->selected_order >= 0 ? this->OrderAt(this->selected_order) : nullptr;
+		return order != nullptr && order->IsType(OT_EXECUTE_SCHEDULE) ? order : nullptr;
+	}
+
+	const OrderList *FarePlan() const
+	{
+		if (const Order *order = this->SelectedExecuteSchedule()) {
+			const OrderList *plan = OrderList::GetIfValid(order->GetDestination().ToOrderListID());
+			return plan != nullptr && plan->IsVisibleToCompany(_local_company) ? plan : nullptr;
+		}
+		return this->Target();
+	}
 
 	void PostInsert(const Order &order, VehicleOrderID sel)
 	{
@@ -5071,6 +5223,9 @@ public:
 	void UpdateWidgetSize(WidgetID widget, Dimension &size, [[maybe_unused]] const Dimension &padding, [[maybe_unused]] Dimension &fill, [[maybe_unused]] Dimension &resize) override
 	{
 		switch (widget) {
+			case WID_O_PLAN_FARE:
+				size.width = std::max(GetStringBoundingBox(STR_FARE_PLAN_BUTTON).width, GetStringBoundingBox(STR_FARE_REFERENCED_PLAN).width) + padding.width;
+				break;
 			case WID_O_DECOUPLE_PREVIEW:
 				size.height = ScaleGUITrad(GetVehicleHeight(VehicleType::Train) + 12) + GetCharacterHeight(FontSize::Normal) + padding.height + 2 * WidgetDimensions::scaled.vsep_normal;
 				break;
@@ -5772,6 +5927,10 @@ public:
 
 	void OnPaint() override
 	{
+		if (this->widget_lookup.find(WID_O_PLAN_FARE) != this->widget_lookup.end()) {
+			const OrderList *plan = this->FarePlan();
+			this->SetWidgetDisabledState(WID_O_PLAN_FARE, plan == nullptr || plan->IsScheduleGroup());
+		}
 		if (!IsLocalTarget()) {
 			this->selected_order = -1; // Disable selection any selected row at a competitor order window.
 		} else {
@@ -5951,6 +6110,8 @@ public:
 	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
 	{
 		switch (widget) {
+			case WID_O_PLAN_FARE:
+				return GetString(this->SelectedExecuteSchedule() ? STR_FARE_REFERENCED_PLAN : STR_FARE_PLAN_BUTTON);
 			case WID_O_EXTERNAL_CITY: {
 				const Order *order = OrderAt(this->OrderGetSel());
 				if (order == nullptr || !order->IsExternalFlightOrder()) return this->Window::GetWidgetString(widget, stringid);
@@ -6769,6 +6930,10 @@ public:
 				break;
 			}
 
+			case WID_O_PLAN_FARE:
+				if (const OrderList *list = this->FarePlan()) ShowScheduleTariff(*list);
+				break;
+
 			case WID_O_TIMETABLE_VIEW:
 					this->HasVehicle() ? ShowTimetableWindow(this->vehicle)
 					                  : ShowOrderListTimetable(this->list_id);
@@ -7474,6 +7639,16 @@ public:
 				break;
 
 			case WID_O_GOTO:
+				if (index <= -2) {
+					if (this->goto_type != OPOS_GOTO || this->stacked_order_tile == INVALID_TILE) break;
+					const TileIndex tile = std::exchange(this->stacked_order_tile, INVALID_TILE);
+					const Station *deck = GetBridgePlatform(tile);
+					const StationID selected{static_cast<uint16_t>(-index - 2)};
+					const bool upper = deck != nullptr && deck->index == selected;
+					const Order order = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, tile, upper) : GetOrderCmdFromTileStandalone(tile, upper);
+					if (order.IsType(OT_GOTO_STATION) && order.GetDestination() == selected && this->InsertNewOrder(order) && !_settings_client.gui.quick_goto) ResetObjectToPlace();
+					break;
+				}
 				switch (index) {
 					case ODDI_EXTERNAL_FLIGHT: {
 						Order order; order.MakeExternalFlight();
@@ -7914,6 +8089,36 @@ public:
 			return;
 		}
 		if (this->goto_type == OPOS_GOTO) {
+			const TileIndex hit = GetRailBridgeDeckBelowCursor();
+			if (hit != INVALID_TILE && GetBridgeWaypoint(hit) != nullptr) {
+				const Order order = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, hit, true) : GetOrderCmdFromTileStandalone(hit, true);
+				if (order.IsType(OT_GOTO_WAYPOINT) && this->InsertNewOrder(order) && !_settings_client.gui.quick_goto) ResetObjectToPlace();
+				return;
+			}
+			/* The bridge ends select their nearest station. A middle station can
+			 * be completely hidden by another station at ground level. */
+			if ((!this->HasVehicle() || this->vehicle->type == VehicleType::Train) && IsRailStationTile(tile)) {
+				const Station *deck = GetBridgePlatform(tile);
+				if (deck != nullptr && GetBridgePlatformByRamp(GetNorthernBridgeEnd(tile)) != deck &&
+						GetBridgePlatformByRamp(GetSouthernBridgeEnd(tile)) != deck) {
+					const Order upper = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, tile, true) : GetOrderCmdFromTileStandalone(tile, true);
+					const Order lower = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, tile) : GetOrderCmdFromTileStandalone(tile);
+					if (upper.IsType(OT_GOTO_STATION) && upper.GetDestination() == deck->index) {
+						if (lower.IsType(OT_GOTO_STATION)) {
+							DropDownList choices;
+							for (const Order *choice : {&upper, &lower}) {
+								const StationID id = choice->GetDestination().ToStationID();
+								choices.push_back(MakeDropDownListStringItem(GetString(STR_STATION_NAME, id), -2 - static_cast<int>(id.base())));
+							}
+							this->stacked_order_tile = tile;
+							ShowDropDownList(this, std::move(choices), -1, WID_O_GOTO);
+						} else if (this->InsertNewOrder(upper) && !_settings_client.gui.quick_goto) {
+							ResetObjectToPlace();
+						}
+						return;
+					}
+				}
+			}
 			const Order cmd = this->HasVehicle() ? GetOrderCmdFromTile(this->vehicle, tile) : GetOrderCmdFromTileStandalone(tile);
 			if (cmd.IsType(OT_NOTHING)) return;
 
@@ -8395,6 +8600,7 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_train_widgets
 	NWidget(NWID_HORIZONTAL),
 		NWidget(WWT_CLOSEBOX, Colours::Grey),
 		NWidget(WWT_CAPTION, Colours::Grey, WID_O_CAPTION),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_PLAN_FARE), SetStringTip(STR_FARE_PLAN_BUTTON),
 		NWidget(WWT_PUSHBTN, Colours::Grey, WID_O_TIMETABLE_VIEW), SetMinimalSize(61, 14), SetToolTip(STR_ORDERS_TIMETABLE_VIEW_TOOLTIP),
 		NWidget(WWT_TEXTBTN, Colours::Grey, WID_O_OCCUPANCY_TOGGLE), SetMinimalSize(36, 12), SetStringTip(STR_ORDERS_OCCUPANCY_BUTTON, STR_ORDERS_OCCUPANCY_BUTTON_TOOLTIP),
 		NWidget(WWT_SHADEBOX, Colours::Grey),
@@ -8605,6 +8811,7 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_widgets = {
 	NWidget(NWID_HORIZONTAL),
 		NWidget(WWT_CLOSEBOX, Colours::Grey),
 		NWidget(WWT_CAPTION, Colours::Grey, WID_O_CAPTION),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_O_PLAN_FARE), SetStringTip(STR_FARE_PLAN_BUTTON),
 		NWidget(WWT_PUSHBTN, Colours::Grey, WID_O_TIMETABLE_VIEW), SetMinimalSize(61, 14), SetToolTip(STR_ORDERS_TIMETABLE_VIEW_TOOLTIP),
 		NWidget(WWT_TEXTBTN, Colours::Grey, WID_O_OCCUPANCY_TOGGLE), SetMinimalSize(36, 12), SetStringTip(STR_ORDERS_OCCUPANCY_BUTTON, STR_ORDERS_OCCUPANCY_BUTTON_TOOLTIP),
 		NWidget(WWT_SHADEBOX, Colours::Grey),

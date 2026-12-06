@@ -18,6 +18,7 @@
 #include "core/strong_typedef_type.hpp"
 #include "command_type.h"
 #include "rail_map.h"
+#include "track_func.h"
 #include "tile_type.h"
 #include "group_type.h"
 #include "vehicle_type.h"
@@ -464,6 +465,37 @@ enum TraceRestrictPBSEntrySignalAuxField : uint8_t {
 	/* space up to 3 */
 };
 
+/** The directed rail hosting a PBS signal. A native signal uses the surface level sentinel. */
+struct TraceRestrictPreviousSignal {
+	TileIndex tile = INVALID_TILE;
+	Trackdir direction = INVALID_TRACKDIR;
+	int16_t level = INT16_MIN;
+	auto operator<=>(const TraceRestrictPreviousSignal &) const = default;
+};
+
+TraceRestrictPreviousSignal VehiclePosTraceRestrictPreviousSignalCallback(const Train *v, const void *, TraceRestrictPBSEntrySignalAuxField mode);
+
+/** The second instruction word still stores the tile. Old instructions had
+ * no value in the first word and keep their tile-only comparison. */
+inline uint16_t EncodeTraceRestrictPreviousSignal(Trackdir direction, int level = INT16_MIN)
+{
+	assert(IsValidTrackdir(direction));
+	assert(level == INT16_MIN || (level >= -16 && level <= 255));
+	return 0x8000 | ((level == INT16_MIN ? 511 : level + 16) << 4) | to_underlying(direction);
+}
+
+inline bool IsExactTraceRestrictPreviousSignal(uint16_t value)
+{
+	return (value & 0xE000) == 0x8000;
+}
+
+inline TraceRestrictPreviousSignal DecodeTraceRestrictPreviousSignal(TileIndex tile, uint16_t value)
+{
+	if (!IsExactTraceRestrictPreviousSignal(value)) return {tile};
+	const auto level = (value >> 4) & 511;
+	return {tile, static_cast<Trackdir>(value & 15), static_cast<int16_t>(level == 511 ? INT16_MIN : level - 16)};
+}
+
 /**
  * TraceRestrictItem pathfinder penalty preset index
  * This may not be shortened, only lengthened, as preset indexes are stored in save games
@@ -866,6 +898,7 @@ enum TraceRestrictProgramInputSlotPermissions : uint8_t {
 	TRPISP_PBS_RES_END_ACQUIRE    = 1 << 3,  ///< Slot acquire/release (PBS reservations ending at this signal) is permitted
 	TRPISP_PBS_RES_END_ACQ_DRY    = 1 << 4,  ///< Dry-run slot acquire/release (PBS reservations ending at this signal) is permitted
 	TRPISP_ACQUIRE_TEMP_STATE     = 1 << 5,  ///< Slot acquire/release is permitted, using temporary state, TraceRestrictSlotTemporaryState::change_stack must be non-empty
+	TRPISP_PBS_RES_END_TEMP       = 1 << 7,  ///< Stage reservation-end slot actions in the current transaction.
 	TRPISP_CHANGE_COUNTER         = 1 << 6,  ///< Change counter value is permitted
 };
 DECLARE_ENUM_AS_BIT_SET(TraceRestrictProgramInputSlotPermissions)
@@ -877,6 +910,7 @@ enum class TraceRestrictProgramInputFlag : uint8_t {
 	PassedStop,             ///< Train has passed stop
 	InvertDrivingDirection, ///< Invert whether train is considered to be driving backwards
 	NativeRouteChoice,      ///< Authoritative native rail route selection; not a reachability query.
+	StationDepartureDirection, ///< Read-only direction choice before requesting a departure path.
 };
 using TraceRestrictProgramInputFlags = EnumBitSet<TraceRestrictProgramInputFlag, uint8_t>;
 
@@ -886,6 +920,7 @@ struct TraceRestrictSlotTemporaryState {
 
 private:
 	bool is_active = false;
+	bool defer_native_commit = false;
 
 	static std::vector<TraceRestrictSlotTemporaryState *> change_stack;
 
@@ -898,7 +933,7 @@ public:
 
 	static void ClearChangeStackApplyAllTemporaryChanges(const Vehicle *v)
 	{
-		while (!change_stack.empty()) {
+		while (!change_stack.empty() && !change_stack.back()->defer_native_commit) {
 			change_stack.back()->PopFromChangeStackApplyTemporaryChanges(v);
 		}
 	}
@@ -907,10 +942,11 @@ public:
 
 	void RevertTemporaryChanges(VehicleID veh);
 
-	void PushToChangeStack()
+	void PushToChangeStack(bool defer_native_commit = false)
 	{
 		assert(!this->is_active);
 		this->is_active = true;
+		this->defer_native_commit = defer_native_commit;
 		this->change_stack.push_back(this);
 	}
 
@@ -930,18 +966,48 @@ public:
 	}
 };
 
+/** Own only the slot changes made by the current reservation attempt.
+ * Nested native PBS commits stop at this scope until the caller commits it. */
+class TraceRestrictSlotReservation {
+	VehicleID owner;
+	TraceRestrictSlotTemporaryState slots;
+
+public:
+	explicit TraceRestrictSlotReservation(VehicleID owner) : owner(owner) { this->slots.PushToChangeStack(true); }
+	TraceRestrictSlotReservation(const TraceRestrictSlotReservation &) = delete;
+	TraceRestrictSlotReservation &operator=(const TraceRestrictSlotReservation &) = delete;
+
+	~TraceRestrictSlotReservation()
+	{
+		if (this->slots.IsActive()) this->slots.PopFromChangeStackRevertTemporaryChanges(this->owner);
+	}
+
+	void Commit(const Vehicle *vehicle)
+	{
+		if (this->slots.IsEmpty()) {
+			this->slots.PopFromChangeStackRevertTemporaryChanges(this->owner);
+		} else {
+			this->slots.PopFromChangeStackApplyTemporaryChanges(vehicle);
+		}
+	}
+};
+
 /**
  * Execution input of a TraceRestrictProgram
  */
 struct TraceRestrictProgramInput {
-	typedef TileIndex PreviousSignalProc(const Train *v, const void *ptr, TraceRestrictPBSEntrySignalAuxField mode);
+	typedef TraceRestrictPreviousSignal PreviousSignalProc(const Train *v, const void *ptr, TraceRestrictPBSEntrySignalAuxField mode);
 
+	Owner buried_signal_owner = INVALID_OWNER; ///< Owner of the underground signal, when applicable.
+	int16_t buried_signal_level = INT16_MIN; ///< Base elevation of the underground signal track.
+	bool buried_signal_facing = true; ///< Whether travel is towards a head on the underground track.
 	TileIndex tile;                               ///< Tile of restrict signal, for direction testing
 	Trackdir trackdir;                            ///< Track direction on tile of restrict signal, for direction testing
 	TraceRestrictProgramInputFlags input_flags;   ///< Input flags
 	TraceRestrictProgramInputSlotPermissions permitted_slot_operations; ///< Permitted slot operations
 	PreviousSignalProc *previous_signal_callback; ///< Callback to retrieve tile and direction of previous signal, may be nullptr
 	const void *previous_signal_ptr;              ///< Opaque pointer suitable to be passed to previous_signal_callback
+	std::vector<uint16_t> *bridge_yield_exits = nullptr; ///< Collect active exit markers for a bridge-entrance probe.
 
 	TraceRestrictProgramInput(TileIndex tile_, Trackdir trackdir_, PreviousSignalProc *previous_signal_callback_, const void *previous_signal_ptr_, TraceRestrictProgramInputFlags input_flags_ = {})
 			: tile(tile_), trackdir(trackdir_), input_flags(input_flags_), permitted_slot_operations(TRPISP_NONE),
@@ -973,9 +1039,17 @@ struct TraceRestrictProgramTexts {
  * Program type, this stores the instruction list
  * This is refcounted, see info at top of tracerestrict.cpp
  */
+struct TraceRestrictSignalRef {
+	TraceRestrictRefId ref;
+	int16_t level;
+	TraceRestrictSignalRef(TraceRestrictRefId ref, int16_t level = INT16_MIN) : ref(ref), level(level) {}
+	bool IsBuried() const { return this->level != INT16_MIN; }
+	auto operator<=>(const TraceRestrictSignalRef &) const = default;
+};
+
 struct TraceRestrictProgram : TraceRestrictProgramPool::PoolItem<&_tracerestrictprogram_pool> {
 private:
-	ankerl::svector<TraceRestrictRefId, 3> references;
+	ankerl::svector<TraceRestrictSignalRef, 3> references;
 
 public:
 	std::vector<TraceRestrictProgramItem> items;
@@ -983,10 +1057,11 @@ public:
 	std::unique_ptr<TraceRestrictProgramTexts> texts;
 
 	void Execute(const Train *v, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out) const;
+	void Execute(const Train *v, const TraceRestrictProgramInput &input, TraceRestrictProgramResult &out, struct TraceRestrictWaitPrediction *prediction) const;
 
 	inline uint32_t GetReferenceCount() const { return static_cast<uint32_t>(this->references.size()); }
 
-	inline std::span<const TraceRestrictRefId> GetReferences() const { return this->references; }
+	inline std::span<const TraceRestrictSignalRef> GetReferences() const { return this->references; }
 
 	/**
 	 * We need an (empty) constructor so struct isn't zeroed (as C++ standard states)
@@ -1001,12 +1076,12 @@ public:
 	/**
 	 * Increment ref count, only use when creating a mapping
 	 */
-	void IncrementRefCount(TraceRestrictRefId ref_id)
+	void IncrementRefCount(TraceRestrictSignalRef ref_id)
 	{
 		this->references.push_back(ref_id);
 	}
 
-	void DecrementRefCount(TraceRestrictRefId ref_id);
+	void DecrementRefCount(TraceRestrictSignalRef ref_id, Owner backup_owner = INVALID_OWNER);
 
 	static CommandCost Validate(const std::span<const TraceRestrictProgramItem> items, TraceRestrictProgramActionsUsedFlags &actions_used_flags);
 
@@ -1412,6 +1487,9 @@ bool TraceRestrictRemoveProgramMapping(TraceRestrictRefId ref);
 
 TraceRestrictProgram *GetTraceRestrictProgram(TraceRestrictRefId ref, bool create_new);
 
+struct BuriedTrack;
+TraceRestrictProgram *GetBuriedSignalProgram(const BuriedTrack &rail, Track track);
+void RemoveBuriedSignalProgram(BuriedTrack &rail, Track track);
 void TraceRestrictNotifySignalRemoval(TileIndex tile, Track track);
 
 inline bool IsRestrictedSignalTile(TileIndex t)
@@ -1443,7 +1521,7 @@ CommandCost TraceRestrictProgramMoveItemAt(std::vector<TraceRestrictProgramItem>
 CommandCost TraceRestrictProgramDuplicateItemAt(std::vector<TraceRestrictProgramItem> &items, uint32_t offset);
 bool TraceRestrictProgramDuplicateItemAtDryRun(const std::vector<TraceRestrictProgramItem> &items, uint32_t offset);
 
-void ShowTraceRestrictProgramWindow(TileIndex tile, Track track);
+void ShowTraceRestrictProgramWindow(TileIndex tile, Track track, int level = INT16_MIN);
 
 int GetTraceRestrictTimeDateValue(TraceRestrictTimeDateValueField type);
 int GetTraceRestrictTimeDateValueFromStateTicks(TraceRestrictTimeDateValueField type, StateTicks state_ticks);
@@ -1490,6 +1568,7 @@ struct TraceRestrictSlot : TraceRestrictSlotPool::PoolItem<&_tracerestrictslot_p
 	TraceRestrictSlotGroupID parent_group = INVALID_TRACE_RESTRICT_SLOT_GROUP;
 	uint16_t automatic_yield_area = 0; ///< Internal lane only: associated slot ID + 1; zero for ordinary user slots (v1: numeric area).
 	uint32_t automatic_yield_signal = UINT32_MAX; ///< Signal ref, or UINT32_MAX for detection.
+	int16_t automatic_yield_level = INT16_MIN; ///< Rail level of a buried siding signal, or a sentinel for a whole-area slot.
 	uint32_t max_occupancy = 1;
 	std::string name;
 	ankerl::svector<VehicleID, 3> occupants;

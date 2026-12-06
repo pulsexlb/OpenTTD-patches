@@ -37,6 +37,9 @@
 #include "guitimer_func.h"
 #include "viewport_func.h"
 #include "tile_cmd.h"
+#include "underground_rail.h"
+#include "rail.h"
+#include "newgrf_station.h"
 #include "rev.h"
 #include "core/backup_type.hpp"
 #include "pathfinder/water_regions.h"
@@ -73,6 +76,7 @@ class LandInfoWindow : public Window {
 
 public:
 	TileIndex tile = INVALID_TILE;
+	const int inspected_level;
 
 	void DrawWidget(const Rect &r, WidgetID widget) const override
 	{
@@ -108,7 +112,7 @@ public:
 		}
 	}
 
-	LandInfoWindow(TileIndex tile) : Window(_land_info_desc), tile(tile)
+	LandInfoWindow(TileIndex tile) : Window(_land_info_desc), tile(tile), inspected_level(_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level ? _rail_slice_level : INT_MIN)
 	{
 		this->InitNested();
 
@@ -152,6 +156,38 @@ public:
 
 	void OnInit() override
 	{
+		if (this->inspected_level != INT_MIN) {
+			this->landinfo_data.clear();
+			this->cargo_acceptance.clear();
+			const auto [slope, z] = GetUndergroundGround(this->inspected_level, this->tile);
+			const auto [rail, pieces] = GetBuriedTrackForView(z, this->tile);
+			const BaseStation *station = rail == nullptr ? nullptr : BaseStation::GetIfValid(StationID{rail->facility});
+			StringID description = STR_LAI_CLEAR_DESCRIPTION_BARE_LAND;
+			if (rail != nullptr && pieces != TRACK_BIT_NONE) {
+				description = rail->IsMaintenanceDepot() ? STR_LAI_RAIL_DESCRIPTION_TRAIN_DEPOT :
+						station != nullptr ? (Waypoint::IsExpected(station) ? STR_LAI_STATION_DESCRIPTION_WAYPOINT : STR_LAI_STATION_DESCRIPTION_RAILROAD_STATION) :
+						rail->signals != 0 ? STR_LAI_RAIL_DESCRIPTION_TRACK_WITH_PBSSIGNALS : STR_LAI_RAIL_DESCRIPTION_TRACK;
+			}
+			this->landinfo_data.push_back(GetString(description));
+			if (station != nullptr) this->landinfo_data.push_back(GetString(Waypoint::IsExpected(station) ? STR_WAYPOINT_NAME : STR_STATION_NAME, station->index));
+			if (rail != nullptr && pieces != TRACK_BIT_NONE) {
+				auto owner_params = GetParamsForOwnedBy(static_cast<Owner>(rail->owner), this->tile);
+				this->landinfo_data.push_back(GetStringWithArgs(STR_LAND_AREA_INFORMATION_OWNER, owner_params));
+				const auto rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
+				if (rt != INVALID_RAILTYPE) {
+					const auto *info = GetRailTypeInfo(rt);
+					this->landinfo_data.push_back(GetString(STR_LANG_AREA_INFORMATION_RAIL_TYPE, info->strings.name));
+					if (info->max_speed != 0) this->landinfo_data.push_back(GetString(STR_LANG_AREA_INFORMATION_RAIL_SPEED_LIMIT, PackVelocity(info->max_speed, VehicleType::Train)));
+				}
+				const auto idx = rail->style >> 8;
+				if (station != nullptr && idx > 0 && size_t(idx) < station->speclist.size() && station->speclist[idx].spec != nullptr) {
+					this->landinfo_data.push_back(GetString(STR_LAND_AREA_INFORMATION_STATION_TYPE, station->speclist[idx].spec->name));
+				}
+			}
+			this->landinfo_data.push_back(GetString(STR_RAIL_SLICE_ELEVATION, z * TILE_HEIGHT_STEP));
+			this->landinfo_data.push_back(GetString(STR_LAND_AREA_INFORMATION_LANDINFO_COORDS, TileX(this->tile), TileY(this->tile), z));
+			return;
+		}
 		Town *t = ClosestTownFromTile(this->tile, _settings_game.economy.dist_local_authority);
 
 		TileDesc td{};
@@ -313,7 +349,7 @@ public:
 
 	bool IsNewGRFInspectable() const override
 	{
-		return ::IsNewGRFInspectable(GetGrfSpecFeature(this->tile), this->tile.base());
+		return this->inspected_level == INT_MIN && ::IsNewGRFInspectable(GetGrfSpecFeature(this->tile), this->tile.base());
 	}
 
 	void ShowNewGRFInspectWindow() const override
@@ -1206,6 +1242,11 @@ public:
 					Command<Commands::MoveStationName>::Post(STR_ERROR_CAN_T_MOVE_STATION_NAME, CommandCallback::MoveStationName, this->parent->window_number, tile);
 				} else {
 					/* this is a waypoint */
+					const auto *wp = Waypoint::Get(this->parent->window_number);
+					if (!wp->bridge_waypoint_tiles.empty()) {
+						const TileIndex deck = GetRailBridgeDeckBelowCursor();
+						if (deck != INVALID_TILE && GetNorthernBridgeEnd(deck) == wp->bridge_ramp) tile = deck;
+					}
 					Command<Commands::MoveWaypointName>::Post(STR_ERROR_CAN_T_MOVE_WAYPOINT_NAME, CommandCallback::MoveWaypointName, this->parent->window_number, tile);
 				}
 				break;

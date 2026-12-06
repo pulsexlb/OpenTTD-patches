@@ -13,6 +13,7 @@
 #include "../train.h"
 #include "../train_cmd.h"
 #include "../roadveh.h"
+#include "../underground_road.h"
 #include "../ship.h"
 #include "../aircraft.h"
 #include "../station_base.h"
@@ -944,13 +945,18 @@ void AfterLoadVehiclesPhase2(bool part_of_load)
 					for (RoadVehicle *u = rv; u != nullptr; u = u->Next()) {
 						u->roadtype = rv->roadtype;
 						u->compatible_roadtypes = rv->compatible_roadtypes;
-						if (IsSavegameVersionBefore(SLV_62)) {
-							/* Use simplified check before trams were introduced */
-							if (!MayTileTypeHaveRoad(GetTileType(u->tile))) is_invalid = true;
-						} else {
-							if (!MayHaveRoad(u->tile) || GetRoadType(u->tile, GetRoadTramType(u->roadtype)) == INVALID_ROADTYPE) is_invalid = true;
-						}
+					if (IsSavegameVersionBefore(SLV_62)) {
+						/* Use simplified check before trams were introduced */
+						if (!MayTileTypeHaveRoad(GetTileType(u->tile))) is_invalid = true;
+					} else {
+						/* A buried vehicle drives on _buried_roads, not on the map tile
+						 * under it; portal mouths are object tiles with no road either.
+						 * The surface road check would delete every such vehicle on load. */
+						const bool buried = u->buried_level != INT16_MIN ? IsBuriedRoadTile(u->buried_level, u->tile) :
+								_unfinished_road_portals.contains(u->tile);
+						if (!buried && (!MayHaveRoad(u->tile) || GetRoadType(u->tile, GetRoadTramType(u->roadtype)) == INVALID_ROADTYPE)) is_invalid = true;
 					}
+				}
 
 					if (is_invalid && part_of_load) {
 						_load_invalid_vehicles_to_delete.push_back(rv);
@@ -1628,6 +1634,11 @@ NamedSaveLoadTable GetVehicleDescription(VehicleType vt)
 
 		NSL("next",                           SLE_REF(Vehicle, next,                      REF_VEHICLE_OLD)),
 		NSL("service_number_suppressed", SLE_CONDVAR_X(Vehicle, service_number_suppressed, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_FIXED_SERVICE_NUMBER, 2))),
+		NSL("passenger_tariff", SLE_CONDARR_X(Vehicle, legacy_passenger_tariff, SLE_UINT16, std::tuple_size_v<LegacyPassengerTariff>, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9, 14))),
+		NSL("passenger_tariff", SLE_CONDARR_X(Vehicle, passenger_tariff.values, SLE_UINT16, PassengerTariff::Fields, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 15))),
+		NSL("legacy_passenger_tariff", SLE_CONDARR_X(Vehicle, legacy_passenger_tariff, SLE_UINT16, std::tuple_size_v<LegacyPassengerTariff>, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 16))),
+			NSL("fare_template_id", SLE_CONDVAR_X(Vehicle, passenger_tariff.template_id, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 12))),
+			NSL("travel_ticks", SLE_CONDVAR_X(Vehicle, travel_ticks, SLE_UINT64, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 17))),
 		NSL("fixed_service_number", SLE_CONDSTR_X(Vehicle, fixed_service_number, SLE_STR, 0, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_FIXED_SERVICE_NUMBER))),
 		NSL("name",                       SLE_CONDVAR(Vehicle, name,                      SLE_CNAME,                  SL_MIN_VERSION, SLV_84)),
 		NSL("name",                       SLE_CONDSTR(Vehicle, name,                      SLE_STR | SLF_ALLOW_CONTROL, 0, SLV_84, SL_MAX_VERSION)),
@@ -1860,6 +1871,9 @@ NamedSaveLoadTable GetVehicleDescription(VehicleType vt)
 		NSL("gv_flags",                   SLE_CONDVAR(Train, gv_flags,                  SLE_UINT16,                  SLV_139, SL_MAX_VERSION)),
 		NSL("",                        SLE_CONDNULL_X(2,                                                             SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_CHILLPP, SL_CHILLPP_232))),
 		NSL("",                          SLE_CONDNULL(11,                                                            SLV_2, SLV_144)), // old reserved space
+		NSL("fare_origin", SLE_CONDVAR_X(Train, fare_origin, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 13))),
+		NSL("fare_last_tile", SLE_CONDVAR_X(Train, fare_last_tile, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 13))),
+		NSL("fare_tiles", SLE_CONDVAR_X(Train, fare_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 13))),
 		NSL("reverse_distance",         SLE_CONDVAR_X(Train, reverse_distance,          SLE_UINT16,                  SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_REVERSE_AT_WAYPOINT))),
 		NSL("speed_restriction",        SLE_CONDVAR_X(Train, speed_restriction,         SLE_UINT16,                  SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_SPEED_RESTRICTION))),
 		NSL("signal_speed_restriction", SLE_CONDVAR_X(Train, signal_speed_restriction,  SLE_UINT16,                  SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_TRAIN_SPEED_ADAPTATION))),
@@ -1898,6 +1912,7 @@ NamedSaveLoadTable GetVehicleDescription(VehicleType vt)
 		NSL("",                          SLE_CONDNULL(16,                                                            SLV_2, SLV_144)), // old reserved space
 		NSL("critical_breakdown_count", SLE_CONDVAR_X(RoadVehicle, critical_breakdown_count, SLE_UINT8,              SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_IMPROVED_BREAKDOWNS, 6))),
 		NSL("rvflags",                  SLE_CONDVAR_X(RoadVehicle, rvflags,                  SLE_UINT8,              SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_ROAD_VEH_FLAGS))),
+		NSL("buried_level",             SLE_CONDVAR_X(RoadVehicle, buried_level,            SLE_INT16,              SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_ROAD, 1))),
 	};
 
 	static const NamedSaveLoad _ship_desc[] = {
@@ -2371,6 +2386,7 @@ void Save_VENC()
 			SlWriteByte(t->tcache.user_def_data);
 			SlWriteUint16((uint16_t)t->tcache.cached_curve_speed_mod);
 			SlWriteUint16(t->tcache.cached_max_curve_speed);
+			SlWriteUint16(t->gcache.last_speed);
 		}
 
 		/* road vehicle */
@@ -2434,6 +2450,7 @@ void Load_VENC()
 		venc.user_def_data = SlReadByte();
 		venc.cached_curve_speed_mod = (int16_t)SlReadUint16();
 		venc.cached_max_curve_speed = SlReadUint16();
+		if (SlXvIsFeaturePresent(XSLFI_VENC_CHUNK, 2)) venc.gvcache.last_speed = SlReadUint16();
 	}
 
 	_roadvehicle_vencs.resize(SlReadUint32LengthField());
@@ -2520,6 +2537,9 @@ void SlProcessVENC()
 		Train *t = Train::GetIfValid(venc.id);
 		if (t == nullptr) continue;
 		check_gv_cache(t->gcache, venc.gvcache, t);
+		/* Displayed speed is sampled independently of both movement steps.
+		 * A joining client must start with the same sample as the server. */
+		if (SlXvIsFeaturePresent(XSLFI_VENC_CHUNK, 2)) t->gcache.last_speed = venc.gvcache.last_speed;
 		CheckVehicleVENCProp(t->tcache.cached_curve_speed_mod, venc.cached_curve_speed_mod, t, "cached_curve_speed_mod");
 		CheckVehicleVENCProp(t->tcache.cached_tflags, (TrainCacheFlags)venc.cached_tflags, t, "cached_tflags");
 		CheckVehicleVENCProp(t->tcache.cached_num_engines, venc.cached_num_engines, t, "cached_num_engines");
@@ -2570,6 +2590,7 @@ struct CoupleClaimSave {
 	uint32_t couple_claim_cost;
 	uint8_t couple_body_hold;
 	TraceRestrictSlotID wait_couple_acquired_slot = TraceRestrictSlotID::Invalid();
+	VehicleID split_partner = VehicleID::Invalid();
 };
 
 static std::vector<CoupleClaimSave> _couple_claims;
@@ -2586,8 +2607,8 @@ void Save_CPLM()
 	SlAutolength([]() {
 		std::vector<CoupleClaimSave> claims;
 		for (Train *t : Train::Iterate()) {
-			if (t->couple_target == VehicleID::Invalid() && t->couple_claimant == VehicleID::Invalid() && !t->couple_body_hold && t->wait_couple_acquired_slot == TraceRestrictSlotID::Invalid()) continue;
-			claims.push_back({t->index, t->couple_target, t->couple_claimant, t->couple_claim_cost, static_cast<uint8_t>(t->couple_body_hold ? 1 : 0), t->wait_couple_acquired_slot});
+			if (t->couple_target == VehicleID::Invalid() && t->couple_claimant == VehicleID::Invalid() && !t->couple_body_hold && t->wait_couple_acquired_slot == TraceRestrictSlotID::Invalid() && t->split_partner == VehicleID::Invalid()) continue;
+			claims.push_back({t->index, t->couple_target, t->couple_claimant, t->couple_claim_cost, static_cast<uint8_t>(t->couple_body_hold ? 1 : 0), t->wait_couple_acquired_slot, t->split_partner});
 		}
 
 		SlWriteUint32((uint32_t)claims.size());
@@ -2598,6 +2619,7 @@ void Save_CPLM()
 			SlWriteUint32(cs.couple_claim_cost);
 			SlWriteByte(cs.couple_body_hold);
 			SlWriteUint16(cs.wait_couple_acquired_slot.base());
+			SlWriteUint32(cs.split_partner.base());
 		}
 	});
 }
@@ -2610,7 +2632,8 @@ void Load_CPLM()
 	uint32_t count = SlReadUint32();
 	const bool wide_ids = SlXvIsFeaturePresent(XSLFI_COUPLE_CLAIM_STATE, 2);
 	const bool has_wait_slot = SlXvIsFeaturePresent(XSLFI_COUPLE_CLAIM_STATE, 3);
-	const uint32_t record_size = has_wait_slot ? 19 : wide_ids ? 17 : 13;
+	const bool has_split_partner = SlXvIsFeaturePresent(XSLFI_COUPLE_CLAIM_STATE, 4);
+	const uint32_t record_size = has_split_partner ? 23 : has_wait_slot ? 19 : wide_ids ? 17 : 13;
 	if (count > VehicleID::End().base() || SlGetFieldLength() != 4ULL + uint64_t(count) * record_size) {
 		SlErrorCorrupt("Invalid couple claim record count");
 	}
@@ -2630,6 +2653,7 @@ void Load_CPLM()
 		cs.couple_claim_cost = SlReadUint32();
 		cs.couple_body_hold = SlReadByte() != 0;
 		if (has_wait_slot) cs.wait_couple_acquired_slot = TraceRestrictSlotID{SlReadUint16()};
+		if (has_split_partner) cs.split_partner = VehicleID{SlReadUint32()};
 	}
 }
 
@@ -2643,6 +2667,13 @@ void SlApplyCoupleClaims()
 		t->couple_claim_cost = cs.couple_claim_cost;
 		t->couple_body_hold = cs.couple_body_hold != 0;
 		t->wait_couple_acquired_slot = cs.wait_couple_acquired_slot;
+		t->split_partner = cs.split_partner;
+	}
+	for (const CoupleClaimSave &cs : _couple_claims) {
+		if (cs.split_partner == VehicleID::Invalid()) continue;
+		Train *t = Train::GetIfValid(cs.vehicle);
+		const Train *other = Train::GetIfValid(cs.split_partner);
+		if (t != nullptr && (other == nullptr || other == t || other->split_partner != t->index)) t->split_partner = VehicleID::Invalid();
 	}
 	_couple_claims.clear();
 }

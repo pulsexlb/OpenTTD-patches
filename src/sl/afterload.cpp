@@ -30,6 +30,7 @@
 #include "../date_func.h"
 #include "../roadveh.h"
 #include "../train.h"
+#include "../pbs.h"
 #include "../station_base.h"
 #include "../waypoint_base.h"
 #include "../roadveh_transport.h"
@@ -74,6 +75,7 @@
 #include "../ship.h"
 #include "../tracerestrict.h"
 #include "../tunnel_map.h"
+#include "../underground_rail.h"
 #include "../bridge_signal_map.h"
 #include "../water.h"
 #include "../settings_func.h"
@@ -984,6 +986,32 @@ static void AfterLoadValidateCoupleClaims()
 
 }
 
+/** Older saves may already have projected the removed signals into a train's braking lookahead. */
+static void RemoveObsoleteBridgePlatformSignalsFromLookAhead()
+{
+	for (Train *train : Train::IterateFrontOnly()) {
+		if (train->lookahead == nullptr) continue;
+		auto &ahead = *train->lookahead;
+		std::vector<std::pair<int32_t, int32_t>> platforms;
+		for (const auto &item : ahead.items) {
+			if (item.type == TRLIT_STATION && item.data_aux == LOOKAHEAD_BRIDGE_PLATFORM &&
+					Station::IsValidID(static_cast<StationID>(item.data_id))) {
+				platforms.emplace_back(item.start, item.end);
+			}
+		}
+		if (platforms.empty()) continue;
+
+		auto end = std::remove_if(ahead.items.begin(), ahead.items.end(), [&](const auto &item) {
+			if (item.type != TRLIT_SIGNAL && (item.type != TRLIT_SPEED_ADAPTATION || item.data_aux < 0x100)) return false;
+			return std::ranges::any_of(platforms, [&](const auto &span) { return item.start >= span.first && item.start < span.second; });
+		});
+		if (end == ahead.items.end()) continue;
+		ahead.items.erase(end, ahead.items.end());
+		ahead.SetNextExtendPosition();
+		ahead.lookahead_end_position = AdvanceTrainReservationLookaheadEnd(train, ahead.current_position);
+	}
+}
+
 /**
  * Perform a (large) amount of savegame conversion *magic* in order to
  * load older savegames and to fill the caches for various purposes.
@@ -1264,6 +1292,9 @@ bool AfterLoadGame()
 		_settings_game.construction.max_tunnel_length = 64;
 	}
 	if (IsSavegameVersionBefore(SLV_166))  _settings_game.economy.infrastructure_maintenance = false;
+	if (SlXvIsFeatureMissing(XSLFI_PASSENGER_DESTINATIONS, 14)) {
+		_settings_game.linkgraph.MigratePassengerTicketing();
+	}
 	if (IsSavegameVersionBefore(SLV_183) && SlXvIsFeatureMissing(XSLFI_CHILLPP)) {
 		_settings_game.linkgraph.distribution_pax = DistributionType::Manual;
 		_settings_game.linkgraph.distribution_mail = DistributionType::Manual;
@@ -5088,6 +5119,16 @@ bool AfterLoadGame()
 	 */
 	if (IsSavegameVersionBefore(SLV_164)) FixupTrainLengths();
 
+	/* Joining clients receive the authoritative map. Restarting a converted
+	 * save must also preserve the simulation tick at which each remaining
+	 * tunnel will next be considered, including its current PBS protection. */
+	AfterLoadTraceRestrictProgramReferences();
+	if (!_networking || _network_server) {
+		if (SlXvIsFeatureMissing(XSLFI_UNDERGROUND_RAIL, 15)) RestoreLegacyPortalExitRecords();
+		ReconcileLoadedPortalExitReservations();
+	}
+	/* Existing native tunnels stay native. Loading a save does not authorize migration. */
+
 	/* This needs to be done after conversion. */
 	RebuildViewportKdtree();
 	ViewportMapBuildTunnelCache();
@@ -5132,6 +5173,14 @@ bool AfterLoadGame()
 
 	AfterLoadVehiclesRemoveAnyFoundInvalid();
 
+	/* Repair saved PBS remnants after the vehicle tile hash is ready. Clients
+	 * joining a live game must keep the server's authoritative snapshot. */
+	if (!_networking || _network_server) {
+		for (TileIndex tile(0); tile != Map::Size(); ++tile) {
+			TryClearDetachedRailBridgeReservation(tile);
+		}
+	}
+
 	/* Shared chains and stations have been reconstructed. Repair only lists
 	 * nobody is following, without running the runtime station-removal path.
 	 * A joining client must keep the live server's authoritative orders. */
@@ -5145,7 +5194,7 @@ bool AfterLoadGame()
 
 	AfterLoadLinkGraphs();
 
-	AfterLoadTraceRestrict();
+	AfterLoadTraceRestrict(true);
 	AfterLoadTemplateVehiclesUpdate();
 	if (SlXvIsFeaturePresent(XSLFI_TEMPLATE_REPLACEMENT, 1, 7)) {
 		AfterLoadTemplateVehiclesUpdateProperties();
@@ -5162,6 +5211,7 @@ bool AfterLoadGame()
 
 	bool update_always_reserve_through = SlXvIsFeaturePresent(XSLFI_REALISTIC_TRAIN_BRAKING, 8, 10);
 	UpdateExtraAspectsVariable(update_always_reserve_through);
+	if (SlXvIsFeaturePresent(XSLFI_BRIDGE_PLATFORMS)) RemoveObsoleteBridgePlatformSignalsFromLookAhead();
 
 	if (SlXvIsFeatureMissing(XSLFI_SIGNAL_SPECIAL_PROPAGATION_FLAG, 2)) {
 		UpdateAllSignalsSpecialPropagationFlag();

@@ -13,6 +13,7 @@
 #include "tunnel_map.h"
 #include "core/pool_type.hpp"
 
+#include <map>
 struct Tunnel;
 
 using TunnelPool = Pool<Tunnel, TunnelID, 64>;
@@ -22,15 +23,20 @@ struct Tunnel : TunnelPool::PoolItem<&_tunnel_pool> {
 	TileIndex tile_n = INVALID_TILE; ///< North tile of tunnel.
 	TileIndex tile_s = INVALID_TILE; ///< South tile of tunnel.
 	uint8_t height = 0;              ///< Tunnel height
+	std::vector<TileIndex> laid_route; ///< Ordered interior tiles from north portal to south.
+	/** Elevations of successive tile boundaries, ordered from the north portal. Empty for level tunnels. */
+	std::vector<int16_t> route_levels;
+	std::map<TileIndex, size_t> route_positions;
 	bool is_chunnel = false;         ///< Whether this tunnel is a chunnel
+	bool keep_native = false;        ///< Built explicitly as a native rail tunnel.
 	uint8_t style_n = 0;             ///< Style (new signals) of north tile of tunnel.
 	uint8_t style_s = 0;             ///< Style (new signals) of south tile of tunnel.
 
 	Tunnel(TunnelID index) : PoolItemBase(index) {}
 	~Tunnel();
 
-	Tunnel(TunnelID index, TileIndex tile_n, TileIndex tile_s, uint8_t height, bool is_chunnel) :
-		PoolItemBase(index), tile_n(tile_n), tile_s(tile_s), height(height), is_chunnel(is_chunnel)
+	Tunnel(TunnelID index, TileIndex tile_n, TileIndex tile_s, uint8_t height, bool is_chunnel, std::vector<TileIndex> route = {}, std::vector<int16_t> levels = {}) :
+		PoolItemBase(index), tile_n(tile_n), tile_s(tile_s), height(height), laid_route(std::move(route)), route_levels(std::move(levels)), is_chunnel(is_chunnel)
 	{
 		this->UpdateIndexes();
 	}
