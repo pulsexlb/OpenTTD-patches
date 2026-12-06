@@ -469,6 +469,9 @@ struct FixedVehicleViewportRouteOverlay : public ViewportRouteOverlay {
 static std::vector<FixedVehicleViewportRouteOverlay> _vp_fixed_route_overlays;
 
 static void MarkRoutePathsDirty(const std::vector<DrawnPathRouteTileLine> &lines);
+static void ViewportDrawClientRouteLabels(const Viewport * const vp);
+static void ViewportDrawClientRoute(const Viewport *vp, ViewportDrawerDynamic *vdd);
+static void DrawClientRouteLabel(const Viewport * const vp, ViewportDrawerDynamic *vdd, const struct ClientRouteLabel &label);
 
 TileHighlightData _thd;
 static TileInfo _cur_ti;
@@ -4668,6 +4671,7 @@ static void ViewportDoDrawPhase2(Viewport *vp, ViewportDrawerDynamic *vdd)
 	}
 
 	if (_settings_client.gui.show_vehicle_route_mode != 0 && _settings_client.gui.show_vehicle_route) ViewportDrawVehicleRoutePath(vp, vdd);
+	ViewportDrawClientRoute(vp, vdd);
 }
 
 bool _underground_rail_view = false;
@@ -4734,6 +4738,7 @@ static void ViewportDoDrawPhase3(Viewport *vp)
 		dp.top = _vdd->offset_y + vp->top;
 		ViewportDrawVehicleRouteSteps(vp);
 	}
+	ViewportDrawClientRouteLabels(vp);
 	_cur_dpi = nullptr;
 
 	if (vp->zoom < ZoomLevel::DrawMap && AreAnyPlansVisible()) {
@@ -5468,6 +5473,176 @@ void RemoveFixedViewportRoutePath(VehicleID veh)
 		}
 		return false;
 	});
+}
+
+/** One label box of a client route overlay: a few lines of text above a tile. */
+struct ClientRouteLabel {
+	TileIndex tile;
+	std::vector<std::string> lines;
+	Colours colour = Colours::White;
+};
+
+/** One line between two stops; taken in travel order, unlike the vehicle path lines. */
+struct ClientRouteLine {
+	TileIndex from_tile, to_tile;
+	Colours colour = Colours::White;
+};
+
+struct ClientRoute {
+	std::vector<ClientRouteLine> lines;
+	std::vector<ClientRouteLabel> labels;
+	Colours colour = Colours::White;
+};
+
+/* Set on the game thread, read by the drawing thread; the shared pointer keeps a drawn route alive. */
+static std::atomic<std::shared_ptr<const ClientRoute>> _vp_client_route{nullptr};
+
+/** Pixel width and height of a label box, in the unscaled coordinates the vehicle route steps use. */
+static Point GetClientRouteLabelSize(const ClientRouteLabel &label)
+{
+	uint width = 0;
+	for (const auto &line : label.lines) width = std::max<uint>(width, GetStringBoundingBox(line, FontSize::Small).width);
+	const uint char_height = GetCharacterHeight(FontSize::Small) + 1;
+	return {int(std::max<uint>(width + ScaleGUITrad(4), _vp_route_step_sprite_width) + _vp_route_step_base_width),
+			int(_vp_route_step_height_top + label.lines.size() * char_height + _vp_route_step_height_bottom)};
+}
+
+/** The vehicle route step box, sized to its text instead of to an order number. */
+static void DrawClientRouteLabel(const Viewport * const vp, ViewportDrawerDynamic *vdd, const ClientRouteLabel &label)
+{
+	if (label.tile == INVALID_TILE || label.lines.empty()) return;
+	const int x_pos = TileX(label.tile) * TILE_SIZE + TILE_SIZE / 2;
+	const int y_pos = TileY(label.tile) * TILE_SIZE + TILE_SIZE / 2;
+	Point pt = RemapCoords(x_pos, y_pos, 0);
+	const Point size = GetClientRouteLabelSize(label);
+	const int total_width = size.x;
+	const int x_centre = UnScaleByZoomLower(pt.x - vdd->dpi.left, vdd->dpi.zoom);
+	const int x = x_centre - (total_width / 2);
+	if (x >= _cur_dpi->width || (x + total_width) <= 0) return;
+	pt.y -= GetSlopePixelZ(x_pos, y_pos) * ZOOM_BASE;
+	const int y = UnScaleByZoomLower(pt.y - vdd->dpi.top, vdd->dpi.zoom) - size.y;
+	if (y >= _cur_dpi->height || (y + size.y) <= 0) return;
+
+	std::array<uint8_t, 256> palette;
+	std::array<uint8_t, 256> *use_palette = nullptr;
+	if (label.colour != Colours::White) {
+		for (uint i = 0; i < 256; i++) palette[i] = (uint8_t)i;
+		palette[15] = _colour_value[label.colour].p;
+		use_palette = &palette;
+	}
+
+	/* Background, as DrawRouteStep(): a white body inside a black frame. */
+	const int top = _vp_route_step_height_top;
+	const int char_height = GetCharacterHeight(FontSize::Small) + 1;
+	GfxFillRect(_cur_dpi->left + x, _cur_dpi->top + y, _cur_dpi->left + x + total_width - 1, _cur_dpi->top + y + top - 1, PC_BLACK);
+	int y2 = y + top + (int)label.lines.size() * char_height;
+	GfxFillRect(_cur_dpi->left + x, _cur_dpi->top + y + top, _cur_dpi->left + x + total_width - 1, _cur_dpi->top + y2 - 1, PC_WHITE);
+	GfxFillRect(_cur_dpi->left + x, _cur_dpi->top + y + top, _cur_dpi->left + x + top - 1, _cur_dpi->top + y2 - 1, PC_BLACK);
+	GfxFillRect(_cur_dpi->left + x + total_width - top, _cur_dpi->top + y + top, _cur_dpi->left + x + total_width - 1, _cur_dpi->top + y2 - 1, PC_BLACK);
+	const int x_bottom_spr = x_centre - (_vp_route_step_sprite_width / 2);
+	if (use_palette != nullptr) {
+		DrawSpriteCustomRemap(SPR_ROUTE_STEP_BOTTOM, *use_palette, _cur_dpi->left + x_bottom_spr, _cur_dpi->top + y2);
+	} else {
+		DrawSprite(SPR_ROUTE_STEP_BOTTOM, PAL_NONE, _cur_dpi->left + x_bottom_spr, _cur_dpi->top + y2);
+	}
+	SpriteID s = SPR_ROUTE_STEP_BOTTOM_SHADOW;
+	DrawSprite(SetBit(s, PALETTE_MODIFIER_TRANSPARENT), PALETTE_TO_TRANSPARENT, _cur_dpi->left + x_bottom_spr, _cur_dpi->top + y2);
+
+	DrawPixelInfo dpi_for_text = vdd->MakeDPIForText();
+	AutoRestoreBackup dpi_backup(_cur_dpi, &dpi_for_text);
+	int line_y = y + top;
+	for (const auto &line : label.lines) {
+		DrawString(dpi_for_text.left + x, dpi_for_text.left + x + total_width - 1, dpi_for_text.top + line_y, line,
+				TextColour::FromString, {AlignmentH::Centre, AlignmentV::Middle}, false, FontSize::Small);
+		line_y += char_height;
+	}
+}
+
+/** Draw the stops as ViewportRouteOverlay::DrawVehicleRoutePath() draws a vehicle's orders. */
+static void ViewportDrawClientRoute(const Viewport *vp, ViewportDrawerDynamic *vdd)
+{
+	std::shared_ptr<const ClientRoute> route = _vp_client_route.load(std::memory_order_acquire);
+	if (route == nullptr) return;
+
+	DrawPixelInfo dpi_for_text = vdd->MakeDPIForText();
+	uint8_t dash_level = _settings_client.gui.dash_level_of_route_lines;
+	for (const auto &line : route->lines) {
+		const int from_tile_x = TileX(line.from_tile) * TILE_SIZE + TILE_SIZE / 2;
+		const int from_tile_y = TileY(line.from_tile) * TILE_SIZE + TILE_SIZE / 2;
+		Point from_pt = RemapCoords(from_tile_x, from_tile_y, 0);
+		const int from_x = UnScaleByZoom(from_pt.x, vp->zoom);
+		const int to_tile_x = TileX(line.to_tile) * TILE_SIZE + TILE_SIZE / 2;
+		const int to_tile_y = TileY(line.to_tile) * TILE_SIZE + TILE_SIZE / 2;
+		Point to_pt = RemapCoords(to_tile_x, to_tile_y, 0);
+		const int to_x = UnScaleByZoom(to_pt.x, vp->zoom);
+		if (from_x < dpi_for_text.left - 1 && to_x < dpi_for_text.left - 1) continue;
+		if (from_x > dpi_for_text.left + dpi_for_text.width + 1 && to_x > dpi_for_text.left + dpi_for_text.width + 1) continue;
+		from_pt.y -= GetSlopePixelZ(from_tile_x, from_tile_y) * ZOOM_BASE;
+		to_pt.y -= GetSlopePixelZ(to_tile_x, to_tile_y) * ZOOM_BASE;
+		const int from_y = UnScaleByZoom(from_pt.y, vp->zoom);
+		const int to_y = UnScaleByZoom(to_pt.y, vp->zoom);
+		int line_width = 3;
+		if (dash_level == 0) {
+			GfxDrawLine(BlitterFactory::GetCurrentBlitter(), &dpi_for_text, from_x, from_y, to_x, to_y, PC_BLACK, 3, dash_level);
+			line_width = 1;
+		}
+		GfxDrawLine(BlitterFactory::GetCurrentBlitter(), &dpi_for_text, from_x, from_y, to_x, to_y, _colour_value[line.colour], line_width, dash_level);
+	}
+}
+
+static void ViewportDrawClientRouteLabels(const Viewport * const vp)
+{
+	std::shared_ptr<const ClientRoute> route = _vp_client_route.load(std::memory_order_acquire);
+	if (route == nullptr) return;
+	for (const auto &label : route->labels) DrawClientRouteLabel(vp, _vdd.get(), label);
+}
+
+/**
+ * Show a route on the map for a client-side window, such as a queried itinerary.
+ * @param stations Stops in travel order; consecutive ones are joined by a line in the colour of the first.
+ * @param labels Label boxes to draw, e.g. vehicle numbers at boarding and transfer stations.
+ * @param colour Colour of lines whose start has no label, and of labels without their own colour.
+ */
+void SetViewportClientRoute(const std::vector<StationID> &stations, const std::vector<ViewportRouteLabel> &labels, Colours colour)
+{
+	/* The route is drawn with the whole viewport, so only a full repaint shows all of it at once. */
+	MarkWholeScreenDirty();
+
+	/* Stations and waypoints share one index pool. */
+	auto tile_of = [](StationID station) {
+		if (Station::IsValidID(station)) return Station::Get(station)->xy;
+		if (Waypoint::IsValidID(station)) return Waypoint::Get(station)->xy;
+		return INVALID_TILE;
+	};
+
+	auto route = std::make_shared<ClientRoute>();
+	route->colour = colour;
+	route->labels.reserve(labels.size());
+	std::map<StationID, Colours> label_colours;
+	for (const auto &label : labels) {
+		const TileIndex tile = tile_of(label.station);
+		if (tile == INVALID_TILE || label.lines.empty()) continue;
+		const Colours label_colour = label.colour != Colours::White ? label.colour : colour;
+		label_colours[label.station] = label_colour;
+		route->labels.push_back(ClientRouteLabel{tile, label.lines, label_colour});
+	}
+
+	/* Consecutive repeats of a stop, or an unknown one, break the line. */
+	for (size_t i = 0; i + 1 < stations.size(); i++) {
+		const TileIndex from = tile_of(stations[i]);
+		const TileIndex to = tile_of(stations[i + 1]);
+		if (from == INVALID_TILE || to == INVALID_TILE || from == to) continue;
+		const auto found = label_colours.find(stations[i]);
+		route->lines.push_back({from, to, found != label_colours.end() ? found->second : colour});
+	}
+	_vp_client_route.store(std::move(route), std::memory_order_release);
+}
+
+/** Remove the route set by SetViewportClientRoute(). */
+void RemoveViewportClientRoute()
+{
+	_vp_client_route.exchange(nullptr);
+	MarkWholeScreenDirty();
 }
 
 void ChangeFixedViewportRoutePath(VehicleID from, VehicleID to)

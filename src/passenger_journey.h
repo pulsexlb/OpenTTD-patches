@@ -74,6 +74,7 @@ struct PassengerQueryLeg {
 	bool bus;
 	std::string last_number; ///< Number leaving the final intermediate stop.
 	bool estimated_seats = false; ///< Seats mapped from a later timetable cycle, not captured directly.
+	std::vector<StationID> via{}; ///< Stops passed between boarding and alighting, consecutive repeats removed.
 };
 
 struct PassengerQueryFareSegment {

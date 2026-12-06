@@ -63,6 +63,8 @@
 
 #include "passenger_journey.h"
 #include "passenger_query.h"
+#include "palette_func.h"
+#include "vehicle_func.h"
 #include "train.h"
 #include "safeguards.h"
 
@@ -3607,7 +3609,7 @@ enum TicketQueryWidget : WidgetID {
 static constexpr NWidgetPart ticket_query_widgets[] = {
 	NWidget(NWID_HORIZONTAL),
 		NWidget(WWT_CLOSEBOX, Colours::Grey),
-		NWidget(WWT_CAPTION, Colours::Blue), SetStringTip(STR_TQ_TITLE),
+		NWidget(WWT_CAPTION, Colours::Grey), SetStringTip(STR_TQ_TITLE),
 		NWidget(WWT_STICKYBOX, Colours::Grey),
 	EndContainer(),
 	NWidget(NWID_HORIZONTAL),
@@ -3642,8 +3644,12 @@ struct TicketQueryWindow : Window {
 		int64_t arrival;
 		bool available, open = false;
 		std::string summary, kind, departure, arrival_time, duration, availability, price;
-		struct Detail { std::string title, journey; bool available = false; };
+		/* vehicle: the ride's carrier, drawing its type icon; invalid hides it. */
+		struct Detail { std::string title, journey; VehicleID vehicle = VehicleID::Invalid(); bool available = false; };
 		std::vector<Detail> detail;
+		std::vector<StationID> stations; ///< Stations in travel order, drawn on the map while expanded.
+		std::vector<ViewportRouteLabel> labels; ///< Vehicle numbers at boarding and transfer stations.
+		Colours route_colour = Colours::White;
 	};
 	struct Line { size_t offer; size_t detail; };
 	std::vector<Offer> offers;
@@ -3657,6 +3663,7 @@ struct TicketQueryWindow : Window {
 	std::string stamp, origin_name, destination_name;
 	size_t visible_offers = 0;
 	Scrollbar *scroll;
+	std::vector<NWidgetBase *> company_widgets; ///< Widgets following the local company's colour.
 	static constexpr WidgetID filter_buttons[] = {TQ_FILTER, TQ_DIRECT, TQ_CHANGE, TQ_EARLIEST};
 
 	TicketQueryWindow(StationID origin) : Window(ticket_query_desc), from(origin)
@@ -3664,8 +3671,57 @@ struct TicketQueryWindow : Window {
 		this->CreateNestedTree();
 		this->scroll = this->GetScrollbar(TQ_SCROLL);
 		this->FinishInitNested(0);
+		this->UseCompanyColour();
 	}
-	~TicketQueryWindow() override { CancelPassengerQuery(query); }
+	/** The caption is filled with the owning company's colour, so the window belongs to the local company. */
+	void SetWindowOwner() { this->owner = _local_company; }
+	~TicketQueryWindow() override
+	{
+		CancelPassengerQuery(query);
+		RemoveViewportClientRoute();
+	}
+
+	/* The window follows the local company's colour scheme, though the query lists every company's services. */
+	static Colours CompanyColour() { return _company_colours[_local_company]; }
+	static PixelColour Shade(Shade shade) { return GetColourGradient(CompanyColour(), shade); }
+	/** The action buttons take the company colour. The title bar widgets stay grey, as in the vehicle
+	 *  lists: DrawCaption() frames them in grey and fills them with the owner's colour. */
+	void UseCompanyColour()
+	{
+		if (company_widgets.empty()) {
+			for (const auto &[index, widget] : this->widget_lookup) {
+				const auto *core = dynamic_cast<const NWidgetCore *>(widget);
+				if (core == nullptr) continue;
+				if (core->colour != Colours::Grey) company_widgets.push_back(widget);
+			}
+		}
+		for (NWidgetBase *widget : company_widgets) static_cast<NWidgetCore *>(widget)->colour = CompanyColour();
+		this->SetWindowOwner();
+	}
+	void OnPaint() override
+	{
+		/* A colour scheme change repaints the screen, but the widget colours are set once. */
+		if (this->owner != _local_company) this->SetWindowOwner();
+		if (std::any_of(company_widgets.begin(), company_widgets.end(), [](const NWidgetBase *widget) { return static_cast<const NWidgetCore *>(widget)->colour != CompanyColour(); })) {
+			this->UseCompanyColour();
+		}
+		this->Window::OnPaint();
+	}
+	/** The black and white vehicle type icon the station view shows, as its string draws it. */
+	static StringID VehicleTypeIcon(VehicleID vehicle)
+	{
+		switch (Vehicle::Get(vehicle)->type) {
+			case VehicleType::Train: return STR_TRAIN;
+			case VehicleType::Road: return STR_LORRY;
+			case VehicleType::Ship: return STR_SHIP;
+			default: return STR_PLANE;
+		}
+	}
+	/** Draws the icon before a text line; returns its width. */
+	static int DrawVehicleTypeIcon(VehicleID vehicle, int left, int right, int baseline_y)
+	{
+		return DrawString(left, right, baseline_y, GetString(VehicleTypeIcon(vehicle)));
+	}
 
 	StringID QueryStatus() const
 	{
@@ -3722,6 +3778,7 @@ struct TicketQueryWindow : Window {
 		query_pending = query_limited = query_failed = query_topology_only = false;
 		searched = false;
 		offers.clear();
+		RemoveViewportClientRoute();
 		UpdateLines();
 		SetWidgetDisabledState(TQ_SEARCH, from == to || !Station::IsValidID(from) || !Station::IsValidID(to));
 	}
@@ -3778,6 +3835,11 @@ struct TicketQueryWindow : Window {
 		auto vehicle_name = [](VehicleID vehicle) {
 			return Vehicle::IsValidID(vehicle) ? GetString(STR_VEHICLE_NAME, vehicle) : fmt::format("#{}", vehicle.base());
 		};
+		/* A leg is drawn in its carrier's route overlay colour, as the orders window draws the orders. */
+		auto line_colour = [](VehicleID vehicle) {
+			const Vehicle *v = Vehicle::IsValidID(vehicle) ? Vehicle::Get(vehicle) : nullptr;
+			return v != nullptr && v->orders != nullptr ? v->orders->GetRouteOverlayColour() : Colours::White;
+		};
 		auto route_times = [](const PassengerQueryRoute &route, int64_t &departure, int64_t &end) {
 			departure = route.legs.front().departure;
 			end = route.legs.back().arrival;
@@ -3793,9 +3855,11 @@ struct TicketQueryWindow : Window {
 			const int64_t end = route.legs.back().arrival;
 			return selling && room != 0 && !bus && !pending && (route.legs.size() == 1 || end >= 0);
 		};
-		/* A leg's candidate vehicles appear in the group details; mark those that a verified itinerary also uses. */
+		/* A leg's candidate vehicles appear in the group details; mark those that a verified itinerary also uses.
+		 * The stations and labels of the itinerary drawn on the map are collected alongside. */
+		const PassengerQueryRoute *mapped = nullptr;
 		auto push_group_details = [&](const PassengerQueryGroup &group, Offer &o) {
-			std::vector<std::set<VehicleID>> confirmed(group.candidates.size());
+			std::vector<std::set<VehicleID>> confirmed(std::max(group.candidates.size(), group.stations.size() > 0 ? group.stations.size() - 1 : 0));
 			for (const auto &route : group.routes) {
 				uint room;
 				bool bus, pending;
@@ -3808,35 +3872,59 @@ struct TicketQueryWindow : Window {
 					const auto &leg = route.legs[i];
 					confirmed[i].insert(leg.vehicle);
 					const auto name = !leg.number.empty() ? leg.number : vehicle_name(leg.vehicle);
+					if (&route == mapped) {
+						/* Every stop of the leg is drawn: where it is boarded, those it passes and where the passenger gets off. */
+						const Colours colour = line_colour(leg.vehicle);
+						const auto step = [colour](StationID stop, const std::string &number) {
+							return ViewportRouteLabel{stop, {GetString(STR_TQ_MAP_STEP, number)}, colour};
+						};
+						if (!o.stations.empty() && o.stations.back() == leg.from) {
+							/* Boarding where the previous leg alighted: one box names both rides around the wait. */
+							const int64_t wait = route.legs[i - 1].arrival < 0 || leg.departure < 0 ? -1 : (leg.departure - route.legs[i - 1].arrival) / ticks_per_minute;
+							o.labels.back().lines.push_back(GetString(STR_TQ_MAP_WAIT, wait < 0 ? GetString(STR_TQ_UNSURE) : GetString(STR_TQ_DURATION, wait)));
+							o.labels.back().lines.push_back(GetString(STR_TQ_MAP_STEP, name));
+							o.labels.back().colour = colour;
+						} else {
+							o.stations.push_back(leg.from);
+							o.labels.push_back(step(leg.from, name));
+						}
+						for (StationID stop : leg.via) {
+							o.stations.push_back(stop);
+							o.labels.push_back(step(stop, name));
+						}
+						o.stations.push_back(leg.to);
+						o.labels.push_back(step(leg.to, !leg.last_number.empty() ? leg.last_number : name));
+					}
 					if (i != 0) {
 						const auto prev = route.legs[i - 1].arrival;
-						o.detail.push_back({GetString(STR_TQ_MARGIN, leg.from, prev < 0 || leg.departure < 0 ? GetString(STR_TQ_UNSURE) : GetString(STR_TQ_DURATION, (leg.departure - prev) / ticks_per_minute)), {}});
+						o.detail.push_back({GetString(STR_TQ_MARGIN, leg.from, prev < 0 || leg.departure < 0 ? GetString(STR_TQ_UNSURE) : GetString(STR_TQ_DURATION, (leg.departure - prev) / ticks_per_minute)), {}, VehicleID::Invalid()});
 					}
 					const bool unknown_room = leg.seats == UINT_MAX;
 					o.detail.push_back({fmt::format("{}    {}", name,
 							unknown_room ? GetString(STR_TQ_UNSURE) : leg.bus ? GetString(STR_TQ_BUS) : !selling ? GetString(STR_TQ_WALKUP) :
 							leg.estimated_seats ? GetString(STR_TQ_ROOM_ESTIMATE, leg.seats) : GetString(STR_TQ_ROOM, leg.seats)),
 							fmt::format("{} {} → {} {}", time(leg.departure), StationName(leg.from), time(leg.arrival), StationName(leg.to))});
-					if (!leg.last_number.empty() && leg.number != leg.last_number) o.detail.push_back({GetString(STR_TQ_RENUMBER, leg.last_number), {}});
+					o.detail.back().vehicle = leg.vehicle;
+					if (!leg.last_number.empty() && leg.number != leg.last_number) o.detail.push_back({GetString(STR_TQ_RENUMBER, leg.last_number), {}, VehicleID::Invalid()});
 				}
 				for (size_t i = detail_start; i < o.detail.size(); ++i) o.detail[i].available = available;
 			}
 			const bool show_prefix = group.routes.empty() && !group.timed_prefix.empty();
 			if (show_prefix) {
-				o.detail.push_back({GetString(STR_TQ_UNSURE), {}});
+				o.detail.push_back({GetString(STR_TQ_UNSURE), {}, VehicleID::Invalid()});
 				for (const auto &leg : group.timed_prefix) {
 					const auto name = !leg.number.empty() ? leg.number : vehicle_name(leg.vehicle);
-					o.detail.push_back({name, fmt::format("{} {} → {} {}", time(leg.departure), StationName(leg.from), time(leg.arrival), StationName(leg.to))});
+					o.detail.push_back({name, fmt::format("{} {} → {} {}", time(leg.departure), StationName(leg.from), time(leg.arrival), StationName(leg.to)), leg.vehicle});
 				}
 			}
 			bool any_candidate = false;
 			for (size_t i = 0; i < group.candidates.size(); ++i) {
 				for (VehicleID vehicle : group.candidates[i]) {
 					if (show_prefix && i < group.timed_prefix.size() && vehicle == group.timed_prefix[i].vehicle) continue;
-					if (!any_candidate) o.detail.push_back({GetString(STR_TQ_CANDIDATES), {}});
+					if (!any_candidate) o.detail.push_back({GetString(STR_TQ_CANDIDATES), {}, VehicleID::Invalid()});
 					any_candidate = true;
 					o.detail.push_back({fmt::format("{} · {}", vehicle_name(vehicle), confirmed[i].contains(vehicle) ? GetString(STR_TQ_CANDIDATE) : GetString(STR_TQ_TIME)),
-							fmt::format("{} → {}", StationName(group.stations[i]), StationName(group.stations[i + 1]))});
+							fmt::format("{} → {}", StationName(group.stations[i]), StationName(group.stations[i + 1])), vehicle});
 				}
 			}
 		};
@@ -3849,8 +3937,9 @@ struct TicketQueryWindow : Window {
 			o.availability = GetString(STR_TQ_UNSURE);
 			o.price = "—";
 			for (size_t i = 1; i < result.link_path.size(); ++i) {
-				o.detail.push_back({fmt::format("{} → {}", StationName(result.link_path[i - 1]), StationName(result.link_path[i])), {}});
+				o.detail.push_back({fmt::format("{} → {}", StationName(result.link_path[i - 1]), StationName(result.link_path[i])), {}, VehicleID::Invalid()});
 			}
+			o.stations = result.link_path;
 			offers.push_back(std::move(o));
 		}
 		int64_t fastest_direct = INT64_MAX;
@@ -3905,7 +3994,7 @@ struct TicketQueryWindow : Window {
 				o.arrival_time = time(end);
 				o.price = query_topology_only ? "—" : route.fare < 0 ? GetString(STR_TQ_PRICE) : GetString(STR_JUST_CURRENCY_LONG, route.fare);
 				if (legs_ref.size() > 1 && end >= 0 && fastest_direct != INT64_MAX && fastest_direct - end >= ticks_per_minute) {
-					o.detail.push_back({GetString(STR_TQ_EARLIER, (fastest_direct - end) / ticks_per_minute), {}});
+					o.detail.push_back({GetString(STR_TQ_EARLIER, (fastest_direct - end) / ticks_per_minute), {}, VehicleID::Invalid()});
 				}
 			} else {
 				o.arrival = -1;
@@ -3915,17 +4004,31 @@ struct TicketQueryWindow : Window {
 					stations += StationName(group.stations[i]);
 				}
 				o.summary = std::move(stations);
+				o.stations = group.stations;
 				o.availability = GetString(STR_TQ_UNSURE);
 				o.duration = o.arrival_time = GetString(STR_TQ_TIME);
 				o.departure = group.timed_prefix.empty() ? GetString(STR_TQ_TIME) : time(group.timed_prefix.front().departure);
 				o.price = "—";
 			}
+			o.route_colour = Colours::White;
+			mapped = shown;
 			push_group_details(group, o);
 			o.kind = legs == 1 ? GetString(STR_TQ_DIRECT) : GetString(STR_TQ_CHANGES, legs - 1);
 			offers.push_back(std::move(o));
 		}
 		scroll->SetPosition(0);
 		UpdateLines();
+		UpdateRoute();
+	}
+	/** An expanded offer draws its stations on the map; the first open one wins. */
+	void UpdateRoute() const
+	{
+		const Offer *shown = nullptr;
+		for (const auto &o : offers) {
+			if (o.open && !o.stations.empty()) { shown = &o; break; }
+		}
+		if (shown == nullptr) RemoveViewportClientRoute();
+		else SetViewportClientRoute(shown->stations, shown->labels, shown->route_colour);
 	}
 	static int HeaderHeight() { return GetCharacterHeight(FontSize::Normal) + ScaleGUITrad(4); }
 	static int RowHeight() { return 2 * GetCharacterHeight(FontSize::Normal) + ScaleGUITrad(5); }
@@ -3943,7 +4046,7 @@ struct TicketQueryWindow : Window {
 					ExtendedTextColour{colour, {ExtendedTextColourFlag::NoShade}});
 		};
 		GfxFillRect(area, GREY_SCALE(14));
-		GfxFillRect(area.WithHeight(HeaderHeight()), GetColourGradient(Colours::Blue, Shade::Dark));
+		GfxFillRect(area.WithHeight(HeaderHeight()), Shade(Shade::Dark));
 		constexpr StringID headers[] = {STR_TQ_SERVICE, STR_TQ_STATIONS, STR_TQ_TIMES, STR_TQ_ELAPSED, STR_TQ_STOCK, STR_TQ_FARE};
 		for (size_t col = 0; col < std::size(headers); ++col) cell(col, area.top + ScaleGUITrad(2), GetString(headers[col]), PC_WHITE);
 
@@ -3954,22 +4057,24 @@ struct TicketQueryWindow : Window {
 			const auto &o = offers[line.offer];
 			const Rect row = area.WithY(y, y + RowHeight() - 1);
 			if (line.detail != 0) {
-				GfxFillRect(row, GetColourGradient(Colours::LightBlue, Shade::Lighterest));
+				GfxFillRect(row, Shade(Shade::Lighterest));
 				const auto &detail = o.detail[line.detail - 1];
+				int text_left = row.left + 3 * pad;
 				const int title_y = y + (detail.journey.empty() ? (RowHeight() - line_height) / 2 : ScaleGUITrad(2));
+				if (Vehicle::IsValidID(detail.vehicle)) text_left += DrawVehicleTypeIcon(detail.vehicle, text_left, row.right - pad, title_y) + pad;
 				const ExtendedTextColour ink{PC_BLACK, {ExtendedTextColourFlag::NoShade}};
-				DrawString(row.left + 3 * pad, row.right - pad, title_y, detail.title, ink);
+				DrawString(text_left, row.right - pad, title_y, detail.title, ink);
 				if (!detail.journey.empty()) DrawString(row.left + 3 * pad, row.right - pad, title_y + line_height, detail.journey, ink);
 				continue;
 			}
 			GfxFillRect(row.WithY(row.bottom, row.bottom), GetColourGradient(Colours::Grey, Shade::Light));
 			const int top = y + ScaleGUITrad(2);
 			const int bottom = top + line_height;
-			cell(0, top, (o.open ? "− " : "+ ") + o.summary, PC_VERY_DARK_BLUE);
+			cell(0, top, (o.open ? "− " : "+ ") + o.summary, PC_BLACK);
 			cell(0, bottom, o.kind, PC_BLACK);
 			cell(1, top, origin_name, PC_BLACK);
 			cell(1, bottom, destination_name, PC_BLACK);
-			cell(2, top, o.departure, PC_VERY_DARK_BLUE);
+			cell(2, top, o.departure, PC_BLACK);
 			cell(2, bottom, o.arrival_time, PC_BLACK);
 			cell(3, top, o.duration, PC_BLACK);
 			cell(4, top, o.availability, o.available ? GetColourGradient(Colours::DarkGreen, Shade::Darker) : PC_BLACK);
@@ -4019,6 +4124,7 @@ struct TicketQueryWindow : Window {
 					auto &o = offers[lines[row].offer];
 					o.open = !o.open;
 					UpdateLines();
+					UpdateRoute();
 				}
 				break;
 			}

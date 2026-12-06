@@ -3195,6 +3195,8 @@ STR_TQ_TOPOLOGY_ONLY :Route exists; departure and connection times unconfirmed
 STR_TQ_LINK_GRAPH :Passenger network route
 STR_TQ_TIME :Time pending
 STR_TQ_DURATION :{NUM} min
+STR_TQ_MAP_STEP                                   :{BROWN}{RAW_STRING}
+STR_TQ_MAP_WAIT :Wait: {RAW_STRING}
 STR_TQ_PRICE :Pay on arrival
 STR_TQ_CHANGES :{NUM} transfers
 STR_TQ_MARGIN :Transfer at {STATION}: {RAW_STRING}

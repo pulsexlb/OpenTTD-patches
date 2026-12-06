@@ -3820,6 +3820,9 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 				else {
 					order.MakeGoToStation(id);
 					if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+					/* Match the surface station path: the configured default
+					 * applies to buried stations too, not just NearEnd. */
+					order.SetStopLocation(_settings_client.gui.stop_location);
 				}
 				if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 				return order;
@@ -3944,6 +3947,9 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 			else {
 				order.MakeGoToStation(id);
 				if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+				/* Match the surface station path: the configured default
+				 * applies to buried stations too, not just NearEnd. */
+				order.SetStopLocation(_settings_client.gui.stop_location);
 			}
 			if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 			return order;

@@ -10,6 +10,7 @@
 #include "passenger_query.h"
 #include "passenger_query_topology.h"
 #include "order_func.h"
+#include "station_base.h"
 #include "thread.h"
 #include "timetable.h"
 
@@ -179,7 +180,14 @@ PassengerQueryLeg MakeQueryLeg(const Snapshot &snapshot, const std::vector<Forec
 	const uint seats = complete && a.jumps == b.jumps ?
 			GetRoom(unit, a.section, b.section, leg.shift, forecasts[leg.start.carrier].period,
 					static_cast<uint>(snapshot.plans[unit.plan].orders.size()), estimated) : UINT_MAX;
-	return {unit.id, a.station, b.station, a.number, leg.departure, leg.arrival, seats, unit.bus, calls[leg.end - 1].number, estimated};
+	PassengerQueryLeg result{unit.id, a.station, b.station, a.number, leg.departure, leg.arrival, seats, unit.bus, calls[leg.end - 1].number, estimated};
+	StationID last = a.station;
+	for (size_t i = leg.start.call + 1; i < leg.end; i++) {
+		if (!Station::IsValidID(calls[i].station) || calls[i].station == last) continue;
+		result.via.push_back(calls[i].station);
+		last = calls[i].station;
+	}
+	return result;
 }
 
 PassengerQueryRoute MakeRoute(const Snapshot &snapshot, const std::vector<Forecast> &forecasts, const std::vector<Leg> &legs)

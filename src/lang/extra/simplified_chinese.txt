@@ -3111,6 +3111,8 @@ STR_TQ_TOPOLOGY_ONLY :线路可达，发车及换乘时刻待确认
 STR_TQ_LINK_GRAPH :客流图路线
 STR_TQ_TIME :时间待定
 STR_TQ_DURATION :{NUM} 分钟
+STR_TQ_MAP_STEP                                   :{BROWN}{STRING}
+STR_TQ_MAP_WAIT :等待：{STRING}
 STR_TQ_PRICE :按实际运输结算
 STR_TQ_CHANGES :换乘 {NUM} 次
 STR_TQ_MARGIN :在{STATION}换乘 · {STRING}
