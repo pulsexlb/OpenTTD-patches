@@ -51,6 +51,7 @@
 #include "underground_rail.h"
 #include "underground_road.h"
 #include "rail_cmd.h"
+#include "rail_platform_geometry.h"
 #include "rail_settings.h"
 #include "object_base.h"
 #include "tile_cmd.h"
@@ -415,25 +416,32 @@ struct CheckTrackCombinationRailTypeChanges {
 	RailType convert_to = INVALID_RAILTYPE;
 	RailType primary = INVALID_RAILTYPE;
 	RailType secondary = INVALID_RAILTYPE;
+
+	/** Apply the conversion already checked and costed by CheckTrackCombination. */
+	void Apply(TileIndex tile, DoCommandFlags flags) const
+	{
+		if (this->convert_to != INVALID_RAILTYPE) {
+			CommandCost ret = Command<Commands::ConvertRail>::Do(flags, tile, tile, this->convert_to, false);
+			assert(ret.Succeeded());
+		}
+		if (this->primary != INVALID_RAILTYPE) SetRailType(tile, this->primary);
+		if (this->secondary != INVALID_RAILTYPE) SetSecondaryRailType(tile, this->secondary);
+	}
 };
 
 /**
  * Check that the new track bits may be built.
  * @param tile %Tile to build on.
+ * @param current Existing track layout.
  * @param to_build New track bits.
  * @param railtype New rail type.
  * @param disable_dual_rail_type Whether dual rail types are disabled.
  * @param flags    Flags of the operation.
  * @return Succeeded or failed command.
  */
-static CommandCost CheckTrackCombination(TileIndex tile, TrackBits to_build, RailType railtype, bool disable_dual_rail_type,
+static CommandCost CheckTrackCombination(TileIndex tile, TrackBits current, TrackBits to_build, RailType railtype, bool disable_dual_rail_type,
 		DoCommandFlags flags, bool auto_remove_signals, CheckTrackCombinationRailTypeChanges &changes)
 {
-	if (!IsPlainRail(tile)) return CommandCost(STR_ERROR_IMPOSSIBLE_TRACK_COMBINATION);
-
-	/* So, we have a tile with tracks on it (and possibly signals). Let's see
-	 * what tracks first */
-	TrackBits current = GetTrackBits(tile); // The current track layout.
 	TrackBits future = current | to_build;  // The track layout we want to build.
 
 	/* Are we really building something new? */
@@ -461,7 +469,7 @@ static CommandCost CheckTrackCombination(TileIndex tile, TrackBits to_build, Rai
 	}
 
 	/* Let's see if we may build this */
-	if (HasSignals(tile) && !auto_remove_signals) {
+	if (IsPlainRailTile(tile) && HasSignals(tile) && !auto_remove_signals) {
 		/* If we are not allowed to overlap (flag is on for ai companies or we have
 		 * signals on the tile), check that */
 		if (future != TRACK_BIT_HORZ && future != TRACK_BIT_VERT) {
@@ -757,7 +765,7 @@ CommandCost CmdBuildSingleRail(DoCommandFlags flags, TileIndex tile, RailType ra
 			if (!IsPlainRail(tile)) return Command<Commands::LandscapeClear>::Do(flags, tile); // just get appropriate error message
 
 			CheckTrackCombinationRailTypeChanges changes;
-			ret = CheckTrackCombination(tile, trackbit, railtype, HasFlag(build_flags, BuildRailTrackFlags::NoDualRailType), flags, HasFlag(build_flags, BuildRailTrackFlags::AutoRemoveSignals), changes);
+			ret = CheckTrackCombination(tile, GetTrackBits(tile), trackbit, railtype, HasFlag(build_flags, BuildRailTrackFlags::NoDualRailType), flags, HasFlag(build_flags, BuildRailTrackFlags::AutoRemoveSignals), changes);
 			if (ret.Succeeded()) {
 				cost.AddCost(ret.GetCost());
 				ret = EnsureNoTrainOnTrack(tile, track);
@@ -785,13 +793,7 @@ CommandCost CmdBuildSingleRail(DoCommandFlags flags, TileIndex tile, RailType ra
 			}
 
 			if (flags.Test(DoCommandFlag::Execute)) {
-				if (changes.convert_to != INVALID_RAILTYPE) {
-					/* The cost is already accounted for and a test already done in CheckTrackCombination */
-					CommandCost ret = Command<Commands::ConvertRail>::Do(flags, tile, tile, changes.convert_to, false);
-					assert(ret.Succeeded());
-				}
-				if (changes.primary != INVALID_RAILTYPE) SetRailType(tile, changes.primary);
-				if (changes.secondary != INVALID_RAILTYPE) SetSecondaryRailType(tile, changes.secondary);
+				changes.Apply(tile, flags);
 
 				SetRailGroundType(tile, RailGroundType::Barren);
 				TrackBits bits = GetTrackBits(tile);
@@ -954,6 +956,38 @@ CommandCost CmdBuildSingleRail(DoCommandFlags flags, TileIndex tile, RailType ra
 			[[fallthrough]];
 		}
 
+		case TileType::Station:
+			if (IsDiagonalRailStationTile(tile)) {
+				CommandCost ret = CheckTileOwnership(tile);
+				if (ret.Failed()) return ret;
+				const TrackBits current = GetRailStationTrackBits(tile);
+				const TrackBits future = current | trackbit;
+				if (future != current && future != TRACK_BIT_HORZ && future != TRACK_BIT_VERT) return CommandCost(STR_ERROR_IMPOSSIBLE_TRACK_COMBINATION);
+				if (future != current) {
+					if (!CanChangeDiagonalStationTracks(tileh, current, future)) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
+					ret = CheckRailSlope(tileh, trackbit, current, tile);
+					if (ret.Failed()) return ret;
+					cost.AddCost(ret.GetCost());
+				}
+
+				CheckTrackCombinationRailTypeChanges changes;
+				ret = CheckTrackCombination(tile, current, trackbit, railtype, HasFlag(build_flags, BuildRailTrackFlags::NoDualRailType), flags, false, changes);
+				if (ret.Failed()) {
+					if (ret.GetErrorMessage() == STR_ERROR_ALREADY_BUILT) _rail_track_endtile = tile;
+					return ret;
+				}
+				cost.AddCost(ret.GetCost());
+				ret = EnsureNoTrainOnTrack(tile, track);
+				if (ret.Failed()) return ret;
+				if (flags.Test(DoCommandFlag::Execute)) {
+					changes.Apply(tile, flags);
+					SetDiagonalRailStationTracks(tile, future, GetRailStationPlatformBits(tile));
+					++Company::Get(_current_company)->infrastructure.rail[GetTileRailTypeByTrack(tile, track)];
+					DirtyCompanyInfrastructureWindows(_current_company);
+				}
+				break;
+			}
+			[[fallthrough]];
 		default: {
 			/* Will there be flat water on the lower halftile? */
 			bool water_ground = (IsTileType(tile, TileType::Water) || (IsTileType(tile, TileType::Object) && WouldObjectLeaveWaterBehind(tile))) && IsSlopeWithOneCornerRaised(tileh);
@@ -1024,6 +1058,47 @@ CommandCost CmdRemoveSingleRail(DoCommandFlags flags, TileIndex tile, Track trac
 	Train *v = nullptr;
 
 	switch (GetTileType(tile)) {
+		case TileType::Station: {
+			if (!IsDiagonalRailStationTile(tile) || !HasBit(GetRailStationTrackBits(tile), track)) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+			if (HasBit(GetRailStationPlatformBits(tile), track)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+			const TrackBits remaining = GetRailStationTrackBits(tile) & ~trackbit;
+			const Slope slope = GetTileSlope(tile);
+			if (!CanChangeDiagonalStationTracks(slope, GetRailStationTrackBits(tile), remaining)) return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
+			if (_current_company != OWNER_WATER) {
+				CommandCost ret = CheckTileOwnership(tile);
+				if (ret.Failed()) return ret;
+			}
+			CommandCost ret = EnsureNoTrainOnTrack(tile, track);
+			if (ret.Failed()) return ret;
+			if (HasReservedTracks(tile, trackbit)) {
+				v = GetTrainForReservation(tile, track);
+				ret = CheckTrainReservationPreventsTrackModification(v);
+				if (ret.Failed()) return ret;
+			}
+			if (HasSignalOnTrack(tile, track)) {
+				ret = Command<Commands::RemoveSignal>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), tile, track, RemoveSignalFlags::None);
+				if (ret.Failed()) return ret;
+				cost.AddCost(ret.GetCost());
+			}
+			const RailType type = GetTileRailTypeByTrack(tile, track);
+			cost.AddCost(RailClearCost(type));
+			if (flags.Test(DoCommandFlag::Execute)) {
+				if (v != nullptr) FreeTrainTrackReservation(v);
+				owner = GetTileOwner(tile);
+				if (HasSignalOnTrack(tile, track)) {
+					const auto result = Command<Commands::RemoveSignal>::Do(flags, tile, track, RemoveSignalFlags::None);
+					assert(result.Succeeded());
+				}
+				const RailType kept_type = GetTileRailTypeByTrackBit(tile, remaining);
+				SetRailStationReservation(tile, track, false);
+				SetDiagonalRailStationTracks(tile, remaining, GetRailStationPlatformBits(tile));
+				SetRailType(tile, kept_type);
+				SetSecondaryRailType(tile, kept_type);
+				--Company::Get(owner)->infrastructure.rail[type];
+				DirtyCompanyInfrastructureWindows(owner);
+			}
+			break;
+		}
 		case TileType::Road: {
 			if (!IsLevelCrossing(tile) || GetCrossingRailBits(tile) != trackbit) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
 
@@ -1943,7 +2018,7 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 		}
 		CommandCost ret = TunnelBridgeIsFree(tile, GetOtherTunnelBridgeEnd(tile), nullptr, TBIFM_ACROSS_ONLY);
 		if (ret.Failed()) return ret;
-	} else if (!ValParamTrackOrientation(track) || !IsPlainRailTile(tile) || !HasTrack(tile, track)) {
+	} else if (!ValParamTrackOrientation(track) || !HasTrack(GetSignallableTrackBits(tile), track)) {
 		return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
 	}
 	/* Protect against invalid signal copying */
@@ -2273,7 +2348,7 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 	}
 
 	/* See if this is a valid track combination for signals (no overlap) */
-	if (TracksOverlap(GetTrackBits(tile))) return CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
+	if (TracksOverlap(GetSignallableTrackBits(tile))) return CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
 
 	/* In case we don't want to change an existing signal, return without error. */
 	if (HasFlag(build_flags, BuildSignalFlags::SkipExisting) && HasSignalOnTrack(tile, track)) return CommandCost();
@@ -2436,10 +2511,10 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 		if (sigtype == SignalType::NoEntry) {
 			uint mask = GetPresentSignals(tile) & SignalOnTrack(track);
 			SetSignalStates(tile, GetSignalStates(tile) & ~mask);
-		} else if (IsPbsSignalNonExtended(sigtype) || (_settings_game.vehicle.train_braking_model == TBM_REALISTIC && HasBit(GetRailReservationTrackBits(tile), track))) {
+		} else if (IsPbsSignalNonExtended(sigtype) || (_settings_game.vehicle.train_braking_model == TBM_REALISTIC && HasReservedTracks(tile, TrackToTrackBits(track)))) {
 			/* PBS signals should show red unless they are on reserved tiles without a train. */
 			uint mask = GetPresentSignals(tile) & SignalOnTrack(track);
-			SetSignalStates(tile, (GetSignalStates(tile) & ~mask) | ((HasBit(GetRailReservationTrackBits(tile), track) && EnsureNoVehicleOnGround(tile).Succeeded() ? UINT_MAX : 0) & mask));
+			SetSignalStates(tile, (GetSignalStates(tile) & ~mask) | ((HasReservedTracks(tile, TrackToTrackBits(track)) && (IsDiagonalRailStationTile(tile) ? EnsureNoTrainOnTrack(tile, track) : EnsureNoVehicleOnGround(tile)).Succeeded() ? UINT_MAX : 0) & mask));
 		}
 		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 		AddTrackToSignalBuffer(tile, track, _current_company);
@@ -2521,6 +2596,11 @@ static bool CheckSignalAutoFill(TileIndex &tile, Trackdir &trackdir, int &signal
 		}
 
 		case TileType::Station: {
+			if (IsDiagonalRailStationTile(tile) && HasBit(GetSignallableTrackBits(tile), TrackdirToTrack(trackdir))) {
+				if (!remove && HasSignalOnTrack(tile, TrackdirToTrack(trackdir))) return false;
+				signal_ctr++;
+				return true;
+			}
 			if (!allow_station) return false;
 			signal_ctr += 2;
 			return true;
@@ -2583,7 +2663,7 @@ static CommandCost CmdSignalTrackHelper(DoCommandFlags flags, TileIndex tile, Ti
 	Trackdir start_trackdir = trackdir;
 
 	/* Must start on a valid track to be able to avoid loops */
-	if (!HasTrack(tile, track)) return CMD_ERROR;
+	if (!HasTrack(TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0)), track)) return CMD_ERROR;
 
 	uint8_t signals = 0;
 	/* copy the signal-style of the first rail-piece if existing */
@@ -2783,7 +2863,7 @@ CommandCost CmdRemoveSingleSignal(DoCommandFlags flags, TileIndex tile, Track tr
 
 		cost *= GetTunnelBridgeSignalSimulationSignalCount(tile, end);
 	} else {
-		if (!ValParamTrackOrientation(track) || !IsPlainRailTile(tile) || !HasTrack(tile, track)) {
+		if (!ValParamTrackOrientation(track) || !HasTrack(GetSignallableTrackBits(tile), track)) {
 			return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
 		}
 		if (!HasSignalOnTrack(tile, track)) {
@@ -2989,6 +3069,18 @@ CommandCost CmdConvertRail(DoCommandFlags flags, TileIndex tile, TileIndex area_
 			default: continue;
 		}
 
+		if (IsDiagonalRailStationTile(tile)) {
+			for (Track track : SetTrackBitIterator(GetRailStationTrackBits(tile))) {
+				CommandCost result = CmdConvertRailTrack(flags, tile, tile, track, totype);
+				if (result.Failed()) {
+					error = std::move(result);
+				} else {
+					found_convertible_track = true;
+					cost.AddCost(result.GetCost());
+				}
+			}
+			continue;
+		}
 		/* Original railtype we are converting from */
 		const RailType type = GetRailType(tile);
 		const RailType raw_secondary_type = GetTileSecondaryRailTypeIfValid(tile);
@@ -3272,7 +3364,7 @@ CommandCost CmdConvertRailTrack(DoCommandFlags flags, TileIndex end_tile, TileIn
 				}
 				break;
 			case TileType::Station:
-				if (!HasStationRail(tile) || GetRailStationTrack(tile) != track) continue;
+				if (!HasStationRail(tile) || !HasBit(GetRailStationTrackBits(tile), track)) continue;
 				all_track_bits = GetRailStationTrackBits(tile);
 				break;
 			case TileType::Road:
@@ -3347,7 +3439,7 @@ CommandCost CmdConvertRailTrack(DoCommandFlags flags, TileIndex end_tile, TileIn
 		 * Tunnels and bridges have special check later */
 		if (tt != TileType::TunnelBridge) {
 			if (!IsCompatibleRail(type, totype)) {
-				CommandCost ret = IsPlainRailTile(tile) ? EnsureNoIncompatibleRailtypeTrainOnTrackBits(tile, track_bits, totype) : EnsureNoIncompatibleRailtypeTrainOnGround(tile, totype);
+				CommandCost ret = (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile)) ? EnsureNoIncompatibleRailtypeTrainOnTrackBits(tile, track_bits, totype) : EnsureNoIncompatibleRailtypeTrainOnGround(tile, totype);
 				if (ret.Failed()) {
 					error = ret;
 					continue;
@@ -3378,7 +3470,7 @@ CommandCost CmdConvertRailTrack(DoCommandFlags flags, TileIndex end_tile, TileIn
 					}
 				} else {
 					SetRailType(tile, totype);
-					if (IsPlainRailTile(tile)) SetSecondaryRailType(tile, totype);
+					if (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile)) SetSecondaryRailType(tile, totype);
 				}
 
 				MarkTileDirtyByTile(tile);
@@ -4075,7 +4167,13 @@ static inline void DrawTrackSprite(SpriteID sprite, PaletteID pal, const TileInf
 }
 
 static RailGroundType GetRailOrBridgeGroundType(TileInfo *ti) {
-	if (IsTileType(ti->tile, TileType::TunnelBridge)) {
+	if (IsDiagonalRailStationTile(ti->tile)) {
+		if ((_settings_game.game_creation.landscape == LandscapeType::Arctic && GetTileMaxZ(ti->tile) > GetSnowLine()) ||
+				(_settings_game.game_creation.landscape == LandscapeType::Tropic && GetTropicZone(ti->tile) == TropicZone::Desert)) {
+			return RailGroundType::SnowOrDesert;
+		}
+		return RailGroundType::Grass;
+	} else if (IsTileType(ti->tile, TileType::TunnelBridge)) {
 		return GetTunnelBridgeGroundType(ti->tile);
 	} else {
 		return GetRailGroundType(ti->tile);
@@ -4118,7 +4216,7 @@ static void DrawTrackBitsOverlay(TileInfo *ti, TrackBits track, const RailTypeIn
 	SpriteID ground = GetCustomRailSprite(rti, ti->tile, no_combine ? RailSpriteType::GroundComplete : RailSpriteType::Ground);
 	TrackBits pbs = TRACK_BIT_NONE;
 	if (_settings_client.gui.show_track_reservation) {
-		pbs = (buried ? _underground_reservations.GetReservedTracks(ti->tile, ti->z / int(TILE_HEIGHT)) : is_bridge ? GetTunnelBridgeReservationTrackBits(ti->tile) : GetRailReservationTrackBits(ti->tile)) & track;
+		pbs = (buried ? _underground_reservations.GetReservedTracks(ti->tile, ti->z / int(TILE_HEIGHT)) : GetReservedTrackbits(ti->tile)) & track;
 	}
 
 	const SubSprite *sub = nullptr;
@@ -4365,7 +4463,7 @@ void DrawTrackBits(TileInfo *ti, TrackBits track, RailType rt, RailGroundType rg
 	/* PBS debugging, draw reserved tracks darker */
 	if (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation) {
 		/* Get reservation, but mask track on halftile slope */
-		TrackBits pbs = (is_bridge ? GetTunnelBridgeReservationTrackBits(ti->tile) : GetRailReservationTrackBits(ti->tile)) & track;
+		TrackBits pbs = GetReservedTrackbits(ti->tile) & track;
 		if (pbs & TRACK_BIT_X) {
 			if (ti->tileh == SLOPE_FLAT || ti->tileh == SLOPE_ELEVATED) {
 				DrawGroundSprite(rti->base_sprites.single_x, PALETTE_CRASH);
@@ -4464,7 +4562,7 @@ void DrawTrackBits(TileInfo *ti, TrackBits track)
 	}
 }
 
-static void DrawSignals(TileIndex tile, TrackBits rails, const RailTypeInfo *rti)
+void DrawSignals(TileIndex tile, TrackBits rails, const RailTypeInfo *rti)
 {
 	auto MAYBE_DRAW_SIGNAL = [&](uint8_t signalbit, SignalOffsets image, uint pos, Track track) {
 		if (IsSignalPresent(tile, signalbit)) DrawSingleSignal(tile, rti, track, GetSingleSignalState(tile, signalbit), image, pos);

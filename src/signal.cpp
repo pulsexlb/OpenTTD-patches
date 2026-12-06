@@ -391,10 +391,13 @@ static SigInfo ExploreSegment(Owner owner)
 		DiagDirection exitdir = enterdir == DiagDirection::Invalid ? DiagDirection::Invalid : ReverseDiagDir(enterdir); // expected new exit direction (for straight line)
 
 		switch (GetTileType(tile)) {
+			case TileType::Station:
 			case TileType::Railway: {
+				const bool station = IsTileType(tile, TileType::Station);
+				if (station && (!HasStationRail(tile) || IsStationTileBlocked(tile))) continue;
 				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) continue;
 
-				if (IsRailDepot(tile)) {
+				if (!station && IsRailDepot(tile)) {
 					if (enterdir == DiagDirection::Invalid) { // from 'inside' - train just entered or left the depot
 						info.flags |= SF_JUNCTION;
 						if (!(info.flags & SF_TRAIN) && HasVehicleOnTile<VehicleType::Train>(tile, IsTrainNotInDepot)) info.flags |= SF_TRAIN;
@@ -412,10 +415,11 @@ static SigInfo ExploreSegment(Owner owner)
 				}
 
 				assert(IsValidDiagDirection(enterdir));
-				TrackBits tracks = GetTrackBits(tile); // trackbits of tile
+				TrackBits tracks = station ? GetRailStationTrackBits(tile) : GetTrackBits(tile); // trackbits of tile
 				TrackBits tracks_masked = static_cast<TrackBits>(tracks & _enterdir_to_trackbits[enterdir]); // only accessible trackbits
 
-				if (tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) { // there is exactly one accessible track, no need to check
+				if (station || tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) { // there is exactly one accessible track, no need to check
+					if (tracks_masked == TRACK_BIT_NONE) continue;
 					tracks = tracks_masked;
 					/* If no train detected yet, and there is not no train -> there is a train -> set the flag */
 					if (!(info.flags & SF_TRAIN) && EnsureNoTrainOnTrackBits(tile, tracks).Failed()) info.flags |= SF_TRAIN;
@@ -438,7 +442,7 @@ static SigInfo ExploreSegment(Owner owner)
 								info.flags |= SF_PBS | SF_JUNCTION;
 							} else {
 								if (IsPbsSignalNonExtended(sig)) info.flags |= SF_PBS;
-								if (IsPbsSignal(sig) && (GetRailReservationTrackBits(tile) & TrackToTrackBits(track)) != TRACK_BIT_NONE) {
+								if (IsPbsSignal(sig) && (GetReservedTrackbits(tile) & TrackToTrackBits(track)) != TRACK_BIT_NONE) {
 									/* Effectively PBS signal is already reserved */
 									info.flags |= SF_JUNCTION;
 									if (_extra_aspects > 0 && GetSignalStateByTrackdir(tile, reversedir) == SignalState::Green && !IsRailSpecialSignalAspect(tile, track)) {
@@ -505,16 +509,6 @@ static SigInfo ExploreSegment(Owner owner)
 
 				continue; // continue the while() loop
 				}
-
-			case TileType::Station:
-				if (!HasStationRail(tile)) continue;
-				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) continue;
-				if (DiagDirToAxis(enterdir) != GetRailStationAxis(tile)) continue; // different axis
-				if (IsStationTileBlocked(tile)) continue; // 'eye-candy' station tile
-
-				if (!(info.flags & SF_TRAIN) && HasVehicleOnTile<VehicleType::Train>(tile, IsTrainNotInDepot)) info.flags |= SF_TRAIN;
-				tile += TileOffsByDiagDir(exitdir);
-				break;
 
 			case TileType::Road:
 				if (!IsLevelCrossing(tile)) continue;
@@ -707,21 +701,24 @@ uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
 	}
 	while (true) {
 		switch (GetTileType(tile)) {
+			case TileType::Station:
 			case TileType::Railway: {
+				const bool station = IsTileType(tile, TileType::Station);
+				if (station && (!HasStationRail(tile) || IsStationTileBlocked(tile))) return 0;
 				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) return 0;
 
-				if (IsRailDepot(tile)) {
+				if (!station && IsRailDepot(tile)) {
 					return 0;
 				}
 
-				TrackBits tracks = GetTrackBits(tile); // trackbits of tile
+				TrackBits tracks = station ? GetRailStationTrackBits(tile) : GetTrackBits(tile); // trackbits of tile
 				TrackBits tracks_masked = (TrackBits)(tracks & _enterdir_to_trackbits[enterdir]); // only incidating trackbits
 
 				if (tracks_masked == TRACK_BIT_NONE) return 0; // no incidating track
-				if (tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) tracks = tracks_masked;
+				if (station || tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) tracks = tracks_masked;
 
 				if (!HasAtMostOneBit(tracks)) {
-					TrackBits reserved_bits = GetRailReservationTrackBits(tile) & tracks_masked;
+					TrackBits reserved_bits = GetReservedTrackbits(tile) & tracks_masked;
 					if (reserved_bits == TRACK_BIT_NONE) return 0; // no reservation on junction
 					tracks = reserved_bits;
 				}
@@ -748,15 +745,6 @@ uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
 
 				break;
 			}
-
-			case TileType::Station:
-				if (!HasStationRail(tile)) return 0;
-				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) return 0;
-				if (DiagDirToAxis(enterdir) != GetRailStationAxis(tile)) return 0; // different axis
-				if (IsStationTileBlocked(tile)) return 0; // 'eye-candy' station tile
-
-				tile += TileOffsByDiagDir(exitdir);
-				break;
 
 			case TileType::Road:
 				if (!IsLevelCrossing(tile)) return 0;
@@ -926,7 +914,7 @@ static void UpdateSignalsAroundSegment(SigInfo info)
 		SignalState newstate = SignalState::Green;
 
 		/* Don't change signal state if tile is reserved in PBS mode (PBS signal or realistic braking mode) */
-		if (IsPbsSignal(sig) && HasBit(GetRailReservationTrackBits(tile), track)) {
+		if (IsPbsSignal(sig) && HasBit(GetReservedTrackbits(tile), track)) {
 			if (_extra_aspects > 0 && GetSignalStateByTrackdir(tile, trackdir) == SignalState::Green && !IsRailSpecialSignalAspect(tile, track)) {
 				uint8_t aspect = GetForwardAspectAndIncrement(info, tile, trackdir, IsRailCombinedNormalShuntSignalStyle(tile, TrackdirToTrack(trackdir)));
 				uint8_t old_aspect = GetSignalAspect(tile, track);
@@ -1345,7 +1333,7 @@ void CheckRemoveSignalsFromTile(TileIndex tile)
 {
 	if (!HasSignals(tile)) return;
 
-	TrackBits tb = GetTrackBits(tile);
+	TrackBits tb = GetSignallableTrackBits(tile);
 	Track tr;
 	while ((tr = RemoveFirstTrack(&tb)) != INVALID_TRACK) {
 		if (HasSignalOnTrack(tile, tr)) CheckRemoveSignal(tile, tr);
@@ -1382,6 +1370,7 @@ void CheckRemoveSignal(TileIndex tile, Track track)
 uint8_t GetSignalAspectGeneric(TileIndex tile, Trackdir trackdir, bool check_non_inc_style)
 {
 	switch (GetTileType(tile)) {
+		case TileType::Station:
 		case TileType::Railway:
 			if (HasSignalOnTrackdir(tile, trackdir) && GetSignalStateByTrackdir(tile, trackdir) == SignalState::Green) {
 				uint8_t aspect = GetSignalAspect(tile, TrackdirToTrack(trackdir));
@@ -1408,7 +1397,7 @@ uint8_t GetSignalAspectGeneric(TileIndex tile, Trackdir trackdir, bool check_non
 
 void AdjustSignalAspectIfNonIncStyleIntl(TileIndex tile, Track track, uint8_t &aspect)
 {
-	if (IsTileType(tile, TileType::Railway)) {
+	if (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile)) {
 		uint8_t style = GetSignalStyle(tile, track);
 		if (HasBit(_signal_style_masks.combined_normal_shunt, style)) {
 			aspect--;
@@ -1452,21 +1441,24 @@ void PropagateAspectChange(TileIndex tile, Trackdir trackdir, uint8_t aspect)
 	}
 	while (true) {
 		switch (GetTileType(tile)) {
+			case TileType::Station:
 			case TileType::Railway: {
+				const bool station = IsTileType(tile, TileType::Station);
+				if (station && (!HasStationRail(tile) || IsStationTileBlocked(tile))) return;
 				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) return;
 
-				if (IsRailDepot(tile)) {
+				if (!station && IsRailDepot(tile)) {
 					return;
 				}
 
-				TrackBits tracks = GetTrackBits(tile); // trackbits of tile
+				TrackBits tracks = station ? GetRailStationTrackBits(tile) : GetTrackBits(tile); // trackbits of tile
 				TrackBits tracks_masked = (TrackBits)(tracks & _enterdir_to_trackbits[enterdir]); // only incidating trackbits
 
 				if (tracks_masked == TRACK_BIT_NONE) return; // no incidating track
-				if (tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) tracks = tracks_masked;
+				if (station || tracks == TRACK_BIT_HORZ || tracks == TRACK_BIT_VERT) tracks = tracks_masked;
 
 				if (!HasAtMostOneBit(tracks)) {
-					TrackBits reserved_bits = GetRailReservationTrackBits(tile) & tracks_masked;
+					TrackBits reserved_bits = GetReservedTrackbits(tile) & tracks_masked;
 					if (reserved_bits == TRACK_BIT_NONE) return; // no reservation on junction
 					tracks = reserved_bits;
 				}
@@ -1504,15 +1496,6 @@ void PropagateAspectChange(TileIndex tile, Trackdir trackdir, uint8_t aspect)
 
 				break;
 			}
-
-			case TileType::Station:
-				if (!HasStationRail(tile)) return;
-				if (!IsOneSignalBlock(owner, GetTileOwner(tile))) return;
-				if (DiagDirToAxis(enterdir) != GetRailStationAxis(tile)) return; // different axis
-				if (IsStationTileBlocked(tile)) return; // 'eye-candy' station tile
-
-				tile += TileOffsByDiagDir(exitdir);
-				break;
 
 			case TileType::Road:
 				if (!IsLevelCrossing(tile)) return;
@@ -1658,6 +1641,7 @@ void FlushDeferredAspectUpdates()
 		TileIndex tile = iter->first;
 		Trackdir trackdir = iter->second;
 		switch (GetTileType(tile)) {
+			case TileType::Station:
 			case TileType::Railway:
 				if (HasSignalOnTrackdir(tile, trackdir) && GetSignalStateByTrackdir(tile, trackdir) == SignalState::Green && GetSignalAspect(tile, TrackdirToTrack(trackdir)) == 0) {
 					uint8_t aspect = GetForwardAspectFollowingTrackAndIncrement(tile, trackdir, IsRailCombinedNormalShuntSignalStyle(tile, TrackdirToTrack(trackdir)));
@@ -1774,7 +1758,7 @@ void DetermineCombineNormalShuntModeWithLookahead(Train *v, TileIndex tile, Trac
 				TileIndex new_tile = ft.new_tile;
 				Trackdir new_trackdir = FindFirstTrackdir(ft.new_td_bits);
 
-				if (!(IsTileType(new_tile, TileType::Railway) && HasSignalOnTrackdir(new_tile, new_trackdir) && !IsNoEntrySignal(new_tile, TrackdirToTrack(new_trackdir)) &&
+				if (!(HasSignalOnTrackdir(new_tile, new_trackdir) && !IsNoEntrySignal(new_tile, TrackdirToTrack(new_trackdir)) &&
 						HasBit(_signal_style_masks.next_only, GetSignalStyle(new_tile, TrackdirToTrack(new_trackdir))))) {
 					/* Didn't find a shunt signal at the end of the reservation */
 					return;
@@ -1790,7 +1774,7 @@ void DetermineCombineNormalShuntModeWithLookahead(Train *v, TileIndex tile, Trac
 					}
 					if (IsTunnelBridgeWithSignalSimulation(t)) return;
 
-					if (IsTileType(t, TileType::Railway) && HasSignalOnTrackdir(t, td)) {
+					if (HasSignalOnTrackdir(t, td)) {
 						/* Found first signal on exit from bay where reservation ends */
 						if (HasBit(_signal_style_masks.next_only, GetSignalStyle(t, TrackdirToTrack(td)))) {
 							/* Shunt signal, use shunt route */
@@ -1837,8 +1821,8 @@ void FlushDeferredDetermineCombineNormalShuntMode(Train *v)
 void UpdateAllSignalAspects()
 {
 	for (TileIndex tile(0); tile != Map::Size(); ++tile) {
-		if (IsTileType(tile, TileType::Railway) && HasSignals(tile)) {
-			TrackBits bits = GetTrackBits(tile);
+		if (HasSignals(tile)) {
+			TrackBits bits = GetSignallableTrackBits(tile);
 			do {
 				Track track = RemoveFirstTrack(&bits);
 				if (HasSignalOnTrack(tile, track)) {
@@ -1897,7 +1881,7 @@ static bool RemapNewSignalStyles(const std::array<NewSignalStyleMapping, MAX_NEW
 
 		const uint32_t map_size = Map::Size();
 		for (TileIndex t(0); t < map_size; t++) {
-			if (IsTileType(t, TileType::Railway) && HasSignals(t)) {
+			if (HasSignals(t)) {
 				for (Track track : { TRACK_LOWER, TRACK_UPPER }) {
 					uint8_t old_style = GetSignalStyle(t, track);
 					if (old_style > 0) usage_table[old_style - 1] = true;
@@ -1961,7 +1945,7 @@ static bool RemapNewSignalStyles(const std::array<NewSignalStyleMapping, MAX_NEW
 		}
 		const uint32_t map_size = Map::Size();
 		for (TileIndex t(0); t < map_size; t++) {
-			if (IsTileType(t, TileType::Railway) && HasSignals(t)) {
+			if (HasSignals(t)) {
 				for (Track track : { TRACK_LOWER, TRACK_UPPER }) {
 					uint8_t old_style = GetSignalStyle(t, track);
 					uint8_t new_style = remap_table[old_style];
@@ -2157,8 +2141,8 @@ void UpdateAllSignalReserveThroughBits()
 {
 	TileIndex tile(0);
 	do {
-		if (IsTileType(tile, TileType::Railway) && HasSignals(tile)) {
-			TrackBits bits = GetTrackBits(tile);
+		if (HasSignals(tile)) {
+			TrackBits bits = GetSignallableTrackBits(tile);
 			do {
 				Track track = RemoveFirstTrack(&bits);
 				if (HasSignalOnTrack(tile, track)) {
@@ -2171,7 +2155,7 @@ void UpdateAllSignalReserveThroughBits()
 
 void UpdateSignalSpecialPropagationFlag(TileIndex tile, Track track, const struct TraceRestrictProgram *prog, bool update_signal)
 {
-	if (IsTileType(tile, TileType::Railway)) {
+	if (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile)) {
 		UpdateRailSignalSpecialPropagationFlag(tile, track, prog, update_signal);
 	} else {
 		UpdateTunnelBridgeSignalSpecialPropagationFlag(tile, track, prog, update_signal);
@@ -2216,8 +2200,8 @@ void UpdateAllSignalsSpecialPropagationFlag()
 {
 	TileIndex tile(0);
 	do {
-		if (IsTileType(tile, TileType::Railway) && HasSignals(tile)) {
-			TrackBits bits = GetTrackBits(tile);
+		if (HasSignals(tile)) {
+			TrackBits bits = GetSignallableTrackBits(tile);
 			do {
 				Track track = RemoveFirstTrack(&bits);
 				if (HasSignalOnTrack(tile, track)) {

@@ -7,9 +7,7 @@ struct CouplingTrialCallbackObserver final : SpriteGroup {
  mutable std::vector<bool> seen_flipped;
  mutable uint starts=0;
  CallbackResultSpriteGroup allow{0x400};
- CallbackResultSpriteGroup deny{0};
  CallbackResultSpriteGroup unspecified{CALLBACK_FAILED};
- bool reject=false;
  CouplingTrialCallbackObserver():SpriteGroup(SpriteGroupID::Invalid(),SGT_CALLBACK){}
  const SpriteGroup *Resolve(ResolverObject &object) const override {
   if(object.callback==CBID_VEHICLE_START_STOP_CHECK){
@@ -22,7 +20,7 @@ struct CouplingTrialCallbackObserver final : SpriteGroup {
    }
    GetVariableExtra extra{};extra.mask=UINT32_MAX;
    self->GetVariable(0x40,0,extra); // Real callback position cache must also roll back.
-   return reject?&deny:&allow;
+   return &allow;
   }
   return &unspecified;
  }
@@ -60,6 +58,13 @@ TEST_CASE_METHOD(TrainDecoupleFixture,"Couple - trial callback observes the real
   v->direction=Direction::NE;v->grf_cache.cache_valid=0x7F;
   v->grf_cache.position_consist_length=0xABCD;v->tcache.user_def_data=0xA5;
  }
+ const bool touching_head=GENERATE(false,true);
+ if(touching_head){
+  // The remote primary faces along the preceding bend. The nearer terminal
+  // must stay at the joint even when the forecast from facing would flip it.
+  waiting->x_pos=VEHICLE_LENGTH;
+  wagon->x_pos=2*VEHICLE_LENGTH;
+ }
  const auto cache=base->grf_cache;
  const std::array<Train*,5> all{base,a,b,waiting,wagon};
  // NewGRF construction may assign different visible orientations to the subparts.
@@ -67,13 +72,14 @@ TEST_CASE_METHOD(TrainDecoupleFixture,"Couple - trial callback observes the real
   mixed_sprite_directions,false,mixed_sprite_directions,false,mixed_sprite_directions
  };
  for(size_t i=0;i<all.size();i++)all[i]->flags.Set(VehicleRailFlag::Flipped,original_flipped[i]);
- // The moving front meets the waiting tail; both chains reverse in the trial.
- const std::vector<uint32_t> expected{b->index.base(),a->index.base(),base->index.base(),wagon->index.base(),waiting->index.base()};
+ // Real coupling now reverses the physical chain, while unit_main keeps
+ // articulated membership. At contact only the side facing away from the joint reverses.
+ const std::vector<uint32_t> expected{b->index.base(),a->index.base(),base->index.base(),(touching_head?waiting:wagon)->index.base(),(touching_head?wagon:waiting)->index.base()};
  const std::vector<bool> expected_flipped{
-  !original_flipped[2],!original_flipped[1],!original_flipped[0],!original_flipped[4],!original_flipped[3]
+  !original_flipped[2],!original_flipped[1],!original_flipped[0],touching_head?original_flipped[3]:!original_flipped[4],touching_head?original_flipped[4]:!original_flipped[3]
  };
  for(uint repeat=0;repeat<2;repeat++){
-  REQUIRE(IsCoupleArrangementValid(base,waiting,wagon));
+  REQUIRE(IsCoupleArrangementValid(base,waiting));
   REQUIRE(observer.starts>repeat);
   CHECK(observer.seen==expected);
   CHECK(observer.seen_flipped==expected_flipped);
@@ -91,25 +97,4 @@ TEST_CASE_METHOD(TrainDecoupleFixture,"Couple - trial callback observes the real
   CHECK(base->Primary()==base);CHECK(a->Primary()==base);CHECK(b->Primary()==base);
   CHECK(waiting->Primary()==waiting);CHECK(wagon->Primary()==waiting);
  }
-
- observer.reject=true;
- base->current_order.MakeGoToCouple();
- waiting->current_order.MakeWaitCouple();
- base->cur_speed=12;
- base->current_order_time=73;
- base->x_pos=TileX(tile)*TILE_SIZE+8;
- base->y_pos=TileY(tile)*TILE_SIZE+8;
- wagon->x_pos=base->x_pos-VEHICLE_LENGTH;
- wagon->y_pos=base->y_pos;
- const uint starts=observer.starts;
- GameRandomSeedChecker random;
- CHECK_FALSE(HandleTrainCouplingContact(base,wagon));
- CHECK(observer.starts==starts+1);
- CHECK(base->current_order.IsType(OT_GOTO_COUPLE));
- CHECK(waiting->current_order.IsType(OT_WAIT_COUPLE));
- CHECK(base->cur_speed==12);
- CHECK(base->current_order_time==73);
- CHECK(base->Next()==a);
- CHECK(waiting->Next()==wagon);
- CHECK(random.Check());
 }

@@ -34,6 +34,7 @@
 #include "depot_map.h"
 #include "tile_track_func.h"
 #include "station_base.h"
+#include "station_map.h"
 #include "waypoint_base.h"
 #include "depot_base.h"
 #include "error.h"
@@ -3300,8 +3301,10 @@ public:
 	{
 		const auto buried = _underground_rail_view ? FindBuriedTile(_rail_slice_level, source_tile) : _buried_tracks.end();
 		const bool surface = buried == _buried_tracks.end();
-		if (surface && ((!IsPlainRailTile(source_tile) && !IsRailTunnelBridgeTile(source_tile)) ||
-				(_underground_rail_view && GetTileMaxZ(source_tile) > _rail_slice_level))) {
+		const bool tunnel_bridge = IsRailTunnelBridgeTile(source_tile);
+		const TrackBits signallable = GetSignallableTrackBits(source_tile);
+		if (surface ? ((signallable == TRACK_BIT_NONE && !tunnel_bridge) ||
+				(_underground_rail_view && GetTileMaxZ(source_tile) > _rail_slice_level)) : false) {
 			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
 			return;
 		}
@@ -3319,12 +3322,31 @@ public:
 			return;
 		}
 
-		const bool has_signal = !surface ? HasBit(buried->second.signals | (buried->second.signals >> 8), source_track) :
-				IsPlainRailTile(source_tile) ? HasSignalOnTrack(source_tile, source_track) :
-				IsTunnelBridgeWithSignalSimulation(source_tile) && HasTrack(GetAcrossTunnelBridgeTrackBits(source_tile), source_track);
-		if (!has_signal) {
-			ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
-			return;
+		if (!surface) {
+			if (!HasBit(buried->second.signals | (buried->second.signals >> 8), source_track)) {
+				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
+				return;
+			}
+		} else if (!tunnel_bridge) {
+			if (!HasBit(signallable, source_track)) {
+				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
+				return;
+			}
+
+			if (!HasSignalOnTrack(source_tile, source_track)) {
+				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
+				return;
+			}
+		} else {
+			if (!HasTrack(GetTunnelBridgeTrackBits(source_tile), source_track)) {
+				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
+				return;
+			}
+
+			if (!IsTunnelBridgeWithSignalSimulation(source_tile) || !HasTrack(GetAcrossTunnelBridgeTrackBits(source_tile), source_track)) {
+				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), WarningLevel::Info);
+				return;
+			}
 		}
 		const int16_t level = surface ? INT16_MIN : buried->second.level;
 
@@ -3427,6 +3449,14 @@ public:
 		if (surface && IsRailDepotTile(tile)) {
 			this->PostInstructionCommand(TRDCT_MODIFY_DUAL_ITEM, tile.base(), error_message);
 			return;
+		}
+		if (surface) {
+			if (IsTileType(tile, TileType::TunnelBridge) && IsTunnelBridgeWithSignalSimulation(tile)) {
+				/* OK */
+			} else if (GetSignallableTrackBits(tile) == TRACK_BIT_NONE) {
+				ShowErrorMessage(GetEncodedString(error_message), GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), WarningLevel::Info);
+				return;
+			}
 		}
 
 		Trackdir selected = INVALID_TRACKDIR;

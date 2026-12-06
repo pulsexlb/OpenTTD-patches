@@ -223,9 +223,18 @@ public:
 	 * Gets the direction of a rail station tile.
 	 * @param tile The rail station tile.
 	 * @pre IsRailStationTile(tile).
-	 * @return The direction of the station (either RAILTRACK_NE_SW or RAILTRACK_NW_SE).
+	 * @return RAILTRACK_NE_SW or RAILTRACK_NW_SE for a conventional station tile,
+	 *         or RAILTRACK_INVALID for a half-tile platform.
 	 */
 	static RailTrack GetRailStationDirection(TileIndex tile);
+
+	/**
+	 * Gets the tracks on a rail station tile that have platforms.
+	 * @param tile The rail station tile.
+	 * @return A bitmask of RailTrack values, or zero if the tile has no usable platform.
+	 * @see GetRailTracks
+	 */
+	static uint GetRailStationPlatformTracks(TileIndex tile);
 
 	/**
 	 * Builds a rail depot.
@@ -470,7 +479,7 @@ public:
 	 * @param front The tile in front of the signal.
 	 * @param signal The SignalType to build.
 	 * @pre ScriptMap::DistanceManhattan(tile, front) == 1.
-	 * @pre IsRailTile(tile) && !IsRailStationTile(tile) && !IsRailWaypointTile(tile).
+	 * @pre The selected track is plain rail or an unplatformed track on a diagonal rail station tile.
 	 * @game @pre ScriptCompanyMode::IsValid().
 	 * @exception ScriptRail::ERR_UNSUITABLE_TRACK
 	 * @return Whether the signal has been/can be build or not.

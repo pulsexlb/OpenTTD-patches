@@ -35,6 +35,7 @@
 #include "ground_vehicle.hpp"
 #include "pbs.h"
 #include "rail.h"
+#include "rail_platform_geometry.h"
 #include "roadveh.h"
 #include "settings_type.h"
 #include "station_base.h"
@@ -45,6 +46,7 @@
 #include "train.h"
 #include "tunnelbridge_map.h"
 #include "vehicle_base.h"
+#include "vehicle_func.h"
 
 #include <cstdarg>
 #include <map>
@@ -1253,14 +1255,14 @@ bool FindFreeRoadStopTile(const Station *st, Vehicle *rv, TileIndex &out_tile, D
  * direction the train would face (and leave in) when it is put on the platform end.
  */
 struct RVTransportRailCandidate {
-	TileIndex exit_end;         ///< the last platform tile towards the exit
-	DiagDirection dir;          ///< direction the train faces (its direction of travel when leaving)
-	uint platform_tiles;        ///< length of the platform, in tiles
-	uint platform_idx = 0;      ///< index of the platform this end belongs to (two ends share one)
+	std::vector<RailPlatformPosition> pieces; ///< from the exit end towards the rear
+	uint length;                ///< platform length in train movement steps
 	bool reachable = false;     ///< the train leaving here (forward, or reversed off the other end) can reach the next station
 	bool fwd_reachable = false; ///< a train leaving *this* end forward can reach the next station
 	int dist = INT_MAX;         ///< direct distance from the exit end to the next station
 	int score = 0;              ///< ranking score: reachable, or facing the target when none is reachable
+
+	RailPlatformPosition Exit() const { return this->pieces.front().Reverse(); }
 };
 
 /** Is this rail type usable by the given train (one the train can run on)? */
@@ -1273,326 +1275,176 @@ static bool RVTransportRailTypeCompatible(const Train *tr, RailType rt)
 	return HasPowerOnRail(tr->railtypes, rt);
 }
 
-/**
- * Collect every platform of this station's rail station where the given train can be put back on the
- * rails: the rail type must be compatible with the train, the platform must be at least as long as
- * the train, the tiles the train would occupy must be free of vehicles and of other trains' PBS
- * reservations, and the platform end it would leave by must lead onto usable rail. The candidates
- * come in a fixed order (area order, then the platform ends), which is used as the tie-break when
- * several of them turn out to be equally good.
- * @param st         station to look at
- * @param tr         train to put down
- * @param candidates [out] the candidates, in the order they were found
- */
-static void CollectFreeRailPlatformTiles(const Station *st, const Train *tr, std::vector<RVTransportRailCandidate> &candidates)
+/** Collect both ends of each continuous platform, following its actual tracks. */
+static void CollectRailPlatformCandidates(const Station *st, const Train *tr, std::vector<RVTransportRailCandidate> &candidates)
 {
-	const uint tiles_needed = CeilDiv(tr->gcache.cached_total_length, TILE_SIZE);
-	std::set<TileIndex> seen;
+	std::set<std::pair<TileIndex, Track>> seen;
+	for (TileIndex tile : st->train_station) {
+		if (!st->TileBelongsToRailStation(tile)) continue;
 
+		for (Track track : SetTrackBitIterator(GetRailStationPlatformBits(tile))) {
+			if (!seen.emplace(tile, track).second) continue;
 
-	for (TileIndex t : st->train_station) {
-		if (!st->TileBelongsToRailStation(t)) continue;
-
-		const Axis axis = GetRailStationAxis(t);
-		const TileIndexDiff delta = TileOffsByAxis(axis);
-
-		/* Walk to the start of this platform (the far end against the axis direction). */
-		TileIndex start = t;
-		while (IsValidTile(start - delta) && IsCompatibleTrainStationTile(start - delta, start)) start -= delta;
-
-		/* Walk to its end. */
-		TileIndex end = start;
-		while (IsValidTile(end + delta) && IsCompatibleTrainStationTile(end + delta, end)) end += delta;
-
-		/* Every tile of one platform walks to the same start; process each platform once. */
-		if (!seen.insert(start).second) continue;
-
-		const uint platform_len = static_cast<uint>(std::abs(static_cast<int>(end.base()) - static_cast<int>(start.base())) / std::abs(delta)) + 1;
-		if (platform_len < tiles_needed) {
-			continue;
-		}
-
-		/* One candidate per platform end, described by the end the train leaves by. */
-		for (DiagDirection dd = DiagDirection::Begin; dd < DiagDirection::End; dd++) {
-			const TileIndexDiffC off = TileIndexDiffCByDiagDir(dd);
-			const bool along_axis = (axis == Axis::X) ? (off.x != 0) : (off.y != 0);
-			if (!along_axis) continue;
-			const bool towards_end = (axis == Axis::X) ? (off.x > 0) : (off.y > 0);
-			const TileIndex exit_end = towards_end ? end : start;
-
-			/* The tiles the train would occupy, walking backwards from the exit end - backwards
-			 * means against the exit direction, which for the far end of the platform is the axis
-			 * direction and for the near end against it. */
-			const TileIndexDiff back_step = -TileOffsByDiagDir(dd);
-			bool free = true;
-			TileIndex pt = exit_end;
-			for (uint i = 0; i < tiles_needed && free; i++) {
-				if (!st->TileBelongsToRailStation(pt)) {
-					free = false;
+			const RailPlatformPosition origin{tile, TrackToTrackdir(track)};
+			std::vector<RailPlatformPosition> towards_end{origin};
+			std::vector<RailPlatformPosition> towards_start;
+			bool closed = false;
+			for (auto p = origin; AdvanceRailPlatform(p);) {
+				if (p.tile == tile && p.GetTrack() == track) {
+					closed = true;
 					break;
 				}
-				if (!RVTransportRailTypeCompatible(tr, GetRailType(pt))) {
-					free = false;
-					break;
-				}
-				if (GetReservedTrackbits(pt) != TRACK_BIT_NONE) {
-					/* A reservation nobody owns is an orphan: its chain was broken (e.g. another
-					 * train was loaded onto a carrier from this platform earlier), so no engine will
-					 * ever free it. Clear it and use the tile; a reservation owned by a train still
-					 * blocks the platform as before. */
-					bool orphan = true;
-					Train *res_owner = nullptr;
-					for (Track t = TRACK_BEGIN; t < TRACK_END; t++) {
-						if ((GetReservedTrackbits(pt) & TrackToTrackBits(t)) == TRACK_BIT_NONE) continue;
-						res_owner = GetTrainForReservation(pt, t);
-						if (res_owner != nullptr) {
-							orphan = false;
-							break;
-						}
-					}
-					if (orphan) {
-						for (Track t = TRACK_BEGIN; t < TRACK_END; t++) {
-							if ((GetReservedTrackbits(pt) & TrackToTrackBits(t)) == TRACK_BIT_NONE) continue;
-							UnreserveRailTrack(pt, t);
-						}
-					} else {
-						free = false;
-						break;
-					}
-				}
-				if (GetFirstVehicleOnTile(pt, VehicleType::Train) != nullptr) {
-					free = false;
-					break;
-				}
-				if (free && i + 1 < tiles_needed) {
-					if (!IsValidTile(pt + back_step) || !IsCompatibleTrainStationTile(pt + back_step, pt)) {
-						free = false;
-						break;
-					}
-				}
-				pt += back_step;
+				if (!seen.emplace(p.tile, p.GetTrack()).second) break;
+				towards_end.push_back(p);
 			}
-			if (!free) continue;
+			/* A circuit has no platform exit. */
+			if (closed) continue;
 
-			candidates.push_back({exit_end, dd, platform_len});
+			for (auto p = origin.Reverse(); AdvanceRailPlatform(p);) {
+				if (!seen.emplace(p.tile, p.GetTrack()).second) break;
+				towards_start.push_back(p.Reverse());
+			}
+			towards_end.insert(towards_end.begin(), towards_start.rbegin(), towards_start.rend());
+
+			uint length = 0;
+			for (auto p : towards_end) length += p.PieceLength();
+			if (length < tr->gcache.cached_total_length) continue;
+
+			RVTransportRailCandidate start{std::move(towards_end), length};
+			RVTransportRailCandidate end{{}, length};
+			end.pieces.reserve(start.pieces.size());
+			for (auto p = start.pieces.rbegin(); p != start.pieces.rend(); ++p) end.pieces.push_back(p->Reverse());
+			if (TrackdirToExitdir(start.Exit().td) > TrackdirToExitdir(end.Exit().td)) std::swap(start, end);
+			candidates.push_back(std::move(start));
+			candidates.push_back(std::move(end));
 		}
 	}
 }
 
 /**
- * Rank this station's platforms where the given train can be put back on the rails, best first.
- *
- * Candidates are ranked for placing a dropped train: the engine's own pathfinder decides, per exit
- * end, whether a train leaving there can actually drive on to the station it heads to next (this
- * follows the real track connectivity rules, including curve tiles). Reachable candidates outrank
- * unreachable ones, and the direct distance to the next station breaks ties. When no candidate can
- * reach the next station, the exit end facing towards it ranks first, so the train is at least laid
- * out looking the right way and can reverse or re-path from there. The caller tries the ranked
- * candidates in order, so a placement blocked by another train's reservation falls back to the
- * next-best platform instead of giving up.
- * @param st      station to put the train down at
- * @param tr      train to put down
- * @param ranked [out] the viable candidates, best first; empty when no platform fits
+ * Rank both ends of each platform for a dropped train. The normal pathfinder
+ * checks each exit. Prefer the end that leads to the next station without a
+ * reversal, then the one closest to it.
  */
-static void FindFreeRailPlatformCandidates(const Station *st, const Train *tr, std::vector<RVTransportRailCandidate> &ranked)
+static void FindFreeRailPlatformCandidates(const Station *st, const Train *tr, std::vector<RVTransportRailCandidate> &candidates)
 {
-	std::vector<RVTransportRailCandidate> candidates;
-	CollectFreeRailPlatformTiles(st, tr, candidates);
-	if (candidates.empty()) {
-		return;
-	}
+	CollectRailPlatformCandidates(st, tr, candidates);
+	if (candidates.empty()) return;
 
 	const RVTransportNextLeg leg = RVTransportGetNextLeg(tr, st->index);
-	const Station *target = (leg.station != StationID::Invalid()) ? Station::GetIfValid(leg.station) : nullptr;
-	const TileIndex target_xy = (target != nullptr) ? target->xy : INVALID_TILE;
-	for (size_t i = 0; i < candidates.size(); i++) {
-		auto &c = candidates[i];
-		c.platform_idx = i / 2; // candidates come in per-platform pairs (one per end)
-		if (leg.station != StationID::Invalid()) {
-			/* The trackdir of a train travelling in direction dir on this platform track
-			 * (TrackEnterdirToTrackdir takes the direction of travel, not the entry edge). */
-			const Trackdir start_td = TrackEnterdirToTrackdir(GetRailStationTrack(c.exit_end), c.dir);
-			if (start_td != INVALID_TRACKDIR) {
-				/* Ask the engine's own pathfinder whether a train leaving the platform here can
-				 * actually drive on and reach the station it will head to next. */
-				c.fwd_reachable = YapfTrainCanReachStation(tr, c.exit_end, start_td, leg.station);
-			}
-		} else {
-			c.fwd_reachable = true; // no next leg to probe for; any exit will do
-		}
-		if (target_xy != INVALID_TILE) {
-			const int dx = std::abs(static_cast<int>(TileX(c.exit_end)) - static_cast<int>(TileX(target_xy)));
-			const int dy = std::abs(static_cast<int>(TileY(c.exit_end)) - static_cast<int>(TileY(target_xy)));
-			c.dist = std::max(dx, dy);
-		}
+	const Station *target = Station::GetIfValid(leg.station);
+	const TileIndex target_xy = target != nullptr ? target->xy : INVALID_TILE;
+	for (auto &c : candidates) {
+		const auto exit = c.Exit();
+		c.fwd_reachable = leg.station == StationID::Invalid() || YapfTrainCanReachStation(tr, exit.tile, exit.td, leg.station);
+		if (target_xy != INVALID_TILE) c.dist = DistanceMax(exit.tile, target_xy);
 	}
 
-	/* The placed train is centred on the platform, so a train facing one end and then reversing
-	 * off departs exactly like a train facing the other end. A platform is therefore usable in
-	 * either orientation when at least one of its two ends can reach the next station. */
+	/* A centred train can leave by either end, reversing if necessary. */
 	for (size_t i = 0; i < candidates.size(); i += 2) {
 		const bool either = candidates[i].fwd_reachable || candidates[i + 1].fwd_reachable;
 		candidates[i].reachable = candidates[i + 1].reachable = either;
 	}
-	for (auto &c : candidates) {
-		c.score = c.reachable ? 1 : 0;
-	}
+	for (auto &c : candidates) c.score = c.reachable ? 1 : 0;
 
-	/* When nothing reaches the next station, rank exit ends facing towards it first. */
-	if (target_xy != INVALID_TILE && std::none_of(candidates.begin(), candidates.end(), [](const RVTransportRailCandidate &c) { return c.reachable; })) {
+	if (target_xy != INVALID_TILE && std::ranges::none_of(candidates, &RVTransportRailCandidate::reachable)) {
 		for (auto &c : candidates) {
-			const int ddx = static_cast<int>(TileX(target_xy)) - static_cast<int>(TileX(c.exit_end));
-			const int ddy = static_cast<int>(TileY(target_xy)) - static_cast<int>(TileY(c.exit_end));
-			/* Dot product of the exit direction with the bearing to the target: positive means the
-			 * train would leave heading towards the next station. */
-			const int dot = ddx * TileIndexDiffCByDiagDir(c.dir).x + ddy * TileIndexDiffCByDiagDir(c.dir).y;
-			c.score = (dot > 0) ? 1 : 0;
+			const auto exit = c.Exit();
+			const auto direction = TileIndexDiffCByDiagDir(TrackdirToExitdir(exit.td));
+			const int dx = static_cast<int>(TileX(target_xy)) - static_cast<int>(TileX(exit.tile));
+			const int dy = static_cast<int>(TileY(target_xy)) - static_cast<int>(TileY(exit.tile));
+			c.score = (dx * direction.x + dy * direction.y) > 0 ? 1 : 0;
 		}
 	}
 
-	std::stable_sort(candidates.begin(), candidates.end(), [](const RVTransportRailCandidate &a, const RVTransportRailCandidate &b) {
+	std::stable_sort(candidates.begin(), candidates.end(), [](const auto &a, const auto &b) {
 		if (a.score != b.score) return a.score > b.score;
-		if (a.fwd_reachable != b.fwd_reachable) return a.fwd_reachable; // prefer leaving forward over reversing
+		if (a.fwd_reachable != b.fwd_reachable) return a.fwd_reachable;
 		return a.dist < b.dist;
 	});
-
-	ranked = std::move(candidates);
 }
 
-/**
- * Put a carried train back on the rails, centred on the platform it is dropped on.
- *
- * The platform tiles between the leading vehicle and the exit end are reserved for the train (the
- * reservation is cleared again by the engine when the train leaves), and the track beyond the exit
- * end is held for it as well when that track has
- * exactly one continuation - on a junction the engine's own pathfinder picks a branch when the
- * train departs. The consist is laid out with the exact centre-to-centre spacing the engine itself
- * uses (see Train::CalcNextVehicleOffset()), so the vehicles stand bumper to bumper like a train
- * which has just stopped at the station.
- *
- * @param tr             the train being put down
- * @param exit_end       the last platform tile towards the exit
- * @param dir            direction the train faces
- * @param platform_tiles length of the platform, in tiles
- * @return true when the train was placed (and the reservations taken)
- */
-static bool RVTransportPlaceTrainOnPlatform(Train *tr, TileIndex exit_end, DiagDirection dir, uint platform_tiles, bool tail_leads = false)
+/** Put the whole consist back on the platform after securing its exit path. */
+static bool RVTransportPlaceTrainOnPlatform(Train *tr, const RVTransportRailCandidate &candidate, bool tail_leads)
 {
-	tr = Train::From(tr->First());
-	extern void UpdateVehicleTileHash(Vehicle *v, bool remove);
+	const uint train_length = tr->gcache.cached_total_length;
+	const uint gap = (candidate.length - train_length) / 2;
+	Train *leading = tail_leads ? tr->Last() : tr;
+	const uint leading_centre = gap + (leading->gcache.cached_veh_length - (tail_leads ? 0 : 1)) / 2;
 
-	const uint platform_units = platform_tiles * TILE_SIZE;
-	const uint train_units = tr->gcache.cached_total_length;
-	if (train_units > platform_units) return false;
+	/* Check the space from the exit to the rear of the train. Only vehicles and
+	 * reservations on the platform's own track can obstruct it. */
+	uint distance = 0;
+	size_t reserve_count = 0;
+	std::vector<RailPlatformPosition> orphaned;
+	for (auto p : candidate.pieces) {
+		if (!RVTransportRailTypeCompatible(tr, GetRailTypeByTrack(p.tile, p.GetTrack()))) return false;
+		if (HasVehicleOnTile<VehicleType::Train>(p.tile, [p](const Train *v) { return HasBit(v->track, p.GetTrack()); })) return false;
+		if (HasBit(GetReservedTrackbits(p.tile), p.GetTrack())) {
+			if (GetTrainForReservation(p.tile, p.GetTrack()) != nullptr) return false;
+			orphaned.push_back(p);
+		}
+		if (distance <= leading_centre) ++reserve_count;
+		distance += p.PieceLength();
+		if (distance >= gap + train_length) break;
+	}
 
-	/* Centre the consist on the platform: the gap between its front and the exit end equals the gap
-	 * between its rear and the far end, exactly like the engine centres a stopping train. */
-	const uint gap = (platform_units - train_units) / 2;
+	for (auto p : orphaned) UnreserveRailTrack(p.tile, p.GetTrack());
+	for (size_t i = 0; i < reserve_count; ++i) {
+		const auto p = candidate.pieces[i];
+		if (TryReserveRailTrack(p.tile, p.GetTrack())) continue;
+		/* Release only the reservations this attempt acquired. */
+		for (size_t j = 0; j < i; ++j) {
+			const auto reserved = candidate.pieces[j];
+			UnreserveRailTrack(reserved.tile, reserved.GetTrack());
+		}
+		return false;
+	}
 
-	/* Pixel step of one vehicle unit along the exit direction, and the position of the exit edge:
-	 * the boundary between the exit end tile and the tile beyond it. */
-	const TileIndexDiffC unit = TileIndexDiffCByDir(DiagDirToDir(dir));
-	const int edge_x = TileX(exit_end) * TILE_SIZE + TILE_SIZE / 2 + unit.x * (TILE_SIZE / 2);
-	const int edge_y = TileY(exit_end) * TILE_SIZE + TILE_SIZE / 2 + unit.y * (TILE_SIZE / 2);
+	/* Use the same entry coordinates and centre-to-centre spacing as train
+	 * movement. Each half-tile or bend gives each vehicle its own facing. */
+	size_t index = 0;
+	uint offset = leading_centre;
+	for (Train *u = leading; u != nullptr;) {
+		while (offset >= static_cast<uint>(candidate.pieces[index].PieceLength())) {
+			offset -= candidate.pieces[index].PieceLength();
+			++index;
+		}
+		const auto p = candidate.pieces[index];
+		const auto forward = p.Reverse();
+		GetNewVehiclePosResult pos{static_cast<int>(TileX(p.tile) * TILE_SIZE), static_cast<int>(TileY(p.tile) * TILE_SIZE), p.tile, p.tile};
+		const Direction direction = VehicleEnterTileCoordinates(pos, ReverseDiagDir(TrackdirToExitdir(forward.td)), p.GetTrack());
+		const auto step = TileIndexDiffCByDir(direction);
+		pos.x += step.x * static_cast<int>(offset);
+		pos.y += step.y * static_cast<int>(offset);
 
-	/* Lay the consist out from the leading end towards the rear. Normally the leading end is the
-	 * chain front; when only the chain tail can lead the train (a locomotive at the rear), the
-	 * consist is laid out mirrored and flagged as driving backwards, so the tail leads the
-	 * departure instead of the train backing out of the platform. All vehicles face the exit
-	 * direction and none drives forwards, so the rounding of Train::CalcNextVehicleOffset() is the
-	 * forward one.
-	 * Note the consist caches MUST be refreshed after this (ConsistChanged below): the no-driving-cab
-	 * speed limit is part of the consist cache, and it is judged by the leading end, which the
-	 * backwards flag changes to the chain tail. */
-	int s = static_cast<int>(gap) + (tr->gcache.cached_veh_length + 1) / 2; // centre of the leading vehicle
-	std::vector<TileIndex> span; // the tiles the consist stands on
-	TileIndex leading_tile = INVALID_TILE; // the tile the leading vehicle (front or tail) stands on
-	for (Vehicle *u = (tail_leads ? tr->Last() : tr); u != nullptr; u = (tail_leads ? u->Previous() : u->Next())) {
-		Train *tu = Train::From(u);
-		const int x = edge_x - unit.x * s;
-		const int y = edge_y - unit.y * s;
-
-		u->rv_transport_flags &= ~RVTF_TRANSPORTED;
-		u->rv_transport_flags &= ~RVTF_WAITING;
+		u->rv_transport_flags &= ~(RVTF_TRANSPORTED | RVTF_WAITING);
 		u->transported_by = VehicleID::Invalid();
 		RVTransportUnlinkCarried(u);
 		u->transported_from = StationID::Invalid();
 		u->transport_wait_tick = 0;
-
-		u->direction = DiagDirToDir(tail_leads ? ReverseDiagDir(dir) : dir);
 		u->vehicle_flags.Set(VehicleFlag::DrivingBackwards, tail_leads);
-		tu->flags.Reset(VehicleRailFlag::Reversing);
-		tu->flags.Reset(VehicleRailFlag::BeyondPlatformEnd);
-		tu->cur_speed = 0;
+		u->flags.Reset(VehicleRailFlag::Reversing);
+		u->flags.Reset(VehicleRailFlag::BeyondPlatformEnd);
+		u->cur_speed = 0;
 		u->progress = 0;
 		u->vehstatus.Reset(VehState::Hidden);
 		u->vehstatus.Reset(VehState::Stopped);
 
-		const TileIndex pt = TileVirtXY(x, y);
-		if (IsRailStationTile(pt)) {
-			tu->track = TrackToTrackBits(GetRailStationTrack(pt));
-		} else if (IsPlainRailTile(pt)) {
-			tu->track = GetTrackBits(pt);
-		}
-
-		TrainMoveToPosition(tu, x, y);
-		UpdateVehicleTileHash(u, false);  // back on the rail network
+		u->UpdateIsDrawn();
+		TrainMoveToPosition(u, pos.x, pos.y, tail_leads ? p.td : forward.td);
+		u->UpdatePosition(); // also restores the tile hash if the position did not move
 		InvalidateVehicleTickCaches();
 
-		/* Remember the tiles the consist stands on, and the tile of the leading vehicle: the
-		 * platform tiles between it and the exit end (inclusive) are reserved below. */
-		if (std::find(span.begin(), span.end(), tu->tile) == span.end()) span.push_back(tu->tile);
-		if (leading_tile == INVALID_TILE) leading_tile = tu->tile;
-
-		Vehicle *u_next = tail_leads ? u->Previous() : u->Next();
-		if (u_next != nullptr) {
-			s += tu->gcache.cached_veh_length / 2 + (Train::From(u_next)->gcache.cached_veh_length + 1) / 2;
+		Train *next = tail_leads ? u->Previous() : u->Next();
+		if (next != nullptr) {
+			const int rounding = tail_leads ? 1 : 0;
+			offset += (u->gcache.cached_veh_length + rounding) / 2 + (next->gcache.cached_veh_length + 1 - rounding) / 2;
 		}
+		u = next;
 	}
 
-	/* Refresh the consist caches: setting the backwards flag above changed the leading end, so the
-	 * no-driving-cab speed limit and friends must be re-judged from the new tail-leading state. */
 	tr->ConsistChanged(CCF_COUPLE);
-
-	/* Reserve a contiguous chain from the exit end back to and including the leading vehicle's
-	 * tile. The chain must end on a tile the train actually stands on: PBS attributes a
-	 * reservation to a train found on the reserved chain itself, and a chain which ends on an
-	 * empty tile in front of the train can fail to be attributed (its owner would look like an
-	 * orphan and be cleaned up). The tiles behind the leading vehicle must NOT be reserved:
-	 * platform tiles are never unreserved when a vehicle leaves them (ClearPathReservation only
-	 * updates the platform-occupancy flag there), and the engine never frees reservations behind
-	 * a train, so those would linger forever. When the train departs it adopts this chain into
-	 * its own path reservation, which is freed again when the train next stops. The chain must be
-	 * contiguous, or the tiles behind a gap would look like another train's reservation and the
-	 * train would wait at "red" for its own exit. */
-	const TileIndexDiff back_step = -TileOffsByDiagDir(dir);
-	std::vector<TileIndex> reserve_tiles;
-	for (TileIndex pt = exit_end;; pt += back_step) {
-		reserve_tiles.push_back(pt);
-		if (pt == leading_tile) break;
-		if (!IsValidTile(pt + back_step) || !IsCompatibleTrainStationTile(pt + back_step, pt) || reserve_tiles.size() > platform_tiles) break;
-	}
-	bool all_reserved = true;
-	for (const TileIndex &pt : reserve_tiles) {
-		Track track = (IsRailStationTile(pt)) ? GetRailStationTrack(pt) : FindFirstTrack(GetTrackBits(pt));
-		if (!TryReserveRailTrack(pt, track)) {
-			all_reserved = false;
-		}
-	}
-
-	/* No hold is taken on the tile beyond the exit end: the engine's own pathfinder reserves a
-	 * branch (or waits for a free one) when the train departs and frees it again afterwards, and
-	 * any reservation we took here would be on nobody's actual path afterwards - a wrong one
-	 * (the exit tile can carry several tracks whose ownership cannot be told apart from the
-	 * platform side) would block another platform's line forever. */
-
-	if (!all_reserved) {
-		/* The way out is already reserved by another train: leave the train on the carrier and try
-		 * again later, rather than parking it somewhere it cannot move from. */
-		for (const TileIndex &pt : reserve_tiles) UnreserveRailTrack(pt, (IsRailStationTile(pt)) ? GetRailStationTrack(pt) : FindFirstTrack(GetTrackBits(pt)));
-		return false;
-	}
-
 	tr->MarkDirty();
 	return true;
 }
@@ -1801,35 +1653,6 @@ static void RVTransportPayTransportFee(const Vehicle *carrier, const Vehicle *rv
 }
 
 /**
- * Clear every reservation on this station's rail platforms that no train owns. PBS attribution is
- * geometric (it follows the reserved chain and looks for a train on it), so a reservation with no
- * train anywhere on its chain is an orphan: its chain was broken earlier (e.g. a train was loaded
- * onto a carrier from this platform), and no engine will ever free it. Such reservations would
- * block placements forever, so they are removed here.
- */
-static void RVTransportHealOrphanReservations(const Station *st)
-{
-	for (TileIndex t : st->train_station) {
-		if (!st->TileBelongsToRailStation(t)) continue;
-		TrackBits reserved = GetReservedTrackbits(t);
-		if (reserved == TRACK_BIT_NONE) continue;
-		bool orphan = true;
-		for (Track tr = TRACK_BEGIN; tr < TRACK_END; tr++) {
-			if ((reserved & TrackToTrackBits(tr)) == TRACK_BIT_NONE) continue;
-			if (GetTrainForReservation(t, tr) != nullptr) {
-				orphan = false;
-				break;
-			}
-		}
-		if (!orphan) continue;
-		for (Track tr = TRACK_BEGIN; tr < TRACK_END; tr++) {
-			if ((GetReservedTrackbits(t) & TrackToTrackBits(tr)) == TRACK_BIT_NONE) continue;
-			UnreserveRailTrack(t, tr);
-		}
-	}
-}
-
-/**
  * Unload road vehicles carried by this carrier at the given station.
  * @return true if at least one road vehicle reached the road network.
  */
@@ -1839,9 +1662,6 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 
 	if (carrier == nullptr || st == nullptr) return false;
 	carrier = carrier->Primary();
-
-	/* Remove phantom reservations before trying to place anything. */
-	RVTransportHealOrphanReservations(st);
 
 	bool any = false;
 	for (Vehicle *v : Vehicle::Iterate()) {
@@ -1862,21 +1682,13 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 
 		/* Trains are put back on the rails of this station's platforms; road vehicles use the
 		 * road stops below. */
-			if (v->type == VehicleType::Train) {
-				Train *consist = Train::From(v->First());
-				std::vector<RVTransportRailCandidate> ranked;
-				FindFreeRailPlatformCandidates(st, consist, ranked);
-				if (ranked.empty()) continue; // no room: stay on the carrier, retry later
+		if (v->type == VehicleType::Train) {
+			Train *consist = Train::From(v->First());
+			std::vector<RVTransportRailCandidate> ranked;
+			FindFreeRailPlatformCandidates(st, consist, ranked);
 
-			/* Don't let the train back out of the platform: when only the chain tail can lead the
-			 * train (a locomotive at the rear), place the consist mirrored and marked as driving
-			 * backwards, so the tail leads the departure towards the next destination. The consist
-			 * caches are refreshed inside the placement, so the no-driving-cab speed limit is not
-			 * applied to the (locomotive-equipped) leading end. */
-			const bool tail_leads = !consist->CanLeadTrain() && consist->Last()->CanLeadTrain();
-
-			/* Remember how the train was carried, in case the platform refuses it below: a
-			 * distributed train records a host part and weight per member, so snapshot every
+			/* Remember how the train was carried, in case every platform refuses it below:
+			 * a distributed train records a host part and weight per member, so snapshot every
 			 * member rather than only the state holder's. */
 			std::vector<VehicleID> snap_hosts;
 			std::vector<uint16_t> snap_weights;
@@ -1884,18 +1696,16 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 				snap_hosts.push_back(u->transported_host_part);
 				snap_weights.push_back(u->transported_weight);
 			}
+
+			/* If only the tail can lead, lay the consist out with that end
+			 * facing the departure direction. */
+			const bool tail_leads = !consist->CanLeadTrain() && consist->Last()->CanLeadTrain();
 			const VehicleID host_part = v->transported_host_part;
 			const StationID transported_from = v->transported_from;
-
 			bool placed = false;
-			for (size_t ci = 0; ci < ranked.size() && !placed; ci++) {
-				const RVTransportRailCandidate &c = ranked[ci];
-				if (!RVTransportPlaceTrainOnPlatform(consist, c.exit_end, c.dir, c.platform_tiles, tail_leads)) {
-					/* This platform is blocked (e.g. its track is reserved by another train):
-					 * put the layout attempt back and try the next-best platform. */
-					continue;
-				}
-				placed = true;
+			for (const auto &candidate : ranked) {
+				placed = RVTransportPlaceTrainOnPlatform(consist, candidate, tail_leads);
+				if (placed) break;
 			}
 			if (!placed) {
 				/* Every candidate was blocked: put the train back on the carrier rather than parking
@@ -1920,9 +1730,7 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 
 			RVTransportPayTransportFee(carrier, v, transported_from, st);
 
-			/* The train stands centred on the platform now: let it enter the station's loading logic
-			 * exactly like a train which has just arrived, so that the "be unloaded here" order it
-			 * is on completes and the train departs through the normal engine flow. */
+			/* Enter normal station loading so the carried train's unload order completes. */
 			Train *primary = consist->Primary();
 			primary->last_station_visited = st->index;
 			primary->BeginLoading();
@@ -2274,6 +2082,12 @@ static bool RVTransportTrainCanPutDownHere(const Train *tr, TileIndex t)
 {
 	if (!IsValidTile(t)) return false;
 	if (IsPlainRailTile(t)) return RVTransportRailTypeCompatible(tr, GetRailType(t));
+	if (IsDiagonalRailStationTile(t)) {
+		for (Track track : SetTrackBitIterator(GetRailStationPlatformBits(t))) {
+			if (RVTransportRailTypeCompatible(tr, GetRailTypeByTrack(t, track))) return true;
+		}
+		return false;
+	}
 	if (IsRailStationTile(t) || IsRailWaypointTile(t)) return RVTransportRailTypeCompatible(tr, GetRailType(t));
 	return IsTileType(t, TileType::TunnelBridge) && GetTunnelBridgeTransportType(t) == TransportType::Rail;
 }
@@ -2357,7 +2171,9 @@ void RVTransportValidateAfterLoad()
 
 	for (const VehicleID id : release) {
 		Vehicle *v = Vehicle::GetIfValid(id);
-		if (v != nullptr) RVTransportForceRelease(v);
+		if (v == nullptr) continue;
+		RVTransportForceRelease(v);
+		if ((v->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) != 0) remove.push_back(id);
 	}
 	for (const VehicleID id : remove) {
 		Vehicle *front = Vehicle::GetIfValid(id);
@@ -2396,8 +2212,20 @@ void RVTransportForceRelease(Vehicle *rv)
 	if (rv == nullptr) return;
 	if ((rv->rv_transport_flags & Vehicle::RV_TRANSPORT_CARRIED) == 0) return;
 
-	/* Release the whole (possibly articulated) road vehicle at its remembered tile. */
 	const TileIndex tile = rv->tile;
+	if (rv->type == VehicleType::Train && IsDiagonalRailStationTile(tile)) {
+		auto *train = Train::From(rv->First());
+		std::vector<RVTransportRailCandidate> candidates;
+		CollectRailPlatformCandidates(Station::GetByTile(tile), train, candidates);
+		const bool tail_leads = !train->CanLeadTrain() && train->Last()->CanLeadTrain();
+		for (const auto &candidate : candidates) {
+			if (std::ranges::none_of(candidate.pieces, [tile](auto p) { return p.tile == tile; })) continue;
+			if (RVTransportPlaceTrainOnPlatform(train, candidate, tail_leads)) break;
+		}
+		return;
+	}
+
+	/* Release the whole (possibly articulated) vehicle at its remembered tile. */
 	for (Vehicle *u = rv->First(); u != nullptr; u = u->Next()) {
 		u->rv_transport_flags &= ~Vehicle::RV_TRANSPORT_CARRIED;
 		u->transported_by = VehicleID::Invalid();

@@ -822,6 +822,8 @@ enum class Commands : uint16_t {
 	RoadUndergroundPortal,                  ///< Build one road entrance on a surface slope.
 	BuriedRoadStation,                      ///< Place or remove a road stop on underground road.
 	BuildLegacyRailTunnel,                  ///< Explicitly build a native rail tunnel.
+	BuildDiagonalRailStation,
+	RemoveDiagonalRailStation,
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 

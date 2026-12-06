@@ -8,6 +8,7 @@
 /** @file tracerestrict.cpp Main file for Trace Restrict */
 
 #include "stdafx.h"
+#include "station_map.h"
 #include "tracerestrict.h"
 #include "underground_rail.h"
 #include "underground_detector.h"
@@ -660,12 +661,12 @@ void TraceRestrictProgram::Execute(const Train *v, const TraceRestrictProgramInp
 
 							case TRDTSV_FRONT:
 								direction_match = input.buried_signal_owner != INVALID_OWNER ? input.buried_signal_facing :
-										(IsTileType(input.tile, TileType::Railway) && HasSignalOnTrackdir(input.tile, input.trackdir)) || IsTileType(input.tile, TileType::TunnelBridge);
+										(HasSignalOnTrackdir(input.tile, input.trackdir) || IsTileType(input.tile, TileType::TunnelBridge));
 								break;
 
 							case TRDTSV_BACK:
 								direction_match = input.buried_signal_owner != INVALID_OWNER ? !input.buried_signal_facing :
-										IsTileType(input.tile, TileType::Railway) && !HasSignalOnTrackdir(input.tile, input.trackdir);
+										(!HasSignalOnTrackdir(input.tile, input.trackdir) && HasSignalOnTrackdir(input.tile, ReverseTrackdir(input.trackdir)));
 								break;
 
 							case TRDTSV_TUNBRIDGE_ENTER:
@@ -2314,6 +2315,7 @@ void TraceRestrictSetIsSignalRestrictedBit(TileIndex t)
 
 	/* If iterators are the same, there are no mappings for this tile */
 	switch (GetTileType(t)) {
+		case TileType::Station:
 		case TileType::Railway:
 			SetRestrictedSignal(t, found);
 			break;
@@ -2394,7 +2396,7 @@ bool TraceRestrictRemoveProgramMapping(TraceRestrictRefId ref)
 			RemoveSignalProgram(prog->GetReferences().front());
 		}
 
-		if (update_reserve_through && IsTileType(tile, TileType::Railway)) {
+		if (update_reserve_through && (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile))) {
 			UpdateSignalReserveThroughBit(tile, track, true);
 		}
 		if (update_special_propagation) {
@@ -2417,7 +2419,7 @@ void TraceRestrictCheckRefreshSignals(const TraceRestrictProgram *prog, size_t o
 			const TraceRestrictRefId ref = signal.ref;
 			TileIndex tile = GetTraceRestrictRefIdTileIndex(ref);
 			Track track = GetTraceRestrictRefIdTrack(ref);
-			if (IsTileType(tile, TileType::Railway)) UpdateSignalReserveThroughBit(tile, track, true);
+			if (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile)) UpdateSignalReserveThroughBit(tile, track, true);
 		}
 	}
 
@@ -2447,7 +2449,7 @@ void TraceRestrictCheckRefreshSingleSignal(const TraceRestrictProgram *prog, Tra
 	if (((old_actions_used_flags ^ prog->actions_used_flags) & TRPAUF_RESERVE_THROUGH_ALWAYS)) {
 		TileIndex tile = GetTraceRestrictRefIdTileIndex(ref);
 		Track track = GetTraceRestrictRefIdTrack(ref);
-		if (IsTileType(tile, TileType::Railway)) UpdateSignalReserveThroughBit(tile, track, true);
+		if (IsPlainRailTile(tile) || IsDiagonalRailStationTile(tile)) UpdateSignalReserveThroughBit(tile, track, true);
 	}
 
 	if (((old_actions_used_flags ^ prog->actions_used_flags) & TRPAUF_SPECIAL_ASPECT_PROPAGATION_FLAG_MASK)) {
@@ -2523,8 +2525,9 @@ static CommandCost TraceRestrictCheckTileIsUsable(TileIndex tile, Track track, b
 {
 	/* Check that there actually is a signal here */
 	switch (GetTileType(tile)) {
+		case TileType::Station:
 		case TileType::Railway:
-			if (!IsPlainRailTile(tile) || !HasTrack(tile, track)) {
+			if (!HasTrack(GetSignallableTrackBits(tile), track)) {
 				return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
 			}
 			if (!HasSignalOnTrack(tile, track)) {

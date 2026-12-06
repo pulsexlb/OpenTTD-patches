@@ -131,9 +131,15 @@
 
 /* static */ ScriptRail::RailTrack ScriptRail::GetRailStationDirection(TileIndex tile)
 {
-	if (!IsRailStationTile(tile)) return RAILTRACK_INVALID;
+	if (!IsRailStationTile(tile) || ::IsDiagonalRailStationTile(tile)) return RAILTRACK_INVALID;
 
-	return (RailTrack)::GetRailStationTrackBits(tile);
+	return (RailTrack)::TrackToTrackBits(::GetRailStationTrack(tile));
+}
+
+/* static */ uint ScriptRail::GetRailStationPlatformTracks(TileIndex tile)
+{
+	if (!IsRailStationTile(tile)) return 0;
+	return ::GetRailStationPlatformBits(tile);
 }
 
 /* static */ bool ScriptRail::BuildRailDepot(TileIndex tile, TileIndex front)
@@ -248,7 +254,7 @@
 {
 	if (!IsRailTile(tile)) return RAILTRACK_INVALID;
 
-	if (IsRailStationTile(tile) || IsRailWaypointTile(tile)) return ::TrackToTrackBits(::GetRailStationTrack(tile));
+	if (IsRailStationTile(tile) || IsRailWaypointTile(tile)) return ::GetRailStationTrackBits(tile);
 	if (IsLevelCrossingTile(tile)) return ::GetCrossingRailBits(tile);
 	if (IsRailDepotTile(tile)) return ::TRACK_BIT_NONE;
 	return ::GetTrackBits(tile);
@@ -423,24 +429,27 @@ static const ScriptRailSignalData _possible_trackdirs[5][NUM_TRACK_DIRECTIONS] =
 	{{TRACK_RIGHT,   TRACKDIR_RIGHT_N, 0}, {TRACK_Y,       TRACKDIR_Y_NW,    1}, {TRACK_LOWER,   TRACKDIR_LOWER_W, 1}}
 };
 
+/** Find the signal facing the adjoining tile, using the same track order as construction. */
+static Trackdir FindRailSignalFacingTile(TileIndex tile, TileIndex front)
+{
+	if (ScriptMap::DistanceManhattan(tile, front) != 1 || !HasSignals(tile)) return INVALID_TRACKDIR;
+
+	const TrackBits tracks = GetSignallableTrackBits(tile);
+	const int data_index = 2 + (::TileX(front) - ::TileX(tile)) + 2 * (::TileY(front) - ::TileY(tile));
+
+	for (const auto &candidate : _possible_trackdirs[data_index]) {
+		if (HasBit(tracks, candidate.track) && HasSignalOnTrackdir(tile, candidate.trackdir)) return candidate.trackdir;
+	}
+	return INVALID_TRACKDIR;
+}
+
 /* static */ ScriptRail::SignalType ScriptRail::GetSignalType(TileIndex tile, TileIndex front)
 {
-	if (ScriptMap::DistanceManhattan(tile, front) != 1) return SIGNALTYPE_NONE;
-	if (!::IsTileType(tile, TileType::Railway) || !::HasSignals(tile)) return SIGNALTYPE_NONE;
-
-	int data_index = 2 + (::TileX(front) - ::TileX(tile)) + 2 * (::TileY(front) - ::TileY(tile));
-
-	for (int i = 0; i < NUM_TRACK_DIRECTIONS; i++) {
-		const Track &track = _possible_trackdirs[data_index][i].track;
-		if (!(::TrackToTrackBits(track) & GetRailTracks(tile))) continue;
-		if (!HasSignalOnTrack(tile, track)) continue;
-		if (!HasSignalOnTrackdir(tile, _possible_trackdirs[data_index][i].trackdir)) continue;
-		SignalType st = (SignalType)::GetSignalType(tile, track);
-		if (HasSignalOnTrackdir(tile, ::ReverseTrackdir(_possible_trackdirs[data_index][i].trackdir))) st = (SignalType)(st | SIGNALTYPE_TWOWAY);
-		return st;
-	}
-
-	return SIGNALTYPE_NONE;
+	const Trackdir td = FindRailSignalFacingTile(tile, front);
+	if (td == INVALID_TRACKDIR) return SIGNALTYPE_NONE;
+	SignalType st = static_cast<SignalType>(::GetSignalType(tile, TrackdirToTrack(td)));
+	if (HasSignalOnTrackdir(tile, ReverseTrackdir(td))) st = static_cast<SignalType>(st | SIGNALTYPE_TWOWAY);
+	return st;
 }
 
 /**
@@ -457,7 +466,8 @@ static bool IsValidSignalType(int signal_type)
 {
 	EnforceCompanyModeValid(false);
 	EnforcePrecondition(false, ScriptMap::DistanceManhattan(tile, front) == 1)
-	EnforcePrecondition(false, ::IsPlainRailTile(tile));
+	const TrackBits tracks = GetSignallableTrackBits(tile);
+	EnforcePrecondition(false, tracks != TRACK_BIT_NONE);
 	EnforcePrecondition(false, ::IsValidSignalType(signal));
 	EnforcePrecondition(false, signal < SIGNALTYPE_TWOWAY || _settings_game.vehicle.train_braking_model == TBM_ORIGINAL);
 
@@ -465,11 +475,10 @@ static bool IsValidSignalType(int signal_type)
 	uint signal_cycles = 0;
 
 	int data_index = 2 + (::TileX(front) - ::TileX(tile)) + 2 * (::TileY(front) - ::TileY(tile));
-	for (int i = 0; i < NUM_TRACK_DIRECTIONS; i++) {
-		const Track &t = _possible_trackdirs[data_index][i].track;
-		if (!(::TrackToTrackBits(t) & GetRailTracks(tile))) continue;
-		track = t;
-		signal_cycles = _possible_trackdirs[data_index][i].signal_cycles;
+	for (const auto &candidate : _possible_trackdirs[data_index]) {
+		if (!HasBit(tracks, candidate.track)) continue;
+		track = candidate.track;
+		signal_cycles = candidate.signal_cycles;
 		break;
 	}
 	EnforcePrecondition(false, track != INVALID_TRACK);
@@ -487,20 +496,11 @@ static bool IsValidSignalType(int signal_type)
 /* static */ bool ScriptRail::RemoveSignal(TileIndex tile, TileIndex front)
 {
 	EnforceCompanyModeValid(false);
-	EnforcePrecondition(false, ScriptMap::DistanceManhattan(tile, front) == 1)
-	EnforcePrecondition(false, GetSignalType(tile, front) != SIGNALTYPE_NONE);
+	EnforcePrecondition(false, ScriptMap::DistanceManhattan(tile, front) == 1);
+	const Trackdir td = FindRailSignalFacingTile(tile, front);
+	EnforcePrecondition(false, td != INVALID_TRACKDIR);
 
-	Track track = INVALID_TRACK;
-	int data_index = 2 + (::TileX(front) - ::TileX(tile)) + 2 * (::TileY(front) - ::TileY(tile));
-	for (int i = 0; i < NUM_TRACK_DIRECTIONS; i++) {
-		const Track &t = _possible_trackdirs[data_index][i].track;
-		if (!(::TrackToTrackBits(t) & GetRailTracks(tile))) continue;
-		track = t;
-		break;
-	}
-	EnforcePrecondition(false, track != INVALID_TRACK);
-
-	return ScriptObject::Command<Commands::RemoveSignal>::Do(tile, track, RemoveSignalFlags::None);
+	return ScriptObject::Command<Commands::RemoveSignal>::Do(tile, TrackdirToTrack(td), RemoveSignalFlags::None);
 }
 
 /* static */ Money ScriptRail::GetBuildCost(RailType railtype, BuildType build_type)

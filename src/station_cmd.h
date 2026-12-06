@@ -14,10 +14,15 @@
 #include "cargo_type.h"
 #include "direction_type.h"
 #include "station_type.h"
+#include "tilearea_type.h"
 #include "newgrf_station_id.h"
 
 enum RailType : uint8_t;
+enum Track : uint8_t;
+enum TrackBits : uint8_t;
 enum RoadType : uint8_t;
+
+CommandCost CheckDiagonalPlatformBridgeAbove(TileIndex tile, TrackBits tracks, TrackBits platforms);
 
 /** Station naming classes. */
 enum class StationNaming : uint8_t {
@@ -40,6 +45,8 @@ DEF_CMD_TUPLE   (Commands::BridgePlatform, CmdBridgePlatform, CMD_AUTO, CommandT
 DEF_CMD_TUPLE   (Commands::BridgeRoadStop, CmdBridgeRoadStop, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, RoadStopType, StationID, bool, RoadStopClassID, uint16_t>)
 DEF_CMD_TUPLE   (Commands::BuildDock,                      CmdBuildDock,                       CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<StationID, bool>)
 DEF_CMD_TUPLE   (Commands::BuildRailStation,               CmdBuildRailStation, CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<RailType, Axis, uint8_t, uint8_t, StationClassID, uint16_t, StationID, bool>)
+DEF_CMD_TUPLE   (Commands::BuildDiagonalRailStation,       CmdBuildDiagonalRailStation, CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, Track, StationID, bool>)
+DEF_CMD_TUPLE   (Commands::RemoveDiagonalRailStation,      CmdRemoveDiagonalRailStation,         {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, Track, bool>)
 DEF_CMD_TUPLE   (Commands::RemoveFromRailStation,          CmdRemoveFromRailStation,                 {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, bool>)
 DEF_CMD_TUPLE   (Commands::BuildRoadStop,                  CmdBuildRoadStop,    CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, uint8_t, RoadStopType, bool, DiagDirection, RoadType, RoadStopClassID, uint16_t, StationID, bool>)
 DEF_CMD_TUPLE   (Commands::RemoveRoadStop,                 CmdRemoveRoadStop,                        {}, CommandType::LandscapeConstruction, CmdDataT<uint8_t, uint8_t, RoadStopType, bool>)
