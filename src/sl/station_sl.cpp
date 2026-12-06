@@ -131,11 +131,13 @@ void MoveBuoysToWaypoints()
 void AfterLoadStations()
 {
 	for (auto *st : BaseStation::Iterate()) st->buried_levels.clear();
+	std::set<uint16_t> rail_buried_stations;
 	for (const auto &[key, rail] : _buried_tracks) {
 		if (rail.facility == UINT16_MAX) continue;
 		auto *st = BaseStation::GetIfValid(StationID{rail.facility});
 		if (st == nullptr || !st->train_station.Contains(rail.tile)) SlErrorCorrupt("invalid underground platform owner");
 		st->buried_levels.insert(rail.level);
+		rail_buried_stations.insert(st->index.base());
 	}
 	for (Waypoint *wp : Waypoint::Iterate()) {
 		if (wp->bridge_ramp == INVALID_TILE) continue;
@@ -207,6 +209,23 @@ void AfterLoadStations()
 			for (const RoadStop *rs = sta->truck_stops; rs != nullptr; rs = rs->next) sta->truck_station.Add(rs->xy);
 		}
 
+		/* buried_level is the legacy field for underground railway facilities.
+		 * Older saves may carry it on a buried road stop, which owns no rail
+		 * platform and must not enter the railway validation below. Recover the
+		 * rail level from _buried_tracks, and clear the field when the station
+		 * only owns buried road stops. */
+		if (rail_buried_stations.contains(st->index.base())) {
+			st->buried_level = *st->buried_levels.begin();
+		} else if (st->buried_level != INT16_MIN) {
+			bool has_buried_road = false;
+			for (const auto &[key, road] : _buried_roads) {
+				if (road.facility == st->index.base()) {
+					has_buried_road = true;
+					break;
+				}
+			}
+			if (has_buried_road) st->buried_level = INT16_MIN;
+		}
 		if (st->buried_level != INT16_MIN) {
 			const auto &area = st->train_station;
 			if (area.IsEmpty() || !IsValidTile(area.tile) || TileAddWrap(area.tile, area.w - 1, area.h - 1) == INVALID_TILE) SlErrorCorrupt("invalid underground facility");

@@ -106,7 +106,6 @@ void RebuildBuriedRoadFacilities()
 			if (auto *st = Station::GetIfValid(StationID{road.facility}); st != nullptr) {
 				st->buried_road_levels.insert(road.level);
 				st->buried_levels.insert(road.level);
-				st->buried_level = *st->buried_levels.begin();
 			}
 		}
 		if (road.facility == UINT16_MAX) continue;
@@ -844,7 +843,6 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 		/* The viewport visibility test and catchment recompute both read
 		 * buried_levels; a buried road stop must register there too. */
 		st->buried_levels.insert(z);
-		st->buried_level = *st->buried_levels.begin();
 		if (truck) st->truck_station.Add(tile);
 		else st->bus_station.Add(tile);
 		st->rect.BeforeAddTile(tile, StationRect::ADD_TRY);
