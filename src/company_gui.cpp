@@ -262,7 +262,7 @@ struct PassengerTariffWindow : Window {
 	/** Give comparable prices a common scale. Exact input also accepts values beyond this scale. */
 	uint SliderMax(T::Field) const
 	{
-		return std::max(30U, this->Effective(T::PerTile));
+		return std::max(50U, this->Effective(T::PerTile));
 	}
 	static int RowHeight() { return GetCharacterHeight(FontSize::Normal) + 2 * WidgetDimensions::scaled.vsep_normal; }
 	static int LabelWidth()

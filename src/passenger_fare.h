@@ -12,8 +12,8 @@ struct PassengerTariff {
 	std::array<uint16_t, Fields> values{};
 	uint16_t template_id = 0; ///< Company template selected by this vehicle, one-based. Zero uses its usual tariff.
 		/** The default carries the value that the cargo payment rate for passengers produces. */
-		static constexpr std::array<uint16_t, Fields> defaults{39};
-		static constexpr std::array<uint16_t, Fields> maxima{1000};
+	static constexpr std::array<uint16_t, Fields> defaults{25};
+	static constexpr std::array<uint16_t, Fields> maxima{1000};
 		static constexpr uint REFERENCE_TICKS_PER_TILE = 16;
 		bool Active() const { return *this != PassengerTariff{}; }
 		bool operator==(const PassengerTariff &) const = default;

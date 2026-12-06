@@ -1034,14 +1034,14 @@ TEST_CASE("Passenger fares - distance-times-speed pricing scales with speed and 
 	AutoRestoreBackup late_factor(_settings_game.linkgraph.fare_late_factor, decltype(_settings_game.linkgraph.fare_late_factor){2});
 
 	PassengerTariff company, train;
-	/* Reference speed (16 ticks/tile): 39p/tile * 100 tiles = 3900 cents. */
-	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 3900);
+	/* Reference speed (16 ticks/tile): 25p/tile * 100 tiles = 2500 cents. */
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 2500);
 	/* Same speed over 2x distance produces exactly 2x fare (no long-distance decay). */
-	CHECK(train.Price(200, 3200, CARGO_AGING_TICKS, company) == 7800);
+	CHECK(train.Price(200, 3200, CARGO_AGING_TICKS, company) == 5000);
 	/* 2x speed over same distance produces exactly 2x fare (no speed cap). */
-	CHECK(train.Price(100, 800, CARGO_AGING_TICKS, company) == 7800);
+	CHECK(train.Price(100, 800, CARGO_AGING_TICKS, company) == 5000);
 	/* No timetable lower bound: very short scheduled time scales freely. */
-	CHECK(train.Price(100, 10, CARGO_AGING_TICKS, company) == 624000);
+	CHECK(train.Price(100, 10, CARGO_AGING_TICKS, company) == 400000);
 	/* Custom company rate (100p/tile) and aging period scaling. */
 	company.values[PassengerTariff::PerTile] = 101;
 	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 10000);
@@ -1069,7 +1069,7 @@ TEST_CASE("Passenger fares - one rate inherits and explicit zero is a fare")
 {
 	using T = PassengerTariff;
 	T company, plan, train;
-	CHECK(train.Get(T::PerTile, company, &plan) == 39);
+	CHECK(train.Get(T::PerTile, company, &plan) == 25);
 	company.values[T::PerTile] = 51;
 	CHECK(train.Get(T::PerTile, company, &plan) == 50);
 	plan.values[T::PerTile] = 61;
