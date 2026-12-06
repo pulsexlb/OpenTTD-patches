@@ -47,6 +47,8 @@
 #include "newgrf_newsignals.h"
 #include "pathfinder/water_regions.h"
 #include "landscape_cmd.h"
+#include "underground_rail.h"
+#include "underground_road.h"
 #include "rail_cmd.h"
 #include "rail_settings.h"
 #include "object_base.h"
@@ -732,6 +734,11 @@ static void ReReserveTrainPath(Train *v)
  */
 CommandCost CmdBuildSingleRail(DoCommandFlags flags, TileIndex tile, RailType railtype, Track track, BuildRailTrackFlags build_flags)
 {
+	/* A surface underground mouth is an owned-land object. Ordinary rail laying
+	 * would clear it and leave a stale portal record behind, exactly as for
+	 * road laying, so require the portal to be removed first. */
+	if (_unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile)) return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
+
 	CommandCost cost(ExpensesType::Construction);
 
 	_rail_track_endtile = INVALID_TILE;

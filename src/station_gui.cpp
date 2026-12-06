@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "debug.h"
 #include "gui.h"
 #include "querystring_gui.h"
@@ -2931,10 +2932,16 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
 	if constexpr (std::is_same_v<T, StationTypeFilter>) {
 		for (int z = int(GetTileZ(tile)) - 1; z <= int(GetTileZ(tile)); ++z) {
 			auto it = _buried_tracks.find({z, tile});
-			if (it == _buried_tracks.end() || it->second.facility == UINT16_MAX) continue;
-			auto *below = Station::GetIfValid(StationID{it->second.facility});
-			if (below != nullptr && below->owner == _local_company && std::ranges::find(_stations_nearby_list, below->index) == _stations_nearby_list.end() &&
-					below->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(below->index);
+			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
+				auto *below = Station::GetIfValid(StationID{it->second.facility});
+				if (below != nullptr && below->owner == _local_company && std::ranges::find(_stations_nearby_list, below->index) == _stations_nearby_list.end() &&
+						below->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(below->index);
+			}
+			auto road_it = _buried_roads.find({z, tile});
+			if (road_it == _buried_roads.end() || road_it->second.facility == UINT16_MAX) continue;
+			auto *road_below = Station::GetIfValid(StationID{road_it->second.facility});
+			if (road_below != nullptr && road_below->owner == _local_company && std::ranges::find(_stations_nearby_list, road_below->index) == _stations_nearby_list.end() &&
+					road_below->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(road_below->index);
 		}
 		Station *deck = GetBridgePlatform(tile);
 		if (deck != nullptr && deck->owner == _local_company && std::ranges::find(_stations_nearby_list, deck->index) == _stations_nearby_list.end() &&

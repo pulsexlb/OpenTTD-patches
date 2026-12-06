@@ -120,11 +120,19 @@ CommandCost GetStationAround(TileArea ta, StationID closest_station, CompanyID c
 			const int surface = GetTileZ(tile_cur);
 			for (int level = surface - 1; level <= surface; ++level) {
 				auto it = _buried_tracks.find({level, tile_cur});
-				if (it == _buried_tracks.end() || it->second.facility == UINT16_MAX) continue;
-				auto *below = Station::GetIfValid(StationID{it->second.facility});
-				if (below == nullptr || below->owner != company || !filter(below)) continue;
-				if (closest_station != StationID::Invalid() && closest_station != below->index) return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
-				closest_station = below->index;
+				if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
+					auto *below = Station::GetIfValid(StationID{it->second.facility});
+					if (below != nullptr && below->owner == company && filter(below)) {
+						if (closest_station != StationID::Invalid() && closest_station != below->index) return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
+						closest_station = below->index;
+					}
+				}
+				auto road_it = _buried_roads.find({level, tile_cur});
+				if (road_it == _buried_roads.end() || road_it->second.facility == UINT16_MAX) continue;
+				auto *road_below = Station::GetIfValid(StationID{road_it->second.facility});
+				if (road_below == nullptr || road_below->owner != company || !filter(road_below)) continue;
+				if (closest_station != StationID::Invalid() && closest_station != road_below->index) return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
+				closest_station = road_below->index;
 			}
 			Station *deck = GetBridgePlatform(tile_cur);
 			if (deck != nullptr && deck->owner == company && filter(deck)) {

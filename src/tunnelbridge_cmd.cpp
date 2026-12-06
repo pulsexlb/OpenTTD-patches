@@ -3576,11 +3576,15 @@ static void DrawBridgeRoadStop(const TileInfo *ti, int z)
 	const DrawTileSprites *t = GetStationTileLayout(entry.type == RoadStopType::Truck ? StationType::Truck : StationType::Bus,
 			GFX_TRUCK_BUS_DRIVETHROUGH_OFFSET + static_cast<StationGfx>(to_underlying(axis)));
 
-	/* Buildings stand on the deck, so they are placed at its height rather than the map's. */
+	/* Buildings stand on the deck, so they are placed at its height rather than the map's.
+	 * The layout's ground sprite would be drawn at the tile under the bridge; the
+	 * bridge already supplies the road surface, so leave that sprite out. */
 	TileInfo deck = *ti;
+	/* Same anchor as a station built on the deck's terrain level. */
 	deck.z = z;
 	deck.tileh = SLOPE_FLAT;
-	DrawRailTileSeq(&deck, t, TransparencyOption::Buildings, 0, 0, GetCompanyPalette(entry.st->owner));
+	DrawTileSpriteSpan groundless{PalSpriteID{}, t->GetSequence()};
+	DrawRailTileSeq(&deck, &groundless, TransparencyOption::Buildings, 0, 0, GetCompanyPalette(entry.st->owner));
 }
 
 /**

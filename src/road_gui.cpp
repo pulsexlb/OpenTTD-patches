@@ -65,6 +65,9 @@
 
 #include "safeguards.h"
 
+/** Defined in viewport.cpp; road stop tools need deck picking while the underground layer is shown. */
+TileIndex GetBridgeDeckBelowCursor(TransportType transport_type, bool allow_underground);
+
 static void ShowRVStationPicker(Window *parent, RoadStopType rs);
 static void ShowRoadDepotPicker(Window *parent);
 
@@ -368,7 +371,7 @@ static void PlaceRoad_BusStation(TileIndex tile)
 {
 	if (_remove_button_clicked) {
 		/* A stop on a bridge deck is under the cursor's ground tile, not on it. */
-		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road) : INVALID_TILE;
+		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road, true) : INVALID_TILE;
 		if (deck != INVALID_TILE) {
 			VpStartPlaceSizing(deck, VPM_X_AND_Y_LIMITED, DDSP_REMOVE_BUSSTOP);
 			VpSetPlaceSizingLimit(_settings_game.station.station_spread);
@@ -376,7 +379,7 @@ static void PlaceRoad_BusStation(TileIndex tile)
 		}
 		VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_REMOVE_BUSSTOP);
 	} else {
-		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road) : INVALID_TILE;
+		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road, true) : INVALID_TILE;
 		if (deck != INVALID_TILE) {
 			/* A bridge deck only takes drive-through stops along its axis. */
 			VpStartPlaceSizing(deck, VPM_X_AND_Y_LIMITED, DDSP_BUILD_BUSSTOP);
@@ -400,7 +403,7 @@ static void PlaceRoad_TruckStation(TileIndex tile)
 {
 	if (_remove_button_clicked) {
 		/* A stop on a bridge deck is under the cursor's ground tile, not on it. */
-		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road) : INVALID_TILE;
+		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road, true) : INVALID_TILE;
 		if (deck != INVALID_TILE) {
 			VpStartPlaceSizing(deck, VPM_X_AND_Y_LIMITED, DDSP_REMOVE_TRUCKSTOP);
 			VpSetPlaceSizingLimit(_settings_game.station.station_spread);
@@ -408,7 +411,7 @@ static void PlaceRoad_TruckStation(TileIndex tile)
 		}
 		VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_REMOVE_TRUCKSTOP);
 	} else {
-		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road) : INVALID_TILE;
+		const TileIndex deck = _build_bridge_road_stop ? GetBridgeDeckBelowCursor(TransportType::Road, true) : INVALID_TILE;
 		if (deck != INVALID_TILE) {
 			/* A bridge deck only takes drive-through stops along its axis. */
 			VpStartPlaceSizing(deck, VPM_X_AND_Y_LIMITED, DDSP_BUILD_TRUCKSTOP);
@@ -1015,7 +1018,7 @@ struct BuildRoadToolbarWindow : Window {
 				case DDSP_REMOVE_BUSSTOP: {
 					TileIndex deck_tile;
 					uint8_t deck_length;
-					if (_build_bridge_road_stop && !_underground_rail_view && GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length)) {
+					if (_build_bridge_road_stop && GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length)) {
 						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
 						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Bus] : rti->strings.err_build_station[RoadStopType::Bus],
 								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Bus, StationID::Invalid(), _ctrl_pressed);
@@ -1055,7 +1058,7 @@ struct BuildRoadToolbarWindow : Window {
 				case DDSP_REMOVE_TRUCKSTOP: {
 					TileIndex deck_tile;
 					uint8_t deck_length;
-					if (_build_bridge_road_stop && !_underground_rail_view && GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length)) {
+					if (_build_bridge_road_stop && GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length)) {
 						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
 						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Truck] : rti->strings.err_build_station[RoadStopType::Truck],
 								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Truck, StationID::Invalid(), _ctrl_pressed);

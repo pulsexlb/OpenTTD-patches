@@ -1074,7 +1074,11 @@ static bool DrawStationStyle(int x, int y, RailType railtype, Axis axis, const S
 			AddSortableSpriteToDraw(image, GroundSpritePaletteTransform(image, pal, palette), deck->x, deck->y, deck->z,
 					{{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Buildings));
 		}
-		DrawRailTileSeq(deck, sprites, TransparencyOption::Buildings, total_offset, relocation, palette);
+		/* The bridge supplies the track surface. The layout's ground sprite is
+		 * screen-relative and would appear at the ground under the bridge, so
+		 * draw only the station's own sprites at the deck height. */
+		DrawTileSpriteSpan groundless{PalSpriteID{}, sprites->GetSequence()};
+		DrawRailTileSeq(deck, &groundless, TransparencyOption::Buildings, total_offset, relocation, palette);
 		return true;
 	}
 	RailTrackOffset overlay_offset;
@@ -1128,7 +1132,9 @@ bool DrawBridgePlatformStyle(const TileInfo &deck, RailType railtype, Axis axis,
 	const uint16_t style = station.bridge_platform_styles[it - station.bridge_platform_tiles.begin()];
 	const uint index = style >> 8;
 	if (index == 0 || index >= station.speclist.size() || station.speclist[index].spec == nullptr) {
-		DrawRailTileSeq(&deck, GetStationTileLayout(StationType::Rail, (style & 0xFE) + to_underlying(axis)), TransparencyOption::Buildings, GetRailTypeInfo(railtype)->GetRailtypeSpriteOffset(), 0, GetCompanyPalette(station.owner));
+		const DrawTileSprites *layout = GetStationTileLayout(StationType::Rail, (style & 0xFE) + to_underlying(axis));
+		DrawTileSpriteSpan groundless{PalSpriteID{}, layout->GetSequence()};
+		DrawRailTileSeq(&deck, &groundless, TransparencyOption::Buildings, GetRailTypeInfo(railtype)->GetRailtypeSpriteOffset(), 0, GetCompanyPalette(station.owner));
 		return true;
 	}
 	return DrawStationStyle(0, 0, railtype, axis, station.speclist[index].spec, style & 0xFF, GetCompanyPalette(station.owner), &deck, Station::Get(station.index));

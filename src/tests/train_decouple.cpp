@@ -53,6 +53,7 @@
 #include "../tunnelbridge.h"
 #include "../town.h"
 #include "../object_base.h"
+#include "../object_map.h"
 #include "../newgrf_object.h"
 #include "../underground_rail.h"
 #include "../underground_reservation.h"
@@ -8736,6 +8737,49 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Rail tunnel construction requires expli
 	REQUIRE(IsRailTunnelTile(native_in));
 	CHECK(GetOtherTunnelEnd(native_in) == native_out);
 	CHECK(FindUndergroundConnections(entrance).exits.contains(exit));
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Surface rail cannot consume an underground portal")
+{
+	const TileIndex entrance = TileXY(10, 18), exit = TileXY(20, 18);
+	for (uint x = 11; x <= 20; ++x) {
+		for (uint y : {18u, 19u}) SetTileHeight(TileXY(x, y), 1);
+	}
+	Town::Create()->xy = TileXY(10, 22);
+	RebuildTownKdtree();
+	ResetObjects();
+	const auto cleanup = scope_guard([] {
+		_object_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+		_tunnel_pool.CleanPool();
+	});
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Company::Get(_current_company)->clear_limit = 20u << 16;
+	AutoRestoreBackup label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup slopes(_settings_game.construction.build_on_slopes, true);
+	AutoRestoreBackup tunnel_limit(_settings_game.construction.max_tunnel_length, uint16_t{20});
+	const DoCommandFlags exec = DoCommandFlag::Execute;
+	REQUIRE(CmdUndergroundPortal(exec, entrance, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+	REQUIRE(CmdUndergroundPortal(exec, exit, RAILTYPE_RAIL, INT16_MIN).Succeeded());
+	REQUIRE(_unfinished_portals.contains(entrance));
+	REQUIRE(IsObjectType(entrance, OBJECT_OWNED_LAND));
+	const uint32_t portal_label = _unfinished_portals.at(entrance);
+	const auto build = [&](DoCommandFlags flags) {
+		return CmdBuildSingleRail(flags, entrance, RAILTYPE_RAIL, TRACK_X, BuildRailTrackFlags::None);
+	};
+	CHECK(build(exec | DoCommandFlag::Auto).GetErrorMessage() == STR_ERROR_OBJECT_IN_THE_WAY);
+	CHECK_FALSE(build(exec | DoCommandFlag::Auto).Succeeded());
+	CHECK(_unfinished_portals.contains(entrance));
+	CHECK(_unfinished_portals.at(entrance) == portal_label);
+	CHECK(IsObjectType(entrance, OBJECT_OWNED_LAND));
+	CHECK_FALSE(IsPlainRailTile(entrance));
+	/* Leaving the portal alone keeps it available for buried track construction. */
+	REQUIRE(CmdBuriedTrack(exec, TileXY(19, 18), TileXY(11, 18), RAILTYPE_RAIL, TRACK_X, 0, false).Succeeded());
+	REQUIRE(FindUndergroundConnections(entrance).exits.contains(exit));
+	REQUIRE(CmdUndergroundRail(exec, entrance, exit, RAILTYPE_RAIL).Succeeded());
+	CHECK(IsRailTunnelTile(entrance));
+	CHECK(GetOtherTunnelEnd(entrance) == exit);
 }
 
 TEST_CASE_METHOD(AutomaticYieldFixture, "Underground portals respect overhead bridge clearance")

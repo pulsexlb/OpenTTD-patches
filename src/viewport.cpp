@@ -1101,9 +1101,9 @@ static Point GetTileFromScreenXY(int x, int y, int zoom_x, int zoom_y)
  * Pick a bridge deck at its displayed height, independent of the ground under the cursor.
  * @param transport_type Kind of bridge to pick.
  */
-TileIndex GetBridgeDeckBelowCursor(TransportType transport_type)
+TileIndex GetBridgeDeckBelowCursor(TransportType transport_type, bool allow_underground)
 {
-	if (_underground_rail_view || IsInvisibilitySet(TransparencyOption::Bridges)) return INVALID_TILE;
+	if ((_underground_rail_view && !allow_underground) || IsInvisibilitySet(TransparencyOption::Bridges)) return INVALID_TILE;
 	Window *window = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
 	if (window == nullptr) return INVALID_TILE;
 	const Viewport *vp = IsPtInWindowViewport(window, _cursor.pos.x, _cursor.pos.y);
@@ -1121,6 +1121,11 @@ TileIndex GetBridgeDeckBelowCursor(TransportType transport_type)
 		return tile;
 	}
 	return INVALID_TILE;
+}
+
+TileIndex GetBridgeDeckBelowCursor(TransportType transport_type)
+{
+	return GetBridgeDeckBelowCursor(transport_type, false);
 }
 
 /** Pick a railway bridge deck at its displayed height. */
@@ -4205,7 +4210,10 @@ static void ViewportMapDrawUndergroundRail(Viewport *vp, Blitter *blitter, int w
 		if (tunnel->laid_route.empty()) {
 			if (_underground_rail_view ? tunnel->height != _rail_slice_level : !HasTunnelBends(north, south)) continue;
 		}
-		if (!IsRailTunnelTile(north) || !visible(GetTileOwner(north))) continue;
+		/* Outside the underground view the ordinary tunnel cache already draws
+		 * road tunnels. In the underground view that cache is suppressed, so
+		 * include native road tunnels here just like rail ones. */
+		if (!visible(GetTileOwner(north)) || (!_underground_rail_view && !IsRailTunnelTile(north))) continue;
 		Point from = centre(north, tunnel->height);
 		if (tunnel->laid_route.empty()) {
 			const UndergroundAlignment alignment(north, south);
@@ -4703,8 +4711,8 @@ void SetUndergroundRailView(bool enabled, int level)
 	MarkWholeScreenDirty();
 }
 
-/** Draw the selected rail layer over a muted surface, in the UI thread. */
-static void DrawUndergroundRailways(Viewport *vp, DrawPixelInfo &dp)
+/** Draw the selected underground layer's native tunnels over a muted surface, in the UI thread. */
+static void DrawUndergroundTunnels(Viewport *vp, DrawPixelInfo &dp)
 {
 	auto *blitter = BlitterFactory::GetCurrentBlitter();
 
@@ -4713,7 +4721,7 @@ static void DrawUndergroundRailways(Viewport *vp, DrawPixelInfo &dp)
 		return Point{UnScaleByZoom(p.x, vp->zoom), UnScaleByZoom(p.y, vp->zoom)};
 	};
 	for (const Tunnel *t : Tunnel::Iterate()) {
-		if ((t->route_levels.empty() && t->height != _rail_slice_level) || GetTunnelBridgeTransportType(t->tile_n) != TransportType::Rail) continue;
+		if (t->route_levels.empty() && t->height != _rail_slice_level) continue;
 		const UndergroundAlignment path(t->tile_n, t->tile_s);
 		auto centre = [&](TileIndex tile) { return project(TileX(tile) * TILE_SIZE + TILE_SIZE / 2, TileY(tile) * TILE_SIZE + TILE_SIZE / 2, t->height * TILE_HEIGHT); };
 		const Point north = centre(TileXY(std::min(TileX(t->tile_n), TileX(t->tile_s)), std::min(TileY(t->tile_n), TileY(t->tile_s))));
@@ -4765,7 +4773,7 @@ static void ViewportDoDrawPhase3(Viewport *vp)
 
 	{
 		DrawPixelInfo boundary_dpi = _vdd->MakeDPIForText();
-		if (_underground_rail_view && vp->zoom < ZoomLevel::DrawMap) DrawUndergroundRailways(vp, boundary_dpi);
+		if (_underground_rail_view && vp->zoom < ZoomLevel::DrawMap) DrawUndergroundTunnels(vp, boundary_dpi);
 		DrawExternalCityBoundaries(vp, &boundary_dpi);
 	}
 
@@ -6393,7 +6401,9 @@ void UpdateTileSelection()
 	} else if ((_thd.place_mode & HT_DRAG_MASK) != HT_NONE) {
 		Point pt = GetTileBelowCursor();
 		if (_thd.prefer_bridge_deck && (_thd.place_mode & HT_DRAG_MASK) == HT_RECT) {
-			const TileIndex tile = GetBridgeDeckBelowCursor(_thd.bridge_deck_type);
+			/* Road stop tools must still find a surface bridge deck while the
+			 * underground layer is shown; rail keeps the old slice behaviour. */
+			const TileIndex tile = GetBridgeDeckBelowCursor(_thd.bridge_deck_type, _thd.bridge_deck_type == TransportType::Road);
 			if (tile != INVALID_TILE) {
 				new_bridge = GetNorthernBridgeEnd(tile);
 				pt = {int(TileX(tile) * TILE_SIZE), int(TileY(tile) * TILE_SIZE)};
