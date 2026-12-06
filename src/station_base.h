@@ -824,6 +824,14 @@ struct BridgeRoadStopEntry {
 	RoadStopType type; ///< Bus or truck.
 };
 BridgeRoadStopEntry GetBridgeRoadStop(TileIndex deck_tile);
+/**
+ * Find a road stop of a station on the bridge entered through a ramp.
+ * The track follower skips deck tiles, so ramps are the nodes a pathfinder sees.
+ * @param ramp Ramp tile the vehicle enters the bridge through.
+ * @param st Station whose stop is sought.
+ * @return First stop of that station along the bridge, or a null entry.
+ */
+BridgeRoadStopEntry GetBridgeRoadStopFromRamp(TileIndex ramp, const Station *st);
 bool BridgeHasRoadStop(TileIndex ramp);
 void RemoveBridgeRoadStop(Station *st, TileIndex tile);
 

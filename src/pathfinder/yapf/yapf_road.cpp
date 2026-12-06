@@ -358,6 +358,19 @@ public:
 	inline bool PfDetectDestinationTile(TileIndex tile, Trackdir td)
 	{
 		if (this->dest_station != StationID::Invalid()) {
+			/* Deck tiles are skipped by the track follower, so a bridge stop can only
+			 * be recognised at the ramp the vehicle enters the bridge through. */
+			if (IsTileType(tile, TileType::TunnelBridge) &&
+					GetTunnelBridgeTransportType(tile) == TransportType::Road &&
+					TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile)) {
+				const Station *st = Station::GetIfValid(this->dest_station);
+				if (st != nullptr) {
+					const auto stop = GetBridgeRoadStopFromRamp(tile, st);
+					const StationType stop_type = stop.type == RoadStopType::Bus ? StationType::Bus : StationType::Truck;
+					if (stop.rs != nullptr && this->station_type == stop_type &&
+							(this->dest_trackdirs == INVALID_TRACKDIR_BIT || HasTrackdir(this->dest_trackdirs, td))) return true;
+				}
+			}
 			return IsTileType(tile, TileType::Station) &&
 				GetStationIndex(tile) == this->dest_station &&
 				(this->station_type == GetStationType(tile)) &&

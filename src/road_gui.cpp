@@ -1018,7 +1018,10 @@ struct BuildRoadToolbarWindow : Window {
 				case DDSP_REMOVE_BUSSTOP: {
 					TileIndex deck_tile;
 					uint8_t deck_length;
-					if (_build_bridge_road_stop && GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length)) {
+					const bool on_bridge = GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length);
+					if (_build_bridge_road_stop) {
+						/* Bridge-stop mode never falls back to a surface stop. */
+						if (!on_bridge) break;
 						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
 						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Bus] : rti->strings.err_build_station[RoadStopType::Bus],
 								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Bus, StationID::Invalid(), _ctrl_pressed);
@@ -1058,7 +1061,10 @@ struct BuildRoadToolbarWindow : Window {
 				case DDSP_REMOVE_TRUCKSTOP: {
 					TileIndex deck_tile;
 					uint8_t deck_length;
-					if (_build_bridge_road_stop && GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length)) {
+					const bool on_bridge = GetBridgeRoadStopArea(start_tile, end_tile, deck_tile, deck_length);
+					if (_build_bridge_road_stop) {
+						/* Bridge-stop mode never falls back to a surface stop. */
+						if (!on_bridge) break;
 						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
 						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Truck] : rti->strings.err_build_station[RoadStopType::Truck],
 								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Truck, StationID::Invalid(), _ctrl_pressed);

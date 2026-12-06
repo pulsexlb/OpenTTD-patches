@@ -109,6 +109,26 @@ BridgeRoadStopEntry GetBridgeRoadStop(TileIndex tile)
 	return it == _bridge_road_stop_tiles.end() ? none : it->second;
 }
 
+/**
+ * Find a road stop of a station on the bridge entered through a ramp.
+ * The track follower skips deck tiles, so ramps are the nodes a pathfinder sees.
+ */
+BridgeRoadStopEntry GetBridgeRoadStopFromRamp(TileIndex ramp, const Station *st)
+{
+	static const BridgeRoadStopEntry none{nullptr, nullptr, RoadStopType::Bus};
+	if (st == nullptr || !IsTileType(ramp, TileType::TunnelBridge) ||
+			GetTunnelBridgeTransportType(ramp) != TransportType::Road) return none;
+	const TileIndex other = GetOtherBridgeEnd(ramp);
+	const DiagDirection dir = GetTunnelBridgeDirection(ramp);
+	TileIndex tile = TileAddByDiagDir(ramp, dir);
+	while (tile != INVALID_TILE && tile != other) {
+		const auto it = _bridge_road_stop_tiles.find(tile);
+		if (it != _bridge_road_stop_tiles.end() && it->second.st == st) return it->second;
+		tile = TileAddByDiagDir(tile, dir);
+	}
+	return none;
+}
+
 /** Whether either end of this ramp leads onto a bridge that carries road stops. */
 bool BridgeHasRoadStop(TileIndex ramp)
 {
