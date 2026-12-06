@@ -267,6 +267,11 @@ public:
 				const Station *st = Station::GetIfValid(this->dest_station_id);
 				if (st != nullptr && st->platform_bridge != INVALID_TILE && IsBridge(tile) &&
 						!GetBridgePlatformArea(tile, st).IsEmpty()) {
+					/* A bridge-head one-way signal forbids entering from this side. The
+					 * normal signal cost applies when the follower continues past the
+					 * head, but reaching the station is decided here first, so honour
+					 * it explicitly or the wrong side counts as a valid destination. */
+					if (HasOnewaySignalBlockingTrackdir(tile, td)) return false;
 					return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile);
 				}
 			}
