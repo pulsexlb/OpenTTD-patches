@@ -53,6 +53,7 @@
 #include "tunnelbridge_map.h"
 #include "underground_rail.h"
 #include "underground_road.h"
+#include "underground_road_cmd.h"
 #include "water_cmd.h"
 #include "water_map.h"
 #include "window_type.h"
@@ -2216,8 +2217,15 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	 * every run and only handed to the undo stack when this run really executes;
 	 * a discarded record on a cost-estimate run is cheaper than gating each of
 	 * the build sites below. */
-	auto paste_road = [&](TileIndexDiffC offset, RoadBits bits, RoadType roadtype) {
-		return BlueprintDoCommand<CMD_BUILD_ROAD>(state, flags, target_tile(offset), bits, roadtype, DisallowedRoadDirections{}, TownID::Invalid(), BuildRoadFlags{});
+	auto paste_road = [&](TileIndexDiffC offset, RoadBits bits, RoadType roadtype, bool allow_buried = false) {
+		TileIndex tile = target_tile(offset);
+		/* Buried roads have no tram layer; helper calls for waypoints and deck
+		 * stops build their approach on the surface they belong to. */
+		if (allow_buried && buried_target(tile) && !RoadTypeIsTram(roadtype)) {
+			return BlueprintDoCommand<Commands::BuriedRoad>(state, flags, tile, tile,
+					static_cast<uint8_t>(roadtype), bits.base(), data.underground_level, false);
+		}
+		return BlueprintDoCommand<CMD_BUILD_ROAD>(state, flags, tile, bits, roadtype, DisallowedRoadDirections{}, TownID::Invalid(), BuildRoadFlags{});
 	};
 
 	if (data.terraform_mode != BlueprintTerraformMode::None) {
@@ -2367,9 +2375,14 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		}
 	}
 
+	for (const BlueprintRailDepot &depot : bp.rail_depots) {
+		if (!tile_valid(depot.offset)) continue;
+		TileIndex tile = target_tile(depot.offset);
+		BlueprintDoCommand<CMD_BUILD_TRAIN_DEPOT>(state, flags, tile, depot.railtype, depot.dir);
+	}
 	for (const BlueprintRoad &road : bp.roads) {
 		if (!tile_valid(road.offset)) continue;
-		paste_road(road.offset, road.bits, road.roadtype);
+		paste_road(road.offset, road.bits, road.roadtype, true);
 	}
 	for (const BlueprintRoadDepot &depot : bp.road_depots) {
 		if (!tile_valid(depot.offset)) continue;
@@ -2496,15 +2509,22 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		} else {
 			if (!IsValidDiagDirection(ddir)) continue;
 			RoadStopType stop_type = stop.type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
-
-			built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, target_tile(stop.offset), 1, 1, stop_type, stop.drive_through,
-					ddir, rt, stop_class, stop_type_index, join, true);
-			if (!built && join != NEW_STATION) {
-				built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, target_tile(stop.offset), 1, 1, stop_type, stop.drive_through,
-						ddir, rt, stop_class, stop_type_index, NEW_STATION, true);
+			const TileIndex stop_tile = target_tile(stop.offset);
+			if (buried_target(stop_tile)) {
+				/* Buried stops join adjacent stations and lay their own approach road. */
+				built = BlueprintDoCommand<Commands::BuriedRoadStation>(state, flags, stop_tile, stop_tile,
+						data.underground_level, stop.drive_through ? 1 : 2, static_cast<uint8_t>(rt),
+						to_underlying(stop_type), to_underlying(ddir), false);
+			} else {
+				built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, stop_tile, 1, 1, stop_type, stop.drive_through,
+						ddir, rt, stop_class, stop_type_index, join, true);
+				if (!built && join != NEW_STATION) {
+					built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, stop_tile, 1, 1, stop_type, stop.drive_through,
+							ddir, rt, stop_class, stop_type_index, NEW_STATION, true);
+				}
 			}
 			/* Drive-through stops carrying both road and tram: add the second type. */
-			if (built && stop.drive_through && stop.roadtype != INVALID_ROADTYPE && stop.tramtype != INVALID_ROADTYPE) {
+			if (built && !buried_target(stop_tile) && stop.drive_through && stop.roadtype != INVALID_ROADTYPE && stop.tramtype != INVALID_ROADTYPE) {
 				paste_road(stop.offset, AxisToRoadBits(stop.axis), stop.tramtype);
 			}
 		}
@@ -2800,12 +2820,21 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintRoadStop &stop : bp.road_stops) {
 		if (!tile_valid(stop.offset)) continue;
 		TileIndex tile = target_tile(stop.offset);
-		if (!IsTileOwner(tile, _current_company)) continue;
 
 		if (stop.type == StationType::RoadWaypoint) {
+			if (!IsTileOwner(tile, _current_company)) continue;
 			if (!IsRoadWaypointTile(tile)) continue;
 			BlueprintDoCommand<CMD_REMOVE_FROM_ROAD_WAYPOINT>(state, flags, tile, tile);
+		} else if (buried_target(tile)) {
+			const int z = GetUndergroundGround(data.underground_level, tile).second;
+			const auto road = FindBuriedRoadTile(z, tile);
+			if (road == _buried_roads.end() || road->second.stop_kind == 0) continue;
+			const uint8_t kind = road->second.stop_kind;
+			const DiagDirection dir = kind == 2 ? road->second.bay_dir : AxisToDiagDir(static_cast<Axis>(road->second.stop_axis));
+			BlueprintDoCommand<Commands::BuriedRoadStation>(state, flags, tile, tile, data.underground_level,
+					kind, road->second.roadtype, road->second.stop_type, to_underlying(dir), true);
 		} else {
+			if (!IsTileOwner(tile, _current_company)) continue;
 			if (!IsAnyRoadStopTile(tile)) continue;
 			RoadStopType stop_type = stop.type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
 			/* The road under the stop is left alone; whatever of it the paste laid
@@ -2847,7 +2876,13 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 
 	for (const BlueprintRoad &road : bp.roads) {
 		if (!tile_valid(road.offset)) continue;
-		UndoRemoveRoadBits(state, flags, target_tile(road.offset), road.bits, road.roadtype);
+		TileIndex tile = target_tile(road.offset);
+		if (buried_target(tile) && !RoadTypeIsTram(road.roadtype)) {
+			BlueprintDoCommand<Commands::BuriedRoad>(state, flags, tile, tile,
+					static_cast<uint8_t>(road.roadtype), road.bits.base(), data.underground_level, true);
+		} else {
+			UndoRemoveRoadBits(state, flags, tile, road.bits, road.roadtype);
+		}
 	}
 
 	for (const BlueprintTunnelBridge &tb : bp.tunnel_bridges) {

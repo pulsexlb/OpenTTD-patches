@@ -1227,13 +1227,6 @@ struct BuildRailToolbarWindow : Window {
 			switch (select_proc) {
 				default: NOT_REACHED();
 				case DDSP_BUILD_BRIDGE:
-					if (_underground_rail_view) {
-						if (start_tile == end_tile || (TileX(start_tile) != TileX(end_tile) && TileY(start_tile) != TileY(end_tile))) return;
-						if (GetTileMaxZ(start_tile) > _rail_slice_level || GetTileMaxZ(end_tile) > _rail_slice_level) {
-							ShowErrorMessage(GetEncodedString(STR_UNDERGROUND_BRIDGE_HEIGHT), {}, WarningLevel::Error);
-							return;
-						}
-					}
 					if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
 					ShowBuildBridgeWindow(start_tile, end_tile, TransportType::Rail, _cur_railtype);
 					break;
