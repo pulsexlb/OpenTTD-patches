@@ -123,6 +123,10 @@ bool CargoLoad::operator()(CargoPacket *cp)
 	CargoPacket *cp_new = this->Preprocess(cp);
 	if (cp_new == nullptr) return false;
 	if (this->walkup_station != StationID::Invalid()) cp_new->LockThroughFare(*Station::Get(this->walkup_station), this->walkup_carrier, this->fare_hop);
+	if (this->board_carrier != nullptr && this->board_station != StationID::Invalid()) {
+		const StationID leg_alight = this->alight != StationID::Invalid() ? this->alight : this->fare_hop;
+		cp_new->BeginFareLeg(*this->board_carrier, this->board_station, leg_alight, cp_new->ticket.call);
+	}
 	cp_new->SetPassengerTicket({});
 	cp_new->passenger_alight = this->alight;
 	cp_new->UpdateLoadingTile(this->current_tile);
@@ -141,6 +145,10 @@ bool CargoReservation::operator()(CargoPacket *cp)
 	CargoPacket *cp_new = this->Preprocess(cp);
 	if (cp_new == nullptr) return false;
 	if (this->walkup_station != StationID::Invalid()) cp_new->LockThroughFare(*Station::Get(this->walkup_station), this->walkup_carrier, this->fare_hop);
+	if (this->board_carrier != nullptr && this->board_station != StationID::Invalid()) {
+		const StationID leg_alight = this->alight != StationID::Invalid() ? this->alight : this->fare_hop;
+		cp_new->BeginFareLeg(*this->board_carrier, this->board_station, leg_alight, cp_new->ticket.call);
+	}
 	cp_new->SetPassengerTicket({});
 	cp_new->passenger_alight = this->alight;
 	cp_new->UpdateLoadingTile(this->current_tile);
@@ -162,6 +170,7 @@ bool CargoReturn::operator()(CargoPacket *cp)
 	assert(cp_new->Count() <= this->destination->reserved_count);
 	cp_new->SetPassengerTicket({});
 	cp_new->passenger_alight = StationID::Invalid();
+	cp_new->fare_leg_active = false;
 	cp_new->UpdateUnloadingTile(this->current_tile);
 	this->source->RemoveFromMeta(cp_new, VehicleCargoList::MoveToAction::Load, cp_new->Count());
 	this->destination->reserved_count -= cp_new->Count();
@@ -178,7 +187,7 @@ bool CargoTransfer::operator()(CargoPacket *cp)
 {
 	CargoPacket *cp_new = this->Preprocess(cp);
 	if (cp_new == nullptr) return false;
-	if (cp_new->through_fare >= 0) cp_new->RecordFareTransfer(*this->carrier, this->current_tile, this->station);
+	if (cp_new->HasThroughFare()) cp_new->RecordFareTransfer(*this->carrier, this->current_tile, this->station);
 	cp_new->SetPassengerTicket({});
 	if (_settings_game.linkgraph.passenger_ticketing && cp_new->passenger_alight != StationID::Invalid() && cp_new->passenger_destination != StationID::Invalid()) {
 		cp_new->ticket.rebooking = PassengerRebooking::Connection;

@@ -110,6 +110,8 @@ public:
 	StationID fare_hop = StationID::Invalid(); ///< First priced leg of a walk-up journey. Does not force an interchange.
 	const Vehicle *walkup_carrier = nullptr;
 	StationID walkup_station = StationID::Invalid(); ///< A walk-up purchases only the places actually allocated.
+	const Vehicle *board_carrier = nullptr; ///< Carrying vehicle for per-leg fare timing/lateness tracking.
+	StationID board_station = StationID::Invalid(); ///< Boarding station for per-leg fare timing/lateness tracking.
 	CargoLoad(StationCargoList *source, VehicleCargoList *destination, uint max_move, TileIndex current_tile) :
 			CargoMovement<StationCargoList, VehicleCargoList>(source, destination, max_move), current_tile(current_tile) {}
 	bool operator()(CargoPacket *cp);

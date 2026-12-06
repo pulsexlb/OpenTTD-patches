@@ -34,6 +34,7 @@ struct PassengerJourney {
 	StationID bus_via = StationID::Invalid();
 	OrderListID schedule = OrderListID::Invalid(); ///< Plan at the booked departure.
 	uint32_t quoted_distance = 0;
+	bool quoted_pending = false;
 };
 
 /** Available passenger places on each successive order-to-order section of a train. */
@@ -75,11 +76,17 @@ struct PassengerQueryLeg {
 	bool estimated_seats = false; ///< Seats mapped from a later timetable cycle, not captured directly.
 };
 
+struct PassengerQueryFareSegment {
+	size_t carrier = 0;
+	uint distance = 0;
+	uint64_t travel_time = 0;
+};
+
 struct PassengerQueryRoute {
 	std::vector<PassengerQueryLeg> legs;
 	int32_t fare = -1;
-	/** Carrier index and distance for each leg, priced on the game thread. */
-	std::vector<std::pair<size_t, uint>> fare_segments{};
+	/** Carrier index, polyline distance, and travel time for each leg, priced on the game thread. */
+	std::vector<PassengerQueryFareSegment> fare_segments{};
 };
 
 class PassengerServices {
@@ -97,6 +104,9 @@ class PassengerServices {
 		std::string number; ///< Public service number resolved by the shared forecast.
 		int64_t exclusive_slot_tick; ///< Absolute dispatch time, or -1 for unrestricted departures.
 		int64_t slot_ready; ///< Expected readiness at the dispatch order, before waiting for the slot.
+		int64_t travel_time_cum = 0; ///< Cumulative scheduled/measured travel ticks (excluding wait time).
+		uint32_t untimed_travel_steps = 0; ///< Steps without explicit timetabled travel time.
+		uint32_t unmeasured_travel_steps = 0; ///< Steps without any recorded travel time.
 	};
 	struct Service {
 		VehicleID train;
@@ -148,14 +158,15 @@ class PassengerServices {
 		bool priced; ///< Any leg of this itinerary has a custom tariff.
 		uint64_t total_distance = UINT64_MAX; ///< Calculated only for competing routes with similar arrival times.
 	};
-	int32_t Quote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares = nullptr, uint32_t *distance = nullptr) const;
-	int32_t ComputeQuote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares, uint32_t *distance) const;
+	int32_t Quote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares = nullptr, uint32_t *distance = nullptr, bool *pending = nullptr) const;
+	int32_t ComputeQuote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares, uint32_t *distance, bool *pending) const;
 	/** A fare depends only on the itinerary and its endpoints, never on how many
 	 * seats this sale has already sold, so it is resolved once per route. */
 	struct FareQuote {
 		int32_t fare = -1;
 		uint32_t distance = UINT32_MAX;
 		bool has_shares = false;
+		bool pending = false;
 		std::vector<uint32_t> shares;
 	};
 	mutable std::map<std::tuple<StationID, StationID, size_t>, FareQuote> fare_quotes;
@@ -284,6 +295,14 @@ void FollowPassengerSchedule(VehicleID previous, const Train *successor);
 bool IsPassengerTerminal(const Station &station);
 uint PassengerFareDistance(const Station &from, const Station &to);
 uint PassengerFareAgingPeriod(const Vehicle *v);
+struct PassengerBookedLeg {
+	uint32_t distance = 0;
+	uint64_t travel_time = 0; ///< Sum of travel_time (excluding wait_time); 0 if not all steps measured.
+	bool timetabled = false;  ///< Every movement step along this leg has an explicit timetabled travel_time > 0.
+	bool measured = false;    ///< Every movement step along this leg has travel_time > 0.
+};
+
+std::optional<PassengerBookedLeg> PassengerBookedLegInfo(const Vehicle &v, VehicleOrderID call, StationID from, StationID to);
 std::optional<uint32_t> PassengerBookedDistance(const Vehicle &v, VehicleOrderID call, StationID from, StationID to);
 std::optional<Money> EstimatePassengerLegFare(const Vehicle &train, VehicleOrderID call, const Station &from, const Station &to);
 bool IsPassengerBoardingAt(const Vehicle &vehicle, StationID station);

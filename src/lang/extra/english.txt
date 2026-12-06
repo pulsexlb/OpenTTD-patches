@@ -3092,6 +3092,8 @@ STR_PASSENGER_ROUTE_FARE_TOOLTIP :{BLACK}{STATION} to {STATION}{}{BLACK}Ride est
 STR_PASSENGER_TICKET_DISTANCE : · Ticket distance: {COMMA} tiles
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :Lock fares to the final passenger destination: {STRING2}
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :With fixed passenger destinations and automatic distribution, the first booking locks the fare to the final destination. Among journeys with the same number of changes and similar arrival times, passengers consider price. Company and train tariffs set each operator's share. Changing trains or service numbers preserves the original ticket price until delivery.
+STR_CONFIG_SETTING_FARE_LATE_FACTOR                              :Passenger fare late penalty factor: {STRING2}
+STR_CONFIG_SETTING_FARE_LATE_FACTOR_HELPTEXT                     :Multiplier for passenger fare lateness penalties on timetabled services. Larger values deduct more for late arrivals and may reduce net fare below zero. Set to 0 to disable lateness penalties.
 STR_FARE_BUTTON                                                  :Passenger fares
 STR_FARE_COMPANY                                                 :Company fare table
 STR_FARE_TRAIN                                                   :Individual train fare table
@@ -3163,6 +3165,7 @@ STR_FARE_RESET_PLAN                                              :Use plan fare
 STR_FARE_RATE_PRECISION                                          :Enter a price with at most one decimal place
 STR_FARE_ERROR                                                   :Could not change passenger fare
 STR_PASSENGER_LOCKED_FARE                                        : · Locked through fare: {CURRENCY_LONG} per passenger
+STR_PASSENGER_PENDING_FARE                                       : · Pending fare (est.): {CURRENCY_LONG} per passenger
 STR_TQ_TITLE :Ticket search
 STR_TQ_FROM :From · {RAW_STRING}
 STR_TQ_TO :To · {RAW_STRING}

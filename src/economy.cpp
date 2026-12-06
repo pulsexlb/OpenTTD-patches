@@ -1450,7 +1450,7 @@ CargoPayment::~CargoPayment()
 
 	this->front->cargo_payment = nullptr;
 
-	if (this->visual_profit == 0 && this->visual_transfer == 0) return;
+	if (this->route_profit == 0 && this->visual_profit == 0 && this->visual_transfer == 0) return;
 
 	AutoRestoreBackup cur_company(_current_company, this->front->owner);
 
@@ -1458,7 +1458,7 @@ CargoPayment::~CargoPayment()
 	this->front->profit_this_year += (this->visual_profit + this->visual_transfer) << 8;
 
 	const Vehicle *moving_front = this->front->GetMovingFront();
-	if (this->route_profit != 0 && IsLocalCompany() && !PlayVehicleSound(this->front, VSE_LOAD_UNLOAD)) {
+	if (this->route_profit > 0 && IsLocalCompany() && !PlayVehicleSound(this->front, VSE_LOAD_UNLOAD)) {
 		SndPlayVehicleFx(SND_14_CASHTILL, this->front);
 	}
 
@@ -1484,8 +1484,9 @@ void CargoPayment::PayFinalDelivery(CargoType cargo, CargoPacket *cp, uint count
 {
 	/* Handle end of route payment */
 	uint accepted = 0;
-	Money profit = DeliverGoods(count, cargo, this->current_station, cp->GetDistance(current_tile), cp->GetPeriodsInTransit(), Company::Get(this->front->owner), cp->GetSource(), cp->through_fare >= 0 ? &accepted : nullptr);
-	if (cp->through_fare >= 0) {
+	const bool through_fare = cp->HasThroughFare();
+	Money profit = DeliverGoods(count, cargo, this->current_station, cp->GetDistance(current_tile), cp->GetPeriodsInTransit(), Company::Get(this->front->owner), cp->GetSource(), through_fare ? &accepted : nullptr);
+	if (through_fare) {
 		profit = cp->SettleThroughFare(accepted, *this->front, current_tile);
 		this->route_profit += profit;
 		this->visual_profit += profit;
@@ -1512,7 +1513,7 @@ void CargoPayment::PayFinalDelivery(CargoType cargo, CargoPacket *cp, uint count
  */
 Money CargoPayment::PayTransfer(CargoType cargo, CargoPacket *cp, uint count, TileIndex current_tile)
 {
-	if (cp->through_fare >= 0) return 0; // Mileage is recorded when these passengers physically transfer.
+	if (cp->HasThroughFare()) return 0; // Settled per leg when these passengers physically transfer.
 	/* Pay transfer vehicle the difference between the payment for the journey from
 	 * the source to the current point, and the sum of the previous transfer payments */
 	Money profit = -cp->GetFeederShare(count) + GetTransportedGoodsIncome(

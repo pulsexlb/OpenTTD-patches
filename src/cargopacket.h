@@ -43,7 +43,8 @@ struct PassengerTicket {
 	uint64_t issued = 0; ///< Sale order within the train, for priority after a capacity reduction.
 	int32_t quoted_fare = -1;
 	uint32_t quoted_distance = 0;
-	std::vector<uint32_t> quoted_shares; ///< Pairs of alighting station IDs and their share of a single fare.
+	bool quoted_pending = false;
+	std::vector<uint32_t> quoted_shares; ///< Pairs of alighting station IDs (with FARE_LEG_PENDING if untimed) and their share of a single fare.
 	std::string number;
 	bool operator==(const PassengerTicket &) const = default;
 };
@@ -118,14 +119,36 @@ public:
 	uint32_t through_distance = 0; ///< Booked route mileage retained with the through fare.
 	TileIndex fare_interchange = INVALID_TILE; ///< Last physical transfer, or the original boarding tile for the first leg.
 	std::vector<uint32_t> fare_mileage; ///< Completed mileage per passenger, indexed by company * 4 + transport type.
+	bool fare_pending = false; ///< Current itinerary has at least one untimed (pending) leg.
+	bool fare_leg_active = false; ///< Passenger is aboard a leg tracked for per-leg timetable/actual-time settlement.
+	bool fare_leg_locked = false; ///< Current aboard leg has a locked timetable fare (false = pending actual-time).
+	int32_t fare_leg_locked_price = 0; ///< Locked per-passenger fare for the current aboard leg.
+	uint32_t fare_leg_distance = 0; ///< Polyline distance for the current aboard leg.
+	int32_t fare_leg_start_lateness = 0; ///< Vehicle lateness_counter at boarding.
+	uint64_t fare_leg_start_travel_ticks = 0; ///< Vehicle travel_ticks at boarding.
+	std::vector<int32_t> fare_settled; ///< Completed per-leg settlements per passenger: pairs of (slot, signed_amount).
+	bool HasThroughFare() const { return this->through_fare >= 0 || this->fare_leg_active || !this->fare_settled.empty(); }
 	void LockThroughFare(const Station &from, const Vehicle *carrier = nullptr, StationID alight = StationID::Invalid());
+	void BeginFareLeg(const Vehicle &carrier, StationID from, StationID alight, VehicleOrderID call = INVALID_VEH_ORDER_ID);
+	int32_t SettleCurrentFareLeg(const Vehicle &carrier, TileIndex tile, uint offmap = 0) const;
 	void RecordFareTransfer(const Vehicle &carrier, TileIndex tile, StationID station);
 	Money SettleThroughFare(uint accepted, const Vehicle &carrier, TileIndex tile, uint offmap = 0) const;
 	uint FareLegDistance(TileIndex tile) const;
 	bool SameThroughFare(const CargoPacket &other) const
 	{
-		return this->through_fare == other.through_fare && (this->through_fare < 0 ||
-				(this->through_distance == other.through_distance && this->fare_interchange == other.fare_interchange && this->fare_mileage == other.fare_mileage && this->fare_shares == other.fare_shares));
+		return this->through_fare == other.through_fare &&
+				this->fare_pending == other.fare_pending &&
+				this->fare_leg_active == other.fare_leg_active &&
+				(!this->fare_leg_active || (this->fare_leg_locked == other.fare_leg_locked &&
+						this->fare_leg_locked_price == other.fare_leg_locked_price &&
+						this->fare_leg_distance == other.fare_leg_distance &&
+						this->fare_leg_start_lateness == other.fare_leg_start_lateness &&
+						this->fare_leg_start_travel_ticks == other.fare_leg_start_travel_ticks)) &&
+				this->fare_settled == other.fare_settled &&
+				(this->through_fare < 0 || (this->through_distance == other.through_distance &&
+						this->fare_interchange == other.fare_interchange &&
+						this->fare_mileage == other.fare_mileage &&
+						this->fare_shares == other.fare_shares));
 	}
 	StationID passenger_alight = StationID::Invalid(); ///< Planned end of the current train ride.
 	StationID passenger_destination = StationID::Invalid();

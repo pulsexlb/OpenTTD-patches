@@ -96,9 +96,6 @@ void ClearCargoPacketDeferredPayments() {
 	_cargo_packet_deferred_payments.clear();
 }
 
-/** Keys below this value are planned alighting stations; larger keys identify completed carrier shares. */
-static constexpr uint32_t FARE_OPERATOR = 1U << 16;
-
 bool RepairWrappedPassengerFareShares(std::vector<uint32_t> &shares, int32_t fare)
 {
 	if (fare < 0 || shares.size() % 2 != 0) return false;
@@ -129,8 +126,13 @@ void ChangeOwnershipOfCargoPacketDeferredPayments(Owner old_owner, Owner new_own
 	for (CargoPacket *packet : CargoPacket::Iterate()) {
 		auto &shares = packet->fare_shares;
 		for (size_t i = 0; i + 1 < shares.size(); i += 2) {
-			if (shares[i] < FARE_OPERATOR || (shares[i] - FARE_OPERATOR) / 4 != old_owner.base()) continue;
+			if ((shares[i] & FARE_LEG_PENDING) != 0 || shares[i] < FARE_OPERATOR || (shares[i] - FARE_OPERATOR) / 4 != old_owner.base()) continue;
 			shares[i] = FARE_OPERATOR + (new_owner == INVALID_OWNER ? MAX_COMPANIES : new_owner.base()) * 4 + (shares[i] % 4);
+		}
+		auto &settled = packet->fare_settled;
+		for (size_t i = 0; i + 1 < settled.size(); i += 2) {
+			if (settled[i] < 0 || static_cast<uint>(settled[i]) / 4 != old_owner.base()) continue;
+			settled[i] = static_cast<int32_t>((new_owner == INVALID_OWNER ? MAX_COMPANIES : new_owner.base()) * 4 + (static_cast<uint>(settled[i]) % 4));
 		}
 		auto &miles = packet->fare_mileage;
 		for (uint type = 0; type < 4; ++type) {
@@ -279,6 +281,14 @@ CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, Money feeder_share
 	this->fare_shares = original.fare_shares;
 	this->fare_interchange = original.fare_interchange;
 	this->fare_mileage = original.fare_mileage;
+	this->fare_pending = original.fare_pending;
+	this->fare_leg_active = original.fare_leg_active;
+	this->fare_leg_locked = original.fare_leg_locked;
+	this->fare_leg_locked_price = original.fare_leg_locked_price;
+	this->fare_leg_distance = original.fare_leg_distance;
+	this->fare_leg_start_lateness = original.fare_leg_start_lateness;
+	this->fare_leg_start_travel_ticks = original.fare_leg_start_travel_ticks;
+	this->fare_settled = original.fare_settled;
 	this->passenger_alight = original.passenger_alight;
 	this->passenger_destination = original.passenger_destination;
 	this->passenger_start_tick = original.passenger_start_tick;
@@ -387,62 +397,95 @@ void CargoPacket::LockThroughFare(const Station &from, const Vehicle *carrier, S
 	if (this->ticket.quoted_fare >= 0) {
 		this->through_fare = this->ticket.quoted_fare;
 		this->through_distance = this->ticket.quoted_distance;
+		this->fare_pending = this->ticket.quoted_pending;
 		this->fare_shares = this->ticket.quoted_shares;
 		return;
 	}
-	/* A through ticket uses fixed city boundary references, including the off-map distance,
-	 * even if a connecting service has not yet chosen a particular gateway. */
 	const uint distance = PassengerFareDistance(from, *to);
 	if (!carrier) carrier = Vehicle::GetIfValid(this->ticket.train);
 	const uint aging = PassengerFareAgingPeriod(carrier);
-	if (_settings_game.linkgraph.passenger_route_fares && carrier) {
-		/* A walk-up may know only its first ride. Lock that ride and the
-		 * remaining station distance now, without inventing a later itinerary. */
+	if (carrier != nullptr) {
 		const auto call = this->ticket.call != INVALID_VEH_ORDER_ID ? this->ticket.call : carrier->cur_real_order_index;
 		if (alight == StationID::Invalid()) alight = this->ticket.alight;
 		if (alight == StationID::Invalid()) alight = this->GetNextHop();
 		if (alight == StationID::Invalid() && CanContinuePassengerLeg(*carrier, to->index, GetCargoTypeByLabel(CT_PASSENGERS))) alight = to->index;
 		const Station *change = Station::GetIfValid(alight);
-		const auto known = change ? PassengerBookedDistance(*carrier, call, from.index, alight) : std::nullopt;
-		uint first = known.value_or(change ? PassengerFareDistance(from, *change) : distance);
+		const auto known = change ? PassengerBookedLegInfo(*carrier, call, from.index, alight) : std::nullopt;
+		uint first = known ? known->distance : (change ? PassengerFareDistance(from, *change) : distance);
 		const uint rest = change && change != to ? PassengerFareDistance(*change, *to) : 0;
 		if (!known && rest == 0) first = distance;
+		const bool first_timetabled = known && known->timetabled;
+		const uint64_t first_time = (known && known->measured) ? known->travel_time : uint64_t(first) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
 		this->through_distance = ClampTo<uint32_t>(uint64_t(first) + rest);
-		const PassengerTariff defaults;
-		const uint64_t initial = Company::Get(carrier->owner)->QuotePassengerFare(first, aging, carrier->passenger_tariff, carrier->orders ? &carrier->orders->passenger_tariff : nullptr);
-		const uint64_t remainder = defaults.Price(this->through_distance, aging, defaults) - defaults.Price(first, aging, defaults);
-		this->through_fare = ClampTo<int32_t>((initial + remainder + 50) / 100);
+		const uint64_t initial_cents = Company::Get(carrier->owner)->QuotePassengerFare(first, first_time, aging, carrier->passenger_tariff, carrier->orders ? &carrier->orders->passenger_tariff : nullptr);
+		const uint32_t initial = ClampTo<uint32_t>((initial_cents + 50) / 100);
+		const uint32_t remainder = rest ? ClampTo<uint32_t>((PassengerTariff{}.Price(rest, aging, PassengerTariff{}) + 50) / 100) : 0;
+		this->through_fare = ClampTo<int32_t>(uint64_t(initial) + remainder);
+		this->fare_pending = !first_timetabled || rest != 0;
+		const StationID first_stop = change ? change->index : to->index;
+		this->fare_shares = {first_stop.base() | (first_timetabled ? 0U : FARE_LEG_PENDING), initial};
 		if (rest && change) {
-			const auto share = std::min<uint32_t>(this->through_fare, ClampTo<uint32_t>((initial + 50) / 100));
-			this->fare_shares = {change->index.base(), share, to->index.base(), uint32_t(this->through_fare) - share};
+			this->fare_shares.insert(this->fare_shares.end(), {to->index.base() | FARE_LEG_PENDING, remainder});
 		}
 		return;
 	}
-	/* No itinerary yet: price the whole distance at the operator's own rate, or at
-	 * the default rate when the passenger has not boarded anything we know of. */
-	const PassengerTariff default_rates;
-	const PassengerTariff &company_rates = carrier != nullptr ? Company::Get(carrier->owner)->passenger_tariff : default_rates;
-	const Money price = Money(ClampTo<int32_t>((PassengerTariff{}.Price(distance, aging, company_rates) + 50) / 100));
-	this->through_fare = ClampTo<int32_t>(std::max<int64_t>(0, price.base()));
-	/* A walk-up or a CargoDist first hop can lack a complete bookable itinerary.
-	 * Quote the known operator's portion and use the ordinary fare for the rest. */
-	if (!carrier) return;
-	const OrderList *plan = this->ticket.schedule != OrderListID::Invalid() ? OrderList::GetIfValid(this->ticket.schedule) : carrier->orders;
-	const auto &company = Company::Get(carrier->owner)->passenger_tariff;
-	if (!carrier->passenger_tariff.Active() && !(plan && plan->passenger_tariff.Active()) && !company.Active()) return;
-	if (alight == StationID::Invalid()) alight = this->ticket.alight;
+	this->through_distance = distance;
+	this->through_fare = ClampTo<int32_t>((PassengerTariff{}.Price(distance, aging, PassengerTariff{}) + 50) / 100);
+	this->fare_pending = true;
+}
+
+void CargoPacket::BeginFareLeg(const Vehicle &carrier, StationID from, StationID alight, VehicleOrderID call)
+{
+	if (!_settings_game.linkgraph.passenger_through_fares || this->passenger_destination == StationID::Invalid()) return;
 	if (alight == StationID::Invalid()) alight = this->GetNextHop();
-	if (alight == StationID::Invalid() && CanContinuePassengerLeg(*carrier, to->index, GetCargoTypeByLabel(CT_PASSENGERS))) alight = to->index;
-	const Station *change = Station::GetIfValid(alight);
-	if (change == nullptr || change == &from) return;
-	const uint64_t rate = Company::Get(carrier->owner)->QuotePassengerFare(distance, aging, carrier->passenger_tariff, plan ? &plan->passenger_tariff : nullptr);
-	const uint64_t first = std::max(1U, DistanceManhattan(from.xy, change->xy));
-	const uint64_t rest = (change == to) ? 0 : std::max(1U, DistanceManhattan(change->xy, to->xy));
-	const uint64_t divisor = (first + rest) * 100;
-	const uint32_t initial = ClampTo<int32_t>((rate * first + divisor / 2) / divisor);
-	this->through_fare = ClampTo<int32_t>((rate * first + uint64_t(this->through_fare) * 100 * rest + divisor / 2) / divisor);
-	this->fare_shares = {change->index.base(), initial};
-	if (rest != 0) this->fare_shares.insert(this->fare_shares.end(), {to->index.base(), uint32_t(this->through_fare) - initial});
+	if (alight == StationID::Invalid()) alight = this->passenger_destination;
+	if (call == INVALID_VEH_ORDER_ID) call = carrier.cur_real_order_index;
+	const auto known = alight != StationID::Invalid() ? PassengerBookedLegInfo(carrier, call, from, alight) : std::nullopt;
+	this->fare_leg_active = true;
+	this->fare_leg_distance = known ? known->distance : 0;
+	this->fare_leg_start_lateness = carrier.lateness_counter;
+	this->fare_leg_start_travel_ticks = carrier.travel_ticks;
+	this->fare_leg_locked = false;
+	this->fare_leg_locked_price = 0;
+
+	/* Match the next planned leg in fare_shares if available. */
+	for (size_t i = 0; i + 1 < this->fare_shares.size(); i += 2) {
+		const uint32_t key = this->fare_shares[i];
+		const bool is_planned = key < FARE_OPERATOR || (key & FARE_LEG_PENDING) != 0;
+		if (!is_planned) break;
+		const StationID stop{static_cast<uint16_t>(key & FARE_STATION_MASK)};
+		if (stop == alight) {
+			if ((key & FARE_LEG_PENDING) == 0) {
+				this->fare_leg_locked = true;
+				this->fare_leg_locked_price = static_cast<int32_t>(this->fare_shares[i + 1]);
+			}
+			return;
+		}
+	}
+
+	/* No matching pre-quoted planned leg (e.g. walk-up or rerouted onward leg):
+	 * lock now only if this carrier's leg has a complete timetable. */
+	if (known && known->timetabled) {
+		const uint64_t cents = Company::Get(carrier.owner)->QuotePassengerFare(known->distance, known->travel_time, PassengerFareAgingPeriod(&carrier),
+				carrier.passenger_tariff, carrier.orders ? &carrier.orders->passenger_tariff : nullptr);
+		this->fare_leg_locked = true;
+		this->fare_leg_locked_price = ClampTo<int32_t>((cents + 50) / 100);
+	}
+}
+
+int32_t CargoPacket::SettleCurrentFareLeg(const Vehicle &carrier, TileIndex tile, uint offmap) const
+{
+	const uint aging = PassengerFareAgingPeriod(&carrier);
+	if (this->fare_leg_locked) {
+		const int64_t late_delta = int64_t(carrier.lateness_counter) - int64_t(this->fare_leg_start_lateness);
+		return ApplyPassengerFareLatePenalty(this->fare_leg_locked_price, late_delta, aging);
+	}
+	const uint64_t actual_ticks = carrier.travel_ticks > this->fare_leg_start_travel_ticks ?
+			carrier.travel_ticks - this->fare_leg_start_travel_ticks : 1;
+	const uint dist = this->fare_leg_distance > 0 ? this->fare_leg_distance : (this->FareLegDistance(tile) + offmap);
+	const uint64_t cents = Company::Get(carrier.owner)->QuotePassengerFare(dist, actual_ticks, aging,
+			carrier.passenger_tariff, carrier.orders ? &carrier.orders->passenger_tariff : nullptr);
+	return ClampTo<int32_t>((cents + 50) / 100);
 }
 
 uint CargoPacket::FareLegDistance(TileIndex tile) const
@@ -455,6 +498,35 @@ void CargoPacket::RecordFareTransfer(const Vehicle &carrier, TileIndex tile, Sta
 	const uint distance = this->FareLegDistance(tile);
 	this->fare_interchange = tile;
 	const uint slot = carrier.owner.base() * 4 + to_underlying(carrier.type);
+	if (this->fare_leg_active) {
+		const int32_t earned = this->SettleCurrentFareLeg(carrier, tile, 0);
+		bool merged = false;
+		for (size_t i = 0; i + 1 < this->fare_settled.size(); i += 2) {
+			if (this->fare_settled[i] != static_cast<int32_t>(slot)) continue;
+			this->fare_settled[i + 1] = ClampTo<int32_t>(int64_t(this->fare_settled[i + 1]) + earned);
+			merged = true;
+			break;
+		}
+		if (!merged) this->fare_settled.insert(this->fare_settled.end(), {static_cast<int32_t>(slot), earned});
+		/* Consume planned legs up to this transfer station. */
+		size_t end = 0;
+		bool matched = false;
+		while (end + 1 < this->fare_shares.size()) {
+			const uint32_t key = this->fare_shares[end];
+			if (key >= FARE_OPERATOR && (key & FARE_LEG_PENDING) == 0) break;
+			end += 2;
+			if ((key & FARE_STATION_MASK) == station.base()) {
+				matched = true;
+				break;
+			}
+		}
+		if (matched) this->fare_shares.erase(this->fare_shares.begin(), this->fare_shares.begin() + end);
+		this->fare_leg_active = false;
+		this->fare_leg_locked = false;
+		this->fare_leg_locked_price = 0;
+		this->fare_leg_distance = 0;
+		return;
+	}
 	if (!this->fare_shares.empty()) {
 		/* Unfinished sections are in itinerary order. Completed portions carry
 		 * the actual operator even if the remaining journey is rebooked. */
@@ -494,12 +566,29 @@ void CargoPacket::RecordFareTransfer(const Vehicle &carrier, TileIndex tile, Sta
  * so a split, partial unloading or a later delivery does not consume the other passengers' shares. */
 Money CargoPacket::SettleThroughFare(uint accepted, const Vehicle &carrier, TileIndex tile, uint offmap) const
 {
-	Money remaining = Money(this->through_fare) * accepted;
 	static constexpr ExpensesType revenues[] = {ExpensesType::TrainRevenue, ExpensesType::RoadVehRevenue, ExpensesType::ShipRevenue, ExpensesType::AircraftRevenue};
 	const uint final_slot = carrier.owner.base() * 4 + to_underlying(carrier.type);
+	if (this->fare_leg_active || !this->fare_settled.empty()) {
+		if (accepted == 0) return 0;
+		Money final_total = this->fare_leg_active ? Money(this->SettleCurrentFareLeg(carrier, tile, offmap)) * accepted : Money{0};
+		for (size_t i = 0; i + 1 < this->fare_settled.size(); i += 2) {
+			const int32_t slot = this->fare_settled[i];
+			const Money share = Money(this->fare_settled[i + 1]) * accepted;
+			if (slot == static_cast<int32_t>(final_slot)) {
+				final_total += share;
+				continue;
+			}
+			if (slot < 0 || static_cast<uint>(slot) >= MAX_COMPANIES * 4) continue;
+			const CompanyID company{static_cast<uint8_t>(slot / 4)};
+			if (!Company::IsValidID(company) || share == 0) continue;
+			SubtractMoneyFromCompany(company, CommandCost(revenues[slot % 4], -share));
+		}
+		return final_total;
+	}
+	Money remaining = Money(this->through_fare) * accepted;
 	if (!this->fare_shares.empty()) {
 		for (size_t i = 0; i + 1 < this->fare_shares.size(); i += 2) {
-			if (this->fare_shares[i] < FARE_OPERATOR) continue;
+			if ((this->fare_shares[i] & FARE_LEG_PENDING) != 0 || this->fare_shares[i] < FARE_OPERATOR) continue;
 			const uint slot = this->fare_shares[i] - FARE_OPERATOR;
 			if (slot == final_slot || slot >= MAX_COMPANIES * 4) continue;
 			const CompanyID company{static_cast<uint8_t>(slot / 4)};
@@ -564,7 +653,10 @@ void CargoPacket::PayDeferredPayments()
 		if (cp->ticket.bus_via == sid || cp->ticket.alight == sid || cp->passenger_destination == sid) cp->SetPassengerTicket({});
 		for (auto *shares : {&cp->fare_shares, &cp->ticket.quoted_shares}) {
 			for (size_t i = 0; i < shares->size(); i += 2) {
-				if ((*shares)[i] == sid.base()) (*shares)[i] = StationID::Invalid().base();
+				const uint32_t key = (*shares)[i];
+				if ((key < FARE_OPERATOR || (key & FARE_LEG_PENDING) != 0) && (key & FARE_STATION_MASK) == sid.base()) {
+					(*shares)[i] = StationID::Invalid().base() | (key & FARE_LEG_PENDING);
+				}
 			}
 		}
 		if (cp->first_station == sid) cp->first_station = StationID::Invalid();
@@ -576,6 +668,14 @@ void CargoPacket::PayDeferredPayments()
 			cp->fare_shares.clear();
 			cp->fare_mileage.clear();
 			cp->fare_interchange = INVALID_TILE;
+			cp->fare_pending = false;
+			cp->fare_leg_active = false;
+			cp->fare_leg_locked = false;
+			cp->fare_leg_locked_price = 0;
+			cp->fare_leg_distance = 0;
+			cp->fare_leg_start_lateness = 0;
+			cp->fare_leg_start_travel_ticks = 0;
+			cp->fare_settled.clear();
 		}
 	}
 }
@@ -1203,8 +1303,8 @@ uint VehicleCargoList::DeliverToExternal(uint max_move, CargoType cargo, TileInd
 	for (auto it = this->packets.begin(); it != this->packets.end() && delivered < max_move;) {
 		CargoPacket *original = *it;
 		if (original->external_source_city == city) { ++it; continue; }
-		const bool fixed = original->through_fare >= 0 || (cargo == GetCargoTypeByLabel(CT_PASSENGERS) && original->passenger_destination != StationID::Invalid() && _settings_game.linkgraph.AssignPassengerDestinations());
-		if (original->through_fare >= 0 && carrier == nullptr) { ++it; continue; }
+		const bool fixed = original->HasThroughFare() || (cargo == GetCargoTypeByLabel(CT_PASSENGERS) && original->passenger_destination != StationID::Invalid() && _settings_game.linkgraph.AssignPassengerDestinations());
+		if (original->HasThroughFare() && carrier == nullptr) { ++it; continue; }
 		if (fixed && original->passenger_destination != destination) { ++it; continue; }
 		if (!fixed && goods != nullptr && _settings_game.linkgraph.GetDistributionType(cargo) != DistributionType::Manual) {
 			const auto &flows = goods->ConstFlows();
@@ -1218,7 +1318,7 @@ uint VehicleCargoList::DeliverToExternal(uint max_move, CargoType cargo, TileInd
 		const bool whole = amount == original->Count();
 		CargoPacket *piece = whole ? original : original->Split(amount);
 		if (piece == nullptr) { ++it; continue; }
-		if (piece->through_fare >= 0) {
+		if (piece->HasThroughFare()) {
 			income += piece->SettleThroughFare(amount, *carrier, tile, distance);
 		} else {
 			income += GetTransportedGoodsIncome(amount, piece->GetDistance(tile) + distance, piece->GetPeriodsInTransit(), cargo) - piece->GetFeederShare();
@@ -1631,11 +1731,26 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 template <class Taction>
 uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> next, const Vehicle *vehicle, PassengerBoarding *boarding)
 {
+	const Vehicle *front = vehicle != nullptr ? vehicle->Primary() : nullptr;
+	if (front != nullptr && vehicle->cargo_type == GetCargoTypeByLabel(CT_PASSENGERS) &&
+			_settings_game.linkgraph.passenger_through_fares &&
+			_settings_game.linkgraph.GetDistributionType(vehicle->cargo_type) != DistributionType::Manual) {
+		const StationID board_station = boarding != nullptr ? boarding->station : front->last_station_visited;
+		if (Station::IsValidID(board_station)) {
+			action.board_carrier = front;
+			action.board_station = board_station;
+		}
+	}
 	if (boarding == nullptr || vehicle == nullptr || !_settings_game.linkgraph.passenger_ticketing ||
 			vehicle->cargo_type != GetCargoTypeByLabel(CT_PASSENGERS) ||
-			_settings_game.linkgraph.GetDistributionType(vehicle->cargo_type) == DistributionType::Manual) return this->ShiftCargo(action, next, true);
+			_settings_game.linkgraph.GetDistributionType(vehicle->cargo_type) == DistributionType::Manual) {
+		if (action.board_carrier != nullptr && action.board_station != StationID::Invalid()) {
+			action.walkup_carrier = action.board_carrier;
+			action.walkup_station = action.board_station;
+		}
+		return this->ShiftCargo(action, next, true);
+	}
 
-	const Vehicle *front = vehicle->Primary();
 	if (front == nullptr) return this->ShiftCargo(action, next, true);
 	if (!IsPassengerTerminal(*Station::Get(boarding->station))) {
 		/* Standalone docks and airports use the native loading queue. Price only

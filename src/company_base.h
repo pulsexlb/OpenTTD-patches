@@ -110,15 +110,19 @@ struct CompanyProperties {
 	{
 		return id && id <= fare_templates.size() ? &fare_templates[id - 1] : nullptr;
 	}
-	uint64_t QuotePassengerFare(uint distance, uint aging_period, const PassengerTariff &train, const PassengerTariff *plan) const
-	{
-		if (const FareTemplate *item = FareTemplateByID(train.template_id)) {
-			auto rates = train;
-			item->ApplyRates(rates);
-			return rates.Price(distance, aging_period, passenger_tariff, plan);
+		uint64_t QuotePassengerFare(uint distance, uint64_t travel_time, uint aging_period, const PassengerTariff &train, const PassengerTariff *plan) const
+		{
+			if (const FareTemplate *item = FareTemplateByID(train.template_id)) {
+				auto rates = train;
+				item->ApplyRates(rates);
+				return rates.Price(distance, travel_time, aging_period, passenger_tariff, plan);
+			}
+			return train.Price(distance, travel_time, aging_period, passenger_tariff, plan);
 		}
-		return plan ? plan->Price(distance, aging_period, passenger_tariff, plan) : train.Price(distance, aging_period, passenger_tariff);
-	}
+		uint64_t QuotePassengerFare(uint distance, uint aging_period, const PassengerTariff &train, const PassengerTariff *plan) const
+		{
+			return this->QuotePassengerFare(distance, uint64_t(distance) * PassengerTariff::REFERENCE_TICKS_PER_TILE, aging_period, train, plan);
+		}
 	uint32_t name_2 = 0;                     ///< Parameter of #name_1.
 	StringID name_1 = INVALID_STRING_ID;     ///< Name of the company if the user did not change it.
 	std::string name{};                      ///< Name of the company if the user changed it.

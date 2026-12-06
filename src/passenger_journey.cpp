@@ -64,19 +64,39 @@ uint PassengerFareAgingPeriod(const Vehicle *v)
  * over a long journey. Operators that want a premium service set a higher rate
  * on that schedule instead of relying on a speed multiplier.
  */
-uint64_t PassengerTariff::Price(uint distance, uint aging_period, const PassengerTariff &company, const PassengerTariff *schedule) const
+uint64_t PassengerTariff::Price(uint distance, uint64_t travel_time, uint aging_period, const PassengerTariff &company, const PassengerTariff *schedule) const
 {
 	const uint per_tile = this->Get(PerTile, company, schedule);
 	if (per_tile == 0 || distance == 0) return 0;
-	/* Cargo payments keep 13 fractional bits; the tariff stores hundredths of a
-	 * currency unit per tile. Inflate it like a cargo payment so that fares keep
-	 * up with the rest of the economy. */
-	int64_t payment = (int64_t(per_tile) << 13) / 100;
-	payment = payment * _economy.inflation_payment >> 16;
-	const uint period = std::max(1U, aging_period);
-	const uint16_t periods = ClampTo<uint16_t>(uint64_t(distance) * 16 / period);
-	const int64_t income = GetTransportedGoodsIncome(1, distance, periods, GetCargoTypeByLabel(CT_PASSENGERS), ClampTo<int32_t>(payment)).base();
-	return uint64_t(std::max<int64_t>(income, 0)) * 100;
+	const uint64_t time = std::max<uint64_t>(1, travel_time);
+	const uint64_t period = std::max(1U, aging_period);
+	const __uint128_t num = __uint128_t(per_tile) * _economy.inflation_payment * distance * distance * REFERENCE_TICKS_PER_TILE * period;
+	const __uint128_t den = __uint128_t(65536ULL) * time * CARGO_AGING_TICKS;
+	const __uint128_t cents = (num + den / 2) / den;
+	constexpr __uint128_t MAX_CENTS = __uint128_t(INT32_MAX) * 100U;
+	return static_cast<uint64_t>(std::min(cents, MAX_CENTS));
+}
+
+int32_t ApplyPassengerFareLatePenalty(int32_t locked_fare, int64_t late_ticks, uint aging_period)
+{
+	const uint factor = _settings_game.linkgraph.fare_late_factor;
+	if (locked_fare <= 0 || late_ticks <= 0 || factor == 0) return locked_fare;
+	const uint64_t period = std::max(1U, aging_period);
+	const uint64_t rate = _settings_game.economy.cargo_aging_rate;
+	const __uint128_t late_periods = (__uint128_t(late_ticks) * factor * rate) / (__uint128_t(period) * 100U);
+	int periods1 = 0;
+	int periods2 = 24;
+	if (const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS); pax != INVALID_CARGO) {
+		if (const CargoSpec *cs = CargoSpec::Get(pax); cs->IsValid()) {
+			periods1 = cs->transit_periods[0];
+			periods2 = cs->transit_periods[1];
+		}
+	}
+	const __uint128_t over1 = late_periods > static_cast<uint64_t>(periods1) ? late_periods - periods1 : 0;
+	const __uint128_t over2 = over1 > static_cast<uint64_t>(periods2) ? over1 - periods2 : 0;
+	const __uint128_t deduction = (__uint128_t(locked_fare) * (over1 + over2)) / 255U;
+	const __int128 net = __int128(locked_fare) - __int128(std::min<__uint128_t>(deduction, __uint128_t(INT32_MAX) * 2U));
+	return static_cast<int32_t>(std::clamp<__int128>(net, INT32_MIN, INT32_MAX));
 }
 
 static int32_t ReferenceFare(uint distance, const PassengerTariff &company = {}, uint aging_period = CARGO_AGING_TICKS)
@@ -84,73 +104,39 @@ static int32_t ReferenceFare(uint distance, const PassengerTariff &company = {},
 	return ClampTo<int32_t>((PassengerTariff{}.Price(distance, aging_period, company) + 50) / 100);
 }
 
-static bool UseRouteFares()
-{
-	return _settings_game.linkgraph.passenger_through_fares && _settings_game.linkgraph.passenger_route_fares;
-}
-
-/** Quote every operator on the same end-to-end distance, then weight its contribution by its share of the itinerary. */
+/** Price each leg independently by polyline distance and scheduled (or estimated) travel time. */
 struct ItineraryFare {
-	uint journey_distance;
-	uint64_t distance = 0;
-	uint64_t weighted = 0;
-	bool custom = false;
-	std::vector<std::pair<StationID, uint64_t>> weights;
-	int32_t reference = -1;
+	uint64_t total = 0;
+	bool pending = false;
+	std::vector<std::pair<uint32_t, uint32_t>> weights;
 
-	void Add(const Vehicle &v, OrderListID plan_id, StationID stop, uint leg, int64_t duration, bool breakdown)
-	{
-		const auto &company = Company::Get(v.owner)->passenger_tariff;
-		leg = std::max(1U, leg);
-		uint64_t rate;
-		const auto &plan = OrderList::Get(plan_id)->passenger_tariff;
-		const uint aging = PassengerFareAgingPeriod(&v);
-		if (company.Active() || plan.Active() || v.passenger_tariff.Active()) {
-			custom = true;
-			rate = Company::Get(v.owner)->QuotePassengerFare(journey_distance, aging, v.passenger_tariff, &plan);
-		} else {
-			if (reference < 0) reference = ReferenceFare(journey_distance, Company::Get(v.owner)->passenger_tariff, aging);
-			rate = uint64_t(reference) * 100;
-		}
-		distance += leg;
-		weighted += rate * leg;
-		if (breakdown) weights.emplace_back(stop, rate * leg);
-	}
-
-	void AddRouteLeg(const Vehicle &v, OrderListID schedule, StationID stop, uint offset, uint length, int64_t duration, bool breakdown)
+	void AddLeg(const Vehicle &v, OrderListID schedule, StationID stop, uint length, uint64_t travel_time, bool timetabled, bool breakdown)
 	{
 		const auto *plan = &OrderList::Get(schedule)->passenger_tariff;
 		const auto *company = Company::Get(v.owner);
 		const uint aging = PassengerFareAgingPeriod(&v);
-		const uint64_t cents = company->QuotePassengerFare(offset + length, aging, v.passenger_tariff, plan)
-				- company->QuotePassengerFare(offset, aging, v.passenger_tariff, plan);
-		weighted += cents;
-		if (breakdown) weights.emplace_back(stop, cents);
+		const uint64_t cents = company->QuotePassengerFare(length, travel_time, aging, v.passenger_tariff, plan);
+		const uint32_t share = ClampTo<uint32_t>((cents + 50) / 100);
+		this->total += share;
+		if (!timetabled) this->pending = true;
+		if (breakdown) this->weights.emplace_back(stop.base() | (timetabled ? 0U : FARE_LEG_PENDING), share);
 	}
 
-	int32_t Finish(std::vector<uint32_t> *shares, bool route = false) const
+	int32_t Finish(std::vector<uint32_t> *shares, bool *is_pending = nullptr) const
 	{
-		if (!route && (!custom || distance == 0)) return -1;
-		const uint64_t divisor = route ? 100 : distance * 100;
-		const auto total = ClampTo<int32_t>((weighted + divisor / 2) / divisor);
+		if (is_pending != nullptr) *is_pending = this->pending;
+		const auto clamped = ClampTo<int32_t>(this->total);
 		if (shares != nullptr) {
-			uint64_t cumulative = 0;
-			uint32_t assigned = 0;
-			bool wrapped = false;
-			for (auto [stop, weight] : weights) {
-				cumulative += weight;
-				const uint32_t upto = std::min<uint64_t>(total, (cumulative + divisor / 2) / divisor);
-				wrapped |= upto < assigned;
-				shares->insert(shares->end(), {stop.base(), upto - assigned});
-				assigned = upto;
+			shares->reserve(shares->size() + this->weights.size() * 2);
+			for (auto [key, share] : this->weights) {
+				shares->insert(shares->end(), {key, share});
 			}
-			if (wrapped) RepairWrappedPassengerFareShares(*shares, total);
 		}
-		return total;
+		return clamped;
 	}
 };
 
-int32_t PassengerServices::Quote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares, uint32_t *distance) const
+int32_t PassengerServices::Quote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares, uint32_t *distance, bool *pending) const
 {
 	/* The same itinerary is quoted again for every waiting group that ends on
 	 * it, and again when the ticket is written. The answer cannot change while
@@ -160,46 +146,43 @@ int32_t PassengerServices::Quote(const RideSection &last, StationID origin, Stat
 	auto found = this->fare_quotes.find(key);
 	if (found == this->fare_quotes.end()) {
 		FareQuote quote;
-		quote.fare = this->ComputeQuote(last, origin, destination, shares != nullptr ? &quote.shares : nullptr, &quote.distance);
+		quote.fare = this->ComputeQuote(last, origin, destination, shares != nullptr ? &quote.shares : nullptr, &quote.distance, &quote.pending);
 		quote.has_shares = shares != nullptr;
 		found = this->fare_quotes.emplace(key, std::move(quote)).first;
 	} else if (shares != nullptr && !found->second.has_shares) {
 		/* An offer pass recorded the fare without the per-stop shares. */
 		FareQuote &quote = found->second;
-		quote.fare = this->ComputeQuote(last, origin, destination, &quote.shares, &quote.distance);
+		quote.fare = this->ComputeQuote(last, origin, destination, &quote.shares, &quote.distance, &quote.pending);
 		quote.has_shares = true;
 	}
 	const FareQuote &quote = found->second;
 	if (distance != nullptr && quote.distance != UINT32_MAX) *distance = quote.distance;
+	if (pending != nullptr) *pending = quote.pending;
 	if (shares != nullptr) *shares = quote.shares;
 	return quote.fare;
 }
 
-int32_t PassengerServices::ComputeQuote(const RideSection &last, StationID origin, StationID destination, std::vector<uint32_t> *shares, uint32_t *distance) const
+int32_t PassengerServices::ComputeQuote(const RideSection &last, StationID, StationID, std::vector<uint32_t> *shares, uint32_t *distance, bool *pending) const
 {
 	auto previous = [&](const RideSection *r) { return r->previous ? &this->ride_sections[r->previous - 1] : nullptr; };
-	if (UseRouteFares()) {
-		uint64_t total = 0;
-		for (auto leg = &last; leg; leg = previous(leg)) total += this->timetable->distances.Between(*leg->board, *leg->end_call);
-		if (total > UINT32_MAX) return -1;
-		if (distance) *distance = static_cast<uint32_t>(total);
-		ItineraryFare fare{};
-		for (auto leg = &last; leg; leg = previous(leg)) {
-			const uint length = static_cast<uint>(this->timetable->distances.Between(*leg->board, *leg->end_call));
-			total -= length;
-			fare.AddRouteLeg(*Vehicle::Get(leg->train), leg->board->schedule, leg->end_call->station, static_cast<uint>(total), length,
-					leg->board->timed && leg->end_call->timed ? leg->end_call->arrival - leg->board->departure : 0, shares != nullptr);
-		}
-		if (shares) std::ranges::reverse(fare.weights);
-		return fare.Finish(shares, true);
+	uint64_t total_dist = 0;
+	ItineraryFare fare{};
+	for (auto leg = &last; leg != nullptr; leg = previous(leg)) {
+		const uint64_t length_u64 = this->timetable->distances.Between(*leg->board, *leg->end_call);
+		if (length_u64 > UINT32_MAX - total_dist) return -1;
+		total_dist += length_u64;
+		const uint length = static_cast<uint>(length_u64);
+		const bool timetabled = leg->end_call->untimed_travel_steps == leg->board->untimed_travel_steps &&
+				leg->end_call->travel_time_cum > leg->board->travel_time_cum;
+		const bool measured = leg->end_call->unmeasured_travel_steps == leg->board->unmeasured_travel_steps &&
+				leg->end_call->travel_time_cum > leg->board->travel_time_cum;
+		const uint64_t travel_time = measured ? static_cast<uint64_t>(leg->end_call->travel_time_cum - leg->board->travel_time_cum) :
+				uint64_t(length) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+		fare.AddLeg(*Vehicle::Get(leg->train), leg->board->schedule, leg->end_call->station, length, travel_time, timetabled, shares != nullptr);
 	}
-	ItineraryFare fare{PassengerFareDistance(*Station::Get(origin), *Station::Get(destination))};
-	for (auto leg = &last; leg != nullptr; leg = leg->previous ? &this->ride_sections[leg->previous - 1] : nullptr) {
-		fare.Add(*Vehicle::Get(leg->train), leg->board->schedule, leg->end_call->station, PassengerFareDistance(*Station::Get(leg->board->station), *Station::Get(leg->end_call->station)),
-				leg->board->timed && leg->end_call->timed ? leg->end_call->arrival - leg->board->departure : 0, shares != nullptr);
-	}
-	if (shares) std::ranges::reverse(fare.weights);
-	return fare.Finish(shares);
+	if (distance != nullptr) *distance = static_cast<uint32_t>(total_dist);
+	if (shares != nullptr) std::ranges::reverse(fare.weights);
+	return fare.Finish(shares, pending);
 }
 
 /** Resolve the passenger terminal of an order. Depot and station IDs use different pools. */
@@ -248,7 +231,7 @@ struct RouteMileage {
 			previous = back ? back->xy : depot ? depot->xy : INVALID_TILE;
 		} else if (order.IsType(OT_GOTO_STATION) || order.IsType(OT_GOTO_WAYPOINT)) {
 			if (const auto *at = BaseStation::GetIfValid(order.GetDestination().ToStationID())) {
-				if (previous != INVALID_TILE) tiles += std::max(DistanceManhattan(previous, at->xy), order.FareDistanceFrom(previous, at->xy));
+				if (previous != INVALID_TILE) tiles += DistanceManhattan(previous, at->xy);
 				previous = at->xy;
 			}
 		}
@@ -289,7 +272,7 @@ uint64_t PassengerServices::RouteDistances::Between(const Call &board, const Cal
 	return wrap + prefix[end.order] - prefix[board.order];
 }
 
-std::optional<uint32_t> PassengerBookedDistance(const Vehicle &v, VehicleOrderID call, StationID from, StationID to)
+std::optional<PassengerBookedLeg> PassengerBookedLegInfo(const Vehicle &v, VehicleOrderID call, StationID from, StationID to)
 {
 	if (call >= v.GetNumOrders() || PassengerStop(*v.GetOrder(call)) != from) return {};
 	RouteMileage route;
@@ -298,14 +281,36 @@ std::optional<uint32_t> PassengerBookedDistance(const Vehicle &v, VehicleOrderID
 		if (!v.IsInExternalTrip() || v.external_entry_tile == INVALID_TILE) return {};
 		route.previous = v.external_entry_tile;
 	}
+	uint64_t travel_time = 0;
+	bool timetabled = true;
+	bool measured = true;
 	for (uint i = 0; i < v.GetNumOrders(); ++i) {
 		const auto &order = *v.GetOrder((call + i) % v.GetNumOrders());
 		if (order.IsType(OT_CONDITIONAL)) break;
 		if (i != 0 || !order.IsExternalFlightOrder()) route.Arrive(order);
-		if (i && PassengerStop(order) == to) return ClampTo<uint32_t>(route.tiles);
+		if (i != 0 && (order.IsType(OT_GOTO_STATION) || order.IsType(OT_GOTO_WAYPOINT) || order.IsExternalTripOrder() || order.IsType(OT_GOTO_DEPOT))) {
+			const uint step_travel = order.GetTravelTime();
+			if (!order.IsTravelTimetabled() || step_travel == 0) timetabled = false;
+			if (step_travel == 0) measured = false;
+			else travel_time += step_travel;
+		}
+		if (i && PassengerStop(order) == to) {
+			PassengerBookedLeg info;
+			info.distance = ClampTo<uint32_t>(route.tiles);
+			info.measured = measured && travel_time > 0;
+			info.timetabled = timetabled && travel_time > 0;
+			info.travel_time = info.measured ? travel_time : 0;
+			return info;
+		}
 		if (i && PassengerStop(order) == from) break;
 		route.Depart(order);
 	}
+	return {};
+}
+
+std::optional<uint32_t> PassengerBookedDistance(const Vehicle &v, VehicleOrderID call, StationID from, StationID to)
+{
+	if (const auto info = PassengerBookedLegInfo(v, call, from, to)) return info->distance;
 	return {};
 }
 
@@ -356,10 +361,11 @@ std::optional<Money> EstimatePassengerLegFare(const Vehicle &train, VehicleOrder
 			break;
 		}
 	}
-	if (UseRouteFares()) {
-		const auto distance = PassengerBookedDistance(train, call, from.index, to.index);
-		if (!distance) return {};
-		const uint64_t cents = Company::Get(train.owner)->QuotePassengerFare(*distance, PassengerFareAgingPeriod(&train), train.passenger_tariff, &train.orders->passenger_tariff);
+	if (_settings_game.linkgraph.passenger_through_fares) {
+		const auto leg = PassengerBookedLegInfo(train, call, from.index, to.index);
+		if (!leg) return {};
+		const uint64_t travel_time = leg->measured ? leg->travel_time : uint64_t(leg->distance) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+		const uint64_t cents = Company::Get(train.owner)->QuotePassengerFare(leg->distance, travel_time, PassengerFareAgingPeriod(&train), train.passenger_tariff, &train.orders->passenger_tariff);
 		return Money(ClampTo<int32_t>((cents + 50) / 100));
 	}
 	if (start == INVALID_TILE || end == INVALID_TILE) return std::nullopt;
@@ -688,6 +694,9 @@ PassengerServices::Service PassengerServices::ForecastService(const Vehicle *veh
 		out.schedule = vehicle->orders->index;
 		out.exclusive_slot_tick = call.slot;
 		out.slot_ready = call.slot_ready;
+		out.travel_time_cum = call.travel_time_cum;
+		out.untimed_travel_steps = call.untimed_travel_steps;
+		out.unmeasured_travel_steps = call.unmeasured_travel_steps;
 		service.calls.push_back(std::move(out));
 	}
 	return service;
@@ -767,7 +776,7 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 	if (cargo == INVALID_CARGO || !Station::IsValidID(from) || !Station::IsValidID(to) || from == to) return snapshot;
 	CapturePassengerLinks(snapshot, cargo);
 	snapshot.selling = _settings_game.linkgraph.passenger_ticketing && _settings_game.linkgraph.GetDistributionType(cargo) != DistributionType::Manual;
-	snapshot.price_routes = UseRouteFares();
+	snapshot.price_routes = _settings_game.linkgraph.passenger_through_fares;
 	if (_settings_game.linkgraph.passenger_through_fares) snapshot.reference_fare = ReferenceFare(PassengerFareDistance(*Station::Get(from), *Station::Get(to)));
 	for (const Station *station : Station::Iterate()) {
 		if (!IsPassengerTerminal(*station)) continue;
@@ -1105,7 +1114,7 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 		for (const Vehicle *v = front; v; v = v->NextShared()) {
 			if (!v->IsPrimaryVehicle() || (v->type == VehicleType::Road && !RoadVehicle::From(v)->IsBus())) continue;
 			Service service = ForecastService(v, cargo);
-			service.priced = _settings_game.linkgraph.passenger_through_fares && (UseRouteFares() || v->passenger_tariff.Active() || v->orders->passenger_tariff.Active() || Company::Get(v->owner)->passenger_tariff.Active());
+			service.priced = _settings_game.linkgraph.passenger_through_fares;
 			if (service.calls.size() < 2) continue;
 			const size_t index = this->services.size();
 			for (size_t i = 0; i + 1 < service.calls.size(); ++i) {
@@ -1739,7 +1748,7 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 		const int64_t start = selected.arrival;
 		const int64_t minute = std::max<uint16_t>(1, _settings_game.game_time.ticks_per_minute);
 		const uint direct_distance = PassengerFareDistance(*Station::Get(from), *Station::Get(to));
-		const int32_t reference = UseRouteFares() ? ClampTo<int32_t>((PassengerTariff{}.Price(direct_distance, CARGO_AGING_TICKS, {}) + 50) / 100) : ReferenceFare(direct_distance);
+		const int32_t reference = ReferenceFare(direct_distance);
 		auto score = [&](const Connection &c) {
 			const int64_t price = c.quoted_fare < 0 ? reference : c.quoted_fare;
 			return (start < 0) ? price : c.arrival + price * std::max(10 * minute, start / 4) / std::max(1, reference);
@@ -1827,7 +1836,7 @@ PassengerJourney PassengerServices::Choose(StationID from, StationID to, std::st
 	PassengerJourney best{connection->train, connection->alight, connection->board->boarding_now, connection->arrival,
 			connection->alternative_arrival, connection->board->order, connection->board->visit, connection->quoted_fare, {}};
 	const RideSection &last = this->ride_sections[connection->route - 1];
-	if (!held && !interchange_only && last.priced) best.quoted_fare = this->Quote(last, from, to, &best.quoted_shares, &best.quoted_distance);
+	if (!held && !interchange_only && last.priced) best.quoted_fare = this->Quote(last, from, to, &best.quoted_shares, &best.quoted_distance, &best.quoted_pending);
 	if (hint && best.arrival >= 0 && connection->rides >= 1 && connection->rides <= 2) {
 		hint->destination = to;
 		hint->tick = _scaled_tick_counter;
@@ -1936,14 +1945,8 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 	PassengerJourney first;
 	int64_t ready = 0;
 	const StationID origin = from;
-	ItineraryFare fare{0};
-	const bool route_fares = UseRouteFares();
-	bool priced = route_fares;
-	for (uint i = 0; !priced && _settings_game.linkgraph.passenger_through_fares && i < hint.legs; ++i) {
-		const Vehicle *v = Vehicle::GetIfValid(hint.vehicle[i]);
-		if (v && v->orders && (v->passenger_tariff.Active() || v->orders->passenger_tariff.Active() || Company::Get(v->owner)->passenger_tariff.Active())) priced = true;
-	}
-	if (priced) fare.journey_distance = PassengerFareDistance(*Station::Get(from), *Station::Get(hint.destination));
+	ItineraryFare fare{};
+	const bool priced = _settings_game.linkgraph.passenger_through_fares;
 	for (uint leg = 0; leg < hint.legs; ++leg) {
 		const Vehicle *v = Vehicle::GetIfValid(hint.vehicle[leg]);
 		if (!v || !v->orders || v->orders->index != hint.schedule[leg] || v->cur_real_order_index != hint.cursor[leg] ||
@@ -1976,16 +1979,20 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 		if (v->type != VehicleType::Road && (leg == 0 || first.bus_via != StationID::Invalid())) number = PublicNumber(*v, *board);
 		const int64_t wait = board->boarding_now ? 0 : std::max<int64_t>(0, ready + board->headway / 2 - board->departure);
 		first.arrival = end->arrival + wait;
-		if (route_fares) {
+		if (priced) {
 			const auto length = this->distances.Between(*board, *end);
 			if (length > UINT32_MAX - first.quoted_distance) return {};
-			fare.AddRouteLeg(*v, board->schedule, end->station, first.quoted_distance, static_cast<uint>(length), end->arrival - board->departure, true);
+			const bool timetabled = end->untimed_travel_steps == board->untimed_travel_steps && end->travel_time_cum > board->travel_time_cum;
+			const bool measured = end->unmeasured_travel_steps == board->unmeasured_travel_steps && end->travel_time_cum > board->travel_time_cum;
+			const uint64_t travel_time = measured ? static_cast<uint64_t>(end->travel_time_cum - board->travel_time_cum) :
+					length * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+			fare.AddLeg(*v, board->schedule, end->station, static_cast<uint>(length), travel_time, timetabled, true);
 			first.quoted_distance += static_cast<uint>(length);
-		} else if (priced) fare.Add(*v, board->schedule, end->station, PassengerFareDistance(*Station::Get(from), *Station::Get(end->station)), end->arrival - board->departure, true);
+		}
 		ready = first.arrival + 10 * std::max<uint16_t>(1, _settings_game.game_time.ticks_per_minute) + board->headway / 4;
 		from = end->station;
 	}
-	if (priced) first.quoted_fare = fare.Finish(&first.quoted_shares, route_fares);
+	if (priced) first.quoted_fare = fare.Finish(&first.quoted_shares, &first.quoted_pending);
 	return first;
 }
 
@@ -2083,6 +2090,7 @@ const PassengerTicket &PassengerBoarding::TicketFor(StationID stop, bool interch
 		}
 		ticket.quoted_fare = choice.quoted_fare;
 		ticket.quoted_distance = choice.quoted_distance;
+		ticket.quoted_pending = choice.quoted_pending;
 		ticket.quoted_shares = std::move(choice.quoted_shares);
 		if (choice.bus_via != StationID::Invalid()) {
 			ticket.bus_via = choice.bus_via;

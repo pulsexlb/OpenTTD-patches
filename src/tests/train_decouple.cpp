@@ -1020,27 +1020,49 @@ TEST_CASE("External rail travel uses the shared clock rate even when clients ove
 	CHECK(Vehicle::ExternalTravelTicks(100, 100) == 2048);
 }
 
-TEST_CASE("Passenger fares - a single per-tile rate uses the carrying vehicle's aging period")
+TEST_CASE("Passenger fares - distance-times-speed pricing scales with speed and aging period")
 {
 	extern CargoType _cargo_id_passengers;
 	const CargoType cargo{0};
 	AutoRestoreBackup passenger_id(_cargo_id_passengers, cargo);
 	AutoRestoreBackup spec(*CargoSpec::Get(cargo), CargoSpec{});
 	CargoSpec::Get(cargo)->bitnum = 0;
-	CargoSpec::Get(cargo)->transit_periods[0] = 10;
-	CargoSpec::Get(cargo)->transit_periods[1] = 10;
+	CargoSpec::Get(cargo)->transit_periods[0] = 0;
+	CargoSpec::Get(cargo)->transit_periods[1] = 24;
 	AutoRestoreBackup inflation(_economy.inflation_payment, uint64_t{65536});
 	AutoRestoreBackup aging(_settings_game.economy.cargo_aging_rate, decltype(_settings_game.economy.cargo_aging_rate){100});
-	AutoRestoreBackup payment(_settings_game.economy.payment_algorithm, CPA_TRADITIONAL);
+	AutoRestoreBackup late_factor(_settings_game.linkgraph.fare_late_factor, decltype(_settings_game.linkgraph.fare_late_factor){2});
 
 	PassengerTariff company, train;
-	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 3800);
+	/* Reference speed (16 ticks/tile): 39p/tile * 100 tiles = 3900 cents. */
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 3900);
+	/* Same speed over 2x distance produces exactly 2x fare (no long-distance decay). */
+	CHECK(train.Price(200, 3200, CARGO_AGING_TICKS, company) == 7800);
+	/* 2x speed over same distance produces exactly 2x fare (no speed cap). */
+	CHECK(train.Price(100, 800, CARGO_AGING_TICKS, company) == 7800);
+	/* No timetable lower bound: very short scheduled time scales freely. */
+	CHECK(train.Price(100, 10, CARGO_AGING_TICKS, company) == 624000);
+	/* Custom company rate (100p/tile) and aging period scaling. */
 	company.values[PassengerTariff::PerTile] = 101;
-	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 9900);
-	CHECK(train.Price(100, 20, company) == 4800);
+	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 10000);
+	CHECK(train.Price(100, 1600, CARGO_AGING_TICKS * 2, company) == 20000);
+	CHECK(train.Price(100, 20, company) == 1081);
 	CHECK(train.Price(0, CARGO_AGING_TICKS, company) == 0);
 	train.values[PassengerTariff::PerTile] = 1;
 	CHECK(train.Price(100, CARGO_AGING_TICKS, company) == 0);
+
+	/* Late penalty checks: on-time/early keep locked fare; late deducts linearly and may go negative. */
+	CHECK(ApplyPassengerFareLatePenalty(255, 0, CARGO_AGING_TICKS) == 255);
+	CHECK(ApplyPassengerFareLatePenalty(255, -500, CARGO_AGING_TICKS) == 255);
+	/* Factor 2: 10 aging periods late -> 20 scaled periods -> 20/255 deducted -> 235. */
+	CHECK(ApplyPassengerFareLatePenalty(255, 10 * CARGO_AGING_TICKS, CARGO_AGING_TICKS) == 235);
+	/* Factor 2: 30 aging periods late -> 60 scaled periods -> 60 + (60 - 24) = 96 deducted -> 159. */
+	CHECK(ApplyPassengerFareLatePenalty(255, 30 * CARGO_AGING_TICKS, CARGO_AGING_TICKS) == 159);
+	/* Factor 2: 70 aging periods late -> 140 scaled periods -> 140 + (140 - 24) = 256 deducted -> -1 (negative!). */
+	CHECK(ApplyPassengerFareLatePenalty(255, 70 * CARGO_AGING_TICKS, CARGO_AGING_TICKS) == -1);
+	/* Factor 0 disables late penalty completely. */
+	_settings_game.linkgraph.fare_late_factor = 0;
+	CHECK(ApplyPassengerFareLatePenalty(255, 70 * CARGO_AGING_TICKS, CARGO_AGING_TICKS) == 255);
 }
 
 TEST_CASE("Passenger fares - one rate inherits and explicit zero is a fare")
@@ -1154,6 +1176,70 @@ TEST_CASE_METHOD(TrainStatisticsFixture, "Passenger through fares - accepted pas
 	CHECK(second->cur_economy.income == second->money);
 	CHECK(last->cur_economy.income == last->money);
 	CHECK(company->money + second->money + last->money == Money{3423});
+}
+
+extern CargoType _cargo_id_passengers;
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Passenger through fares - per-leg late penalty can go negative and pending leg uses actual travel ticks")
+{
+	const CargoType cargo{0};
+	AutoRestoreBackup passenger_id(_cargo_id_passengers, cargo);
+	AutoRestoreBackup spec(*CargoSpec::Get(cargo), CargoSpec{});
+	CargoSpec::Get(cargo)->bitnum = 0;
+	CargoSpec::Get(cargo)->transit_periods[0] = 0;
+	CargoSpec::Get(cargo)->transit_periods[1] = 24;
+	AutoRestoreBackup inflation(_economy.inflation_payment, uint64_t{65536});
+	AutoRestoreBackup aging(_settings_game.economy.cargo_aging_rate, decltype(_settings_game.economy.cargo_aging_rate){100});
+	AutoRestoreBackup late_factor(_settings_game.linkgraph.fare_late_factor, decltype(_settings_game.linkgraph.fare_late_factor){2});
+
+	Company *second = Company::Create();
+	second->passenger_tariff.values[PassengerTariff::PerTile] = 101; // 100p/tile = £1/tile
+	Train *first_train = MakeDepotTrain();
+	Train *second_train = MakeDepotTrain();
+	second_train->owner = second->index;
+
+	auto *packet = CargoPacket::Create(uint16_t{4}, uint16_t{0}, StationID{1}, depot, Money{0});
+	auto cleanup_packet = scope_guard([&]{ delete packet; });
+	packet->passenger_destination = StationID{3};
+	packet->through_fare = 255;
+
+	/* Leg 1: locked fare £255 on first_train; train starts on-time (lateness=0) and arrives 80 aging periods late.
+	 * Scaled late periods = 160 -> deduction = 255 * (160 + 136) / 255 = 296 -> settled = -41 per passenger! */
+	packet->fare_leg_active = true;
+	packet->fare_leg_locked = true;
+	packet->fare_leg_locked_price = 255;
+	packet->fare_leg_start_lateness = 0;
+	first_train->lateness_counter = 80 * CARGO_AGING_TICKS;
+	packet->RecordFareTransfer(*first_train, depot, StationID{2});
+	CHECK_FALSE(packet->fare_leg_active);
+	REQUIRE(packet->fare_settled.size() == 2);
+	CHECK(packet->fare_settled[1] == -41);
+
+	/* Leg 2: pending leg on second_train (distance 100 tiles, actual travel_ticks = 800 = 2x reference speed).
+	 * Rate 100p/tile * 100 tiles * 2x speed = £200 per passenger. */
+	packet->fare_leg_active = true;
+	packet->fare_leg_locked = false;
+	packet->fare_leg_distance = 100;
+	packet->fare_leg_start_travel_ticks = 500;
+	second_train->travel_ticks = 1300; // delta = 800 ticks
+
+	/* Verify Split preserves all leg/settled state and SameThroughFare compares them. */
+	auto *split_part = packet->Split(1);
+	REQUIRE(split_part != nullptr);
+	auto cleanup_split = scope_guard([&]{ delete split_part; });
+	CHECK(split_part->SameThroughFare(*packet));
+	split_part->fare_leg_start_travel_ticks += 1;
+	CHECK_FALSE(split_part->SameThroughFare(*packet));
+
+	/* Settle 3 passengers delivered by second_train:
+	 * Company 1 is debited -41 * 3 = -£123; Company 2 earns +200 * 3 = +£600. */
+	auto *payment = CargoPayment::Create(second_train);
+	payment->route_profit = packet->SettleThroughFare(3, *second_train, depot);
+	payment->visual_profit = payment->route_profit;
+	delete payment;
+
+	CHECK(company->money == Money{-123});
+	CHECK(second->money == Money{600});
 }
 
 TEST_CASE("External routes - native tile speed conversion and partial cargo sales preserve packet accounting")

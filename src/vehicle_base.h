@@ -307,7 +307,8 @@ public:
 	TileIndex dest_tile = INVALID_TILE;
 
 	/* Used for timetabling. */
-	uint32_t current_loading_time = 0;           ///< How long loading took. Less than current_order_time if vehicle is early.
+		uint32_t current_loading_time = 0;           ///< How long loading took. Less than current_order_time if vehicle is early.
+
 
 	Rect coord{};                                ///< NOSAVE: Graphical bounding box of the vehicle, i.e. what to redraw on moves.
 

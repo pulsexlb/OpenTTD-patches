@@ -1490,6 +1490,7 @@ struct StationViewWindow : public Window {
 		StationID bus_stop = StationID::Invalid();
 		int32_t through_fare = -1;
 		uint32_t through_distance = 0;
+		bool fare_pending = false;
 		auto operator<=>(const ServiceKey &) const = default;
 	};
 	using ServicePath = std::vector<ServiceKey>;
@@ -1574,7 +1575,7 @@ struct StationViewWindow : public Window {
 			case 2: return stop == StationID::Invalid() ? GetString(STR_PASSENGER_SERVICE_ALIGHT_PENDING, cargo, count) : GetString(STR_PASSENGER_SERVICE_ALIGHT, cargo, count, stop);
 			case 3: {
 				auto label = GetString(STR_PASSENGER_SERVICE_DESTINATION, cargo, count, stop);
-				if (key.through_fare >= 0) label += GetString(STR_PASSENGER_LOCKED_FARE, key.through_fare);
+				if (key.through_fare >= 0) label += GetString(key.fare_pending ? STR_PASSENGER_PENDING_FARE : STR_PASSENGER_LOCKED_FARE, key.through_fare);
 				if (key.through_distance) label += GetString(STR_PASSENGER_TICKET_DISTANCE, key.through_distance);
 				return label;
 			}
@@ -1667,6 +1668,7 @@ struct StationViewWindow : public Window {
 			ServiceKey destination{packet.passenger_destination.base(), {}};
 			destination.through_fare = packet.through_fare;
 			destination.through_distance = packet.through_distance;
+			destination.fare_pending = packet.fare_pending;
 			auto &dest = destinations.Add(std::move(destination), count);
 			dest.has_children = true;
 			if (dest.expanded) dest.Add({packet.GetFirstStation().base(), {}}, count);
@@ -1886,7 +1888,7 @@ struct StationViewWindow : public Window {
 				if (train == nullptr || train->orders == nullptr || train->orders->index.base() != booking.id || stop == nullptr) return false;
 				const auto fare = EstimatePassengerLegFare(*train, booking.call, *from, *stop);
 				if (!fare) return false;
-				GuiShowTooltips(this, GetEncodedString(_settings_game.linkgraph.passenger_through_fares && _settings_game.linkgraph.passenger_route_fares ? STR_PASSENGER_ROUTE_FARE_TOOLTIP : STR_PASSENGER_LEG_FARE_TOOLTIP, from->index, stop->index, *fare), close_cond);
+				GuiShowTooltips(this, GetEncodedString(_settings_game.linkgraph.passenger_through_fares ? STR_PASSENGER_ROUTE_FARE_TOOLTIP : STR_PASSENGER_LEG_FARE_TOOLTIP, from->index, stop->index, *fare), close_cond);
 				return true;
 			}
 			auto it = this->journey_rows.upper_bound(pt.y);

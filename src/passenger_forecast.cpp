@@ -95,6 +95,9 @@ struct ExecutedTiming {
 	std::string number;
 	uint8_t decouple_part;
 	bool timed;
+	int64_t travel_time_cum = 0;
+	uint32_t untimed_travel_steps = 0;
+	uint32_t unmeasured_travel_steps = 0;
 	bool forced_exit = false, used_dispatch = false;
 };
 
@@ -127,31 +130,37 @@ const char *TimeExecutedPlan(const PassengerForecastContext &ctx, const Passenge
 					if (ctx.limited && step.execute_plan != OrderListID::Invalid() && !ctx.executed_plans->contains(step.execute_plan)) return "executed-plan-not-captured";
 				}
 				break;
-			case Action::Branch: {
-				const auto take = FollowForecastBranch(step, time.decouple_part, order, plan->orders.size());
-				if (!take) return "executed-plan-unconfirmed-branch";
-				if (*take) {
-					if (step.wait == 0 && !step.wait_timetabled) time.timed = false;
-					time.eta += step.wait;
-					order = step.branch;
-					arrived_by_jump = true;
-					continue;
+				case Action::Branch: {
+					const auto take = FollowForecastBranch(step, time.decouple_part, order, plan->orders.size());
+					if (!take) return "executed-plan-unconfirmed-branch";
+					if (*take) {
+						if (step.wait == 0 && !step.wait_timetabled) time.timed = false;
+						if (!step.wait_timetabled || step.wait <= 0) ++time.untimed_travel_steps;
+						if (step.wait <= 0) ++time.unmeasured_travel_steps;
+						else time.travel_time_cum += step.wait;
+						time.eta += step.wait;
+						order = step.branch;
+						arrived_by_jump = true;
+						continue;
+					}
+					break;
 				}
-				break;
-			}
-			case Action::Skip:
-				if (step.type == OT_DECOUPLE) time.decouple_part = 1;
-				if (step.type == OT_GOTO_COUPLE || step.type == OT_WAIT_COUPLE) time.decouple_part = 0;
-				break;
-			case Action::Stop:
-				return "executed-plan-blocked-order";
-			case Action::Move: {
-				/* Entry into the first order is zero in the timetable; there
-				 * is no last-to-first travel in an executed list. */
-				if (order != 0 && !arrived_by_jump) {
-					if (!step.travel_known) time.timed = false;
-					time.eta += step.travel;
-				}
+				case Action::Skip:
+					if (step.type == OT_DECOUPLE) time.decouple_part = 1;
+					if (step.type == OT_GOTO_COUPLE || step.type == OT_WAIT_COUPLE) time.decouple_part = 0;
+					break;
+				case Action::Stop:
+					return "executed-plan-blocked-order";
+				case Action::Move: {
+					/* Entry into the first order is zero in the timetable; there
+					 * is no last-to-first travel in an executed list. */
+					if (order != 0 && !arrived_by_jump) {
+						if (!step.travel_known) time.timed = false;
+						if (!step.travel_timetabled) ++time.untimed_travel_steps;
+						if (step.travel <= 0) ++time.unmeasured_travel_steps;
+						else time.travel_time_cum += step.travel;
+						time.eta += step.travel;
+					}
 				if (step.number_mode != 0) time.number = step.number_mode == 1 ? step.number : carrier.dispatch_number;
 				int64_t wait = step.wait;
 				if (step.wait_timetabled) {
@@ -206,6 +215,7 @@ PassengerForecastStep CapturePassengerForecastStep(const Order &order, CargoType
 	}
 	step.travel = order.GetTravelTime();
 	step.travel_known = step.travel != 0 || order.IsTravelTimetabled();
+	step.travel_timetabled = order.IsTravelTimetabled() && step.travel > 0;
 	step.external = order.IsExternalTripOrder();
 	if (order.IsType(OT_CONDITIONAL)) {
 		/* A deterministic branch is followed; other conditions stay candidates.
@@ -270,6 +280,8 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 	 * a vector of call records on the way. */
 	result.calls.reserve(std::min<uint>(horizon, 3 * count + 8));
 	int64_t eta = 0, late = carrier.late;
+	int64_t travel_time_cum = 0;
+	uint32_t untimed_travel_steps = 0, unmeasured_travel_steps = 0;
 	int64_t slot = -1, slot_ready = 0;
 	int dispatch = -1;
 	uint start_order = carrier.timetable_start_order, jumps = 0, ride_epoch = 0, executed_steps = 0;
@@ -300,6 +312,9 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 			/* As in LinkRefresher, a taken jump uses the conditional's wait
 			 * field for travel rather than the destination order's travel. */
 			if (step.wait == 0 && !step.wait_timetabled) timed = false;
+			if (!step.wait_timetabled || step.wait <= 0) ++untimed_travel_steps;
+			if (step.wait <= 0) ++unmeasured_travel_steps;
+			else travel_time_cum += step.wait;
 			eta += std::max<int64_t>(0, step.wait - (offset == 0 ? carrier.elapsed : 0));
 			offset += (step.branch + count - index) % count - 1;
 			jump_arrival = true;
@@ -329,7 +344,7 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 				continue; // Inaccessible orders are transparent in the live order walk.
 			}
 			if (carrier.returns_home) { result.limited = true; result.end_reason = "executed-plan-active-detour"; break; }
-			ExecutedTiming time{eta, late, std::move(number), decouple_part, timed};
+			ExecutedTiming time{eta, late, std::move(number), decouple_part, timed, travel_time_cum, untimed_travel_steps, unmeasured_travel_steps};
 			const uint available = work - offset - executed_steps;
 			uint remaining = available;
 			if (const char *reason = TimeExecutedPlan(ctx, carrier, step.execute_plan, target, time, remaining, cancelled); reason != nullptr) {
@@ -340,6 +355,9 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 			executed_steps += available - remaining;
 			eta = time.eta;
 			late = time.late;
+			travel_time_cum = time.travel_time_cum;
+			untimed_travel_steps = time.untimed_travel_steps;
+			unmeasured_travel_steps = time.unmeasured_travel_steps;
 			number = std::move(time.number);
 			decouple_part = time.decouple_part;
 			timed = time.timed;
@@ -355,10 +373,18 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 		const bool approaching_city = offset == 0 && step.external && carrier.external_arrival >= 0;
 		if (approaching_city) {
 			eta += carrier.external_arrival;
+			if (!step.travel_timetabled) ++untimed_travel_steps;
+			if (step.travel <= 0) ++unmeasured_travel_steps;
+			else travel_time_cum += step.travel;
 		} else if (!here && !arrived_by_jump) {
 			const bool same_platform = carrier.stays_at_station && step.station != StationID::Invalid() && !step.external &&
 					!result.calls.empty() && result.calls.back().section + 1 == offset && result.calls.back().station == step.station;
 			if (!step.travel_known && !same_platform) timed = false;
+			if (!same_platform) {
+				if (!step.travel_timetabled) ++untimed_travel_steps;
+				if (step.travel <= 0) ++unmeasured_travel_steps;
+				else travel_time_cum += step.travel;
+			}
 			const int64_t elapsed = offset == 0 ? carrier.elapsed : 0;
 			if (step.travel > 0 && elapsed > 2 * step.travel) { result.limited = true; result.end_reason = "overdue-approach"; break; }
 			eta += std::max<int64_t>(0, step.travel - elapsed);
@@ -402,7 +428,7 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 		if (step.station == StationID::Invalid()) continue;
 		const bool board = step.board && (!here || carrier.allow_current_boarding);
 		result.calls.push_back({step.station, offset, index, jumps, ride_epoch, arrival, eta, slot, slot_ready, dispatch, step.headway,
-				timed, board, step.alight, step.must_leave, step.deliver, here, number});
+				timed, board, step.alight, step.must_leave, step.deliver, here, travel_time_cum, untimed_travel_steps, unmeasured_travel_steps, number});
 		if (step.full_load) timed = false;
 	}
 	result.end_offset = offset;

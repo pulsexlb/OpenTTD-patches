@@ -14514,6 +14514,7 @@ bool Train::Tick()
 		}
 	}
 	prim->current_order_time++;
+	if (!prim->current_order.IsAnyLoadingType() && !(prim->IsInExternalTrip() && prim->GetExternalTripPhase() == ExternalTripPhase::Stopped)) prim->travel_ticks++;
 	if (prim->IsInExternalTrip()) {
 		prim->TickExternalTrip();
 		return true;

@@ -72,6 +72,7 @@ struct BaseConsist {
 	/* Used for timetabling. */
 	uint32_t current_order_time = 0;              ///< How many ticks have passed since this order started.
 	int32_t lateness_counter = 0;                 ///< How many ticks late (or early if negative) this vehicle is.
+	uint64_t travel_ticks = 0;                    ///< Cumulative travelling ticks, excluding station loading/waiting.
 	StateTicks timetable_start{};                 ///< When the vehicle is supposed to start the timetable.
 
 	uint16_t service_interval = 0;                ///< The interval for (automatic) servicing; either in days or %.

@@ -3008,6 +3008,8 @@ STR_PASSENGER_ROUTE_FARE_TOOLTIP :{BLACK}{STATION} 至 {STATION}{}{BLACK}本段�
 STR_PASSENGER_TICKET_DISTANCE : · 计费里程：{COMMA} 格
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :旅客全程票价锁定：{STRING}
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :开启固定旅客目的地和自动分配后，首次购票即锁定到最终目的地的票价。换乘次数相同、到达时间接近时，旅客会比较票价。各段按公司或单车定价分账。换乘、换车头或换车次均沿用原票，送达后结算。
+STR_CONFIG_SETTING_FARE_LATE_FACTOR                              :旅客票价晚点扣费因子：{STRING}
+STR_CONFIG_SETTING_FARE_LATE_FACTOR_HELPTEXT                     :有时刻表车次晚点到达时，将晚点贬值周期乘以此因子后按线性衰减扣费，允许扣至负数。设为 0 关闭晚点扣费。
 STR_FARE_BUTTON                                                  :旅客票价
 STR_FARE_COMPANY                                                 :公司默认票价
 STR_FARE_TRAIN                                                   :本车票价
@@ -3079,6 +3081,7 @@ STR_FARE_RESET_PLAN                                              :跟随计划�
 STR_FARE_RATE_PRECISION                                          :每格票价最多保留一位小数
 STR_FARE_ERROR                                                   :无法修改旅客票价
 STR_PASSENGER_LOCKED_FARE                                        : · 已锁定全程票价：每人 {CURRENCY_LONG}
+STR_PASSENGER_PENDING_FARE                                       : · 待定票价（预估）：每人 {CURRENCY_LONG}
 STR_TQ_TITLE :车票查询
 STR_TQ_FROM :出发站 · {STRING}
 STR_TQ_TO :到达站 · {STRING}

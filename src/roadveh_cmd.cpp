@@ -2446,6 +2446,7 @@ static bool RoadVehController(RoadVehicle *v)
 {
 	/* decrease counters */
 	v->current_order_time++;
+	if (!v->current_order.IsAnyLoadingType() && !(v->IsInExternalTrip() && v->GetExternalTripPhase() == ExternalTripPhase::Stopped)) v->travel_ticks++;
 	if (v->IsInExternalTrip()) { v->TickExternalTrip(); return true; }
 	if (v->reverse_ctr != 0) v->reverse_ctr--;
 

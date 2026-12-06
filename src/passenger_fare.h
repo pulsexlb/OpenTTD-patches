@@ -11,28 +11,34 @@ struct PassengerTariff {
 	enum Field : uint8_t { PerTile, Fields };
 	std::array<uint16_t, Fields> values{};
 	uint16_t template_id = 0; ///< Company template selected by this vehicle, one-based. Zero uses its usual tariff.
-	/** The default carries the value that the cargo payment rate for passengers produces. */
-	static constexpr std::array<uint16_t, Fields> defaults{39};
-	static constexpr std::array<uint16_t, Fields> maxima{1000};
-	bool Active() const { return *this != PassengerTariff{}; }
-	bool operator==(const PassengerTariff &) const = default;
-	uint Get(Field f, const PassengerTariff &company, const PassengerTariff *schedule = nullptr) const
-	{
-		if (values[f]) return values[f] - 1;
-		if (schedule && schedule->values[f]) return schedule->values[f] - 1;
-		return company.values[f] ? company.values[f] - 1 : defaults[f];
-	}
+		/** The default carries the value that the cargo payment rate for passengers produces. */
+		static constexpr std::array<uint16_t, Fields> defaults{39};
+		static constexpr std::array<uint16_t, Fields> maxima{1000};
+		static constexpr uint REFERENCE_TICKS_PER_TILE = 16;
+		bool Active() const { return *this != PassengerTariff{}; }
+		bool operator==(const PassengerTariff &) const = default;
+		uint Get(Field f, const PassengerTariff &company, const PassengerTariff *schedule = nullptr) const
+		{
+			if (values[f]) return values[f] - 1;
+			if (schedule && schedule->values[f]) return schedule->values[f] - 1;
+			return company.values[f] ? company.values[f] - 1 : defaults[f];
+		}
 
-	/**
-	 * Fare for one passenger over this distance, in hundredths of the base currency.
-	 *
-	 * @c aging_period is how many ticks a unit of cargo takes to age in the
-	 * carrying wagon; a shorter period makes the fare decay faster over the
-	 * journey. Operators that want a premium service raise their per-tile rate
-	 * instead of relying on a speed multiplier.
-	 */
-	uint64_t Price(uint distance, uint aging_period, const PassengerTariff &company, const PassengerTariff *schedule = nullptr) const;
+		/**
+		 * Fare for one passenger over a distance and travel time, in hundredths of the base currency.
+		 *
+		 * Proportional to distance * average speed (distance^2 / travel_time), scaled by
+		 * the carrying vehicle's cargo aging period relative to CARGO_AGING_TICKS.
+		 */
+		uint64_t Price(uint distance, uint64_t travel_time, uint aging_period, const PassengerTariff &company, const PassengerTariff *schedule = nullptr) const;
+		uint64_t Price(uint distance, uint aging_period, const PassengerTariff &company, const PassengerTariff *schedule = nullptr) const
+		{
+			return this->Price(distance, uint64_t(distance) * REFERENCE_TICKS_PER_TILE, aging_period, company, schedule);
+		}
 };
+
+/** Apply linear lateness penalty to a locked fare per passenger; result may be negative. */
+int32_t ApplyPassengerFareLatePenalty(int32_t locked_fare, int64_t late_ticks, uint aging_period);
 
 /** Operations on a company's named fare templates. The values are stable because
  *  they travel in the command payload. */

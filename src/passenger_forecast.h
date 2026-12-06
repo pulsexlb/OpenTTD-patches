@@ -38,7 +38,7 @@ struct PassengerForecastStep {
 	uint8_t branch_parts = 0; ///< Which split parts take a DecouplePart branch (0 is joined).
 	bool unconditional = false;
 	uint32_t headway = 0;
-	bool travel_known = false, wait_timetabled = false, external = false;
+	bool travel_known = false, travel_timetabled = false, wait_timetabled = false, external = false;
 	bool board = false, alight = false, must_leave = false, deliver = false, full_load = false;
 	uint8_t number_mode = 0;
 	std::string number;
@@ -67,6 +67,9 @@ struct PassengerForecastCall {
 	int dispatch = -1;
 	uint32_t headway;
 	bool timed, board, alight, must_leave, deliver, here;
+	int64_t travel_time_cum = 0; ///< Cumulative scheduled/measured travel ticks (excluding station wait).
+	uint32_t untimed_travel_steps = 0; ///< Steps along the forecast without explicit timetabled travel time.
+	uint32_t unmeasured_travel_steps = 0; ///< Steps along the forecast with zero travel time recorded.
 	std::string number;
 };
 

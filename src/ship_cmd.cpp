@@ -890,6 +890,7 @@ static void ShipController(Ship *v)
 {
 	v->tick_counter++;
 	v->current_order_time++;
+	if (!v->current_order.IsAnyLoadingType() && !(v->IsInExternalTrip() && v->GetExternalTripPhase() == ExternalTripPhase::Stopped)) v->travel_ticks++;
 	if (v->TickExternalTrip()) return;
 
 	if (v->HandleBreakdown()) return;

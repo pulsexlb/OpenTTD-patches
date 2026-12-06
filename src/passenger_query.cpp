@@ -105,9 +105,9 @@ uint FareDistance(const Snapshot::Terminal &a, const Snapshot::Terminal &b)
 	return PassengerFareDistanceXY(a.x, a.y, b.x, b.y, a.external_distance, b.external_distance);
 }
 
-std::vector<std::pair<size_t, uint>> CaptureRouteFare(const Snapshot &snapshot, const std::vector<Forecast> &forecasts, const std::vector<Leg> &legs)
+std::vector<PassengerQueryFareSegment> CaptureRouteFare(const Snapshot &snapshot, const std::vector<Forecast> &forecasts, const std::vector<Leg> &legs)
 {
-	std::vector<std::pair<size_t, uint>> segments;
+	std::vector<PassengerQueryFareSegment> segments;
 	segments.reserve(legs.size());
 	for (const Leg &leg : legs) {
 		const auto &carrier = snapshot.carriers[leg.start.carrier];
@@ -115,38 +115,30 @@ std::vector<std::pair<size_t, uint>> CaptureRouteFare(const Snapshot &snapshot, 
 		const auto &calls = forecasts[leg.start.carrier].calls;
 		const Call &from = calls[leg.start.call], &to = calls[leg.end];
 		if (snapshot.price_routes && from.jumps != to.jumps) return {};
-		const uint length = snapshot.price_routes ? ClampTo<uint>((to.order < from.order ? plan.mileage.back() : 0) + plan.mileage[to.order] - plan.mileage[from.order]) :
+		const uint length = snapshot.price_routes && !plan.mileage.empty() ?
+				ClampTo<uint>((to.order < from.order ? plan.mileage.back() : 0) + plan.mileage[to.order] - plan.mileage[from.order]) :
 				std::max(1U, FareDistance(snapshot.terminals.at(from.station), snapshot.terminals.at(to.station)));
-		segments.emplace_back(leg.start.carrier, length);
+		const bool measured = to.unmeasured_travel_steps == from.unmeasured_travel_steps && to.travel_time_cum > from.travel_time_cum;
+		const uint64_t travel_time = measured ? static_cast<uint64_t>(to.travel_time_cum - from.travel_time_cum) :
+				uint64_t(length) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+		segments.push_back({leg.start.carrier, length, travel_time});
 	}
 	return segments;
 }
 
 /** The fare function reads the live economy and can run a NewGRF callback. */
-int32_t QuoteRoute(const Snapshot &snapshot, const std::vector<std::pair<size_t, uint>> &segments)
+int32_t QuoteRoute(const Snapshot &snapshot, const std::vector<PassengerQueryFareSegment> &segments)
 {
 	if (snapshot.reference_fare < 0 || segments.empty()) return -1;
-	const uint journey = FareDistance(snapshot.terminals.at(snapshot.from), snapshot.terminals.at(snapshot.to));
-	uint64_t total = 0, distance = 0;
-	for (const auto &[carrier_index, length] : segments) {
-		const auto &carrier = snapshot.carriers[carrier_index];
+	uint64_t total = 0;
+	for (const auto &seg : segments) {
+		const auto &carrier = snapshot.carriers[seg.carrier];
 		const auto &plan = snapshot.plans[carrier.plan];
 		const auto &company = snapshot.tariffs[carrier.company_tariff];
-		auto rate = [&](uint value) {
-			const auto &tariff = carrier.uses_fare_template ? carrier.tariff : plan.tariff;
-			return tariff.Price(value, carrier.fare_aging_period, company, &plan.tariff);
-		};
-		if (snapshot.price_routes) {
-			if (distance + length > UINT_MAX) return snapshot.reference_fare;
-			total += rate(distance + length) - rate(distance);
-		} else {
-			const bool custom = carrier.tariff.Active() || company.Active() || plan.tariff.Active();
-			total += length * (custom ? rate(journey) : uint64_t(snapshot.reference_fare) * 100);
-		}
-		distance += length;
+		const uint64_t cents = carrier.tariff.Price(seg.distance, seg.travel_time, carrier.fare_aging_period, company, &plan.tariff);
+		total += (cents + 50) / 100;
 	}
-	const uint64_t divisor = snapshot.price_routes ? 100 : std::max(uint64_t{1}, distance) * 100;
-	return ClampTo<int32_t>((total + divisor / 2) / divisor);
+	return ClampTo<int32_t>(total);
 }
 
 const char *BoardingRejection(const Forecast &forecast, size_t call_index, size_t order_count, const PassengerQueryTopology *topology, size_t carrier)
