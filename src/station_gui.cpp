@@ -2992,7 +2992,7 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, Ti
 
 	if (level != INT16_MIN) {
 		for (auto *st : BaseStation::Iterate()) {
-			if (!T::IsValidBaseStation(st) || IsUndergroundMaintenanceDepot(st->index)) continue;
+			if (!T::IsValidBaseStation(st)) continue;
 			if (Waypoint::IsExpected(st) && Waypoint::From(st)->bridge_ramp != INVALID_TILE) continue;
 			if (st->owner != _local_company || !st->IsInUse()) continue;
 			if (st->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(st->index);

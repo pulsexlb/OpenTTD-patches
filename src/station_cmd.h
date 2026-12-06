@@ -34,7 +34,6 @@ StringID GenerateStationName(Station *st, TileIndex tile, StationNaming name_cla
 CommandCost FindAdjacentUndergroundStation(TileArea area, int level, CompanyID company, Station *&st);
 
 DEF_CMD_TUPLE(Commands::ClearBuriedArea, CmdClearBuriedArea, {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, bool>)
-DEF_CMD_TUPLE(Commands::BuriedRailDepot, CmdBuriedRailDepot, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, DiagDirection, RailType>)
 DEF_CMD_TUPLE(Commands::RemoveBuriedFacility, CmdRemoveBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool, TileIndex, bool>)
 DEF_CMD_TUPLE(Commands::BuriedFacility, CmdBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, Axis, StationClassID, uint16_t, RailType, StationID, bool>)
 DEF_CMD_TUPLE   (Commands::BridgePlatform, CmdBridgePlatform, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, StationID, bool, StationClassID, uint16_t, uint8_t>)

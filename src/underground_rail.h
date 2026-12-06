@@ -74,12 +74,11 @@ struct BuriedTrack {
 	uint8_t one_way = 0; ///< Tracks whose signal prohibits reverse travel.
 	uint8_t semaphore = 0;
 	uint16_t facility = UINT16_MAX; ///< Station or waypoint occupying this rail at this level.
-	uint16_t style = 0; ///< Station spec and even layout, or a depot orientation tagged with bit zero.
+	uint16_t style = 0; ///< Station spec and even layout.
 	bool portal_mouth = false; ///< Entrance at an underground change of level.
 	uint32_t signal_programs[6]{}; ///< Pool index plus one, zero denotes no restriction.
 	uint8_t signal_styles[6]{}; ///< NewGRF style per track.
 	BuriedLegacySignal legacy_signal = BuriedLegacySignal::None; ///< Execution context of a transferred native signal.
-	bool IsMaintenanceDepot() const { return facility != UINT16_MAX && (style & 1) != 0; }
 };
 
 using BuriedTrackMap = std::map<std::pair<int, TileIndex>, BuriedTrack>;
@@ -142,8 +141,6 @@ bool IsTrainInsideRailTunnel(const Train *part);
 int GetUndergroundDisplayLevel(int pixel_height);
 TileIndex GetUndergroundApproach(TileIndex from, Trackdir direction);
 TileIndex GetReservedUndergroundExit(TileIndex from, Trackdir direction, const Train *owner, uint &length);
-void FindNearestBuriedRailDepot(const Train *train, int max_cost, struct FindDepotData &best);
-TileIndex ReserveBuriedDepotDeparture(const Train *train, const BuriedTrack &depot);
 bool CanUseUndergroundEntrance(const Train *train, TileIndex entrance);
 std::vector<TileIndex> PreferredUndergroundExits(const Train *train, TileIndex entrance, const UndergroundConnections &network);
 bool UndergroundRouteVisits(TileIndex entrance, TileIndex exit, uint16_t id, const Train *train = nullptr);

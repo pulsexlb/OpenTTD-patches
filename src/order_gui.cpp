@@ -3815,15 +3815,12 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
 				const StationID id{it->second.facility};
 				if (!IsInfraUsageAllowed(v->type, v->owner, BaseStation::Get(id)->owner)) return order;
-				if (Waypoint::IsValidID(id) && !it->second.IsMaintenanceDepot()) return MakeRailWaypointOrder(id);
-				if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
-				else {
-					order.MakeGoToStation(id);
-					if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
-					/* Match the surface station path: the configured default
-					 * applies to buried stations too, not just NearEnd. */
-					order.SetStopLocation(_settings_client.gui.stop_location);
-				}
+				if (Waypoint::IsValidID(id)) return MakeRailWaypointOrder(id);
+				order.MakeGoToStation(id);
+				if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
+				/* Match the surface station path: the configured default
+				 * applies to buried stations too, not just NearEnd. */
+				order.SetStopLocation(_settings_client.gui.stop_location);
 				if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 				return order;
 			}

@@ -306,7 +306,6 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 		if (this->track == TRACK_BIT_DEPOT || (this->vehstatus.Test(VehState::Hidden) && IsTrainOnBuriedRail(this))) return this->GetUndergroundRunningRailType();
 		return GetRailTypeByTrackBit(this->tile, this->track);
 	}
-	const struct BuriedTrack *GetBuriedDepot() const;
 	DiagDirection GetDepotFacing() const;
 	RailType GetUndergroundRunningRailType() const;
 

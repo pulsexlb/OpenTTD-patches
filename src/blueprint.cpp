@@ -534,21 +534,17 @@ uint CopyAreaToBlueprint(TileArea area, Blueprint &blueprint)
 
 		if (rail.facility != UINT16_MAX) {
 			const StationID facility{rail.facility};
-			if (rail.IsMaintenanceDepot()) {
-				blueprint.rail_depots.push_back({offset, static_cast<DiagDirection>((rail.style >> 1) & 3), railtype});
-			} else {
-				const bool waypoint = Waypoint::GetIfValid(facility) != nullptr;
-				BlueprintSpecRef spec{};
-				if (!waypoint) {
-					const Station *st = Station::GetIfValid(facility);
-					const uint index = rail.style >> 8;
-					if (st != nullptr && index > 0 && index < st->speclist.size() && st->speclist[index].spec != nullptr) {
-						spec = {st->speclist[index].grfid, st->speclist[index].localidx};
-					}
+			const bool waypoint = Waypoint::GetIfValid(facility) != nullptr;
+			BlueprintSpecRef spec{};
+			if (!waypoint) {
+				const Station *st = Station::GetIfValid(facility);
+				const uint index = rail.style >> 8;
+				if (st != nullptr && index > 0 && index < st->speclist.size() && st->speclist[index].spec != nullptr) {
+					spec = {st->speclist[index].grfid, st->speclist[index].localidx};
 				}
-				Axis axis = (rail.bits & TRACK_BIT_X) ? Axis::X : Axis::Y;
-				blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, spec});
 			}
+			Axis axis = (rail.bits & TRACK_BIT_X) ? Axis::X : Axis::Y;
+			blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, spec});
 		} else {
 			for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
 				if (!HasBit(rail.bits, track)) continue;
@@ -2347,16 +2343,6 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 		BlueprintDoCommand<CMD_BUILD_SINGLE_SIGNAL>(state, flags, signal_tile, sig.track, sig.type, sig.variant,
 				*ResolveBlueprintSignalStyle(sig.spec), 1, BuildSignalFlags::None, SignalCycleGroups{}, 0, signals_copy);
 	}
-	for (const BlueprintRailDepot &depot : bp.rail_depots) {
-		if (!tile_valid(depot.offset)) continue;
-		TileIndex tile = target_tile(depot.offset);
-		if (buried_target(tile)) {
-			BlueprintDoCommand<Commands::BuriedRailDepot>(state, flags, tile, data.underground_level, depot.dir, depot.railtype);
-		} else {
-			BlueprintDoCommand<CMD_BUILD_TRAIN_DEPOT>(state, flags, tile, depot.railtype, depot.dir);
-		}
-	}
-
 	for (const BlueprintTunnelBridge &tb : bp.tunnel_bridges) {
 		if (!tile_valid(tb.offset) || !tile_valid(tb.other_end)) continue;
 

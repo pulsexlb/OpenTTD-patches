@@ -64,7 +64,6 @@ void PayStationSharingFee(Vehicle *v, const Station *st)
 /** Underground vehicles can have a storage tile unrelated to the physical rail. */
 static Owner GetTrainInfrastructureOwner(const Train *train)
 {
-	if (const auto *depot = train->GetBuriedDepot(); depot != nullptr) return Owner{depot->owner};
 	if (IsTrainOnBuriedRail(train)) {
 		const auto rail = FindBuriedTile(GetUndergroundDisplayLevel(train->z_pos), TileVirtXY(train->x_pos, train->y_pos));
 		if (rail != _buried_tracks.end()) return Owner{rail->second.owner};
@@ -102,7 +101,7 @@ static bool VehiclePositionIsAllowed(const Vehicle *v, Owner owner = INVALID_OWN
 			for (const Vehicle *u = v; u != nullptr; u = u->Next()) {
 				if (!IsValidTile(u->tile)) continue;
 				const auto *part = Train::From(u);
-				if (IsTrainOnBuriedRail(part) || part->GetBuriedDepot() != nullptr) {
+				if (IsTrainOnBuriedRail(part)) {
 					const Owner rail_owner = GetTrainInfrastructureOwner(part);
 					if (rail_owner == owner || !IsInfraUsageAllowed(VehicleType::Train, v->owner, rail_owner)) return false;
 				} else if (!IsInfraTileUsageAllowed(VehicleType::Train, v->owner, u->tile) || GetTileOwner(u->tile) == owner) {

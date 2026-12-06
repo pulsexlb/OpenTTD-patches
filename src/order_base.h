@@ -480,9 +480,6 @@ public:
 	void MakeGoToStation(StationID destination);
 	void MakeGoToDepot(DestinationID destination, OrderDepotTypeFlags order, OrderNonStopFlags non_stop_type = ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS, OrderDepotActionFlags action = ODATF_SERVICE_ONLY, CargoType cargo = CARGO_NO_REFIT);
 	void MakeGoToWaypoint(StationID destination);
-	bool IsBuriedDepotVisit() const { return IsType(OT_GOTO_WAYPOINT) && GetWaypointFlags().Test(OrderWaypointFlag::DepotVisit); }
-	void RouteToBuriedDepot(StationID facility);
-	void RestoreDepotVisit();
 	void MakeLoading(bool ordered);
 	void MakeLeaveStation();
 	void MakeDecouple();

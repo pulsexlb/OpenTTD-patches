@@ -5402,12 +5402,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 	const RailTypeInfo *rti = GetRailTypeInfo(rt);
 	const auto &base = rti->base_sprites;
 	if (track.facility != UINT16_MAX) {
-		if (track.IsMaintenanceDepot()) {
-			const auto dir = static_cast<DiagDirection>((track.style >> 1) & 3);
-			const int custom = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Depot);
-			const int offset = custom ? custom - SPR_RAIL_DEPOT_SE_1 : rti->GetRailtypeSpriteOffset();
-			DrawRailTileSeq(ti, &_depot_gfx_table[dir], TransparencyOption::Buildings, offset, 0, GetCompanyPalette(static_cast<Owner>(track.owner)));
-		} else if (auto *st = BaseStation::GetIfValid(StationID{track.facility})) DrawBuriedPlatform(*ti, rt, pieces == TRACK_BIT_X ? Axis::X : Axis::Y, *st, track.style);
+		if (auto *st = BaseStation::GetIfValid(StationID{track.facility})) DrawBuriedPlatform(*ti, rt, pieces == TRACK_BIT_X ? Axis::X : Axis::Y, *st, track.style);
 	}
 	if (track.signals != 0) {
 		static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,

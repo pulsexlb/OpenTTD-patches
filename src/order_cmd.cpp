@@ -252,29 +252,10 @@ void Order::MakeGoToDepot(DestinationID destination, OrderDepotTypeFlags order, 
  * Makes this order a Go To Waypoint order.
  * @param destination the waypoint to go to.
  */
-void Order::RouteToBuriedDepot(StationID facility)
-{
-	assert(this->IsType(OT_GOTO_DEPOT));
-	this->SetXDataHigh(this->flags);
-	this->MakeGoToWaypoint(facility);
-	this->SetWaypointFlags({OrderWaypointFlag::Stop, OrderWaypointFlag::DepotVisit});
-}
-
-void Order::RestoreDepotVisit()
-{
-	assert(this->IsBuriedDepotVisit());
-	const auto depot_flags = this->GetXDataHigh();
-	this->type = OT_GOTO_DEPOT;
-	this->flags = depot_flags;
-	this->SetXDataHigh(0);
-	this->dest = DepotID::Invalid();
-}
-
 void Order::MakeGoToWaypoint(StationID destination)
 {
 	this->type = OT_GOTO_WAYPOINT;
 	this->flags = 0;
-	if (IsUndergroundMaintenanceDepot(destination)) this->SetWaypointFlags(OrderWaypointFlag::Stop);
 	this->dest = destination;
 }
 
@@ -3911,7 +3892,6 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			break;
 
 		case MOF_WAYPOINT_FLAGS:
-			if (IsUndergroundMaintenanceDepot(order->GetDestination().ToStationID()) && data != OrderWaypointFlags{OrderWaypointFlag::Stop}.base()) return CMD_ERROR;
 			if (data != (data & OrderWaypointFlags{OrderWaypointFlag::Reverse, OrderWaypointFlag::Stop}.base())) return CMD_ERROR;
 			if (data == OrderWaypointFlags{OrderWaypointFlag::Reverse, OrderWaypointFlag::Stop}.base()) return CMD_ERROR;
 			break;
@@ -6697,8 +6677,7 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
 					if (pbs_look_ahead && closest_depot.reverse) return false;
 
 					/* Set the order's destination first: SetDestTile derives the target airport from it. */
-					if (closest_depot.buried) v->current_order.RouteToBuriedDepot(closest_depot.destination.ToStationID());
-					else v->current_order.SetDestination(closest_depot.destination);
+					v->current_order.SetDestination(closest_depot.destination);
 					v->SetDestTile(closest_depot.location);
 
 					/* If there is no depot in front, reverse automatically (trains only) */
@@ -6932,10 +6911,6 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
  */
 bool ProcessOrders(Vehicle *v)
 {
-	if (v->current_order.IsBuriedDepotVisit()) {
-		if (IsUndergroundMaintenanceDepot(v->current_order.GetDestination().ToStationID())) return false;
-		v->current_order.MakeDummy();
-	}
 	switch (v->current_order.GetType()) {
 		case OT_GOTO_DEPOT:
 			/* Let a depot order in the orderlist interrupt. */

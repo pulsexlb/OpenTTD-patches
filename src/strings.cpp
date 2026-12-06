@@ -2392,11 +2392,6 @@ static void FormatString(StringBuilder builder, std::string_view str_arg, String
 					Waypoint *wp = Waypoint::GetIfValid(args.GetNextParameter<StationID>());
 					if (wp == nullptr) break;
 
-					if (IsUndergroundMaintenanceDepot(wp->index) && wp->name.empty()) {
-						auto depot_params = MakeParameters(wp->index.base() + 1);
-						GetStringWithArgs(builder, STR_BURIED_MAINTENANCE_DEPOT, depot_params);
-						break;
-					}
 					if (!wp->name.empty()) {
 						FormatRawString(builder, wp->name);
 					} else {

@@ -28,7 +28,6 @@ struct OrthogonalTileArea;
 OrthogonalTileArea GetBridgeWaypointArea(TileIndex tile, const Waypoint *wp);
 const Waypoint *GetTrainBridgeWaypoint(const Train *part);
 Axis GetAxisForNewRoadWaypoint(TileIndex tile);
-void ShowBuriedDepotStockWindow(StationID id);
 void ShowWaypointWindow(const Waypoint *wp);
 void DrawWaypointSprite(int x, int y, StationClassID station_class, uint16_t station_type, RailType railtype);
 

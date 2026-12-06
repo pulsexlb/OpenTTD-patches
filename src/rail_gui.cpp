@@ -1134,10 +1134,6 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_DEPOT:
-				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
-					Command<Commands::BuriedRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, tile, int16_t(_rail_slice_level), _build_depot_direction, _cur_railtype);
-					break;
-				}
 				Command<Commands::BuildRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, CommandCallback::RailDepot, tile, _cur_railtype, _build_depot_direction);
 				break;
 

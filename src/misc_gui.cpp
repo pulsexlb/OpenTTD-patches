@@ -164,8 +164,7 @@ public:
 			const BaseStation *station = rail == nullptr ? nullptr : BaseStation::GetIfValid(StationID{rail->facility});
 			StringID description = STR_LAI_CLEAR_DESCRIPTION_BARE_LAND;
 			if (rail != nullptr && pieces != TRACK_BIT_NONE) {
-				description = rail->IsMaintenanceDepot() ? STR_LAI_RAIL_DESCRIPTION_TRAIN_DEPOT :
-						station != nullptr ? (Waypoint::IsExpected(station) ? STR_LAI_STATION_DESCRIPTION_WAYPOINT : STR_LAI_STATION_DESCRIPTION_RAILROAD_STATION) :
+				description = station != nullptr ? (Waypoint::IsExpected(station) ? STR_LAI_STATION_DESCRIPTION_WAYPOINT : STR_LAI_STATION_DESCRIPTION_RAILROAD_STATION) :
 						rail->signals != 0 ? STR_LAI_RAIL_DESCRIPTION_TRACK_WITH_PBSSIGNALS : STR_LAI_RAIL_DESCRIPTION_TRACK;
 			}
 			this->landinfo_data.push_back(GetString(description));

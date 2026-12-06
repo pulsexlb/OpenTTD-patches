@@ -812,12 +812,9 @@ enum class Commands : uint16_t {
 	BuriedSignal,                           ///< Build or remove signals on hand-laid underground track.
 	BuriedFacility,                         ///< Place a station or waypoint on underground railway.
 	RemoveBuriedFacility,                   ///< Remove the selected underground railway facility.
-	BuriedRailDepot,                        ///< Build a through-track underground maintenance depot.
 	ConvertBuriedRail,                      ///< Convert tracks in a selected underground layer.
 	ClearBuriedArea,                        ///< Clear railway facilities on one selected underground layer.
 	ProgramBuriedSignal,                    ///< Edit one restriction program on a specific underground layer.
-	BuildBuriedRailVehicle,                 ///< Buy rail stock in a depot on a specified underground level.
-	CloneBuriedRailVehicle,                 ///< Clone a train into a depot on a specified underground level.
 	ManageLayeredSignal,                    ///< Manage signal programs across height layers.
 	RestoreLayeredSignal,                   ///< Restore a signal program on a selected layer.
 	BuriedRoad,                             ///< Lay or remove road on a selected underground level.

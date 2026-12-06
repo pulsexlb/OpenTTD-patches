@@ -116,7 +116,7 @@ BridgeRoadStopEntry GetBridgeRoadStop(TileIndex tile)
 BridgeRoadStopEntry GetBridgeRoadStopFromRamp(TileIndex ramp, const Station *st)
 {
 	static const BridgeRoadStopEntry none{nullptr, nullptr, RoadStopType::Bus};
-	if (st == nullptr || !IsTileType(ramp, TileType::TunnelBridge) ||
+	if (st == nullptr || !IsBridgeTile(ramp) ||
 			GetTunnelBridgeTransportType(ramp) != TransportType::Road) return none;
 	const TileIndex other = GetOtherBridgeEnd(ramp);
 	const DiagDirection dir = GetTunnelBridgeDirection(ramp);

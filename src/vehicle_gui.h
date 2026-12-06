@@ -63,7 +63,7 @@ void DrawAircraftImage(const Vehicle *v, const Rect &r, VehicleID selection, Eng
 
 int DrawCarriedRoadVehicles(const Vehicle *carrier, const Rect &r, int y);
 
-void ShowBuildVehicleWindow(TileIndex tile, VehicleType type, StationID depot = StationID::Invalid());
+void ShowBuildVehicleWindow(TileIndex tile, VehicleType type);
 void ShowTemplateTrainBuildVehicleWindow(Train **virtual_train);
 
 uint ShowRefitOptionsList(int left, int right, int y, EngineID engine);

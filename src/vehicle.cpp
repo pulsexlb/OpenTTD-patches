@@ -3038,11 +3038,9 @@ void VehicleEnterDepot(Vehicle *v)
 		case VehicleType::Train: {
 			Train *t = Train::From(v);
 			/* Clear path reservation */
-			if (t->GetBuriedDepot() == nullptr) {
-				SetDepotReservation(t->tile, false);
-				if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(t->tile, VMDF_NOT_MAP_MODE);
-				UpdateSignalsOnSegment(t->tile, DiagDirection::Invalid, t->owner);
-			}
+			SetDepotReservation(t->tile, false);
+			if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(t->tile, VMDF_NOT_MAP_MODE);
+			UpdateSignalsOnSegment(t->tile, DiagDirection::Invalid, t->owner);
 			t->wait_counter = 0;
 			t->force_proceed = TFP_NONE;
 			t->First()->ConsistChanged(CCF_ARRANGE);
@@ -4618,14 +4616,11 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 	/* No matter why we're headed to the depot, unbunching data is no longer valid. */
 	if (flags.Test(DoCommandFlag::Execute)) this->ResetDepotUnbunching();
 
-	const StationID buried_visit = this->current_order.IsBuriedDepotVisit() ? this->current_order.GetDestination().ToStationID() : StationID::Invalid();
 	Order depot_order = this->current_order;
-	if (buried_visit != StationID::Invalid()) depot_order.RestoreDepotVisit();
 	auto cancel_order = [&]() {
 		if (flags.Test(DoCommandFlag::Execute)) {
 			/* If the orders to 'goto depot' are in the orders list (forced servicing),
 			 * then skip to the next order; effectively cancelling this forced service */
-			if (buried_visit != StationID::Invalid()) this->current_order.RestoreDepotVisit();
 			if (this->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders)) this->IncrementRealOrderIndex();
 
 			if (this->IsGroundVehicle()) {
@@ -4664,10 +4659,8 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 			 * Now we change the setting to apply the new one and let the vehicle head for the same depot.
 			 * Note: the if is (true for requesting service == true for ordered to stop in depot)          */
 			if (flags.Test(DoCommandFlag::Execute)) {
-				if (buried_visit != StationID::Invalid()) this->current_order.RestoreDepotVisit();
 				if (!this->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::Breakdown)) this->current_order.SetDepotOrderType({});
 				this->current_order.SetDepotActionType(command.Test(DepotCommandFlag::Sell) ? ODATFB_HALT | ODATFB_SELL : (command.Test(DepotCommandFlag::Service) ? ODATF_SERVICE_ONLY : ODATFB_HALT));
-				if (buried_visit != StationID::Invalid()) this->current_order.RouteToBuriedDepot(buried_visit);
 				this->StopSeparation();
 				InvalidateWindowData(WindowClass::VehicleView, this->index);
 			}
@@ -4727,7 +4720,6 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 		} else if (!command.Test(DepotCommandFlag::Service)) {
 			this->current_order.SetDepotActionType(ODATFB_HALT);
 		}
-		if (closest_depot.buried) this->current_order.RouteToBuriedDepot(closest_depot.destination.ToStationID());
 		if (command.Test(DepotCommandFlag::Specific)) {
 			this->current_order.SetDepotExtraFlags({OrderDepotExtraFlag::Specific});
 		}

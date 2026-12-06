@@ -21,8 +21,6 @@ enum WaypointFlags : uint8_t {
 };
 
 /** Representation of a waypoint. */
-bool IsUndergroundMaintenanceDepot(StationID id);
-
 struct Waypoint final : SpecializedStation<Waypoint, true> {
 	TileIndex bridge_ramp = INVALID_TILE; ///< Northern ramp of this independent deck waypoint.
 	std::vector<TileIndex> bridge_waypoint_tiles; ///< Actual deck tiles, sorted along the bridge.

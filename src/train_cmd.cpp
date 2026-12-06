@@ -2001,7 +2001,7 @@ static std::optional<int> LayeredStationStopDistance(const Train *front)
 	const Train *train = front->Primary();
 	if (!train->current_order.IsType(OT_GOTO_STATION) && !train->current_order.IsType(OT_GOTO_WAYPOINT)) return {};
 	const BaseStation *st = BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID());
-	if (st == nullptr || IsUndergroundMaintenanceDepot(st->index) || !train->current_order.ShouldStopAtStation(train, st->index, Waypoint::IsExpected(st))) return {};
+	if (st == nullptr || !train->current_order.ShouldStopAtStation(train, st->index, Waypoint::IsExpected(st))) return {};
 	const TileArea a = GetLayeredRailPlatformArea(front, st, true);
 	if (a.IsEmpty()) return {};
 	const auto dir = DirToDiagDir(front->GetMovingDirection());
@@ -5729,7 +5729,6 @@ static FindDepotData FindClosestTrainDepot(const Train *v, int max_distance)
 	FindDepotData best;
 	const Train *front = v->GetMovingFront();
 	if (!IsTrainOnBuriedRail(front)) best = YapfTrainFindNearestDepot(v, max_distance);
-	FindNearestBuriedRailDepot(v, max_distance, best);
 	return best;
 }
 
@@ -5737,12 +5736,6 @@ ClosestDepot Train::FindClosestDepot() const
 {
 	FindDepotData tfdd = FindClosestTrainDepot(this, 0);
 	if (tfdd.best_length == UINT_MAX) return ClosestDepot();
-
-	if (tfdd.buried_facility != UINT16_MAX) {
-		ClosestDepot result(tfdd.tile, StationID{tfdd.buried_facility}, tfdd.reverse);
-		result.buried = true;
-		return result;
-	}
 	return ClosestDepot(tfdd.tile, GetDepotIndex(tfdd.tile), tfdd.reverse);
 }
 
@@ -5851,7 +5844,7 @@ static bool CheckTrainStayInDepot(Train *v)
 		return true;
 	}
 
-	if (v->current_order.IsWaitTimetabled() || (v->current_order.IsType(OT_WAITING) && v->GetBuriedDepot() != nullptr)) {
+	if (v->current_order.IsWaitTimetabled()) {
 		v->HandleWaiting(false, true);
 	}
 	if (v->current_order.IsType(OT_WAITING)) {
@@ -5865,32 +5858,6 @@ static bool CheckTrainStayInDepot(Train *v)
 		v->reverse_distance--;
 		if (v->reverse_distance == 0) SetWindowWidgetDirty(WindowClass::VehicleView, v->index, WID_VV_START_STOP);
 		return true;
-	}
-
-	if (const auto *depot = v->GetBuriedDepot()) {
-		if (++v->wait_counter < 37) return true;
-		v->wait_counter = 0;
-		const TileIndex anchor = ReserveBuriedDepotDeparture(v, *depot);
-		if (anchor == INVALID_TILE) return true;
-		Train *front = v->GetMovingFront();
-		InvalidateVehicleDepotWindow(front);
-		const DiagDirection opening = v->GetDepotFacing();
-		for (Train *part = v->First(); part != nullptr; part = part->Next()) {
-			part->x_pos = TileX(depot->tile) * TILE_SIZE + TILE_SIZE / 2;
-			part->y_pos = TileY(depot->tile) * TILE_SIZE + TILE_SIZE / 2;
-			part->direction = part->IsDrivingBackwards() ? ReverseDir(DiagDirToDir(opening)) : DiagDirToDir(opening);
-			part->UpdatePosition();
-		}
-		VehicleServiceInDepot(v);
-		v->LeaveUnbunchingDepot();
-		front->tile = anchor;
-		front->track = AxisToTrackBits(DiagDirToAxis(opening));
-		front->UpdatePosition();
-		front->UpdateViewport(true, true);
-		v->First()->UpdateAcceleration();
-		v->First()->BroadcastConsistCaches();
-		DirtyVehicleListWindowForVehicle(v);
-		return false;
 	}
 
 	SigSegState seg_state;
@@ -11077,7 +11044,6 @@ static void TrainEnterStation(Train *consist, StationID station)
 	BaseStation *bst = BaseStation::Get(station);
 
 	if (Waypoint::IsExpected(bst)) {
-		if (IsUndergroundMaintenanceDepot(station) && !consist->IsChainInDepot()) VehicleServiceInDepot(consist);
 		consist->DeleteUnreachedImplicitOrders();
 		UpdateVehicleTimetable(consist, true);
 		consist->last_station_visited = station;
@@ -12636,12 +12602,6 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 			if (it != _underground_reservations.Claims().end()) {
 				const auto &path = it->second.route;
 				const TileIndex end = path.back().tile;
-				if (v->track == TRACK_BIT_DEPOT && path.back().tile == v->tile && v->GetBuriedDepot() != nullptr) continue;
-				if (v->track == TRACK_BIT_DEPOT && prev != nullptr && path.front().tile == v->tile && v->GetBuriedDepot() != nullptr) {
-					if (prev->track == TRACK_BIT_DEPOT || std::max(abs(prev->x_pos - v->x_pos), abs(prev->y_pos - v->y_pos)) <= prev->CalcNextVehicleOffset()) continue;
-					v->tile = prev->tile;
-					v->track = TrackToTrackBits(TrackdirToTrack(path.front().direction));
-				}
 				const bool inside = IsTrainOnBuriedRail(v);
 				const auto reserved_end = path.begin() + it->second.end;
 				auto entry = reserved_end;
@@ -12732,29 +12692,6 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							v->z_pos += GetPartialPixelZ(gp.x & 15, gp.y & 15, InclinedSlope(up));
 						}
 						if (prev == nullptr) AffectSpeedByZChange(consist, v->z_pos - old_z);
-						if (here == end && (gp.x & TILE_UNIT_MASK) == TILE_SIZE / 2 && (gp.y & TILE_UNIT_MASK) == TILE_SIZE / 2 &&
-								consist->current_order.IsType(OT_GOTO_WAYPOINT) && IsUndergroundMaintenanceDepot(consist->current_order.GetDestination().ToStationID())) {
-							const StationID target = consist->current_order.GetDestination().ToStationID();
-							const Waypoint *wp = Waypoint::Get(target);
-							if (wp->xy == end && wp->buried_level == piece->entry_level) {
-								v->tile = end;
-								v->x_pos = gp.x;
-								v->y_pos = gp.y;
-								v->track = TRACK_BIT_DEPOT;
-								if (prev == nullptr) InvalidateVehicleDepotWindow(v);
-								v->UpdatePosition();
-								if (v->GetMovingNext() == nullptr) {
-									const auto &claim = _underground_reservations.Claims().at(consist->index);
-									for (size_t step = claim.first; step < claim.end; ++step) ReleaseBuriedSignalAtTail(consist->index, claim.route[step]);
-									_underground_reservations.ReleaseThrough(consist->index, claim.route.size());
-									const bool depot_visit = consist->current_order.IsBuriedDepotVisit();
-									if (depot_visit) consist->current_order.RestoreDepotVisit();
-									VehicleEnterDepot(consist);
-									if (!depot_visit) TrainEnterStation(consist, target);
-								}
-								continue;
-							}
-						}
 						if (v->IsMovingFront() && crossed && consist->current_order.IsType(OT_GOTO_WAYPOINT)) {
 							const auto rail = FindBuriedTile(height_piece.entry_level, gp.new_tile);
 							/* Clear the waypoint tile with the rear before selecting the return turnout. */
@@ -14348,23 +14285,17 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 
 	const Train *depot_front = consist->GetMovingFront();
 	const bool departing_workshop = depot_front->track == TRACK_BIT_DEPOT && consist->IsChainInDepot() &&
-			(depot_front->GetBuriedDepot() != nullptr || !Depot::IsExternalConnection(depot_front->tile));
+			!Depot::IsExternalConnection(depot_front->tile);
 	if (CheckTrainStayInDepot(consist)) return true;
 
 	if (consist->current_order.IsType(OT_WAITING) && consist->reverse_distance == 0) {
 		if (mode) return true;
 		const Order *waiting_order = consist->GetOrder(consist->cur_real_order_index);
 		const bool waypoint_stop = waiting_order != nullptr && waiting_order->IsType(OT_GOTO_WAYPOINT) && waiting_order->GetWaypointFlags().Test(OrderWaypointFlag::Stop);
-		const bool leave_buried_depot = waypoint_stop && IsUndergroundMaintenanceDepot(waiting_order->GetDestination().ToStationID()) &&
-				_underground_reservations.Claims().contains(consist->index);
 		consist->HandleWaiting(false, true);
 		if (consist->current_order.IsType(OT_WAITING) || StopForCoupleHold(consist)) return true;
 		if (ArriveAtStoppedLayeredWaypoint(consist)) return true;
 		if (waypoint_stop) consist->flags.Set(VehicleRailFlag::LeavingStation);
-		if (leave_buried_depot) {
-			ReverseTrainDirection(consist);
-			return true;
-		}
 		if ((consist->current_order.IsType(OT_GOTO_COUPLE) || (waypoint_stop && (consist->current_order.IsBaseStationOrder() || consist->current_order.IsType(OT_GOTO_DEPOT)))) && CheckReverseTrain(consist)) {
 			ReverseTrainDirection(consist);
 			return true;
@@ -14698,7 +14629,7 @@ bool Train::Tick()
 static void CheckIfTrainNeedsService(Train *v)
 {
 	if (v->IsInExternalTrip()) return;
-	if (Company::Get(v->owner)->settings.vehicle.servint_trains == 0 || v->current_order.IsBuriedDepotVisit() || !v->NeedsAutomaticServicing()) return;
+	if (Company::Get(v->owner)->settings.vehicle.servint_trains == 0 || !v->NeedsAutomaticServicing()) return;
 	if (v->IsChainInDepot()) {
 		VehicleServiceInDepot(v);
 		return;
@@ -14719,13 +14650,6 @@ static void CheckIfTrainNeedsService(Train *v)
 		return;
 	}
 
-	if (tfdd.buried_facility != UINT16_MAX) {
-		v->gv_flags.Set(GroundVehicleFlag::SuppressImplicitOrders);
-		v->current_order.MakeGoToDepot(DepotID::Invalid(), {OrderDepotTypeFlag::Service}, ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS, ODATFB_NEAREST_DEPOT);
-		v->current_order.RouteToBuriedDepot(StationID{tfdd.buried_facility});
-		v->SetDestTile(tfdd.tile);
-		return;
-	}
 	DepotID depot = GetDepotIndex(tfdd.tile);
 
 	if (v->current_order.IsType(OT_GOTO_DEPOT) &&

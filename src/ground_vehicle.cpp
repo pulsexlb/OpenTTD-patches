@@ -372,7 +372,6 @@ bool GroundVehicle<T, Type>::IsChainInDepot() const
 	static_assert(to_underlying(TransportType::Road) == to_underlying(VehicleType::Road));
 	if (v->cur_speed != 0) return false;
 	bool depot = IsDepotTypeTile(v->tile, (TransportType)Type);
-	if constexpr (Type == VehicleType::Train) depot |= v->GetBuriedDepot() != nullptr;
 	if (!depot) return false;
 
 	/* Check whether the rest is also already trying to enter the depot. */

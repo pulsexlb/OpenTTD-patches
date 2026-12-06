@@ -256,13 +256,6 @@ CommandCost CmdBuildVehicle(DoCommandFlags flags, TileIndex tile, EngineID eid, 
 	return BuildVehicleAtDepot(flags, tile, eid, use_free_vehicles, cargo, client_id, nullptr);
 }
 
-CommandCost CmdBuildBuriedRailVehicle(DoCommandFlags flags, TileIndex tile, int16_t level, EngineID eid, bool use_free_vehicles, CargoType cargo, ClientID client_id)
-{
-	const auto rail = _buried_tracks.find({level, tile});
-	if (rail == _buried_tracks.end() || !IsUndergroundMaintenanceDepot(StationID{rail->second.facility})) return CMD_ERROR;
-	return BuildVehicleAtDepot(flags, tile, eid, use_free_vehicles, cargo, client_id, &rail->second);
-}
-
 CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, bool backup_order, ClientID user);
 
 /**
@@ -1586,7 +1579,7 @@ CommandCost CmdDeleteTemplateReplacement(DoCommandFlags flags, GroupID group_id)
  */
 /** Clone purchases once, then map their callback members into source physical
  * order. Source identity resources are only ever read, never transferred. */
-static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *clicked, bool share_orders, std::optional<int16_t> buried_level = std::nullopt)
+static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *clicked, bool share_orders)
 {
 	Train *source = clicked->First();
 	Train *source_primary = source->Primary();
@@ -1617,9 +1610,7 @@ static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *click
 		/* Clone construction must not absorb existing free wagons. The clone's
 		 * one number is allocated locally after assembling its final identity. */
 		build_flags.Set(DoCommandFlag::AutoReplace);
-		CommandCost cost = buried_level.has_value() ?
-				Command<Commands::BuildBuriedRailVehicle>::Do(build_flags, tile, *buried_level, src->engine_type, false, INVALID_CARGO, ClientID::Invalid) :
-				Command<Commands::BuildVehicle>::Do(build_flags, tile, src->engine_type, false, INVALID_CARGO, ClientID::Invalid);
+		CommandCost cost = Command<Commands::BuildVehicle>::Do(build_flags, tile, src->engine_type, false, INVALID_CARGO, ClientID::Invalid);
 		if (cost.Failed()) { DeleteNewTrainUnits(built, flags, false); return cost; }
 		total_cost.AddCost(cost.GetCost());
 		if (!flags.Test(DoCommandFlag::Execute)) {
@@ -1719,14 +1710,6 @@ static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *click
 	InvalidateVehicleDepotWindow(mapped_primary);
 	total_cost.SetResultData(mapped_primary->index);
 	return total_cost;
-}
-
-CommandCost CmdCloneBuriedRailVehicle(DoCommandFlags flags, TileIndex tile, int16_t level, VehicleID veh_id, bool share_orders)
-{
-	Train *source = Train::GetIfValid(veh_id);
-	const auto depot = FindBuriedTile(level, tile);
-	if (source == nullptr || depot == _buried_tracks.end() || !IsUndergroundMaintenanceDepot(StationID{depot->second.facility})) return CMD_ERROR;
-	return CloneTrain(flags, tile, source, share_orders, level);
 }
 
 CommandCost CmdCloneVehicle(DoCommandFlags flags, TileIndex tile, VehicleID veh_id, bool share_orders)
