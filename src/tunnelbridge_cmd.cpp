@@ -3431,8 +3431,8 @@ static void DrawBridgeRoadStop(const TileInfo *ti, int z)
 {
 	const BridgeRoadStopEntry entry = GetBridgeRoadStop(ti->tile);
 	const Axis axis = GetBridgeAxis(ti->tile);
-	const DrawTileSprites *t = GetStationTileLayout(entry.type == RoadStopType::Truck ? StationType::Truck : StationType::Bus,
-			GFX_TRUCK_BUS_DRIVETHROUGH_OFFSET + static_cast<StationGfx>(to_underlying(axis)));
+	const StationType type = entry.type == RoadStopType::Truck ? StationType::Truck : StationType::Bus;
+	const int view = GFX_TRUCK_BUS_DRIVETHROUGH_OFFSET + static_cast<StationGfx>(to_underlying(axis));
 
 	/* Buildings stand on the deck, so they are placed at its height rather than the map's.
 	 * The layout's ground sprite would be drawn at the tile under the bridge; the
@@ -3441,7 +3441,29 @@ static void DrawBridgeRoadStop(const TileInfo *ti, int z)
 	/* Same anchor as a station built on the deck's terrain level. */
 	deck.z = z;
 	deck.tileh = SLOPE_FLAT;
-	DrawTileSpriteSpan groundless{PalSpriteID{}, t->GetSequence()};
+
+	SpriteLayoutProcessor processor;
+	DrawTileSpriteSpan span{PalSpriteID{}, GetStationTileLayout(type, view)->GetSequence()};
+	const RoadStopSpec *spec = nullptr;
+	if (entry.st != nullptr) {
+		const auto it = std::lower_bound(entry.st->bridge_road_stop_tiles.begin(), entry.st->bridge_road_stop_tiles.end(), ti->tile);
+		if (it != entry.st->bridge_road_stop_tiles.end() && *it == ti->tile) {
+			const size_t index = it - entry.st->bridge_road_stop_tiles.begin();
+			if (index < entry.st->bridge_road_stop_styles.size()) {
+				const uint16_t style = entry.st->bridge_road_stop_styles[index];
+				if (style > 0 && style < entry.st->roadstop_speclist.size()) spec = entry.st->roadstop_speclist[style].spec;
+			}
+		}
+	}
+	if (spec != nullptr) {
+		const TileLayoutSpriteGroup *group = GetRoadStopLayout(&deck, spec, entry.st, type, view);
+		if (group != nullptr) {
+			processor = group->ProcessRegisters(nullptr);
+			span = processor.GetLayout();
+		}
+	}
+
+	DrawTileSpriteSpan groundless{PalSpriteID{}, span.GetSequence()};
 	DrawRailTileSeq(&deck, &groundless, TransparencyOption::Buildings, 0, 0, GetCompanyPalette(entry.st->owner));
 }
 

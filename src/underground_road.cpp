@@ -34,6 +34,7 @@
 #include "station_map.h"
 #include "station_func.h"
 #include "newgrf_roadstop.h"
+#include "newgrf_roadtype.h"
 #include "tile_map.h"
 #include "tile_cmd.h"
 #include "tunnel_map.h"
@@ -377,8 +378,19 @@ void DrawBuriedRoad(TileInfo *ti, const BuriedRoad &road)
 	 * tile (which may be a station or depot) and paint its overlays and trams. */
 	/* Match the surface road's Barren roadside: the bare-land palette turns
 	 * the grass sprite into exposed earth. */
-	const SpriteID image = SPR_ROAD_Y + GetRoadSpriteOffset(ti->tileh, bits);
-	DrawGroundSprite(image, PALETTE_TO_BARE_LAND);
+	const uint offset = GetRoadSpriteOffset(ti->tileh, bits);
+	const RoadType road_rt = static_cast<RoadType>(road.roadtype);
+	const RoadTypeInfo *rti = road_rt == INVALID_ROADTYPE ? nullptr : GetRoadTypeInfo(road_rt);
+	if (rti != nullptr && rti->UsesOverlay()) {
+		/* NewGRF roads draw a bare cut face and supply their own ground/overlay. */
+		DrawGroundSprite(SPR_FLAT_GRASS_TILE + SlopeToSpriteOffset(ti->tileh), PALETTE_TO_BARE_LAND);
+		const SpriteID ground = GetCustomRoadSprite(rti, ti->tile, RoadSpriteType::Ground);
+		if (ground != 0) DrawGroundSprite(ground + offset, PALETTE_TO_BARE_LAND);
+		const SpriteID overlay = GetCustomRoadSprite(rti, ti->tile, RoadSpriteType::Overlay);
+		if (overlay != 0) DrawGroundSprite(overlay + offset, PALETTE_TO_BARE_LAND);
+	} else {
+		DrawGroundSprite(SPR_ROAD_Y + offset, PALETTE_TO_BARE_LAND);
+	}
 	if (road.stop_kind != 0) {
 		/* Draw exactly like a surface road stop: its base layout supplies the
 		 * pavement/road ground sprite and the canopy as child sprites. No
@@ -386,18 +398,48 @@ void DrawBuriedRoad(TileInfo *ti, const BuriedRoad &road)
 		const StationType type = road.stop_type == static_cast<uint8_t>(RoadStopType::Truck) ? StationType::Truck : StationType::Bus;
 		const int view = road.stop_kind == 2 ? to_underlying(road.bay_dir) :
 				GFX_TRUCK_BUS_DRIVETHROUGH_OFFSET + road.stop_axis;
-		const DrawTileSprites *layout = GetStationTileLayout(type, view);
 		PaletteID palette = PAL_NONE;
 		Station *st = Station::GetIfValid(StationID{road.facility});
 		if (st != nullptr && Company::IsValidID(st->owner)) palette = GetCompanyPalette(st->owner);
+
+		SpriteLayoutProcessor processor;
+		DrawTileSpriteSpan span{PalSpriteID{}, GetStationTileLayout(type, view)->GetSequence()};
+		const RoadStopSpec *spec = nullptr;
+		if (st != nullptr && road.stop_specindex > 0 && road.stop_specindex < st->roadstop_speclist.size()) {
+			spec = st->roadstop_speclist[road.stop_specindex].spec;
+		}
+		if (spec != nullptr) {
+			const TileLayoutSpriteGroup *group = GetRoadStopLayout(ti, spec, st, type, view);
+			if (group != nullptr) {
+				processor = group->ProcessRegisters(nullptr);
+				span = processor.GetLayout();
+			}
+		}
 		/* Ground first (pavement / paved straight), then the canopy sequence. */
-		SpriteID ground = layout->ground.sprite;
-		PaletteID gpal = layout->ground.pal;
+		SpriteID ground = span.ground.sprite;
+		PaletteID gpal = span.ground.pal;
 		if (GB(ground, 0, SPRITE_WIDTH) != 0) {
 			gpal = SpriteLayoutPaletteTransform(ground, gpal, palette);
 			DrawGroundSprite(ground, gpal);
 		}
-		DrawRailTileSeq(ti, layout, TransparencyOption::Buildings, 0, 0, palette);
+		/* Road NewGRF supplies its own surface, as on a surface stop. */
+		RoadStopDrawModes draw_mode{};
+		if (spec != nullptr) draw_mode = spec->draw_mode;
+		else draw_mode = {RoadStopDrawMode::Road, RoadStopDrawMode::Overlay};
+		const RoadType road_rt = static_cast<RoadType>(road.roadtype);
+		const RoadTypeInfo *road_rti = road_rt == INVALID_ROADTYPE ? nullptr : GetRoadTypeInfo(road_rt);
+		if (road_rti != nullptr && road_rti->UsesOverlay()) {
+			if (road.stop_kind == 1) {
+				if (draw_mode.Test(RoadStopDrawMode::Overlay)) {
+					const uint offset = road.stop_axis == 0 ? 1 : 0;
+					DrawRoadOverlays(ti, PAL_NONE, road_rti, nullptr, offset, offset);
+				}
+			} else if (draw_mode.Test(RoadStopDrawMode::Road)) {
+				SpriteID road_ground = GetCustomRoadSprite(road_rti, ti->tile, RoadSpriteType::Roadstop);
+				if (road_ground != 0) DrawGroundSprite(road_ground + view, PAL_NONE);
+			}
+		}
+		DrawRailTileSeq(ti, &span, TransparencyOption::Buildings, 0, 0, palette);
 	}
 }
 
@@ -565,7 +607,7 @@ CommandCost ClearBuriedRoadAt(DoCommandFlags flags, TileIndex tile, int16_t leve
 		const uint8_t kind = road->second.stop_kind;
 		const uint8_t type = road->second.stop_type;
 		const uint8_t dir = static_cast<uint8_t>(kind == 2 ? road->second.bay_dir : DiagDirection::NE);
-		auto ret = CmdBuriedRoadStation(flags, tile, tile, level, kind, road->second.roadtype, type, dir, true);
+		auto ret = CmdBuriedRoadStation(flags, tile, tile, level, kind, road->second.roadtype, type, dir, true, ROADSTOP_CLASS_DFLT, 0);
 		if (ret.Failed()) return ret;
 	}
 	for (const RoadVehicle *v : VehiclesOnTile<VehicleType::Road>(tile)) {
@@ -733,7 +775,7 @@ static std::vector<TileIndex> BuriedRoadStopTiles(TileIndex start, TileIndex end
 
 /** Place or remove one underground road stop. */
 static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int16_t level, uint8_t kind, RoadType rt,
-		RoadStopType stop_type, DiagDirection dir, bool remove, Station *&join)
+		RoadStopType stop_type, DiagDirection dir, bool remove, Station *&join, const RoadStopSpec *statspec)
 {
 	const auto [slope, z] = GetUndergroundGround(level, tile);
 	auto road = FindBuriedRoadTile(z, tile);
@@ -822,7 +864,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 	cost.AddCost(ret.GetCost());
 
 	if (!RoadStop::CanAllocateItem(1)) return CommandCost(truck ? STR_ERROR_TOO_MANY_TRUCK_STOPS : STR_ERROR_TOO_MANY_BUS_STOPS);
-	int specindex = AllocateRoadStopSpecToStation(nullptr, join, flags.Test(DoCommandFlag::Execute));
+	int specindex = AllocateRoadStopSpecToStation(statspec, join, flags.Test(DoCommandFlag::Execute));
 	if (specindex < 0) return CommandCost(STR_ERROR_TOO_MANY_STATION_SPECS);
 
 	cost.AddCost(_price[truck ? Price::BuildStationTruck : Price::BuildStationBus]);
@@ -854,6 +896,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 		road->second.stop = rs->index.base();
 		road->second.stop_kind = kind;
 		road->second.stop_type = static_cast<uint8_t>(stop_type);
+		road->second.stop_specindex = static_cast<uint8_t>(specindex);
 		road->second.stop_axis = static_cast<uint8_t>(DiagDirToAxis(dir));
 		road->second.bay_dir = kind == 2 ? dir : DiagDirection::Invalid;
 		/* MoveSign() short-circuits when xy is unchanged (Station::Create already
@@ -875,7 +918,8 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
  * association lives in BuriedRoad.facility / BuriedRoad.stop.
  */
 CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level,
-		uint8_t kind, uint8_t type, uint8_t stop_type_byte, uint8_t direction_byte, bool remove)
+		uint8_t kind, uint8_t type, uint8_t stop_type_byte, uint8_t direction_byte, bool remove,
+		RoadStopClassID spec_class, uint16_t spec_index)
 {
 	const RoadType rt = static_cast<RoadType>(type);
 	const RoadStopType stop_type = static_cast<RoadStopType>(stop_type_byte);
@@ -883,13 +927,22 @@ CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex 
 	if (kind == 0 || kind > 2 || stop_type >= RoadStopType::End || !ValParamRoadType(rt) || RoadTypeIsTram(rt) ||
 			!IsValidDiagDirection(dir) || level < -16 || level > _settings_game.construction.map_height_limit ||
 			!IsValidTile(start) || !IsValidTile(end) || !Company::IsValidID(_current_company)) return CMD_ERROR;
+	if (spec_class.base() >= RoadStopClass::GetClassCount()) return CMD_ERROR;
+	const RoadStopClass *cls = RoadStopClass::Get(spec_class);
+	if (spec_index >= cls->GetSpecCount()) return CMD_ERROR;
+	const RoadStopSpec *statspec = cls->GetSpec(spec_index);
+	if (statspec != nullptr) {
+		if (stop_type == RoadStopType::Truck && statspec->stop_type != ROADSTOPTYPE_FREIGHT && statspec->stop_type != ROADSTOPTYPE_ALL) return CMD_ERROR;
+		if (stop_type == RoadStopType::Bus && statspec->stop_type != ROADSTOPTYPE_PASSENGER && statspec->stop_type != ROADSTOPTYPE_ALL) return CMD_ERROR;
+		if (kind != 1 && statspec->flags.Test(RoadStopSpecFlag::DriveThroughOnly)) return CMD_ERROR;
+	}
 
 	/* Test and execute passes walk the same tiles, so they see identical state. */
 	const std::vector<TileIndex> tiles = BuriedRoadStopTiles(start, end, kind, dir);
 	CommandCost cost(ExpensesType::Construction);
 	Station *join = nullptr;
 	for (TileIndex tile : tiles) {
-		auto ret = BuriedRoadStationAt(flags, tile, level, kind, rt, stop_type, dir, remove, join);
+		auto ret = BuriedRoadStationAt(flags, tile, level, kind, rt, stop_type, dir, remove, join, statspec);
 		if (ret.Failed()) {
 			if (flags.Test(DoCommandFlag::Execute) || tile == tiles.front()) return ret;
 			/* Removal continues past tiles that hold no stop. */

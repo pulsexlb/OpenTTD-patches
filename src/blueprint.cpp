@@ -2514,7 +2514,7 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 				/* Buried stops join adjacent stations and lay their own approach road. */
 				built = BlueprintDoCommand<Commands::BuriedRoadStation>(state, flags, stop_tile, stop_tile,
 						data.underground_level, stop.drive_through ? 1 : 2, static_cast<uint8_t>(rt),
-						to_underlying(stop_type), to_underlying(ddir), false);
+						to_underlying(stop_type), to_underlying(ddir), false, stop_class, stop_type_index);
 			} else {
 				built = BlueprintDoCommand<CMD_BUILD_ROAD_STOP>(state, flags, stop_tile, 1, 1, stop_type, stop.drive_through,
 						ddir, rt, stop_class, stop_type_index, join, true);
@@ -2832,7 +2832,7 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 			const uint8_t kind = road->second.stop_kind;
 			const DiagDirection dir = kind == 2 ? road->second.bay_dir : AxisToDiagDir(static_cast<Axis>(road->second.stop_axis));
 			BlueprintDoCommand<Commands::BuriedRoadStation>(state, flags, tile, tile, data.underground_level,
-					kind, road->second.roadtype, road->second.stop_type, to_underlying(dir), true);
+					kind, road->second.roadtype, road->second.stop_type, to_underlying(dir), true, ROADSTOP_CLASS_DFLT, 0);
 		} else {
 			if (!IsTileOwner(tile, _current_company)) continue;
 			if (!IsAnyRoadStopTile(tile)) continue;

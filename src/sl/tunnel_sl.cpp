@@ -398,6 +398,7 @@ static const NamedSaveLoad _buried_road_desc[] = {
 	NSL("stop", SLE_VAR(BuriedRoad, stop, SLE_UINT16)),
 	NSL("stop_kind", SLE_VAR(BuriedRoad, stop_kind, SLE_UINT8)),
 	NSL("stop_type", SLE_VAR(BuriedRoad, stop_type, SLE_UINT8)),
+	NSL("stop_specindex", SLE_CONDVAR_X(BuriedRoad, stop_specindex, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_ROAD, 2))),
 	NSL("stop_axis", SLE_VAR(BuriedRoad, stop_axis, SLE_UINT8)),
 	NSL("bay_dir", SLE_VAR(BuriedRoad, bay_dir, SLE_UINT8)),
 	NSL("portal_mouth", SLE_VAR(BuriedRoad, portal_mouth, SLE_BOOL)),

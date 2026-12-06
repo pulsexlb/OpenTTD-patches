@@ -6,6 +6,7 @@
 #include <vector>
 #include "tile_map.h"
 #include "direction_func.h"
+#include "newgrf_station_id.h"
 #include "road_type.h"
 #include "station_type.h"
 #include "track_type.h"
@@ -31,6 +32,7 @@ struct BuriedRoad {
 	uint16_t stop = UINT16_MAX;     ///< RoadStop occupying this tile, if any.
 	uint8_t stop_kind = 0;          ///< 0 none, 1 drive-through, 2 bay.
 	uint8_t stop_type = 0;          ///< RoadStopType: 0 bus, 1 truck.
+	uint8_t stop_specindex = 0;     ///< RoadStopSpec index in the owning station's roadstop_speclist.
 	uint8_t stop_axis = 0;          ///< Drive-through axis: 0 X, 1 Y.
 	DiagDirection bay_dir = DiagDirection::Invalid; ///< Entry face of a bay stop.
 	bool portal_mouth = false;      ///< Surface opening at the end of a ramp.
@@ -89,7 +91,8 @@ CommandCost CmdBuildLongBuriedRoad(DoCommandFlags flags, TileIndex end, TileInde
 /** Open a surface mouth, or mark an existing buried tile as a mouth. */
 CommandCost CmdRoadUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t type, int16_t level);
 CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level,
-		uint8_t kind, uint8_t type, uint8_t stop_type, uint8_t direction, bool remove);
+		uint8_t kind, uint8_t type, uint8_t stop_type, uint8_t direction, bool remove,
+		RoadStopClassID spec_class, uint16_t spec_index);
 
 /** Draw the mouth of a surface road portal instead of the owned-land marker. */
 void DrawRoadPortalMouth(TileInfo *ti, DiagDirection dir, [[maybe_unused]] uint8_t roadtype);

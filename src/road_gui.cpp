@@ -1024,7 +1024,8 @@ struct BuildRoadToolbarWindow : Window {
 						if (!on_bridge) break;
 						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
 						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Bus] : rti->strings.err_build_station[RoadStopType::Bus],
-								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Bus, StationID::Invalid(), _ctrl_pressed);
+								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Bus, StationID::Invalid(), _ctrl_pressed,
+								_roadstop_gui.sel_class, _roadstop_gui.sel_type);
 						break;
 					}
 					if (_underground_rail_view) {
@@ -1039,7 +1040,7 @@ struct BuildRoadToolbarWindow : Window {
 									end_tile, start_tile, static_cast<int16_t>(_rail_slice_level), kind,
 									static_cast<uint8_t>(_cur_roadtype), static_cast<uint8_t>(RoadStopType::Bus),
 								static_cast<uint8_t>(kind == 2 ? _roadstop_gui.orientation : (_roadstop_gui.orientation - DiagDirection::End)),
-								_remove_button_clicked);
+								_remove_button_clicked, _roadstop_gui.sel_class, _roadstop_gui.sel_type);
 							break;
 						}
 						/* Exposed ground: fall through to the normal surface stop. */
@@ -1067,7 +1068,8 @@ struct BuildRoadToolbarWindow : Window {
 						if (!on_bridge) break;
 						const RoadTypeInfo *rti = GetRoadTypeInfo(_cur_roadtype);
 						Command<Commands::BridgeRoadStop>::Post(_remove_button_clicked ? rti->strings.err_remove_station[RoadStopType::Truck] : rti->strings.err_build_station[RoadStopType::Truck],
-								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Truck, StationID::Invalid(), _ctrl_pressed);
+								deck_tile, deck_length, _remove_button_clicked, RoadStopType::Truck, StationID::Invalid(), _ctrl_pressed,
+								_roadstop_gui.sel_class, _roadstop_gui.sel_type);
 						break;
 					}
 					if (_underground_rail_view) {
@@ -1082,7 +1084,7 @@ struct BuildRoadToolbarWindow : Window {
 									end_tile, start_tile, static_cast<int16_t>(_rail_slice_level), kind,
 									static_cast<uint8_t>(_cur_roadtype), static_cast<uint8_t>(RoadStopType::Truck),
 								static_cast<uint8_t>(kind == 2 ? _roadstop_gui.orientation : (_roadstop_gui.orientation - DiagDirection::End)),
-								_remove_button_clicked);
+								_remove_button_clicked, _roadstop_gui.sel_class, _roadstop_gui.sel_type);
 							break;
 						}
 						/* Exposed ground: fall through to the normal surface stop. */

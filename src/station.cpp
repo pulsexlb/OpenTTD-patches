@@ -858,7 +858,26 @@ void Station::RecomputeCatchment(bool no_clear_nearby_lists)
 		return;
 	}
 
-	this->catchment_tiles.Initialize(GetCatchmentRect());
+	Rect catchment_rect = GetCatchmentRect();
+	/* Bridge deck facilities are addressed by a separate tile list rather than
+	 * by the station's own rect. A drag can leave the rect covering fewer tiles
+	 * than that list, so widen the bitmap to cover every deck tile's catchment
+	 * before any SetTiles() call below. */
+	auto widen_for_deck = [&](const std::vector<TileIndex> &tiles, uint radius) {
+		for (TileIndex tile : tiles) {
+			catchment_rect.left   = std::min<int>(catchment_rect.left,   int(TileX(tile)) - int(radius));
+			catchment_rect.top    = std::min<int>(catchment_rect.top,    int(TileY(tile)) - int(radius));
+			catchment_rect.right  = std::max<int>(catchment_rect.right,  int(TileX(tile)) + int(radius));
+			catchment_rect.bottom = std::max<int>(catchment_rect.bottom, int(TileY(tile)) + int(radius));
+		}
+	};
+	widen_for_deck(this->bridge_platform_tiles, GetRailCatchmentRadius());
+	if (!this->bridge_road_stop_tiles.empty()) widen_for_deck(this->bridge_road_stop_tiles, this->GetCatchmentRadius());
+	catchment_rect.left   = std::max(catchment_rect.left, 0);
+	catchment_rect.top    = std::max(catchment_rect.top, 0);
+	catchment_rect.right  = std::min(catchment_rect.right, int(Map::MaxX()));
+	catchment_rect.bottom = std::min(catchment_rect.bottom, int(Map::MaxY()));
+	this->catchment_tiles.Initialize(catchment_rect);
 
 	/* Loop finding all station tiles */
 	TileArea ta(TileXY(this->rect.left, this->rect.top), TileXY(this->rect.right, this->rect.bottom));

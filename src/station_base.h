@@ -841,6 +841,7 @@ struct Station final : SpecializedStation<Station, false> {
 	std::vector<TileIndex> bridge_platform_tiles; ///< Sorted occupied deck tiles; ground facilities can share these coordinates.
 	void IndexBridgePlatform(bool add);
 	std::vector<TileIndex> bridge_road_stop_tiles; ///< Sorted road bridge deck tiles carrying one of this station's road stops.
+	std::vector<uint16_t> bridge_road_stop_styles; ///< Parallel deck tiles: RoadStopSpec index in the station's roadstop_speclist.
 	void IndexBridgeRoadStop(bool add);
 
 	std::map<StationID, PassengerRouteHint> passenger_routes;

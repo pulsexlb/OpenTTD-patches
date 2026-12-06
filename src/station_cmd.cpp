@@ -1747,7 +1747,9 @@ void RemoveBridgeRoadStop(Station *st, TileIndex tile)
 	if (*slot == entry.rs) *slot = entry.rs->next;
 	entry.rs->ClearDriveThrough();
 	delete entry.rs;
-	st->bridge_road_stop_tiles.erase(std::lower_bound(st->bridge_road_stop_tiles.begin(), st->bridge_road_stop_tiles.end(), tile));
+	const size_t tile_pos = std::lower_bound(st->bridge_road_stop_tiles.begin(), st->bridge_road_stop_tiles.end(), tile) - st->bridge_road_stop_tiles.begin();
+	st->bridge_road_stop_tiles.erase(st->bridge_road_stop_tiles.begin() + tile_pos);
+	if (tile_pos < st->bridge_road_stop_styles.size()) st->bridge_road_stop_styles.erase(st->bridge_road_stop_styles.begin() + tile_pos);
 	/* Rebuild the area from the stops that remain; the list is the truth. */
 	area->Clear();
 	for (const RoadStop *left = *primary; left != nullptr; left = left->next) area->Add(left->xy);
@@ -1770,9 +1772,18 @@ void RemoveBridgeRoadStop(Station *st, TileIndex tile)
  * @param station_to_join Station ID to join (NEW_STATION to build a new one).
  * @param adjacent Allow building directly adjacent to other stations.
  */
-CommandCost CmdBridgeRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t length, bool remove, RoadStopType stop_type, StationID station_to_join, bool adjacent)
+CommandCost CmdBridgeRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t length, bool remove, RoadStopType stop_type, StationID station_to_join, bool adjacent,
+		RoadStopClassID spec_class, uint16_t spec_index)
 {
 	if (!IsValidTile(tile) || stop_type >= RoadStopType::End || length == 0) return CMD_ERROR;
+	if (spec_class.base() >= RoadStopClass::GetClassCount()) return CMD_ERROR;
+	const RoadStopClass *cls = RoadStopClass::Get(spec_class);
+	if (spec_index >= cls->GetSpecCount()) return CMD_ERROR;
+	const RoadStopSpec *statspec = cls->GetSpec(spec_index);
+	if (statspec != nullptr) {
+		if (stop_type == RoadStopType::Truck && statspec->stop_type != ROADSTOPTYPE_FREIGHT && statspec->stop_type != ROADSTOPTYPE_ALL) return CMD_ERROR;
+		if (stop_type == RoadStopType::Bus && statspec->stop_type != ROADSTOPTYPE_PASSENGER && statspec->stop_type != ROADSTOPTYPE_ALL) return CMD_ERROR;
+	}
 	if (!remove && length > _settings_game.station.station_spread) return CMD_ERROR;
 	const bool from_ramp = IsBridgeTile(tile) && !IsBridgeAbove(tile);
 	if (!from_ramp && !IsBridgeAbove(tile)) return CMD_ERROR;
@@ -1831,10 +1842,13 @@ CommandCost CmdBridgeRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t leng
 	Station *st = nullptr;
 	CommandCost ret = FindJoiningStation(existing, station_to_join, adjacent, area, &st, STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
 	if (ret.Failed()) return ret;
+	int specindex = 0;
 	if (!remove) {
 		if (!RoadStop::CanAllocateItem(changed)) return CommandCost(truck ? STR_ERROR_TOO_MANY_TRUCK_STOPS : STR_ERROR_TOO_MANY_BUS_STOPS);
 		ret = BuildStationPart(&st, flags, reuse, area, StationNaming::Road);
 		if (ret.Failed()) return ret;
+		specindex = AllocateRoadStopSpecToStation(statspec, st, flags.Test(DoCommandFlag::Execute));
+		if (specindex < 0) return CommandCost(STR_ERROR_TOO_MANY_STATION_SPECS);
 	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
@@ -1861,7 +1875,10 @@ CommandCost CmdBridgeRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t leng
 				rs->MakeBuriedDriveThrough();
 				*slot = rs;
 				slot = &rs->next;
-				st->bridge_road_stop_tiles.insert(std::lower_bound(st->bridge_road_stop_tiles.begin(), st->bridge_road_stop_tiles.end(), part), part);
+				const auto pos = std::lower_bound(st->bridge_road_stop_tiles.begin(), st->bridge_road_stop_tiles.end(), part);
+				const size_t index = pos - st->bridge_road_stop_tiles.begin();
+				st->bridge_road_stop_tiles.insert(pos, part);
+				st->bridge_road_stop_styles.insert(st->bridge_road_stop_styles.begin() + index, static_cast<uint16_t>(specindex));
 				(truck ? st->truck_station : st->bus_station).Add(part);
 			}
 			st->AddFacility(truck ? StationFacility::TruckStop : StationFacility::BusStop, tile);

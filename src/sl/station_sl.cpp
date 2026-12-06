@@ -322,14 +322,19 @@ static void RebuildBridgeRoadStops()
 			}
 		}
 		std::vector<TileIndex> tiles;
-		for (TileIndex tile : st->bridge_road_stop_tiles) {
+		std::vector<uint16_t> styles;
+		for (size_t i = 0; i < st->bridge_road_stop_tiles.size(); ++i) {
+			const TileIndex tile = st->bridge_road_stop_tiles[i];
 			const auto it = stops.find(tile);
 			if (it == stops.end()) continue;
 			if (!IsBridgeAbove(tile) || GetTunnelBridgeTransportType(GetNorthernBridgeEnd(tile)) != TransportType::Road) continue;
 			it->second->deck_ramp = GetNorthernBridgeEnd(tile);
 			tiles.push_back(tile);
+			/* Saves without the style vector fall back to the default layout. */
+			styles.push_back(i < st->bridge_road_stop_styles.size() ? st->bridge_road_stop_styles[i] : 0);
 		}
 		st->bridge_road_stop_tiles = std::move(tiles);
+		st->bridge_road_stop_styles = std::move(styles);
 		st->IndexBridgeRoadStop(true);
 	}
 	/* A deck stop is a one-tile drive-through like a buried one. */
@@ -1023,6 +1028,7 @@ static const NamedSaveLoad _station_desc[] = {
 	NSL("bridge_platform_tiles", SLE_CONDVARVEC_X(Station, bridge_platform_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS, 3))),
 	NSL("platform_bridge", SLE_CONDVAR_X(Station, platform_bridge, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_PLATFORMS))),
 	NSL("bridge_road_stop_tiles", SLE_CONDVARVEC_X(Station, bridge_road_stop_tiles, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_ROAD_STOP))),
+	NSL("bridge_road_stop_styles", SLE_CONDVARVEC_X(Station, bridge_road_stop_styles, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_BRIDGE_ROAD_STOP, 2))),
 	NSL("train_station.tile",                     SLE_VAR(Station, train_station.tile,            SLE_UINT32)),
 	NSL("train_station.w",                        SLE_VAR(Station, train_station.w,               SLE_FILE_U8 | SLE_VAR_U16)),
 	NSL("train_station.h",                        SLE_VAR(Station, train_station.h,               SLE_FILE_U8 | SLE_VAR_U16)),
