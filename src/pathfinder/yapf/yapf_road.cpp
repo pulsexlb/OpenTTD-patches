@@ -715,3 +715,11 @@ FindDepotData YapfRoadVehicleFindNearestDepot(const RoadVehicle *v, int max_dist
 
 	return CYapfRoadAnyDepot::stFindNearestDepot(v, tile, trackdir, max_distance);
 }
+
+FindDepotData YapfRoadVehicleFindNearestDepotFrom(const RoadVehicle *v, TileIndex tile, Trackdir td, int max_distance)
+{
+	if (!IsValidTile(tile) || !IsValidTrackdir(td) ||
+			!HasTrackdir(GetTrackdirBitsForRoad(tile, GetRoadTramType(v->roadtype)), td)) return FindDepotData();
+
+	return CYapfRoadAnyDepot::stFindNearestDepot(v, tile, td, max_distance);
+}

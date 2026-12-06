@@ -97,6 +97,13 @@ Track YapfTrainCoupleTrack(const Train *v, bool dont_reserve, Train **couple_tar
 FindDepotData YapfRoadVehicleFindNearestDepot(const RoadVehicle *v, int max_penalty);
 
 /**
+ * Find the nearest depot from an explicit surface origin. Used when a buried
+ * road vehicle resumes on the tile beyond a portal; the vehicle's own tile is
+ * a buried road with no surface trackdir to start YAPF from.
+ */
+FindDepotData YapfRoadVehicleFindNearestDepotFrom(const RoadVehicle *v, TileIndex tile, Trackdir td, int max_penalty);
+
+/**
  * Used when user sends train to the nearest depot or if train needs servicing using YAPF.
  * @param v            train that needs to go to some depot
  * @param max_distance max distance (int pathfinder penalty) from the current train position

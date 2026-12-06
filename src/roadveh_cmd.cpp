@@ -447,6 +447,33 @@ static FindDepotData FindClosestRoadDepot(const RoadVehicle *v, int max_distance
 {
 	if (IsRoadDepotTile(v->tile)) return FindDepotData(v->tile, 0);
 
+	if (v->buried_level != INT16_MIN) {
+		/* A buried vehicle has no surface trackdir at its own tile, so the normal
+		 * YAPF start is impossible. Walk the buried network to each reachable
+		 * mouth and run the depot search from the first surface tile beyond it,
+		 * charging the buried section as a fixed cost like the tile search does. */
+		const DiagDirection travel = DirToDiagDir(v->direction);
+		const auto network = FindBuriedRoadConnections(v, v->tile, v->buried_level, travel);
+		FindDepotData best;
+		for (const auto &[exit, distance] : network.exits) {
+			const DiagDirection outward = ReverseDiagDir(GetRoadPortalDirection(exit));
+			if (outward == DiagDirection::Invalid) continue;
+			const TileIndex next = AddTileIndexDiffCWrap(exit, TileIndexDiffCByDiagDir(outward));
+			if (!IsValidTile(next)) continue;
+			const uint buried_cost = distance * YAPF_TILE_LENGTH;
+			const int remaining = max_distance > 0 ? max_distance - static_cast<int>(buried_cost) : 0;
+			if (max_distance > 0 && remaining <= 0) continue;
+			const TrackdirBits bits = GetTileTrackdirBits(next, TransportType::Road, GetRoadTramType(v->roadtype)) & DiagdirReachesTrackdirs(outward);
+			for (Trackdir td : SetTrackdirBitIterator(bits)) {
+				FindDepotData surface = YapfRoadVehicleFindNearestDepotFrom(v, next, td, remaining);
+				if (surface.tile == INVALID_TILE) continue;
+				const uint total = buried_cost + surface.best_length;
+				if (best.best_length == UINT_MAX || total < best.best_length) best = FindDepotData(surface.tile, total);
+			}
+		}
+		return best;
+	}
+
 	return YapfRoadVehicleFindNearestDepot(v, max_distance);
 }
 
