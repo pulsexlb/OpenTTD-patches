@@ -284,7 +284,7 @@ static void PlaceRail_Waypoint(TileIndex tile)
 		VpStartPlaceSizing(tile, axis == Axis::X ? VPM_X_LIMITED : VPM_Y_LIMITED, DDSP_BUILD_STATION);
 		VpSetPlaceSizingLimit(_settings_game.station.station_spread);
 	} else if (buried) {
-		Command<Commands::BuriedFacility>::Post(STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT, tile, tile, int16_t(_rail_slice_level), Axis::X, _waypoint_gui.sel_class, _waypoint_gui.sel_type, _cur_railtype, StationID::Invalid(), false);
+		Command<Commands::BuriedFacility>::Post(STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT, tile, tile, int16_t(_rail_slice_level), Axis::X, _waypoint_gui.sel_class, _waypoint_gui.sel_type, _cur_railtype, StationID::Invalid(), false, INVALID_TRACK);
 	} else {
 		/* Tile where we can't build rail waypoints. This is always going to fail,
 		 * but provides the user with a proper error message. */
@@ -378,18 +378,29 @@ static void PlaceRail_Station(TileIndex tile)
 		return;
 	}
 	if (_station_gui.IsDiagonal()) {
-		TrackBits tracks = TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0));
-		if (tracks == TRACK_BIT_VERT) {
-			tracks = _tile_fract_coords.x <= _tile_fract_coords.y ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
-		} else if (tracks == TRACK_BIT_HORZ) {
-			tracks = _tile_fract_coords.x + _tile_fract_coords.y < TILE_SIZE ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
+		TrackBits tracks;
+		/* Only tiles above the slice hold buried rail; at or below it the rail is
+		 * on the surface even in the underground view. */
+		const bool buried_here = _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level;
+		if (buried_here) {
+			const auto it = FindBuriedTile(_rail_slice_level, tile);
+			tracks = it == _buried_tracks.end() ? TRACK_BIT_NONE : static_cast<TrackBits>(it->second.bits);
+		} else {
+			tracks = TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0));
+			if (tracks == TRACK_BIT_VERT) {
+				tracks = _tile_fract_coords.x <= _tile_fract_coords.y ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
+			} else if (tracks == TRACK_BIT_HORZ) {
+				tracks = _tile_fract_coords.x + _tile_fract_coords.y < TILE_SIZE ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
+			}
 		}
-		if (!HasExactlyOneBit(tracks) || (tracks & (TRACK_BIT_HORZ | TRACK_BIT_VERT)) == TRACK_BIT_NONE) {
+		/* A diagonal platform occupies one half-track (UPPER/LOWER/LEFT/RIGHT). */
+		const TrackBits half = tracks & (TRACK_BIT_HORZ | TRACK_BIT_VERT);
+		if (half == TRACK_BIT_NONE) {
 			const StringID title = _remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_PART_OF_STATION : STR_ERROR_CAN_T_BUILD_RAILROAD_STATION;
 			ShowErrorMessage(GetEncodedString(title), GetEncodedString(STR_ERROR_DIAGONAL_STATION_NEEDS_TRACK), WarningLevel::Info);
 			return;
 		}
-		_diagonal_station_drag_track = FindFirstTrack(tracks);
+		_diagonal_station_drag_track = FindFirstTrack(half);
 		VpStartPlaceSizing(tile, VPM_RAILDIRS, DDSP_DIAGONAL_STATION);
 		VpSetPlaceSizingLimit(_remove_button_clicked ? 0 : _settings_game.station.station_spread);
 	} else if (_remove_button_clicked) {
@@ -1164,6 +1175,12 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_STATION:
+				/* A diagonal station needs its own placement mode even underground; the
+				 * generic buried-station drag below would ignore the chosen half-track. */
+				if (_station_gui.IsDiagonal()) {
+					PlaceRail_Station(tile);
+					break;
+				}
 				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 					VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_BUILD_STATION);
 					VpSetPlaceSizingLimit(_settings_game.station.station_spread);
@@ -1289,11 +1306,22 @@ struct BuildRailToolbarWindow : Window {
 
 				case DDSP_DIAGONAL_STATION: {
 					const Track track = _diagonal_station_drag_track;
+					/* Match the start-tile test in PlaceRail_Station: rail at or above the
+					 * slice level is on the surface even in the underground view. */
+					const bool buried_here = _underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level;
 					if (_remove_button_clicked) {
-						Command<Commands::RemoveDiagonalRailStation>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, CommandCallback::PlaySound_CONSTRUCTION_RAIL, start_tile, end_tile, track, !_ctrl_pressed);
+						if (buried_here) {
+							Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, int16_t(_rail_slice_level), false, end_tile, !_ctrl_pressed);
+						} else {
+							Command<Commands::RemoveDiagonalRailStation>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, CommandCallback::PlaySound_CONSTRUCTION_RAIL, start_tile, end_tile, track, !_ctrl_pressed);
+						}
 					} else {
 						const bool adjacent = _ctrl_pressed;
 						auto proc = [=](bool test, StationID to_join) {
+							if (buried_here) {
+								if (test) return Command<Commands::BuriedFacility>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuriedFacility>()), start_tile, end_tile, int16_t(_rail_slice_level), Axis::X, _station_gui.sel_class, _station_gui.sel_type, _cur_railtype, to_join, adjacent, track).Succeeded();
+								return Command<Commands::BuriedFacility>::Post(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, int16_t(_rail_slice_level), Axis::X, _station_gui.sel_class, _station_gui.sel_type, _cur_railtype, to_join, adjacent, track);
+							}
 							if (test) return Command<Commands::BuildDiagonalRailStation>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildDiagonalRailStation>()), start_tile, end_tile, track, StationID::Invalid(), adjacent).Succeeded();
 							return Command<Commands::BuildDiagonalRailStation>::Post(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, track, to_join, adjacent);
 						};
@@ -1318,8 +1346,8 @@ struct BuildRailToolbarWindow : Window {
 						const int16_t level = _rail_slice_level;
 						const bool adjacent = _ctrl_pressed;
 						auto place = [=](bool test, StationID join) {
-							if (test) return Command<Commands::BuriedFacility>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuriedFacility>()), start_tile, end_tile, level, axis, cls, spec, rt, join, adjacent).Succeeded();
-							return Command<Commands::BuriedFacility>::Post(wp ? STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT : STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, level, axis, cls, spec, rt, join, adjacent);
+							if (test) return Command<Commands::BuriedFacility>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuriedFacility>()), start_tile, end_tile, level, axis, cls, spec, rt, join, adjacent, INVALID_TRACK).Succeeded();
+							return Command<Commands::BuriedFacility>::Post(wp ? STR_ERROR_CAN_T_BUILD_RAIL_WAYPOINT : STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, level, axis, cls, spec, rt, join, adjacent, INVALID_TRACK);
 						};
 						if (wp) ShowSelectRailWaypointIfNeeded(TileArea(start_tile, end_tile), place, level);
 						else ShowSelectStationIfNeeded(TileArea(start_tile, end_tile), place, level);
@@ -1963,9 +1991,26 @@ public:
 		this->ConstructWindow();
 	}
 
+	/** Drag-and-drop and diagonal placement are mutually exclusive; diagonal and bridge-platform are exclusive too. */
+	void SelectStationMode(bool dragdrop, bool diagonal)
+	{
+		_settings_client.gui.station_dragdrop = dragdrop;
+		_station_gui.diagonal = diagonal;
+		/* A diagonal station cannot share a bridge platform's placement mode. */
+		if (diagonal && _build_bridge_platform) {
+			_build_bridge_platform = false;
+			this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, false);
+		}
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DRAG_N_DROP, dragdrop);
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, diagonal);
+		this->SetSelectedSize();
+		this->SetDirty();
+	}
+
 	void OnInit() override
 	{
 		this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, _build_bridge_platform);
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, _station_gui.IsDiagonal());
 		if (!_station_gui.IsDiagonal()) {
 			this->LowerWidget(WID_BRAS_PLATFORM_DIR_X + to_underlying(_station_gui.axis));
 			if (_settings_client.gui.station_dragdrop) {
@@ -2110,10 +2155,19 @@ public:
 	{
 		switch (widget) {
 			case WID_BRAS_PLATFORM_DIAGONAL:
+				this->SelectStationMode(false, !_station_gui.diagonal);
+				UpdateTileSelection();
+				SndClickBeep();
+				CloseWindowById(WindowClass::JoinStation, 0);
+				break;
+
 			case WID_BRAS_PLATFORM_DIR_X:
 			case WID_BRAS_PLATFORM_DIR_Y:
-				_station_gui.diagonal = widget == WID_BRAS_PLATFORM_DIAGONAL && !_station_gui.diagonal;
-				if (widget != WID_BRAS_PLATFORM_DIAGONAL) _station_gui.axis = static_cast<Axis>(widget - WID_BRAS_PLATFORM_DIR_X);
+				_station_gui.diagonal = false;
+				_settings_client.gui.station_dragdrop = false;
+				this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, false);
+				this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DRAG_N_DROP, false);
+				_station_gui.axis = static_cast<Axis>(widget - WID_BRAS_PLATFORM_DIR_X);
 				this->SetSelectedSize();
 				UpdateTileSelection();
 				SndClickBeep();
@@ -2193,16 +2247,18 @@ public:
 
 			case WID_BRAS_BRIDGE_PLATFORM:
 				_build_bridge_platform = !_build_bridge_platform;
-				this->SetWidgetLoweredState(widget, _build_bridge_platform);
+				if (_build_bridge_platform && _station_gui.diagonal) {
+					_station_gui.diagonal = false;
+					this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, false);
+				}
+				this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, _build_bridge_platform);
 				this->SetSelectedSize();
 				this->SetDirty();
+				SndClickBeep();
 				break;
 
 			case WID_BRAS_PLATFORM_DRAG_N_DROP: {
-				_settings_client.gui.station_dragdrop = _station_gui.IsDiagonal() || !_settings_client.gui.station_dragdrop;
-				_station_gui.diagonal = false;
-
-				this->ToggleWidgetLoweredState(WID_BRAS_PLATFORM_DRAG_N_DROP);
+				this->SelectStationMode(!_settings_client.gui.station_dragdrop, false);
 
 				/* get the first allowed length/number of platforms */
 				const StationSpec *statspec = StationClass::Get(_station_gui.sel_class)->GetSpec(_station_gui.sel_type);
@@ -2229,7 +2285,6 @@ public:
 				this->SetWidgetLoweredState(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN, !_settings_client.gui.station_dragdrop);
 				this->SetSelectedSize();
 				SndClickBeep();
-				this->SetDirty();
 				CloseWindowById(WindowClass::JoinStation, 0);
 				break;
 			}
@@ -2318,15 +2373,15 @@ static constexpr std::initializer_list<NWidgetPart> _nested_station_builder_widg
 						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_PLATFORM_LEN_7), SetAspect(1.25f), SetStringTip(STR_BLACK_7, STR_STATION_BUILD_PLATFORM_LENGTH_TOOLTIP),
 					EndContainer(),
 					NWidget(NWID_HORIZONTAL), SetPIPRatio(1, 0, 1),
-						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_PLATFORM_DIAGONAL), SetStringTip(STR_STATION_BUILD_DIAGONAL, STR_STATION_BUILD_DIAGONAL_TOOLTIP),
-						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_PLATFORM_DRAG_N_DROP), SetMinimalSize(75, 12), SetStringTip(STR_STATION_BUILD_DRAG_DROP, STR_STATION_BUILD_DRAG_DROP_TOOLTIP),
+						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_PLATFORM_DRAG_N_DROP), SetMinimalSize(60, 12), SetStringTip(STR_STATION_BUILD_DRAG_DROP, STR_STATION_BUILD_DRAG_DROP_TOOLTIP),
+						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_PLATFORM_DIAGONAL), SetMinimalSize(60, 12), SetStringTip(STR_STATION_BUILD_DIAGONAL, STR_STATION_BUILD_DIAGONAL_TOOLTIP),
+						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_BRIDGE_PLATFORM), SetMinimalSize(60, 12), SetStringTip(STR_BUILD_BRIDGE_PLATFORM, STR_BUILD_BRIDGE_PLATFORM_TIP),
 					EndContainer(),
 					NWidget(WWT_LABEL, Colours::Invalid), SetStringTip(STR_STATION_BUILD_COVERAGE_AREA_TITLE), SetFill(1, 0),
 					NWidget(NWID_HORIZONTAL), SetPIPRatio(1, 0, 1),
 						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_HIGHLIGHT_OFF), SetMinimalSize(60, 12), SetStringTip(STR_STATION_BUILD_COVERAGE_OFF, STR_STATION_BUILD_COVERAGE_AREA_OFF_TOOLTIP),
 						NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_HIGHLIGHT_ON), SetMinimalSize(60, 12), SetStringTip(STR_STATION_BUILD_COVERAGE_ON, STR_STATION_BUILD_COVERAGE_AREA_ON_TOOLTIP),
 					EndContainer(),
-					NWidget(WWT_TEXTBTN, Colours::Grey, WID_BRAS_BRIDGE_PLATFORM), SetStringTip(STR_BUILD_BRIDGE_PLATFORM, STR_BUILD_BRIDGE_PLATFORM_TIP), SetFill(1, 0),
 					NWidget(WWT_EMPTY, Colours::Invalid, WID_BRAS_COVERAGE_TEXTS), SetFill(1, 1), SetResize(1, 0), SetMinimalTextLines(2, 0),
 				EndContainer(),
 			EndContainer(),

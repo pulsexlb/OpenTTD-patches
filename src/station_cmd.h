@@ -23,6 +23,8 @@ enum TrackBits : uint8_t;
 enum RoadType : uint8_t;
 
 CommandCost CheckDiagonalPlatformBridgeAbove(TileIndex tile, TrackBits tracks, TrackBits platforms);
+struct TileInfo;
+void DrawBuriedDiagonalPlatform(TileInfo &ti, Track track, int16_t level, const BaseStation &st);
 
 /** Station naming classes. */
 enum class StationNaming : uint8_t {
@@ -40,7 +42,7 @@ CommandCost FindAdjacentUndergroundStation(TileArea area, int level, CompanyID c
 
 DEF_CMD_TUPLE(Commands::ClearBuriedArea, CmdClearBuriedArea, {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, bool>)
 DEF_CMD_TUPLE(Commands::RemoveBuriedFacility, CmdRemoveBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool, TileIndex, bool>)
-DEF_CMD_TUPLE(Commands::BuriedFacility, CmdBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, Axis, StationClassID, uint16_t, RailType, StationID, bool>)
+DEF_CMD_TUPLE(Commands::BuriedFacility, CmdBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, Axis, StationClassID, uint16_t, RailType, StationID, bool, Track>)
 DEF_CMD_TUPLE   (Commands::BridgePlatform, CmdBridgePlatform, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, StationID, bool, StationClassID, uint16_t, uint8_t>)
 DEF_CMD_TUPLE   (Commands::BridgeRoadStop, CmdBridgeRoadStop, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, RoadStopType, StationID, bool, RoadStopClassID, uint16_t>)
 DEF_CMD_TUPLE   (Commands::BuildDock,                      CmdBuildDock,                       CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<StationID, bool>)

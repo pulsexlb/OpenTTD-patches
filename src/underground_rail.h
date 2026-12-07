@@ -75,6 +75,7 @@ struct BuriedTrack {
 	uint8_t semaphore = 0;
 	uint16_t facility = UINT16_MAX; ///< Station or waypoint occupying this rail at this level.
 	uint16_t style = 0; ///< Station spec and even layout.
+	uint8_t platform_bits = 0; ///< Tracks used as platform on a diagonal underground station; 0 for ordinary facilities.
 	bool portal_mouth = false; ///< Entrance at an underground change of level.
 	uint32_t signal_programs[6]{}; ///< Pool index plus one, zero denotes no restriction.
 	uint8_t signal_styles[6]{}; ///< NewGRF style per track.

@@ -90,6 +90,7 @@ static const NamedSaveLoad _buried_desc[] = {
 	NSL("style", SLE_CONDVAR_X(BuriedTrack, style, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 7))),
 	NSL("owner", SLE_VAR(BuriedTrack, owner, SLE_UINT8)),
 	NSL("legacy_signal", SLE_CONDVAR_X(BuriedTrack, legacy_signal, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 19))),
+	NSL("platform_bits", SLE_CONDVAR_X(BuriedTrack, platform_bits, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 21))),
 };
 
 static void Save_BTRK()

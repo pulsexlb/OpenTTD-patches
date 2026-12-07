@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "tracerestrict.h"
+#include <functional>
 #include <set>
 #include "external_city.h"
 #include "blueprint.h"
@@ -2311,9 +2312,78 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 	return cost;
 }
 
-CommandCost CmdBuriedFacility(DoCommandFlags flags, TileIndex tile, TileIndex end, int16_t level, Axis axis, StationClassID cls_id, uint16_t spec_id, RailType requested_type, StationID join, bool adjacent)
+/** Build a per-track platform on buried diagonal rail. */
+static CommandCost BuildBuriedDiagonalFacility(DoCommandFlags flags, TileIndex start, TileIndex end, int16_t level, Track track, RailType requested_type, StationID join, bool adjacent);
+
+CommandCost CmdBuriedFacility(DoCommandFlags flags, TileIndex tile, TileIndex end, int16_t level, Axis axis, StationClassID cls_id, uint16_t spec_id, RailType requested_type, StationID join, bool adjacent, Track diagonal_track)
 {
+	if (diagonal_track != INVALID_TRACK) return BuildBuriedDiagonalFacility(flags, tile, end, level, diagonal_track, requested_type, join, adjacent);
 	return BuildBuriedFacility(flags, tile, end, level, axis, cls_id, spec_id, requested_type, join, adjacent, false);
+}
+
+/** Build a per-track platform on buried diagonal rail. */
+static CommandCost BuildBuriedDiagonalFacility(DoCommandFlags flags, TileIndex start, TileIndex end, int16_t level, Track track, RailType requested_type, StationID join, bool adjacent)
+{
+	const auto pieces = GetDiagonalStationDrag(start, end, track);
+	if (pieces.empty()) return CommandCost(STR_ERROR_DIAGONAL_STATION_NEEDS_TRACK);
+	if (!ValParamRailType(requested_type)) return CMD_ERROR;
+	const TileArea area(start, end);
+	if (area.w > _settings_game.station.station_spread || area.h > _settings_game.station.station_spread) return CommandCost(STR_ERROR_STATION_TOO_SPREAD_OUT);
+
+	StationID existing = StationID::Invalid();
+	CommandCost cost(ExpensesType::Construction);
+	for (const auto &p : pieces) {
+		/* Match the placement test: FindBuriedTile also finds the lower half of a grade. */
+		auto it = FindBuriedTile(level, p.tile);
+		if (it == _buried_tracks.end()) return CommandCost(STR_ERROR_DIAGONAL_STATION_NEEDS_TRACK);
+		const BuriedTrack &rail = it->second;
+		if (!HasBit(rail.bits, p.GetTrack())) return CommandCost(STR_ERROR_DIAGONAL_STATION_NEEDS_TRACK);
+		if (rail.uphill != DiagDirection::Invalid) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+		if (rail.signals != 0) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
+		if (auto ret = CheckOwnership(static_cast<Owner>(rail.owner)); ret.Failed()) return ret;
+		if (rail.facility != UINT16_MAX) {
+			if (!Station::IsValidID(StationID{rail.facility}) || (existing != StationID::Invalid() && existing != StationID{rail.facility})) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+			existing = StationID{rail.facility};
+			if (rail.platform_bits & TrackToTrackBits(p.GetTrack())) return CommandCost(STR_ERROR_ALREADY_BUILT);
+		}
+		for (const auto &[id, claim] : _underground_reservations.Claims()) {
+			const auto matches = [&](const auto &step) { return step.tile == p.tile && step.entry_level == level; };
+			if (std::any_of(claim.route.begin(), claim.route.end(), matches)) return CommandCost(STR_ERROR_UNDERGROUND_TRACK_RESERVED);
+		}
+		cost.AddCost(_price[Price::BuildStationRail] + _price[Price::BuildStationRailLength]);
+	}
+
+	Station *st = nullptr;
+	if (!adjacent && existing == StationID::Invalid()) {
+		for (const auto &p : pieces) {
+			auto ret = GetStationAround(TileArea(p.tile, 1, 1), st == nullptr ? StationID::Invalid() : st->index,
+					_current_company, &st, [](const Station *) { return true; });
+			if (ret.Failed()) return ret;
+		}
+		if (st == nullptr) st = Station::GetIfValid(join);
+	} else {
+		auto ret = FindJoiningStation(existing, join, adjacent, area, &st);
+		if (ret.Failed()) return ret;
+	}
+	/* The surface tile above a buried station has no say in its naming/authority. */
+	auto ret = BuildStationPart(&st, flags, false, area, StationNaming::Rail);
+	if (ret.Failed()) return ret;
+
+	if (flags.Test(DoCommandFlag::Execute)) {
+		for (const auto &p : pieces) {
+			auto &rail = FindBuriedTile(level, p.tile)->second;
+			rail.facility = st->index.base();
+			rail.platform_bits |= TrackToTrackBits(p.GetTrack());
+			MarkTileDirtyByTile(p.tile);
+		}
+		st->train_station = area;
+		st->AddFacility(StationFacility::Train, start);
+		st->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_TRY);
+		st->buried_levels.insert(level);
+		st->MarkTilesDirty(false);
+		st->AfterStationTileSetChange(true, StationType::Rail);
+	}
+	return cost;
 }
 
 /** Update the common waypoint bounds after changing the deck tiles. */
@@ -4927,7 +4997,7 @@ static DiagonalPlatformEnd GetDiagonalPlatformEnd(TileIndex tile, Trackdir td)
 	return DiagonalPlatformEnd::Bend;
 }
 
-static void DrawDiagonalPlatform(TileInfo *ti, Track track)
+static void DrawDiagonalPlatform(TileInfo *ti, Track track, std::function<DiagonalPlatformEnd(Trackdir)> end_of = {})
 {
 	const bool vertical = track == TRACK_LEFT || track == TRACK_RIGHT;
 	const bool lower_or_right = track == TRACK_LOWER || track == TRACK_RIGHT;
@@ -4937,7 +5007,7 @@ static void DrawDiagonalPlatform(TileInfo *ti, Track track)
 		const Trackdir forward = TrackToTrackdir(track); // Screen east or south.
 		const Trackdir td = end == 0 ? ReverseTrackdir(forward) : forward;
 		const DiagDirection exit = TrackdirToExitdir(td);
-		const auto mouth = GetDiagonalPlatformEnd(ti->tile, td);
+		const auto mouth = end_of ? end_of(td) : GetDiagonalPlatformEnd(ti->tile, td);
 		for (int side = 0; side < 2; ++side) {
 			/* See media/baseset/diagonal_platforms.py. Inside and outside meet different
 			 * points of the same diamond edge; the parallel lane uses the opposite bevel. */
@@ -4979,6 +5049,23 @@ static void DrawDiagonalPlatform(TileInfo *ti, Track track)
 			AddSortableSpriteToDraw(sprite, PAL_NONE, *ti, joint, transparent, tip);
 		}
 	}
+}
+
+/** Draw a buried diagonal platform, reusing the surface sprite layout. */
+void DrawBuriedDiagonalPlatform(TileInfo &ti, Track track, int16_t level, const BaseStation &st)
+{
+	TileInfo platform = ti;
+	platform.z = level * TILE_HEIGHT;
+	platform.tileh = SLOPE_FLAT;
+	DrawDiagonalPlatform(&platform, track, [&](Trackdir td) {
+		const DiagDirection exit = TrackdirToExitdir(td);
+		const TileIndex next = TileAddByDiagDir(ti.tile, exit);
+		const auto it = _buried_tracks.find({level, next});
+		if (it == _buried_tracks.end() || it->second.facility != st.index.base()) return DiagonalPlatformEnd::Capped;
+		const Track next_track = TrackdirToTrack(NextTrackdir(td));
+		if (!HasBit(it->second.platform_bits, next_track)) return DiagonalPlatformEnd::Capped;
+		return DiagonalPlatformEnd::Through;
+	});
 }
 
 static void DrawDiagonalRailStation(TileInfo *ti, DrawTileProcParams params)

@@ -579,7 +579,19 @@ uint CopyAreaToBlueprint(TileArea area, Blueprint &blueprint)
 				}
 			}
 			Axis axis = (rail.bits & TRACK_BIT_X) ? Axis::X : Axis::Y;
-			blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, spec});
+			if (rail.platform_bits != 0) {
+				/* Buried diagonal stations keep the occupied half-tracks in platform_bits,
+				 * not in the tile map. Record them in the same format as surface ones. */
+				for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
+					if (!HasBit(rail.bits, track)) continue;
+					blueprint.rail_tracks.push_back({offset, track, railtype});
+					if (HasBit(rail.platform_bits, track)) {
+						blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, spec, track});
+					}
+				}
+			} else {
+				blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, spec});
+			}
 		} else {
 			for (Track track = TRACK_BEGIN; track < TRACK_END; ++track) {
 				if (!HasBit(rail.bits, track)) continue;
@@ -2523,11 +2535,12 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 			TileIndex tile = target_tile(rect.offset);
 			TileIndex end = target_tile(last);
 			StationID join = join_target(rect.station);
+			const Track diagonal = rect.diagonal_track;
 			bool built = BlueprintDoCommand<Commands::BuriedFacility>(state, flags, tile, end, data.underground_level,
-					rect.axis, station_class, station_type, rect.railtype, join, true);
+					rect.axis, station_class, station_type, rect.railtype, join, true, diagonal);
 			if (!built && join != NEW_STATION) {
 				built = BlueprintDoCommand<Commands::BuriedFacility>(state, flags, tile, end, data.underground_level,
-						rect.axis, station_class, station_type, rect.railtype, NEW_STATION, true);
+						rect.axis, station_class, station_type, rect.railtype, NEW_STATION, true, diagonal);
 			}
 			if (built) register_new_station(rect.station, rect.offset);
 			continue;

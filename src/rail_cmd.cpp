@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "object_base.h"
+#include "station_cmd.h"
 #include "newgrf_station.h"
 #include "base_station_base.h"
 #include "blueprint.h"
@@ -5500,7 +5501,13 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 	const RailTypeInfo *rti = GetRailTypeInfo(rt);
 	const auto &base = rti->base_sprites;
 	if (track.facility != UINT16_MAX) {
-		if (auto *st = BaseStation::GetIfValid(StationID{track.facility})) DrawBuriedPlatform(*ti, rt, pieces == TRACK_BIT_X ? Axis::X : Axis::Y, *st, track.style);
+		if (auto *st = BaseStation::GetIfValid(StationID{track.facility})) {
+			if (track.platform_bits != 0) {
+				for (Track t : SetTrackBitIterator(static_cast<TrackBits>(track.platform_bits))) DrawBuriedDiagonalPlatform(*ti, t, track.level, *st);
+			} else {
+				DrawBuriedPlatform(*ti, rt, pieces == TRACK_BIT_X ? Axis::X : Axis::Y, *st, track.style);
+			}
+		}
 	}
 	if (track.signals != 0) {
 		static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,
