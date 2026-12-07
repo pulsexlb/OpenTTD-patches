@@ -497,7 +497,7 @@ uint MultiCommodityFlow::PushFlow(DemandAnnotation &anno, Path *path, uint min_s
  * @param cycle_begin Path to start at.
  * @return Flow along the cycle.
  */
-uint MCF1stPass::FindCycleFlow(const PathVector &path, const Path *cycle_begin)
+uint MultiCommodityFlow::FindCycleFlow(const PathVector &path, const Path *cycle_begin)
 {
 	uint flow = UINT_MAX;
 	const Path *cycle_end = cycle_begin;
@@ -514,7 +514,7 @@ uint MCF1stPass::FindCycleFlow(const PathVector &path, const Path *cycle_begin)
  * @param cycle_begin Part of the cycle to start at.
  * @param flow Flow along the cycle.
  */
-void MCF1stPass::EliminateCycle(PathVector &path, Path *cycle_begin, uint flow)
+void MultiCommodityFlow::EliminateCycle(PathVector &path, Path *cycle_begin, uint flow)
 {
 	Path *cycle_end = cycle_begin;
 	do {
@@ -544,7 +544,7 @@ void MCF1stPass::EliminateCycle(PathVector &path, Path *cycle_begin, uint flow)
  * @param next_id Next node to be checked.
  * @return If any cycles have been found and eliminated.
  */
-bool MCF1stPass::EliminateCycles(PathVector &path, NodeID origin_id, NodeID next_id)
+bool MultiCommodityFlow::EliminateCycles(PathVector &path, NodeID origin_id, NodeID next_id)
 {
 	Path *at_next_pos = path[next_id];
 
@@ -621,7 +621,7 @@ bool MCF1stPass::EliminateCycles(PathVector &path, NodeID origin_id, NodeID next
  * potential cycles.
  * @return If any cycles have been found and eliminated.
  */
-bool MCF1stPass::EliminateCycles()
+bool MultiCommodityFlow::EliminateCycles()
 {
 	bool cycles_found = false;
 	uint16_t size = this->job.Size();
