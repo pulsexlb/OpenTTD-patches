@@ -1895,10 +1895,11 @@ CommandCost CmdBridgeRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t leng
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (remove) {
-			RemoveBridgeRoadStop(st, tile);
-			/* RemoveBridgeRoadStop detaches the index of one station only. */
-			for (TileIndex part = tile + step; area.Contains(part); part += step) {
-				if (GetBridgeRoadStop(part).rs != nullptr) RemoveBridgeRoadStop(st, part);
+			/* Remove only matching stops of this station and type, matching validation. */
+			for (TileIndex part : area) {
+				if (const BridgeRoadStopEntry entry = GetBridgeRoadStop(part); entry.rs != nullptr && entry.type == stop_type && entry.st == st) {
+					RemoveBridgeRoadStop(st, part);
+				}
 			}
 			ZoningMarkDirtyStationCoverageArea(st);
 			st->UpdateVirtCoord();
@@ -2052,6 +2053,76 @@ static CommandCost RemoveBuriedFacility(DoCommandFlags flags, BaseStation *st, i
 		DirtyCompanyInfrastructureWindows(st->owner);
 	}
 	return cost;
+}
+
+void ChangeOwnerOfBuriedRail(Owner old_owner, Owner new_owner)
+{
+	struct AffectedFacility {
+		std::set<int16_t> levels;
+		std::set<uint8_t> specs;
+		std::vector<TileIndex> tiles;
+	};
+	std::map<StationID, AffectedFacility> affected;
+	bool changed = false;
+	Company *old_c = Company::GetIfValid(old_owner);
+	Company *new_c = new_owner != INVALID_OWNER ? Company::GetIfValid(new_owner) : nullptr;
+
+	for (auto it = _buried_tracks.begin(); it != _buried_tracks.end();) {
+		if (it->second.owner == old_owner.base()) {
+			changed = true;
+			if (new_owner == INVALID_OWNER) {
+				if (it->second.facility != UINT16_MAX) {
+					auto &info = affected[StationID{it->second.facility}];
+					info.levels.insert(it->second.level);
+					info.specs.insert(it->second.style >> 8);
+					info.tiles.push_back(it->second.tile);
+				}
+				for (Track tr = TRACK_BEGIN; tr < TRACK_END; ++tr) RemoveBuriedSignalProgram(it->second, tr);
+				it = _buried_tracks.erase(it);
+				continue;
+			}
+			it->second.owner = new_owner.base();
+			if (it->second.facility != UINT16_MAX) {
+				if (old_c != nullptr) old_c->infrastructure.station--;
+				if (new_c != nullptr) new_c->infrastructure.station++;
+			}
+		}
+		++it;
+	}
+
+	for (const auto &[id, info] : affected) {
+		BaseStation *st = BaseStation::GetIfValid(id);
+		if (st == nullptr) continue;
+		Station *station = Station::IsExpected(st) ? Station::From(st) : nullptr;
+		if (station != nullptr) ZoningMarkDirtyStationCoverageArea(station);
+		for (int16_t level : info.levels) {
+			const bool keep_road_level = station != nullptr && HasBuriedRoadStopOnLevel(station, level);
+			if (keep_road_level) st->buried_road_levels.insert(level);
+			else st->buried_road_levels.erase(level);
+			if (!keep_road_level && !HasBuriedRailPlatformOnLevel(st, level)) st->buried_levels.erase(level);
+		}
+		st->buried_level = INT16_MIN;
+		for (int16_t allocated_level : st->buried_levels) {
+			if (!HasBuriedRailPlatformOnLevel(st, allocated_level)) continue;
+			st->buried_level = allocated_level;
+			break;
+		}
+		MakeRailStationAreaSmaller(st);
+		if (st->train_station.IsEmpty()) st->facilities.Reset(StationFacility::Train);
+		for (uint8_t spec : info.specs) DeallocateSpecFromStation(st, spec);
+		for (TileIndex tile : info.tiles) st->rect.AfterRemoveTile(st, tile);
+		if (old_c != nullptr) old_c->infrastructure.station -= info.tiles.size();
+		if (station != nullptr) {
+			RefreshLayeredPlatformLayouts(station, true);
+			station->AfterStationTileSetChange(false, StationType::Rail);
+			ZoningMarkDirtyStationCoverageArea(station);
+		} else {
+			if (!st->IsInUse()) st->delete_ctr = 0;
+			st->UpdateVirtCoord();
+		}
+	}
+
+	if (changed) NotifyBuriedTrackLayoutChange();
 }
 
 CommandCost CmdRemoveBuriedFacility(DoCommandFlags flags, TileIndex tile, int16_t level, bool waypoint, TileIndex end, bool keep_rail, Track diagonal_track)

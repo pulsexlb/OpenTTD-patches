@@ -222,9 +222,10 @@ class PassengerServices {
 		std::vector<size_t> routes;
 	};
 	const Connection *FindConnection(StationID from, StationID to, bool interchange_only, bool held = false, Query *query = nullptr) const;
+	bool isolated = false;
 public:
-	explicit PassengerServices(PassengerSeatInventory *inventory = nullptr);
-	PassengerServices(PassengerSeatInventory &inventory, const PassengerServices &forecast) : inventory(&inventory), timetable(forecast.timetable) {}
+	explicit PassengerServices(PassengerSeatInventory *inventory = nullptr, bool isolated = false);
+	PassengerServices(PassengerSeatInventory &inventory, const PassengerServices &forecast) : inventory(&inventory), timetable(forecast.timetable), isolated(forecast.isolated) {}
 	static void ClearTickTimetable(); ///< Drop the per-tick forecast snapshot after an order/timetable edit.
 	static std::optional<int64_t> DepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit);
 	bool SelectedRouteIsFull(StationID from, StationID to, bool interchange, PassengerSeatInventory &seats, bool held = false) const;
@@ -310,7 +311,7 @@ bool IsPassengerBoardingAt(const Vehicle &vehicle, StationID station);
 bool PassengerLoadingOpen(const Vehicle &vehicle);
 void RequestOnwardPassengerSale(Station &station);
 void ReleaseMissedPassengerTickets(const Vehicle &train, StationID station);
-void CancelSkippedPassengerCalls(const Vehicle &train, VehicleOrderID next);
+void CancelSkippedPassengerCalls(const Vehicle &train, VehicleOrderID next, bool skip_current = false);
 bool CanBoardPassengerBus(const Vehicle &vehicle, const PassengerTicket &plan, CargoType cargo, bool final_stop);
 bool CanContinuePassengerLeg(const Vehicle &vehicle, StationID alight, CargoType cargo);
 #endif

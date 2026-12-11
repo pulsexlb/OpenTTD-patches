@@ -9,6 +9,7 @@
 
 #include "stdafx.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "viewport_func.h"
 #include "external_city.h"
 #include "company_cmd.h"
@@ -364,18 +365,9 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 	 * the client. This is needed as it needs to know whether "you" really
 	 * are the current local company. */
 	AutoRestoreBackup cur_company(_current_company, old_owner);
-	for (auto it = _buried_tracks.begin(); it != _buried_tracks.end();) {
-		if (it->second.owner == old_owner.base()) {
-			if (new_owner == INVALID_OWNER) {
-				for (Track tr = TRACK_BEGIN; tr < TRACK_END; ++tr) RemoveBuriedSignalProgram(it->second, tr);
-				it = _buried_tracks.erase(it);
-				continue;
-			}
-			it->second.owner = new_owner.base();
-		}
-		++it;
-	}
-	if (!_buried_tracks.empty() || new_owner == INVALID_OWNER) MarkAllViewportMapLandscapesDirty();
+	ChangeOwnerOfBuriedRail(old_owner, new_owner);
+	ChangeOwnerOfBuriedRoads(old_owner, new_owner);
+	if (!_buried_tracks.empty() || !_buried_roads.empty() || new_owner == INVALID_OWNER) MarkAllViewportMapLandscapesDirty();
 	/* In all cases, make spectators of clients connected to that company */
 	if (_networking) NetworkClientsToSpectators(old_owner);
 	if (old_owner == _local_company) {

@@ -56,6 +56,7 @@ protected:
 		company->avail_railtypes.Set(RAILTYPE_RAIL);
 		company->avail_roadtypes.Set(ROADTYPE_ROAD);
 		Town::Create(TileXY(32, 32));
+		RebuildStationKdtree();
 		RebuildTownKdtree();
 		if (StationClass::GetClassCount() == 0) StationClass::Reset();
 		if (RoadStopClass::GetClassCount() == 0) RoadStopClass::Reset();

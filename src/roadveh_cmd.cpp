@@ -97,13 +97,13 @@ static bool RoadVehMayUseTile(const RoadVehicle *v)
  * stop on `level` reacts, exactly where VehicleEnterTile_Station() does on the surface.
  * Called both when a tile is entered and on every frame spent on it.
  */
-static VehicleEnterTileStates RoadVehicleEnterTile(RoadVehicle *v, TileIndex tile, int x, int y, int16_t level, bool map_tile = true)
+static VehicleEnterTileStates RoadVehicleEnterTile(RoadVehicle *v, TileIndex tile, int x, int y, int16_t level, bool map_tile = true, bool entering_tile = false)
 {
 	/* An object tile has no vehicle callback of its own; the portal mouth on it is driven like a buried tile. */
 	if (map_tile && !IsTileType(tile, TileType::Object)) return VehicleEnterTile(v, tile, x, y);
 	/* The caller sets the frame to the first one on the new tile after this call, as on the surface. */
 	const uint old_frame = v->frame;
-	v->frame = 0;
+	if (entering_tile) v->frame = 0;
 	/* The same moment and conditions as VehicleEnterTile_Station() on the surface. */
 	if (v->IsFrontEngine() && v->state < RVSB_IN_ROAD_STOP && !IsReversingRoadTrackdir((Trackdir)v->state) && v->frame == 0) {
 		RoadStop *rs = GetBuriedRoadStop(tile, level);
@@ -487,9 +487,14 @@ CommandCost CmdTurnRoadVeh(DoCommandFlags flags, VehicleID veh_id)
 		return CMD_ERROR;
 	}
 
-	if (IsOneWayRoadTile(v->tile)) return CMD_ERROR;
+	if (v->buried_level != INT16_MIN) {
+		const auto road = FindBuriedRoadTile(v->buried_level, v->tile);
+		if (road != _buried_roads.end() && road->second.one_way.Any()) return CMD_ERROR;
+	} else {
+		if (IsOneWayRoadTile(v->tile)) return CMD_ERROR;
 
-	if (IsTileType(v->tile, TileType::TunnelBridge) && DirToDiagDir(v->direction) == GetTunnelBridgeDirection(v->tile)) return CMD_ERROR;
+		if (IsTileType(v->tile, TileType::TunnelBridge) && DirToDiagDir(v->direction) == GetTunnelBridgeDirection(v->tile)) return CMD_ERROR;
+	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		v->reverse_ctr = 180;
@@ -2150,9 +2155,13 @@ again:
 			}
 		}
 
-		const uint8_t state_before_enter = v->state;
-		auto vets = RoadVehicleEnterTile(v, tile, x, y, tile_level, tile_level == INT16_MIN);
-		const uint8_t state_after_enter = v->state;
+			const uint8_t state_before_enter = v->state;
+			const bool leaving_buried_stop = tile_level != INT16_MIN && v->buried_level != INT16_MIN &&
+					v->state >= RVSB_IN_ROAD_STOP && tile != v->tile;
+			if (leaving_buried_stop) v->state = static_cast<uint8_t>(dir);
+			auto vets = RoadVehicleEnterTile(v, tile, x, y, tile_level, tile_level == INT16_MIN, true);
+			const uint8_t state_after_enter = v->state;
+			if (leaving_buried_stop) v->state = state_before_enter;
 		if (vets.Test(VehicleEnterTileState::CannotEnter)) {
 			if (tile_level != INT16_MIN || !IsTileType(tile, TileType::TunnelBridge)) {
 				v->cur_speed = 0;

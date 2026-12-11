@@ -11,6 +11,8 @@
 #include "mcf_incremental.h"
 #include <algorithm>
 #include <limits>
+#include <mutex>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -292,6 +294,7 @@ uint32_t ResolveWorkerCount(size_t active_sources, const MCFIncrementalConfig &c
 #endif
 }
 
+static std::mutex _incremental_mcf_mutex;
 static bool _incremental_mcf_enabled = false;
 static MCFIncrementalConfig _incremental_mcf_config{};
 
@@ -299,24 +302,34 @@ static MCFIncrementalConfig _incremental_mcf_config{};
 
 void SetIncrementalMCFEnabled(bool enabled, MCFIncrementalConfig config)
 {
+	std::lock_guard<std::mutex> lock(_incremental_mcf_mutex);
 	_incremental_mcf_enabled = enabled;
 	_incremental_mcf_config = config;
 }
 
 bool IsIncrementalMCFEnabled()
 {
+	std::lock_guard<std::mutex> lock(_incremental_mcf_mutex);
 	return _incremental_mcf_enabled;
 }
 
 MCFIncrementalConfig GetIncrementalMCFConfig()
 {
+	std::lock_guard<std::mutex> lock(_incremental_mcf_mutex);
 	return _incremental_mcf_config;
 }
 
 void MCFFirstPassSelector::Run(LinkGraphJob &job) const
 {
-	if (_incremental_mcf_enabled) {
-		MCFIncrementalPass pass(job, _incremental_mcf_config);
+	bool enabled = false;
+	MCFIncrementalConfig cfg{};
+	{
+		std::lock_guard<std::mutex> lock(_incremental_mcf_mutex);
+		enabled = _incremental_mcf_enabled;
+		cfg = _incremental_mcf_config;
+	}
+	if (enabled) {
+		MCFIncrementalPass pass(job, cfg);
 	} else {
 		MCF1stPass pass(job);
 	}
@@ -383,6 +396,15 @@ MCFIncrementalPass::MCFIncrementalPass(LinkGraphJob &job, MCFIncrementalConfig c
 		} else {
 			std::vector<std::thread> workers;
 			workers.reserve(num_workers - 1);
+			struct ThreadJoinGuard {
+				std::vector<std::thread> &threads;
+				~ThreadJoinGuard()
+				{
+					for (std::thread &t : this->threads) {
+						if (t.joinable()) t.join();
+					}
+				}
+			} join_guard{workers};
 
 			auto run_slice = [&](size_t begin_slot, size_t end_slot, std::vector<uint64_t> &dist_buf, std::vector<MarginalQueueItem> &heap_buf) {
 				for (size_t slot = begin_slot; slot < end_slot && !job.IsJobAborted(); ++slot) {
@@ -391,22 +413,29 @@ MCFIncrementalPass::MCFIncrementalPass(LinkGraphJob &job, MCFIncrementalConfig c
 			};
 
 			const size_t chunk = (num_active + num_workers - 1) / num_workers;
+			size_t inline_tail_begin = num_active;
 			for (uint32_t w = 1; w < num_workers; ++w) {
 				const size_t begin_slot = w * chunk;
 				if (begin_slot >= num_active) break;
 				const size_t end_slot = std::min(num_active, begin_slot + chunk);
-				workers.emplace_back([&, begin_slot, end_slot, size]() {
-					std::vector<uint64_t> local_dist(size);
-					std::vector<MarginalQueueItem> local_heap;
-					local_heap.reserve(static_cast<size_t>(size) * 2);
-					run_slice(begin_slot, end_slot, local_dist, local_heap);
-				});
+				try {
+					workers.emplace_back([&, begin_slot, end_slot, size]() {
+						std::vector<uint64_t> local_dist(size);
+						std::vector<MarginalQueueItem> local_heap;
+						local_heap.reserve(static_cast<size_t>(size) * 2);
+						run_slice(begin_slot, end_slot, local_dist, local_heap);
+					});
+				} catch (const std::system_error &) {
+					inline_tail_begin = begin_slot;
+					break;
+				}
 			}
 
-			/* Main thread processes slice 0. */
+			/* Main thread processes slice 0, plus any tail slices if worker creation failed. */
 			run_slice(0, std::min(num_active, chunk), main_dist, main_heap);
-
-			for (std::thread &t : workers) t.join();
+			if (inline_tail_begin < num_active) {
+				run_slice(inline_tail_begin, num_active, main_dist, main_heap);
+			}
 		}
 
 		if (job.IsJobAborted()) break;

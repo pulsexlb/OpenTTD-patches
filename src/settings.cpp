@@ -23,6 +23,7 @@
 
 #include "stdafx.h"
 #include "currency_func.h"
+#include "passenger_journey.h"
 #include "network/network.h"
 #include "network/network_func.h"
 #include "network/core/config.h"
@@ -1932,6 +1933,7 @@ CommandCost CmdChangeSetting(DoCommandFlags flags, const std::string &name, int3
 				st->passenger_routes.clear();
 				st->next_passenger_sale = 0;
 			}
+			PassengerServices::ClearTickTimetable();
 			if (previous.second && !current.second) {
 				for (CargoPacket *packet : CargoPacket::Iterate()) {
 					if (packet->ticket != PassengerTicket{}) packet->SetPassengerTicket({});

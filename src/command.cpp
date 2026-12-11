@@ -15,6 +15,7 @@
 #include "command_settings_type.h"
 #include "command_table.h"
 #include "blueprint.h"
+#include "passenger_journey.h"
 #include "network/network_type.h"
 #include "network/network.h"
 #include "genworld.h"
@@ -700,6 +701,7 @@ CommandCost DoCommandPInternal(Commands cmd, TileIndex tile, const CommandPayloa
 	 * Running a GUI estimate must never discard the simulation's itineraries. */
 	if (res2.Succeeded() && (command.type == CommandType::RouteManagement || command.type == CommandType::VehicleManagement)) {
 		for (Station *station : Station::Iterate()) station->passenger_routes.clear();
+		PassengerServices::ClearTickTimetable();
 	}
 
 	if (cmd == Commands::CompanyControl) {

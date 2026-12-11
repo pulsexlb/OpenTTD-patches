@@ -116,9 +116,15 @@ std::vector<PassengerQueryFareSegment> CaptureRouteFare(const Snapshot &snapshot
 		const auto &calls = forecasts[leg.start.carrier].calls;
 		const Call &from = calls[leg.start.call], &to = calls[leg.end];
 		if (snapshot.price_routes && from.jumps != to.jumps) return {};
-		const uint length = snapshot.price_routes && !plan.mileage.empty() ?
-				ClampTo<uint>((to.order < from.order ? plan.mileage.back() : 0) + plan.mileage[to.order] - plan.mileage[from.order]) :
-				std::max(1U, FareDistance(snapshot.terminals.at(from.station), snapshot.terminals.at(to.station)));
+		uint length = 1;
+		if (snapshot.price_routes && !plan.mileage.empty()) {
+			length = ClampTo<uint>((to.order < from.order ? plan.mileage.back() : 0) + plan.mileage[to.order] - plan.mileage[from.order]);
+		} else {
+			const auto from_it = snapshot.terminals.find(from.station);
+			const auto to_it = snapshot.terminals.find(to.station);
+			if (from_it == snapshot.terminals.end() || to_it == snapshot.terminals.end()) return {};
+			length = std::max(1U, FareDistance(from_it->second, to_it->second));
+		}
 		const bool measured = to.unmeasured_travel_steps == from.unmeasured_travel_steps && to.travel_time_cum > from.travel_time_cum;
 		const uint64_t travel_time = measured ? static_cast<uint64_t>(to.travel_time_cum - from.travel_time_cum) :
 				uint64_t(length) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
@@ -183,7 +189,7 @@ PassengerQueryLeg MakeQueryLeg(const Snapshot &snapshot, const std::vector<Forec
 	PassengerQueryLeg result{unit.id, a.station, b.station, a.number, leg.departure, leg.arrival, seats, unit.bus, calls[leg.end - 1].number, estimated};
 	StationID last = a.station;
 	for (size_t i = leg.start.call + 1; i < leg.end; i++) {
-		if (!Station::IsValidID(calls[i].station) || calls[i].station == last) continue;
+		if (!snapshot.terminals.contains(calls[i].station) || calls[i].station == last) continue;
 		result.via.push_back(calls[i].station);
 		last = calls[i].station;
 	}
@@ -449,7 +455,8 @@ PassengerQueryResult FindRoutes(const Snapshot &snapshot, const std::vector<Fore
 		if (root != 0) {
 			const auto &current = best.at({incoming.station, incoming.rides});
 			if (current[0] != root && current[1] != root) continue;
-			if (snapshot.terminals.at(incoming.station).external) continue;
+			const auto term = snapshot.terminals.find(incoming.station);
+			if (term == snapshot.terminals.end() || term->second.external) continue;
 		}
 		outside_forecast |= uncertain_stops.contains(incoming.station);
 		const auto candidates = stops.find(incoming.station);

@@ -18,6 +18,7 @@
 #include "../station_base.h"
 #include "../waypoint_base.h"
 #include "../underground_rail.h"
+#include "../underground_road.h"
 #include "../settings_func.h"
 #include "../strings_func.h"
 #include "../network/network.h"
@@ -45,6 +46,12 @@ void AfterLoadCompanyStats()
 		}
 	}
 
+	for (const auto &[key, road] : _buried_roads) {
+		if (road.facility != UINT16_MAX) {
+			if (auto *owner = Company::GetIfValid(CompanyID{road.owner})) owner->infrastructure.station++;
+		}
+	}
+
 	for (const Waypoint *wp : Waypoint::Iterate()) {
 		if (auto *owner = Company::GetIfValid(wp->owner)) owner->infrastructure.station += wp->bridge_waypoint_tiles.size();
 	}
@@ -53,6 +60,9 @@ void AfterLoadCompanyStats()
 	for (const Station *st : Station::Iterate()) {
 		if (st->platform_bridge != INVALID_TILE && Company::IsValidID(st->owner)) {
 			Company::Get(st->owner)->infrastructure.station += st->bridge_platform_tiles.size();
+		}
+		if (!st->bridge_road_stop_tiles.empty() && Company::IsValidID(st->owner)) {
+			Company::Get(st->owner)->infrastructure.station += st->bridge_road_stop_tiles.size();
 		}
 		if (st->facilities.Test(StationFacility::Airport) && Company::IsValidID(st->owner)) {
 			Company::Get(st->owner)->infrastructure.airport++;

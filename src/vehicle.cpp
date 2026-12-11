@@ -1224,7 +1224,7 @@ void Vehicle::PreDestructor()
 		}
 	}
 
-	if (this->type == VehicleType::Train && this->IsPrimaryVehicle()) {
+	if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) && this->IsPrimaryVehicle()) {
 		for (CargoPacket *packet : CargoPacket::Iterate()) {
 			if (packet->ticket.train == this->index) packet->SetPassengerTicket({});
 		}
@@ -1270,8 +1270,8 @@ void Vehicle::PreDestructor()
 
 	if (this->type == VehicleType::Aircraft && this->IsPrimaryVehicle()) {
 		Aircraft *a = Aircraft::From(this);
-		ReleaseAircraftTaxiPath(a, false);
 		ReleaseAircraftRunway(a);
+		ReleaseAircraftTaxiPath(a, false);
 	}
 
 
@@ -4111,7 +4111,9 @@ void Vehicle::RemoveFromLoadingQueues()
  */
 void Vehicle::LeaveStation()
 {
-	if (this->type == VehicleType::Train) ReleaseMissedPassengerTickets(*this, this->last_station_visited);
+	if (this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) {
+		ReleaseMissedPassengerTickets(*this, this->last_station_visited);
+	}
 	if (this->type == VehicleType::Road && RoadVehicle::From(this)->IsBus() &&
 			_settings_game.linkgraph.passenger_ticketing && this->cur_real_order_index < this->GetNumOrders()) {
 		Order *call = this->GetOrder(this->cur_real_order_index);

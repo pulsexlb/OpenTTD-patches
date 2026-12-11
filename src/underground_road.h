@@ -120,6 +120,8 @@ uint64_t GetBuriedRoadLayoutGeneration();
 
 /** Rebuild per-station buried stop bookkeeping after loading a savegame. */
 void RebuildBuriedRoadFacilities();
+/** Transfer or remove buried roads and buried road stops on company takeover or bankruptcy. */
+void ChangeOwnerOfBuriedRoads(Owner old_owner, Owner new_owner);
 
 /* ---- Vehicle side: a buried tile has no map tile, these replace the map lookups. ---- */
 

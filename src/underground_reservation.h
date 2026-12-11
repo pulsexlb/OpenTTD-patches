@@ -530,9 +530,9 @@ public:
 		const auto front = std::find_if(std::make_reverse_iterator(end), std::make_reverse_iterator(begin), [=](const auto &step) {
 			return (!match_direction || step.direction == motion) && step.MatchesPosition(head, z);
 		});
-		if (front == std::make_reverse_iterator(begin)) return false;
-		const auto nose = front.base() == end ? end : std::next(front.base());
-		std::vector<UndergroundRouteStep> footprint(begin, nose);
+			if (front == std::make_reverse_iterator(begin)) return false;
+			const auto nose = front.base();
+			std::vector<UndergroundRouteStep> footprint(begin, nose);
 		std::reverse(footprint.begin(), footprint.end());
 		for (auto &piece : footprint) {
 			piece.direction = ReverseTrackdir(piece.direction);

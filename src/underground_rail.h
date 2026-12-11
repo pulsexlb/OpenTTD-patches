@@ -172,6 +172,7 @@ bool ReplanBlockedUndergroundSignal(const Train *train);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
 TileIndex FindLaidTunnelAt(TileIndex tile, int level);
 void NotifyBuriedTrackLayoutChange();
+void ChangeOwnerOfBuriedRail(Owner old_owner, Owner new_owner);
 void MigrateLegacyRailTunnels(bool during_load = true);
 void RemoveUnfinishedPortal(TileIndex tile);
 struct TileInfo;

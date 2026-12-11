@@ -354,8 +354,8 @@ void CheckCaches(bool force_check, std::function<void(std::string_view)> log, Ch
 
 	if (flags & CHECK_CACHE_GENERAL) {
 		/* Strict checking of the road stop cache entries */
-		for (const RoadStop *rs : RoadStop::Iterate()) {
-			if (rs->IsDeckStop() || IsBayRoadStopTile(rs->xy)) continue;
+			for (const RoadStop *rs : RoadStop::Iterate()) {
+				if (rs->IsBuried() || rs->IsDeckStop() || IsBayRoadStopTile(rs->xy)) continue;
 
 			rs->GetEntry(DiagDirection::NE).CheckIntegrity(rs);
 			rs->GetEntry(DiagDirection::NW).CheckIntegrity(rs);

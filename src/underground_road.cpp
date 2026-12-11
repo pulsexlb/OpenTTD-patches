@@ -1010,16 +1010,20 @@ CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex 
 	}
 
 	CommandCost cost(ExpensesType::Construction);
+	CommandCost first_error = CMD_ERROR;
+	bool any = false;
 	for (TileIndex tile : tiles) {
 		auto ret = BuriedRoadStationAt(flags, tile, level, kind, rt, stop_type, dir, remove, area, join, statspec);
 		if (ret.Failed()) {
-			if (flags.Test(DoCommandFlag::Execute) || tile == tiles.front()) return ret;
-			/* Removal continues past tiles that hold no stop. */
 			if (!remove) return ret;
+			if (!first_error.Failed() || first_error.GetErrorMessage() == INVALID_STRING_ID) first_error = ret;
+			/* Removal continues past tiles that hold no stop. */
 			continue;
 		}
+		any = true;
 		cost.AddCost(ret.GetCost());
 	}
+	if (!any) return first_error;
 	if (flags.Test(DoCommandFlag::Execute)) NotifyBuriedRoadLayoutChange();
 	return cost;
 }
@@ -1133,4 +1137,66 @@ StationID GetBuriedRoadStationAt(TileIndex tile, int level)
 	if (road == _buried_roads.end() || road->second.stop_kind == 0 || road->second.facility == UINT16_MAX) return StationID::Invalid();
 	if (!Station::IsValidID(StationID{road->second.facility})) return StationID::Invalid();
 	return StationID{road->second.facility};
+}
+
+void ChangeOwnerOfBuriedRoads(Owner old_owner, Owner new_owner)
+{
+	std::map<StationID, std::set<int16_t>> affected;
+	bool changed = false;
+	Company *old_c = Company::GetIfValid(old_owner);
+	Company *new_c = new_owner != INVALID_OWNER ? Company::GetIfValid(new_owner) : nullptr;
+
+	for (auto it = _buried_roads.begin(); it != _buried_roads.end();) {
+		if (it->second.owner == old_owner.base()) {
+			changed = true;
+			if (new_owner == INVALID_OWNER) {
+				if (it->second.facility != UINT16_MAX) {
+					Station *st = Station::GetIfValid(StationID{it->second.facility});
+					RoadStop *rs = it->second.stop != UINT16_MAX ? RoadStop::GetIfValid(RoadStopID{it->second.stop}) : nullptr;
+					if (st != nullptr && rs != nullptr) {
+						const bool is_truck = it->second.stop_type == static_cast<uint8_t>(RoadStopType::Truck);
+						RoadStop **primary = is_truck ? &st->truck_stops : &st->bus_stops;
+						TileArea *area = is_truck ? &st->truck_station : &st->bus_station;
+						RoadStop **slot = primary;
+						while (*slot != nullptr && *slot != rs) slot = &(*slot)->next;
+						if (*slot == rs) *slot = rs->next;
+						area->Clear();
+						for (const RoadStop *left = *primary; left != nullptr; left = left->next) area->Add(left->xy);
+						st->facilities.Reset(is_truck ? StationFacility::TruckStop : StationFacility::BusStop);
+						if (*primary != nullptr) st->facilities.Set(is_truck ? StationFacility::TruckStop : StationFacility::BusStop);
+						st->rect.AfterRemoveTile(st, it->second.tile);
+						if (old_c != nullptr) old_c->infrastructure.station--;
+						if (rs->IsDriveThroughStop()) rs->ClearDriveThrough();
+						delete rs;
+						affected[st->index].insert(it->second.level);
+					}
+				}
+				it = _buried_roads.erase(it);
+				continue;
+			}
+			it->second.owner = new_owner.base();
+			if (it->second.facility != UINT16_MAX) {
+				if (old_c != nullptr) old_c->infrastructure.station--;
+				if (new_c != nullptr) new_c->infrastructure.station++;
+			}
+		}
+		++it;
+	}
+
+	for (const auto &[id, levels] : affected) {
+		Station *st = Station::GetIfValid(id);
+		if (st == nullptr) continue;
+		for (int16_t z : levels) {
+			if (!StationHasBuriedFacilityAt(st, z)) {
+				st->buried_road_levels.erase(z);
+				st->buried_levels.erase(z);
+			}
+		}
+		st->buried_level = st->buried_levels.empty() ? INT16_MIN : *st->buried_levels.begin();
+		if (!st->IsInUse()) st->delete_ctr = 0;
+		ZoningMarkDirtyStationCoverageArea(st);
+		st->UpdateVirtCoord();
+	}
+
+	if (changed) NotifyBuriedRoadLayoutChange();
 }

@@ -283,17 +283,23 @@ void AfterLoadRoadStops()
 		rs->GetEntry(DiagDirection::NE).Rebuild(rs);
 		rs->GetEntry(DiagDirection::NW).Rebuild(rs);
 	}
-	/* Buried drive-through stops have no surface tile to run Entry::Rebuild()
-	 * over, but a vehicle saved mid-stop still carries the stop state and will
-	 * call Leave() on the entry. Recover the occupancy from the vehicles so the
-	 * leave does not underflow a freshly zeroed entry. */
+	/* Buried and bridge-deck drive-through stops have no surface tile to run
+	 * Entry::Rebuild() over, but a vehicle saved mid-stop still carries the
+	 * stop state and will call Leave() on the entry. Recover the occupancy from
+	 * the vehicles so the leave does not underflow a freshly zeroed entry. */
 	for (RoadStop *rs : RoadStop::Iterate()) {
-		if (!rs->IsBuried() || !rs->IsDriveThroughStop()) continue;
+		if ((!rs->IsBuried() && !rs->IsDeckStop()) || !rs->IsDriveThroughStop()) continue;
 		if (!rs->status.Test(RoadStop::RoadStopStatusFlag::BaseEntry)) continue;
 		rs->GetEntry(DiagDirection::NE).AdjustOccupation(-static_cast<int>(rs->GetEntry(DiagDirection::NE).GetOccupied()));
 		rs->GetEntry(DiagDirection::NW).AdjustOccupation(-static_cast<int>(rs->GetEntry(DiagDirection::NW).GetOccupied()));
 		for (const RoadVehicle *rv : RoadVehicle::Iterate()) {
-			if (!rv->IsPrimaryVehicle() || !IsInsideMM(rv->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END)) continue;
+			if (!rv->IsPrimaryVehicle() || rv->vehstatus.Test(VehState::Crashed)) continue;
+			if (rs->IsBuried()) {
+				if (!IsInsideMM(rv->state, RVSB_IN_DT_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END)) continue;
+			} else {
+				if (rv->state != RVSB_WORMHOLE) continue;
+				if (!rv->current_order.IsAnyLoadingType() && !rv->current_order.IsType(OT_LEAVESTATION)) continue;
+			}
 			if (GetRoadStopForVehicle(rv) != rs) continue;
 			rs->GetEntry(rv).AdjustOccupation(static_cast<int>(rv->gcache.cached_total_length));
 		}

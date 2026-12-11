@@ -466,6 +466,8 @@ void RoadStop::Entry::Rebuild(const RoadStop *rs, int side)
 	for (TileIndex tile = rs->xy; IsDriveThroughRoadStopContinuation(rs->xy, tile); tile += offset) {
 		this->length += TILE_SIZE;
 		for (const RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {
+			/* Ignore buried vehicles directly underneath a surface stop. */
+			if (rv->buried_level != INT16_MIN) continue;
 			/* Not a RV or not in the right direction or crashed :( */
 			DiagDirection diag_dir = DirToDiagDir(rv->direction);
 			if (rv->overtaking != 0) diag_dir = ReverseDiagDir(diag_dir);

@@ -3607,6 +3607,14 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintSignal &sig : bp.signals) {
 		if (!tile_valid(sig.offset)) continue;
 		TileIndex tile = target_tile(sig.offset);
+		if (buried_target(tile)) {
+			auto it = FindBuriedTile(data.underground_level, tile);
+			if (it == _buried_tracks.end() || it->second.owner != _current_company.base()) continue;
+			if ((it->second.signals & TrackToTrackdirBits(sig.track)) == TRACKDIR_BIT_NONE) continue;
+			BlueprintDoCommand<Commands::BuriedSignal>(state, flags, tile, tile, data.underground_level, sig.track,
+					to_underlying(sig.type), to_underlying(sig.variant), 1, true, 0, false, SignalDragFlags{});
+			continue;
+		}
 		if (!HasSignalOnTrack(tile, sig.track) || !IsTileOwner(tile, _current_company)) continue;
 		BlueprintDoCommand<CMD_REMOVE_SINGLE_SIGNAL>(state, flags, tile, sig.track, RemoveSignalFlags{});
 	}

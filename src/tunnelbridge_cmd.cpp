@@ -5360,16 +5360,15 @@ static void ChangeTileOwner_TunnelBridge(TileIndex tile, Owner old_owner, Owner 
 		/* Only execute this for one of the two ends */
 		SubtractRoadTunnelBridgeInfrastructure(tile, other_end);
 
-		/* Road stops on the deck change hands with the bridge. */
-		if (new_owner != INVALID_OWNER) {
-			const TileIndexDiff delta = TileOffsByDiagDir(GetTunnelBridgeDirection(tile));
-			for (TileIndex part = tile + delta; part != other_end; part += delta) {
-				if (BridgeRoadStopEntry entry = GetBridgeRoadStop(part); entry.rs != nullptr && entry.st->owner == old_owner) {
+		/* Road stops on the deck change hands with the bridge, or are removed on bankruptcy. */
+		const TileIndexDiff delta = TileOffsByDiagDir(GetTunnelBridgeDirection(tile));
+		for (TileIndex part = tile + delta; part != other_end; part += delta) {
+			if (BridgeRoadStopEntry entry = GetBridgeRoadStop(part); entry.rs != nullptr && entry.rs->deck_ramp == tile && entry.st->owner == old_owner) {
+				if (new_owner == INVALID_OWNER) {
+					RemoveBridgeRoadStop(entry.st, part);
+				} else {
 					Company::Get(old_owner)->infrastructure.station--;
 					Company::Get(new_owner)->infrastructure.station++;
-					entry.st->IndexBridgeRoadStop(false);
-					entry.st->owner = new_owner;
-					entry.st->IndexBridgeRoadStop(true);
 				}
 			}
 		}

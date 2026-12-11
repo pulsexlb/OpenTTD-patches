@@ -2748,8 +2748,9 @@ CommandCost CmdSkipToOrder(DoCommandFlags flags, VehicleID veh_id, VehicleOrderI
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		const OrderListID selected_list = v->orders->index;
-		CancelSkippedPassengerCalls(*v, sel_ord);
-		if (v->current_order.IsAnyLoadingType()) v->LeaveStation();
+		const bool was_loading = v->current_order.IsAnyLoadingType();
+		if (was_loading) v->LeaveStation();
+		CancelSkippedPassengerCalls(*v, sel_ord, was_loading);
 		if (v->current_order.IsType(OT_WAITING)) v->HandleWaiting(true);
 
 		if (v->type == VehicleType::Train) {

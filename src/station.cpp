@@ -17,6 +17,7 @@
 #include "roadveh.h"
 #include "train.h"
 #include "station_func.h"
+#include "passenger_journey.h"
 #include "viewport_func.h"
 #include "viewport_kdtree.h"
 #include "date_func.h"
@@ -380,6 +381,7 @@ Station::~Station()
 		}
 	}
 	this->bridge_road_stop_tiles.clear();
+	PassengerServices::ClearTickTimetable();
 
 	/* End the station stops of the vehicles still listed here. The list is
 	 * detached first: LeaveStation() removes the vehicle from the station named

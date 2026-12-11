@@ -109,9 +109,14 @@ void InvalidateAircraftJunctionGeometry(const Station *st)
 	for (auto it = _aircraft_junction_requests.begin(); it != _aircraft_junction_requests.end();) {
 		Aircraft *v = it->second;
 		++it;
-		if ((IsTaxiTile(v->tile) && GetStationIndex(v->tile) == st->index) ||
-				(!v->junction_request_regions.empty() && IsTaxiTile(v->junction_request_regions.front()) &&
-				GetStationIndex(v->junction_request_regions.front()) == st->index)) CancelAircraftJunctionRequest(v);
+		const bool touches_station = (IsTaxiTile(v->tile) && GetStationIndex(v->tile) == st->index) ||
+				std::any_of(v->junction_request_regions.begin(), v->junction_request_regions.end(), [&](TileIndex tile) {
+					return !IsTaxiTile(tile) || GetStationIndex(tile) == st->index;
+				}) ||
+				std::any_of(v->junction_requests.begin(), v->junction_requests.end(), [&](const AircraftJunctionAction &action) {
+					return !IsTaxiTile(action.junction) || GetStationIndex(action.junction) == st->index;
+				});
+		if (touches_station) CancelAircraftJunctionRequest(v);
 	}
 	_aircraft_junction_geometry.erase(st->index);
 }
@@ -340,7 +345,7 @@ static AircraftTaxiBlock CheckAircraftAssociatedTrack(const Aircraft *v, TileInd
 	}
 	auto runway = _aircraft_runway_owners.find(neighbour);
 	if (IsRunway(neighbour) && GetReservationAsRunway(neighbour) &&
-			(runway == _aircraft_runway_owners.end() || runway->second != v->index)) {
+			(runway == _aircraft_runway_owners.end() || v == nullptr || runway->second != v->index)) {
 		 
 		return AircraftTaxiBlock::Protected;
 	}
@@ -1810,6 +1815,31 @@ void ReleaseAircraftRunway(Aircraft *v)
 		for (const auto &[tile, owner] : _aircraft_runway_owners) { if (owner == v->index) tiles.insert(tile); }
 	}
 	ReleaseAircraftRunwayTiles(v, tiles);
+	if (!v->junction_actions.empty() && !tiles.empty()) {
+		bool pruned = false;
+		for (auto it = v->junction_actions.begin(); it != v->junction_actions.end();) {
+			if (!tiles.contains(it->junction)) {
+				++it;
+				continue;
+			}
+			const bool in_reserved = std::any_of(v->reserved_path.begin(), v->reserved_path.end(), [&](const auto &record) {
+				AircraftJunctionAction physical;
+				AddAircraftJunctionTrack(physical, record.tile, record.tracks);
+				return AircraftJunctionActionsConflict(*it, physical);
+			});
+			const bool in_planned = std::any_of(v->planned_path.begin(), v->planned_path.end(), [&](const auto &step) {
+				return step.tile == it->junction;
+			});
+			if (!in_reserved && !in_planned) {
+				it = v->junction_actions.erase(it);
+				pruned = true;
+			} else {
+				if (in_reserved) it->entered = true;
+				++it;
+			}
+		}
+		if (pruned) SyncAircraftJunctionRecords(v);
+	}
 	if (v->junction_legacy) {
 		RefreshAircraftLegacyJunctionFootprint(v);
 		if (v->reserved_path.empty() && (v->IsAircraftFlying() || v->planned_path.empty())) FinishAircraftLegacyJunctionAction(v);

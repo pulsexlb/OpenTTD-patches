@@ -5562,8 +5562,12 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 			/* A physical swap must not move a wagon off a curve or a grade. */
 			const bool flip = !during_split && !consist->IsDrivingBackwards() && !moving_back->CanLeadTrain() &&
 					_settings_game.difficulty.train_flip_reverse_allowed != TrainFlipReversingAllowed::None && CanRestoreBuriedCab(consist);
-			if (consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) FreeTrainTrackReservation(consist);
-			if (flip) AdvanceWagonsBeforeSwap(moving_front);
+				const auto reverse_claim = _underground_reservations.Claims().find(consist->index);
+				if ((consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) ||
+						(reverse_claim != _underground_reservations.Claims().end() && reverse_claim->second.joined_exit != INVALID_TILE)) {
+					FreeTrainTrackReservation(consist);
+				}
+				if (flip) AdvanceWagonsBeforeSwap(moving_front);
 			const auto piece = GetTrainBuriedPosition(moving_front);
 			if (!piece.has_value() || !_underground_reservations.ReverseOccupied(consist->index, piece->tile, moving_front->z_pos, piece->direction)) {
 				if (SampleBuriedWait(consist)) {
@@ -6606,21 +6610,24 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 	const Train *moving_front = consist->GetMovingFront();
 	bool releasing_buried_exit = false;
 	if (origin == INVALID_TILE) {
-		if (consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) {
-			const auto claim = _underground_reservations.Claims().find(consist->index);
-			if (claim != _underground_reservations.Claims().end()) {
-				const auto &route = claim->second.route;
-				const auto end = route.begin() + claim->second.end;
-				const auto physical = TileVirtXY(moving_front->x_pos, moving_front->y_pos);
-				const auto here = std::find_if(route.begin() + claim->second.first, end, [physical, moving_front](const auto &step) {
-					return step.MatchesPosition(physical, moving_front->z_pos);
-				});
-				const auto mouth = std::find_if(here, end, IsBuriedPortalExit);
-				if (mouth != end && claim->second.HasJoinedExit(mouth->tile)) {
-					orig_td = mouth->direction;
-					origin = mouth->tile;
-					releasing_buried_exit = true;
-				}
+		const auto claim = _underground_reservations.Claims().find(consist->index);
+		if (claim != _underground_reservations.Claims().end() && claim->second.joined_exit != INVALID_TILE &&
+				((consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) ||
+				moving_front->flags.Test(VehicleRailFlag::OnBuriedTrack) || IsTrainInsideRailTunnel(moving_front))) {
+			const auto &route = claim->second.route;
+			const auto end = route.begin() + claim->second.end;
+			const auto physical = TileVirtXY(moving_front->x_pos, moving_front->y_pos);
+			auto here = std::find_if(route.begin() + claim->second.first, end, [physical, moving_front](const auto &step) {
+				return step.MatchesPosition(physical, moving_front->z_pos);
+			});
+			if (here == end) here = route.begin() + claim->second.first;
+			const auto mouth = std::find_if(here, end, [&](const auto &step) {
+				return IsBuriedPortalExit(step) && claim->second.HasJoinedExit(step.tile);
+			});
+			if (mouth != end) {
+				orig_td = mouth->direction;
+				origin = mouth->tile;
+				releasing_buried_exit = true;
 			}
 		}
 		consist->lookahead.reset();
@@ -6774,8 +6781,12 @@ static void HoldWaitingTrainBody(Train *consist, const TrainHoldReservation *bef
 				if (nose != end) {
 					const size_t index = nose - path.route.begin();
 					/* Release the unused forward block so the partner can reach the body. */
-					if (consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) FreeTrainTrackReservation(consist);
-					consist->couple_body_hold = _underground_reservations.TrimTo(consist->index, index);
+						/* Release the unused forward block so the partner can reach the body. */
+						if ((consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) ||
+								path.joined_exit != INVALID_TILE) {
+							FreeTrainTrackReservation(consist);
+						}
+						consist->couple_body_hold = _underground_reservations.TrimTo(consist->index, index);
 				}
 			}
 		}

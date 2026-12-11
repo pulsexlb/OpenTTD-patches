@@ -1916,7 +1916,7 @@ struct StationViewWindow : public Window {
 			if (it == this->journey_rows.begin()) return false;
 			--it;
 			if (pt.y >= it->first + static_cast<int>(this->line_height)) return false;
-			const PassengerJourney choice = PassengerServices().Choose(StationID(this->window_number), it->second);
+				const PassengerJourney choice = PassengerServices(nullptr, true).Choose(StationID(this->window_number), it->second);
 			if (choice.train == VehicleID::Invalid() || choice.arrival < 0) {
 				GuiShowTooltips(this, GetEncodedString(STR_PASSENGER_JOURNEY_UNKNOWN), close_cond);
 			} else {

@@ -9,6 +9,7 @@
 
 #include "../stdafx.h"
 #include "../pbs_air.h"
+#include "../passenger_journey.h"
 #include "../void_map.h"
 #include "../signs_base.h"
 #include "../depot_base.h"
@@ -5145,6 +5146,7 @@ bool AfterLoadGame()
 	AfterLoadLabelMaps();
 	AfterLoadCompanyStats();
 	AfterLoadStoryBook();
+	PassengerServices::ClearTickTimetable();
 
 	InitializeRailGUI(); // Needs to be after AfterLoadCompanyStats
 	/* The first portal prototype did not save a depot role. Migrate only

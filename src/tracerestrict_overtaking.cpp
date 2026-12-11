@@ -4078,9 +4078,10 @@ static std::vector<VehicleID> BuriedYieldFollowers(const Area &area, const Train
 			continue;
 		}
 		const auto &claim = found->second;
-		const auto route = std::span(claim.route).subspan(claim.first);
-		const auto window = route.first(std::min(route.size(), MAX_ROUTE_NODES));
-		if (!BuriedYieldRoutesOverlap(shared, window, true)) {
+			const auto route = std::span(claim.route).subspan(claim.first);
+			const auto window = route.first(std::min(route.size(), MAX_ROUTE_NODES));
+			if (window.empty()) continue;
+			if (!BuriedYieldRoutesOverlap(shared, window, true)) {
 			if (!area.native || !IsBuriedPortalExit(window.back())) continue;
 			const auto booked = window.first(std::min(window.size(), claim.end - claim.first));
 			const auto front = BuriedYieldFront(fast, booked);

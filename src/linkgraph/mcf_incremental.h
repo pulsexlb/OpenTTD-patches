@@ -35,7 +35,6 @@ struct EffectiveCapacityModel {
 		uint cap = edge.Capacity();
 		if (max_saturation != UINT_MAX) {
 			cap = (cap * max_saturation) / 100;
-			if (cap == 0 && edge.Capacity() > 0) cap = 1;
 		}
 		return cap;
 	}
