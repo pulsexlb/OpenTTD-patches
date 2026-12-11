@@ -174,8 +174,10 @@ struct BlueprintTunnelBridge {
 /** Road or tram bits on one tile (also the road part of a level crossing). */
 struct BlueprintRoad {
 	TileIndexDiffC offset; ///< Tile offset relative to the blueprint origin.
-	RoadBits bits;         ///< Road pieces on the tile.
+	RoadBits bits;         ///< Road pieces on the tile (only newly added bits in undo records).
 	RoadType roadtype;     ///< Road or tram type of the pieces.
+	DisallowedRoadDirections one_way{}; ///< Buried road directions to disallow, or the result of a change recorded for undo.
+	std::optional<DisallowedRoadDirections> previous_one_way{}; ///< Undo only: the state before a direction change.
 };
 
 /** A road depot. */

@@ -59,7 +59,7 @@ static void MoveTrainToPosition(Train *v, int x, int y, Trackdir facing = INVALI
 static bool RepairVehicleTrackBit(Train *w, const Train *hint);
 static void RespaceVehicleTo(Train *v, const Train *target, int offset);
 static bool ChainOnRail(Train *head);
-static bool TryTrainCouple(Train *v, Train *u);
+static bool TryTrainCouple(Train *v, Train *u, const std::function<bool()> &commit_footprint = {});
 static void AdoptCoupleWaitingSchedule(Train *v, Train *u);
 static bool CheckTrainCollision(Train *moving_front);
 static void TrialReverseChainOrder(Train *head);
@@ -1508,11 +1508,16 @@ static int64_t BuriedReservationRetryDistance(const Train *train, int front_z, i
 	return braking_distance + ReservationRetryMargin(train);
 }
 
+static bool HasBuriedRailStationOrder(const Order &order)
+{
+	return order.IsBaseStationOrder() || (order.IsType(OT_WAIT_COUPLE) && order.HasWaitCoupleStation());
+}
+
 /** Extend native PBS from the physical mouth at the end of a booked underground block. */
 static bool ReserveBuriedExitAhead(Train *train, const UndergroundRouteStep *here, const UndergroundRouteStep *mouth, bool required = false, std::optional<int> surface_distance = {})
 {
 	if ((!required && !train->UsingRealisticBraking()) || train->lookahead || train->reverse_distance != 0 ||
-			train->flags.Test(VehicleRailFlag::Reversing) || (!required && !train->current_order.IsBaseStationOrder() && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
+			train->flags.Test(VehicleRailFlag::Reversing) || (!required && !HasBuriedRailStationOrder(train->current_order) && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
 	const TileIndex mouth_tile = mouth->tile;
 	const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(mouth->tile)));
 	if (TrackdirToExitdir(mouth->direction) != outward) return false;
@@ -1822,15 +1827,109 @@ static bool HasReservationBrakingRoom(const Train *train, int margin = 24)
 	return ahead.reservation_end_position - ahead.current_position > braking_distance + margin;
 }
 
+/** Look up the actual directed piece, not the logical portal anchor. */
+static auto FindTrainBuriedStep(const Train *part, std::vector<UndergroundRouteStep>::const_iterator begin,
+		std::vector<UndergroundRouteStep>::const_iterator end, bool allow_reversed = false)
+{
+	const TileIndex here = TileVirtXY(part->x_pos, part->y_pos);
+	const Trackdir direction = part->GetVehicleTrackdir();
+	auto fallback = end;
+	bool ambiguous = false;
+	for (auto it = end; it != begin; ) {
+		--it;
+		if (!it->MatchesPosition(here, part->z_pos)) continue;
+		if (it->direction == direction || (allow_reversed && IsValidTrackdir(direction) && it->direction == ReverseTrackdir(direction))) return it;
+		/* Old saves did not update the track bits on buried turns. The pose can
+		 * recover an unambiguous piece, but it cannot choose between parallel rails. */
+		if (TrackdirToDirection(it->direction) != part->GetMovingDirection()) continue;
+		if (fallback == end) {
+			fallback = it;
+		} else if (it->direction != fallback->direction || it->entry_level != fallback->entry_level || it->exit_level != fallback->exit_level) {
+			ambiguous = true;
+		}
+	}
+	return ambiguous ? end : fallback;
+}
+
+std::optional<UndergroundRouteStep> GetTrainBuriedPosition(const Train *part)
+{
+	if (!IsTrainOnBuriedRail(part)) return std::nullopt;
+	const auto &claims = _underground_reservations.Claims();
+	const auto claim = claims.find(part->Primary()->index);
+	if (claim == claims.end()) return std::nullopt;
+	const auto &path = claim->second;
+	const auto end = path.route.begin() + path.end;
+	const auto piece = FindTrainBuriedStep(part, path.route.begin() + path.first, end);
+	if (piece == end) return std::nullopt;
+	return *piece;
+}
+
+/** Check physical connectivity, not whether the next block can be booked. */
+static bool HasBuriedRailBeyond(const UndergroundRouteStep &step)
+{
+	const DiagDirection travel = TrackdirToExitdir(step.direction);
+	const TileIndex next = AddTileIndexDiffCWrap(step.tile, TileIndexDiffCByDiagDir(travel));
+	if (!IsValidTile(next)) return false;
+	const UndergroundRouteStep mouth{next, DiagDirToDiagTrackdir(travel), step.exit_level, step.exit_level};
+	if (IsBuriedPortalExit(mouth)) return true;
+	const auto rail = FindBuriedTile(step.exit_level, next);
+	return rail != _buried_tracks.end() && (rail->second.bits & DiagdirReachesTracks(travel)) != TRACK_BIT_NONE;
+}
+
+/** Complete a scheduled runout at a physical line end or recover the leftover
+ * buffer margin of an older countdown after the rear has passed the waypoint. */
+static bool FinishBuriedWaypointRunoutAtBoundary(Train *train)
+{
+	const Train *front = train->GetMovingFront();
+	if (GetTileMarginInFrontOfTrain(front) > 0) return false;
+
+	const Order *order = train->GetOrder(train->cur_real_order_index);
+	if (!train->current_order.IsType(OT_WAITING) && !train->current_order.IsType(OT_GOTO_WAYPOINT)) {
+		/* An untimed waypoint order in an older save could already have advanced. */
+		if (train->GetNumOrders() < 2) return false;
+		const auto previous = train->cur_real_order_index == 0 ? train->GetNumOrders() - 1 : train->cur_real_order_index - 1;
+		order = train->GetOrder(previous);
+	}
+	if (order == nullptr || !order->IsType(OT_GOTO_WAYPOINT) || !order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse) ||
+			order->GetDestination() != train->last_station_visited) return false;
+
+	const auto &path = _underground_reservations.Claims().at(train->index);
+	const auto begin = path.route.begin() + path.first, end = path.route.begin() + path.end;
+	if (FindTrainBuriedStep(front, begin, end) != std::prev(end)) return false;
+	const auto tail = FindTrainBuriedStep(train->GetMovingBack(), begin, end);
+	if (tail == end) return false;
+	if (!HasBuriedRailBeyond(*std::prev(end))) {
+		/* Ground trains complete the turn at a buffer even if some runout
+		 * remains. Keep the occupied underground footprint through the turn. */
+		for (const Train *part = train->First(); part != nullptr; part = part->Next()) {
+			if (!IsTrainOnBuriedRail(part)) return false;
+		}
+		Debug(desync, 1, "buried-reverse: veh={} finished waypoint={} at physical line end ({},{},{}) with {} runout steps left",
+				train->index, order->GetDestination().base(), front->x_pos, front->y_pos, front->z_pos, train->reverse_distance - 1);
+		train->reverse_distance = 1;
+		return true;
+	}
+
+	const int overhang = (front->gcache.cached_veh_length + !front->IsDrivingBackwards()) / 2;
+	if (train->reverse_distance - 1 > overhang) return false;
+	const auto is_waypoint = [&](const auto &step) { return GetBuriedPlatformPosition(step, order->GetDestination().base()).has_value(); };
+	if (is_waypoint(*tail) || std::none_of(path.route.begin(), tail, is_waypoint)) return false;
+
+	Debug(desync, 1, "buried-reverse: veh={} recovered waypoint={} with {} pixels of buffer margin",
+			train->index, order->GetDestination().base(), train->reverse_distance - 1);
+	train->reverse_distance = 1;
+	return true;
+}
+
 /** Build the next underground block on simulation ticks, even when a train
  * is at rest at its last reserved pixel. Speed/UI queries remain read-only. */
 static bool WaitAtBuriedSignal(Train *train)
 {
-	if (_underground_reservations.Claims().empty()) return false;
 	const Train *front = train->GetMovingFront();
 	if (!IsTrainOnBuriedRail(front)) return false;
-	const auto it = _underground_reservations.Claims().find(train->index);
-	if (it == _underground_reservations.Claims().end()) return false;
+	const auto &claims = _underground_reservations.Claims();
+	const auto it = claims.find(train->index);
+	if (it == claims.end()) return true;
 	if (WaitForBuriedWaypointRoute(train)) return true;
 	const auto here = TileVirtXY(front->x_pos, front->y_pos);
 	const bool exit_approach = train->lookahead && train->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach);
@@ -1838,90 +1937,106 @@ static bool WaitAtBuriedSignal(Train *train)
 			(exit_approach || it->second.joined_exit != INVALID_TILE) && !HasReservationBrakingRoom(train)) {
 		bool can_extend = exit_approach;
 		if (!can_extend) {
-			/* Native PBS can book the surface leg before the train enters the
-			 * tunnel. Its lookahead has no exit-approach flag. Verify that the
-			 * endpoint belongs to the reservation off the nose's next outlet. */
+			/* Only extend native lookahead that leads off the nose's next outlet. */
 			const auto &path = it->second;
 			const auto end = path.route.begin() + path.end;
-			const auto physical = std::find_if(path.route.begin() + path.first, end, [here, front](const auto &step) {
-				return step.MatchesPosition(here, front->z_pos) && step.direction == front->GetVehicleTrackdir();
-			});
+			const auto physical = FindTrainBuriedStep(front, path.route.begin() + path.first, end);
 			const auto exit = std::find_if(physical, end, IsBuriedPortalExit);
 			can_extend = exit != end && BuriedReservationReachesLookAhead(train, exit->tile);
 		}
-		if (can_extend) {
-			TryLongReserveChooseTrainTrackFromReservationEnd(train, true);
-			if (!_underground_reservations.Claims().contains(train->index)) return false;
-		}
+		if (can_extend) TryLongReserveChooseTrainTrackFromReservationEnd(train, true);
 	}
-	const auto &claim = _underground_reservations.Claims().at(train->index);
+	if (!claims.contains(train->index)) return true;
 	if ((train->tick_counter % RESERVATION_RETRY_TICKS) == 0) {
-		const auto end = claim.route.begin() + claim.end;
-		const auto &boundary = *std::prev(end);
-		const auto retry_distance = BuriedReservationRetryDistance(train, front->z_pos, boundary.exit_level * int(TILE_HEIGHT));
-		const auto scan_tiles = train->UsingRealisticBraking() ? std::max<int64_t>(3, retry_distance / (TILE_SIZE / 2) + 2) : 16;
-		const auto begin = end - std::min<size_t>(claim.end - claim.first, scan_tiles);
-		const auto physical = std::find_if(begin, end, [here, front](const auto &step) { return step.MatchesPosition(here, front->z_pos); });
-		if (physical != end) {
-			int distance = std::max(0, GetTileMarginInFrontOfTrain(front));
-			for (auto step = std::next(physical); step != end; ++step) {
-				distance += BuriedTrackLength(*step);
-			}
-			const bool needs_following_block = !train->UsingRealisticBraking() || distance <= retry_distance;
-			const auto &last = claim.route.back();
-			/* Older saves can already be stopped at the end of the platform
-			 * with the repeat order active, after the departure tick was lost. */
-			if (train->cur_speed == 0 && physical + 1 == end && claim.end == claim.route.size() &&
-					train->current_order.IsType(OT_GOTO_STATION) && train->GetNumOrders() >= 2 &&
-					train->last_station_visited == StationID::Invalid()) {
-				const auto id = train->current_order.GetDestination().ToStationID();
-				const Order *previous = train->GetOrder(train->cur_real_order_index == 0 ? train->GetNumOrders() - 1 : train->cur_real_order_index - 1);
-				const auto rail = FindBuriedTile(physical->entry_level, here);
-				if (rail != _buried_tracks.end() && rail->second.facility == id.base() && previous != nullptr &&
-						previous->IsType(OT_GOTO_STATION) && previous->GetDestination() == id &&
-						train->current_order.ShouldStopAtStation(train, id, false)) {
-					train->last_station_visited = id;
-					if (Company::Get(train->owner)->settings.remain_if_next_order_same_station) {
-						TrainEnterStation(train, id);
-						return true;
+		bool needs_following_block = false;
+		bool found_front = false;
+		{
+			const auto &path = claims.at(train->index);
+			const auto end = path.route.begin() + path.end;
+			const auto &boundary = *std::prev(end);
+			const auto retry_distance = BuriedReservationRetryDistance(train, front->z_pos, boundary.exit_level * int(TILE_HEIGHT));
+			const auto scan_tiles = train->UsingRealisticBraking() ? std::max<int64_t>(3, retry_distance / (TILE_SIZE / 2) + 2) : 16;
+			const auto begin = end - std::min<size_t>(path.end - path.first, scan_tiles);
+			const auto physical = FindTrainBuriedStep(front, begin, end);
+			if (physical != end) {
+				found_front = true;
+				int distance = std::max(0, GetTileMarginInFrontOfTrain(front));
+				for (auto step = std::next(physical); step != end; ++step) distance += BuriedTrackLength(*step);
+				needs_following_block = !train->UsingRealisticBraking() || distance <= retry_distance;
+				/* Recover a repeat order left at the old stopping boundary. */
+				if (train->cur_speed == 0 && physical + 1 == end && path.end == path.route.size() &&
+						train->current_order.IsType(OT_GOTO_STATION) && train->GetNumOrders() >= 2 &&
+						train->last_station_visited == StationID::Invalid()) {
+					const auto id = train->current_order.GetDestination().ToStationID();
+					const Order *previous = train->GetOrder(train->cur_real_order_index == 0 ? train->GetNumOrders() - 1 : train->cur_real_order_index - 1);
+					if (GetBuriedPlatformPosition(*physical, id.base()).has_value() && previous != nullptr &&
+							previous->IsType(OT_GOTO_STATION) && previous->GetDestination() == id &&
+							train->current_order.ShouldStopAtStation(train, id, false)) {
+						train->last_station_visited = id;
+						if (Company::Get(train->owner)->settings.remain_if_next_order_same_station) {
+							TrainEnterStation(train, id);
+							return true;
+						}
 					}
 				}
+				const auto exit = std::find_if(physical, end, IsBuriedPortalExit);
+				if (exit != end) ReserveBuriedExitAhead(train, &*physical, &*exit);
 			}
+		}
+		if (!claims.contains(train->index)) return true;
+		if (found_front) {
 			const bool depot = train->current_order.IsType(OT_GOTO_DEPOT);
-			const auto exit = std::find_if(physical, end, IsBuriedPortalExit);
-			if (exit != end) ReserveBuriedExitAhead(train, &*physical, &*exit);
-			if (train->reverse_distance == 0 && claim.end == claim.route.size() && !IsBuriedPortal(last) && (depot || train->current_order.IsBaseStationOrder())) {
-				const auto rail = FindBuriedTile(last.exit_level, last.tile);
-				if (rail != _buried_tracks.end() && (depot || rail->second.facility != train->current_order.GetDestination().base() || train->last_station_visited == train->current_order.GetDestination().ToStationID())) ExtendUndergroundStationJourney(train);
+			const bool couple = train->current_order.IsType(OT_GOTO_COUPLE);
+			const bool base_order = HasBuriedRailStationOrder(train->current_order);
+			const auto &prior = claims.at(train->index);
+			const auto last = prior.route.back();
+			if (train->reverse_distance > 1 && train->cur_speed == 0 && prior.end == prior.route.size() && !IsBuriedPortal(last)) {
+				if (FinishBuriedWaypointRunoutAtBoundary(train)) return true;
+				ExtendUndergroundStationJourney(train);
+			} else if (train->reverse_distance == 0 && ((couple && train->cur_speed == 0) ||
+					(prior.end == prior.route.size() && !IsBuriedPortal(last) && (depot || base_order)))) {
+				const auto target = train->current_order.GetDestination().ToStationID();
+				if (couple || depot || !GetBuriedPlatformPosition(last, target.base()).has_value() || train->last_station_visited == target) {
+					ExtendUndergroundStationJourney(train);
+				}
 			}
-			if (claim.end < claim.route.size()) {
-				if (needs_following_block && !ExtendBuriedAutoYieldReservation(train) &&
-						ReplanBlockedUndergroundSignal(train)) {
+			/* Redirection can replace the entire reserved range. Reacquire it. */
+			if (!claims.contains(train->index)) return true;
+			const auto &updated = claims.at(train->index);
+			if (updated.end < updated.route.size()) {
+				if (needs_following_block && !ExtendBuriedAutoYieldReservation(train) && ReplanBlockedUndergroundSignal(train)) {
 					_underground_reservations.ExtendAtSignal(train->index);
 				}
-			} else if (train->cur_speed == 0 && here == claim.route.back().tile && !IsBuriedPortal(claim.route.back()) &&
-					train->current_order.IsType(OT_GOTO_STATION) && train->reverse_distance == 0 &&
-					ShouldReverseForBuriedStation(train)) {
-				/* A terminal may need a shunt beyond the crossover before the
-				 * rear cab has a legal route to the next scheduled station. */
-				ReverseTrainDirection(train);
-				return true;
+			} else if (train->reverse_distance == 0 && train->cur_speed == 0 && here == updated.route.back().tile && !IsBuriedPortal(updated.route.back()) &&
+					!train->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending})) {
+				const bool want_reverse = base_order ? ShouldReverseForBuriedStation(train) : ShouldReverseAtBuriedDeadEnd(train);
+				if (want_reverse) {
+					ReverseTrainDirection(train);
+					return true;
+				}
 			}
 		}
 	}
-	const auto &boundary = claim.route[claim.end - 1];
-	if (boundary.tile != here) return false;
+	const auto current = claims.find(train->index);
+	if (current == claims.end()) return true;
+	const auto &path = current->second;
+	const auto &boundary = path.route[path.end - 1];
+	if (!boundary.MatchesPosition(here, front->z_pos)) return false;
+	const auto delta = TileIndexDiffCByDiagDir(TrackdirToExitdir(boundary.direction));
+	const auto next = TileVirtXY(front->x_pos + delta.x, front->y_pos + delta.y);
+	if (next == here) return false;
 	if (IsBuriedPortal(boundary)) {
 		if (!IsBuriedPortalExit(boundary) || train->cur_speed != 0) return false;
-		const auto delta = TileIndexDiffCByDiagDir(TrackdirToExitdir(boundary.direction));
-		const auto next = TileVirtXY(front->x_pos + delta.x, front->y_pos + delta.y);
-		if (next == here) return false;
-		if (claim.HasJoinedExit(here)) return AllLayeredSurfaceStepsBlocked(train, here, next);
+		if (path.HasJoinedExit(here)) return AllLayeredSurfaceStepsBlocked(train, here, next);
 		if (!train->UsingRealisticBraking()) return false;
 		return !ReserveBuriedExitAhead(train, &boundary, &boundary, true);
 	}
-	const auto delta = TileIndexDiffCByDiagDir(TrackdirToExitdir(boundary.direction));
-	return TileVirtXY(front->x_pos + delta.x, front->y_pos + delta.y) != here;
+	if (train->cur_speed == 0 && train->tick_counter % 128 == 0) {
+		Debug(desync, 2, "buried-rail: veh={} waiting at ({},{},{}) td={} order={} reverse_distance={} reserved={}/{}",
+				train->index, front->x_pos, front->y_pos, front->z_pos, static_cast<int>(boundary.direction),
+				static_cast<int>(train->current_order.GetType()), train->reverse_distance, path.end, path.route.size());
+	}
+	return true;
 }
 
 /** A legacy cabless consist can turn in place on a straight, level stretch of its
@@ -1993,14 +2108,54 @@ static int PlatformStopDistanceAt(const Train *front, const BaseStation *st, con
 	return increasing ? begin + offset - position : position - (begin + length - 1 - offset);
 }
 
-/** Distance along the deck to the front unit's stopping position, in movement steps. */
+/** How far the vehicle has travelled through the directed rail piece. */
+static int GetBuriedPieceProgress(const Train *front, Trackdir td)
+{
+	if (IsDiagonalTrackdir(td)) {
+		const DiagDirection dir = TrackdirToExitdir(td);
+		const int offset = ((DiagDirToAxis(dir) == Axis::X) ? front->x_pos : front->y_pos) & TILE_UNIT_MASK;
+		return (dir == DiagDirection::SE || dir == DiagDirection::SW) ? offset : int(TILE_SIZE) - 1 - offset;
+	}
+	return GetTrainStraightTrackOffset(TrackdirToDirection(td), front->x_pos, front->y_pos);
+}
+
+/** Offset of the ordered stopping point from the platform start, in pixels. */
+static int GetPlatformStopOffset(const Train *front, const BaseStation *st, int platform_length)
+{
+	int stop = PredictStationStoppingLocation(front->Primary(), &front->Primary()->current_order, platform_length, st->index);
+	/* The recorded position of a vehicle is its nose, the stop point is the
+	 * centre of the leading vehicle. */
+	if (!front->IsArticulatedPart() && !front->IsRearDualheaded() && front->gcache.cached_veh_length <= VEHICLE_LENGTH) {
+		stop -= (front->gcache.cached_veh_length + (front->IsDrivingBackwards() ? 2 : 1)) / 2;
+	}
+	return stop;
+}
+
+/** Distance from the nose to the ordered stopping point, in pixels. */
 static std::optional<int> LayeredStationStopDistance(const Train *front)
 {
 	if (front->track != TRACK_BIT_WORMHOLE && !front->vehstatus.Test(VehState::Hidden)) return {};
 	const Train *train = front->Primary();
-	if (!train->current_order.IsType(OT_GOTO_STATION) && !train->current_order.IsType(OT_GOTO_WAYPOINT)) return {};
+	if (!HasBuriedRailStationOrder(train->current_order)) return {};
+	if (IsTrainOnBuriedRail(front) && train->current_order.IsType(OT_GOTO_WAYPOINT) &&
+			train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return {};
 	const BaseStation *st = BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID());
 	if (st == nullptr || !train->current_order.ShouldStopAtStation(train, st->index, Waypoint::IsExpected(st))) return {};
+
+	if (IsTrainOnBuriedRail(front)) {
+		const auto piece = GetTrainBuriedPosition(front);
+		if (!piece.has_value()) return {};
+		const uint16_t facility = st->index.base();
+		const auto pos = GetBuriedPlatformPosition(*piece, facility);
+		if (!pos.has_value()) return {};
+		const int level = piece->entry_level;
+		const int ahead = GetBuriedPlatformLengthAhead(level, *pos, facility);
+		const int length = GetBuriedPlatformLength(level, *pos, facility);
+		const int progress = GetBuriedPieceProgress(front, pos->td);
+		return ahead - progress - (length - GetPlatformStopOffset(front, st, length));
+	}
+
+	/* Bridge decks are straight runs of full tiles, so the deck rectangle is exact. */
 	const TileArea a = GetLayeredRailPlatformArea(front, st, true);
 	if (a.IsEmpty()) return {};
 	const auto dir = DirToDiagDir(front->GetMovingDirection());
@@ -2110,7 +2265,7 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 				length += BuriedTrackLength(route[i]);
 			}
 			if (needed == 0) {
-				if (train->lookahead == nullptr || !IsBuriedPortalExit(route.back()) || (!train->current_order.IsBaseStationOrder() && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
+				if (train->lookahead == nullptr || !IsBuriedPortalExit(route.back()) || (!HasBuriedRailStationOrder(train->current_order) && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
 				if (!from_previous_outlet && HasReservationBrakingRoom(train, ReservationRetryMargin(train))) return false;
 				if (std::ranges::any_of(route, [&](const auto &piece) {
 					const auto rail = FindBuriedTile(std::min(piece.entry_level, piece.exit_level), piece.tile);
@@ -2211,7 +2366,7 @@ static void ExtendBuriedEntryLookAhead(Train *train)
 		const auto &ahead = *train->lookahead;
 		const auto td = ahead.reservation_end_trackdir;
 		const auto tile = ahead.reservation_end_tile;
-		if ((!train->current_order.IsBaseStationOrder() && !train->current_order.IsType(OT_GOTO_DEPOT)) || !IsValidTrackdir(td) ||
+		if ((!HasBuriedRailStationOrder(train->current_order) && !train->current_order.IsType(OT_GOTO_DEPOT)) || !IsValidTrackdir(td) ||
 				GetUndergroundApproach(tile, td) == INVALID_TILE ||
 				!HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(td)))) return;
 		/* Keep a nearer ordered stop ahead of the portal on the native
@@ -2253,7 +2408,7 @@ static void ExtendBuriedEntryLookAhead(Train *train)
 		if (BuriedProgramFacing(path.route[path.end]) == nullptr && ExtendBuriedAutoYieldReservation(train) &&
 				path.end == path.route.size() && path.HasJoinedExit(path.route.back().tile)) FillTrainReservationLookAhead(train);
 	} else if (IsBuriedPortalExit(path.route.back()) && !path.HasJoinedExit(path.route.back().tile) &&
-			(train->current_order.IsBaseStationOrder() || train->current_order.IsType(OT_GOTO_DEPOT)) && (train->tick_counter % RESERVATION_RETRY_TICKS) == 0) {
+			(HasBuriedRailStationOrder(train->current_order) || train->current_order.IsType(OT_GOTO_DEPOT)) && (train->tick_counter % RESERVATION_RETRY_TICKS) == 0) {
 		/* A short, unsignalled straight tunnel may already be booked to
 		 * its outlet. Extend from that physical outlet while preserving all
 		 * signal and speed information on the original surface approach. */
@@ -2319,8 +2474,7 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 		}
 		distance = std::max(0, ahead.reservation_end_position - ahead.current_position) + TILE_SIZE;
 	} else {
-		const auto tile = TileVirtXY(front->x_pos, front->y_pos);
-		here = std::find_if(begin, end, [tile, front](const auto &step) { return step.MatchesPosition(tile, front->z_pos); });
+		here = FindTrainBuriedStep(front, begin, end);
 		if (here == end) return false;
 		distance = Clamp(GetTileMarginInFrontOfTrain(front), 0, IsDiagonalTrackdir(here->direction) ? int(TILE_SIZE) - 1 : int(TILE_SIZE / 2) - 1);
 	}
@@ -2329,8 +2483,9 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 		return true;
 	}
 	int lowest_z = front->z_pos;
-	const BaseStation *station = train->current_order.IsBaseStationOrder() ? BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID()) : nullptr;
-	if (station != nullptr && (!train->current_order.ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
+	const BaseStation *station = HasBuriedRailStationOrder(train->current_order) ? BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID()) : nullptr;
+	if (station != nullptr && ((train->current_order.IsType(OT_GOTO_WAYPOINT) && train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) ||
+			!train->current_order.ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
 			LayeredStationStopDistance(front).has_value())) station = nullptr;
 	int stop_distance = INT_MAX;
 	const TrainDecelerationStats stats(train, front->z_pos);
@@ -2371,14 +2526,16 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 			if ((out.flags & TRPRF_SPEED_RESTRICTION_SET) && out.speed_restriction != 0) LimitSpeedFromLookAhead(limit, stats, 0, distance, out.speed_restriction, lowest_z - front->z_pos);
 		}
 		if (station != nullptr) {
-			if (rail != _buried_tracks.end() && rail->second.facility == station->index.base()) {
-				const auto area = GetBuriedPlatformExtent(level, it->tile, station->index.base());
-				if (!area.IsEmpty()) {
-					const auto dir = TrackdirToExitdir(it->direction);
-					const bool increasing = dir == DiagDirection::SW || dir == DiagDirection::SE;
-					const int entry = (DiagDirToAxis(dir) == Axis::X ? TileX(it->tile) : TileY(it->tile)) * TILE_SIZE + (increasing ? 0 : TILE_SIZE - 1);
-					stop_distance = distance + std::max(0, PlatformStopDistanceAt(front, station, area, dir, entry));
-				}
+			/* Same platform walk as the arrival test: braking aims at the point
+			 * where the nose will have to stop, not at a tile rectangle. */
+			const uint16_t facility = station->index.base();
+			const RailPlatformPosition entry{it->tile, it->direction};
+			if (IsBuriedPlatformPosition(level, entry, facility)) {
+				const int ahead = GetBuriedPlatformLengthAhead(level, entry, facility);
+				const int length = GetBuriedPlatformLength(level, entry, facility);
+				const int stop = GetPlatformStopOffset(front, station, length);
+				/* The nose enters this piece at progress 0. */
+				stop_distance = distance + ahead - (length - stop);
 				station = nullptr;
 			}
 		}
@@ -5263,6 +5420,10 @@ static void RecheckSignalsAndTryReserve(Train *consist)
 	if (consist->flags.Any({VehicleRailFlag::Reversing, VehicleRailFlag::SameDirDecouplePending}) || IsHoldingForCouple(consist)) return;
 
 	Train *moving_front = consist->GetMovingFront();
+	if (IsTrainOnBuriedRail(moving_front)) {
+		TryPathReserve(consist, false, true);
+		return;
+	}
 
 	/* VehicleExitDir does not always produce the desired dir for depots and
 	 * tunnels/bridges that is needed for UpdateSignalsOnSegment. */
@@ -5305,6 +5466,10 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 {
 	Train *first = consist->First();
 	Train *moving_front = consist->GetMovingFront();
+	if (IsTrainOnBuriedRail(moving_front) && !_underground_reservations.Claims().contains(consist->index)) {
+		if (consist->tick_counter % 128 == 0) Debug(desync, 1, "buried-reverse: veh={} has no claim", consist->index);
+		return;
+	}
 	if (IsRailDepotTile(moving_front->tile)) {
 		if (IsWholeTrainInsideDepot(first)) return;
 		InvalidateWindowData(WindowClass::VehicleDepot, moving_front->tile.base());
@@ -5339,7 +5504,6 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 		u->flags.Reset({VehicleRailFlag::BeyondPlatformEnd, VehicleRailFlag::NotYetInPlatform});
 	}
 
-	consist->reverse_distance = 0;
 
 	/* A layered portal is an object, not a surface railway tile. Keep the
 	 * physical footprint occupied and reverse travel along its actual rails. */
@@ -5353,13 +5517,27 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 			all_inside &= inside;
 		}
 		if (any_inside) {
-			consist->flags.Reset(VehicleRailFlag::Reversing);
-			if (!all_inside) return;
+			if (!all_inside) {
+				if (consist->tick_counter % 128 == 0) Debug(desync, 1, "buried-reverse: veh={} still spans a portal", consist->index);
+				return;
+			}
+			/* A physical swap must not move a wagon off a curve or a grade. */
 			const bool flip = !during_split && !consist->IsDrivingBackwards() && !moving_back->CanLeadTrain() &&
-					_settings_game.difficulty.train_flip_reverse_allowed != TrainFlipReversingAllowed::None;
+					_settings_game.difficulty.train_flip_reverse_allowed != TrainFlipReversingAllowed::None && CanRestoreBuriedCab(consist);
 			if (consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) FreeTrainTrackReservation(consist);
 			if (flip) AdvanceWagonsBeforeSwap(moving_front);
-			if (!_underground_reservations.ReverseOccupied(consist->index, TileVirtXY(moving_front->x_pos, moving_front->y_pos), moving_front->z_pos)) return;
+			const auto piece = GetTrainBuriedPosition(moving_front);
+			if (!piece.has_value() || !_underground_reservations.ReverseOccupied(consist->index, piece->tile, moving_front->z_pos, piece->direction)) {
+				if (consist->tick_counter % 128 == 0) {
+					Debug(desync, 1, "buried-reverse: veh={} footprint rejected at ({},{},{}) td={} distance={}",
+							consist->index, moving_front->x_pos, moving_front->y_pos, moving_front->z_pos,
+							static_cast<int>(moving_front->GetVehicleTrackdir()), consist->reverse_distance);
+				}
+				return;
+			}
+			consist->flags.Reset({VehicleRailFlag::Reversing, VehicleRailFlag::Stuck, VehicleRailFlag::WaitingRestriction});
+			consist->reverse_distance = 0;
+			consist->wait_counter = 0;
 			if (flip) {
 				ReverseTrainSwapVehicles(first);
 				AdvanceWagonsAfterSwap(moving_front);
@@ -5375,10 +5553,16 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 			consist->lookahead.reset();
 			consist->cur_speed = consist->subspeed = 0;
 			first->ConsistChanged(CCF_TRACK);
+			const Train *new_front = consist->GetMovingFront();
+			Debug(desync, 1, "buried-reverse: veh={} reversed; new front={} at ({},{},{}) td={} order={} flip={}",
+					consist->index, new_front->index, new_front->x_pos, new_front->y_pos, new_front->z_pos,
+					static_cast<int>(new_front->GetVehicleTrackdir()), static_cast<int>(consist->current_order.GetType()), flip);
 			return;
 		}
 		_underground_reservations.ReleaseThrough(consist->index, buried->second.route.size());
 	}
+
+	consist->reverse_distance = 0;
 
 	bool no_near_end_unreserve = false;
 	bool no_far_end_unreserve = false;
@@ -5727,7 +5911,8 @@ static FindDepotData FindClosestTrainDepot(const Train *v, int max_distance)
 
 	FindDepotData best;
 	const Train *front = v->GetMovingFront();
-	if (!IsTrainOnBuriedRail(front)) best = YapfTrainFindNearestDepot(v, max_distance);
+	if (IsTrainOnBuriedRail(front)) return FindClosestDepotFromBuried(v, max_distance);
+	best = YapfTrainFindNearestDepot(v, max_distance);
 	return best;
 }
 
@@ -6539,6 +6724,26 @@ static void HoldWaitingTrainBody(Train *consist, const TrainHoldReservation *bef
 	consist->wait_counter = 0;
 	consist->cur_speed = 0;
 	consist->subspeed = 0;
+	const Train *front = consist->GetMovingFront();
+	if (IsTrainOnBuriedRail(front)) {
+		if (!consist->couple_body_hold) {
+			const auto &claims = _underground_reservations.Claims();
+			const auto claim = claims.find(consist->index);
+			if (claim != claims.end()) {
+				const auto &path = claim->second;
+				const auto end = path.route.begin() + path.end;
+				const auto nose = FindTrainBuriedStep(front, path.route.begin() + path.first, end);
+				if (nose != end) {
+					const size_t index = nose - path.route.begin();
+					/* Release the unused forward block so the partner can reach the body. */
+					if (consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) FreeTrainTrackReservation(consist);
+					consist->couple_body_hold = _underground_reservations.TrimTo(consist->index, index);
+				}
+			}
+		}
+		consist->lookahead.reset();
+		return;
+	}
 	consist->lookahead.reset();
 
 	if (!consist->couple_body_hold && !consist->flags.Test(VehicleRailFlag::SameDirDecouplePending)) {
@@ -8106,6 +8311,34 @@ static bool IsPlatformAheadOccupied(const Train *consist)
 static bool IsOtherConsistOnSplitPlatform(const Train *consist)
 {
 	const Train *front = consist->GetMovingFront();
+	if (IsTrainOnBuriedRail(front)) {
+		const auto step = GetTrainBuriedPosition(front);
+		if (!step.has_value()) return false;
+		const auto rail = FindBuriedTile(step->entry_level, step->tile);
+		if (rail == _buried_tracks.end() || rail->second.facility == UINT16_MAX) return false;
+		const auto facility = rail->second.facility;
+		const auto origin = GetBuriedPlatformPosition(*step, facility);
+		if (!origin.has_value()) return false;
+		std::set<std::pair<TileIndex, Track>> platform;
+		for (const auto start : {*origin, origin->Reverse()}) {
+			auto pos = std::optional{start};
+			while (pos.has_value()) {
+				platform.emplace(pos->tile, pos->GetTrack());
+				pos = NextBuriedPlatformPosition(step->entry_level, *pos, facility);
+				if (pos.has_value() && pos->tile == start.tile && pos->td == start.td) break;
+			}
+		}
+		for (const auto &[id, path] : _underground_reservations.Claims()) {
+			if (id == consist->index) continue;
+			const auto *other = Train::GetIfValid(id);
+			if (other == nullptr) continue;
+			for (const Train *part = other->First(); part != nullptr; part = part->Next()) {
+				if (const auto piece = GetTrainBuriedPosition(part); piece.has_value() && piece->entry_level == step->entry_level &&
+						platform.contains({piece->tile, TrackdirToTrack(piece->direction)})) return true;
+			}
+		}
+		return false;
+	}
 	if (!IsRailStationTile(front->tile)) return false;
 	const RailPlatformPosition origin{front->tile, front->GetVehicleTrackdir()};
 	if (!origin.IsPlatform()) return false;
@@ -8123,6 +8356,8 @@ static bool IsOtherConsistOnSplitPlatform(const Train *consist)
 /** A reserved exit blocks departure unless the actual moving front can prove it owns the path. */
 static bool SplitDepartureHasReservedExit(const Train *front, Trackdir td, bool allow_owned_path = false)
 {
+	/* A buried departure acquires its next block from the layered interlocking. */
+	if (IsTrainOnBuriedRail(front)) return false;
 	if (!IsValidTrackdir(td)) return true;
 	TileIndex tile = front->tile;
 	const DiagDirection dir = TrackdirToExitdir(td);
@@ -8221,7 +8456,9 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 		if (AllLayeredSurfaceStepsBlocked(consist, pos.old_tile, pos.new_tile)) return TPRRF_NONE;
 	}
 	if (IsTrainOnBuriedRail(buried_front)) {
-		if (!_underground_reservations.Claims().contains(consist->index) || WaitAtBuriedSignal(consist)) return TPRRF_NONE;
+		const bool has_claim = _underground_reservations.Claims().contains(consist->index);
+		const bool waits = has_claim && WaitAtBuriedSignal(consist);
+		if (!has_claim || waits) return TPRRF_NONE;
 		if (consist->flags.Test(VehicleRailFlag::Stuck)) {
 			if (IsWaitingAtRestrictedSurfaceExit(consist, buried_front)) return TPRRF_NONE;
 			consist->wait_counter = 0;
@@ -8528,9 +8765,51 @@ static void AdvanceWagonsAfterCouple(Train *v)
 	}
 }
 
+/** The buried facility this consist is standing on, or UINT16_MAX. */
+static uint16_t GetBuriedPlatformFacility(const Train *part, int &level)
+{
+	const auto step = GetTrainBuriedPosition(part);
+	if (!step.has_value() || step->entry_level != step->exit_level) return UINT16_MAX;
+	level = step->entry_level;
+	const auto rail = FindBuriedTile(level, step->tile);
+	if (rail == _buried_tracks.end() || rail->second.facility == UINT16_MAX ||
+			!GetBuriedPlatformPosition(*step, rail->second.facility).has_value()) return UINT16_MAX;
+	return rail->second.facility;
+}
+
+/** Walk the occupied platform in physical chain order, checking each rail. */
+static bool TrainFitBuriedStation(const Train *v)
+{
+	int level = 0;
+	const uint16_t facility = GetBuriedPlatformFacility(v, level);
+	if (facility == UINT16_MAX) return false;
+	const auto origin = GetBuriedPlatformPosition(v, facility);
+	if (!origin.has_value()) return false;
+	for (const auto start : {*origin, origin->Reverse()}) {
+		const Train *part = v;
+		auto pos = start;
+		for (;;) {
+			const auto step = GetTrainBuriedPosition(part);
+			if (!step.has_value() || step->entry_level != level || step->exit_level != level ||
+					!GetBuriedPlatformPosition(*step, facility).has_value()) break;
+			if (step->tile == pos.tile && TrackdirToTrack(step->direction) == pos.GetTrack()) {
+				part = part->Next();
+				if (part == nullptr) return true;
+				continue;
+			}
+			const auto next = NextBuriedPlatformPosition(level, pos, facility);
+			if (!next.has_value() || (next->tile == start.tile && next->td == start.td)) break;
+			pos = *next;
+		}
+	}
+	return false;
+}
+
 /** Check the actual tracks occupied by the consist, in physical chain order. */
 bool TrainFitStation(const Train *v)
 {
+	if (IsTrainOnBuriedRail(v)) return TrainFitBuriedStation(v);
+
 	if (!IsRailStationTile(v->tile) || !IsRailStationTile(v->Last()->tile) ||
 			GetStationIndex(v->tile) != GetStationIndex(v->Last()->tile)) return false;
 	const TrackBits occupied = GetRailStationPlatformBits(v->tile) & v->track;
@@ -8553,6 +8832,12 @@ bool TrainFitStation(const Train *v)
 StationID GetTrainCouplingStation(const Train *v)
 {
 	v = v->First();
+	/* A buried platform is not in the tile map; report its own facility. */
+	int buried_level = 0;
+	const uint16_t facility = GetBuriedPlatformFacility(v, buried_level);
+	if (IsTrainOnBuriedRail(v)) {
+		return facility != UINT16_MAX && TrainFitBuriedStation(v) ? StationID{facility} : StationID::Invalid();
+	}
 	if (TrainFitStation(v)) return GetStationIndex(v->tile);
 	/* Coupling can leave the first engine just beyond the platform. Require
 	 * every remaining part on one station, with the engine on the adjacent
@@ -8904,7 +9189,7 @@ struct TrialConsistGuard {
 	}
 };
 
-static bool TryTrainDecouple(Train *v, Train *u)
+static bool TryTrainDecouple(Train *v, Train *u, const std::function<bool()> &commit_footprint)
 {
 	/* v and u are the physical chain heads of the front and rear parts of the
 	 * split. The consist carrier (primary) may sit anywhere inside either
@@ -8942,7 +9227,7 @@ static bool TryTrainDecouple(Train *v, Train *u)
 	CommandCost cb_rear = CheckVehicleStartStopCallback(GetStartStopCheckVehicle(u));
 	ok &= !cb_front.Failed() && !cb_rear.Failed();
 
-	if (!ok) {
+	if (!ok || !commit_footprint()) {
 		/* Restore the train we had. */
 		RestoreTrainBackup(original_src);
 		v->ConsistChanged(CCF_ARRANGE_STATION);
@@ -9221,6 +9506,56 @@ static uint8_t SplitOrders(Train *v, Train *u, uint8_t &load_trains, std::unique
 	return reset_lateness;
 }
 
+/** Split the authorized buried span in physical travel order. */
+struct BuriedSplitPlan {
+	bool head_part_is_rear = false;
+	std::vector<UndergroundRouteStep> rear;
+	std::vector<UndergroundRouteStep> front;
+};
+
+static std::optional<BuriedSplitPlan> PlanBuriedDecoupleSplit(const Train *v, const Train *cut)
+{
+	const auto &claims = _underground_reservations.Claims();
+	const auto claim = claims.find(v->index);
+	if (claim == claims.end()) return std::nullopt;
+	const auto &path = claim->second;
+	const auto begin = path.route.begin() + path.first, end = path.route.begin() + path.end;
+	std::array<size_t, 2> low{SIZE_MAX, SIZE_MAX}, high{};
+	size_t half = 0;
+	for (const Train *part = v->First(); part != nullptr; part = part->Next()) {
+		if (part == cut) half = 1;
+		if (!IsTrainOnBuriedRail(part)) return std::nullopt;
+		const auto piece = FindTrainBuriedStep(part, begin, end);
+		if (piece == end) return std::nullopt;
+		const size_t index = piece - path.route.begin();
+		low[half] = std::min(low[half], index);
+		high[half] = std::max(high[half], index);
+	}
+	if (low[0] == SIZE_MAX || low[1] == SIZE_MAX) return std::nullopt;
+	/* The two parts must not interleave. A cut inside one rail piece can
+	 * legitimately put both parts on that piece until either moves away. */
+	const size_t r = high[0] < low[1] || (high[0] == low[1] && (high[1] != low[0] || v->IsDrivingBackwards())) ? 0 : 1;
+	const size_t f = 1 - r;
+	if (high[r] > low[f]) return std::nullopt;
+	BuriedSplitPlan plan;
+	plan.head_part_is_rear = r == 0;
+	plan.rear.assign(begin, path.route.begin() + low[f] + (high[r] == low[f]));
+	plan.front.assign(path.route.begin() + low[f], end);
+	if (!_underground_reservations.CanSplit(v->index, plan.rear, plan.front)) return std::nullopt;
+	return plan;
+}
+
+/** The controller chosen for the new part after the chain trial. */
+static Train *GetSplitPrimary(Train *head)
+{
+	Train *first_unit = nullptr;
+	for (Train *part = head; part != nullptr; part = part->Next()) {
+		if (part->IsEngine()) return part;
+		if (first_unit == nullptr && !part->IsArticulatedPart() && !part->IsRearDualheaded()) first_unit = part;
+	}
+	return first_unit != nullptr ? first_unit : head;
+}
+
 /**
  * Decouple the rear part of the consist at the current station.
  * @param v The consist.
@@ -9270,6 +9605,12 @@ static Train *DecoupleTrain(Train *v, bool &consist_in_rear, StringID &failure_r
 	 * mid-chain (engine-less head side), so all surgery is anchored at the
 	 * physical heads, never at the primary. */
 	Train *front_head = v->First();
+	const bool buried = IsTrainOnBuriedRail(front_head) || IsTrainOnBuriedRail(front_head->Last());
+	const auto split = buried ? PlanBuriedDecoupleSplit(v, u) : std::nullopt;
+	if (buried && !split.has_value()) {
+		failure_reason = STR_DECOUPLE_DIAGNOSTIC_ARRANGEMENT;
+		return v;
+	}
 	const GroupID inherited_group = v->group_id;
 	std::vector<Train *> slot_holders;
 	std::vector<TraceRestrictSlotID> inherited_slots;
@@ -9283,14 +9624,31 @@ static Train *DecoupleTrain(Train *v, bool &consist_in_rear, StringID &failure_r
 		slot_holders.push_back(part);
 	}
 
-	/* Preserve each wagon's last-loading-station attribution across the split
-	 * instead of dropping it: the decoupled part keeps recording links from
-	 * the station it actually loaded at on its very first trip. */
-	PropagateLastLoadingStation(v);
-
-	if (!TryTrainDecouple(front_head, u)) {
+	const auto commit_footprint = [&]() {
+		if (!split.has_value()) return true;
+		bool carrier_in_tail = false;
+		for (const Train *part = u; part != nullptr; part = part->Next()) carrier_in_tail |= part == v;
+		Train *const head_owner = carrier_in_tail ? GetSplitPrimary(front_head) : v;
+		Train *const tail_owner = carrier_in_tail ? v : GetSplitPrimary(u);
+		Train *const rear_owner = split->head_part_is_rear ? head_owner : tail_owner;
+		Train *const front_owner = split->head_part_is_rear ? tail_owner : head_owner;
+		if (!_underground_reservations.Split(v->index, rear_owner->index, front_owner->index, split->rear, split->front)) return false;
+		if (front_owner != v) front_owner->lookahead = std::move(v->lookahead);
+		return true;
+	};
+	if (!TryTrainDecouple(front_head, u, commit_footprint)) {
 		failure_reason = STR_DECOUPLE_DIAGNOSTIC_ARRANGEMENT;
 		return v;
+	}
+	/* The original controller still has the aggregate attribution of both
+	 * halves. Copy it only after neither the arrangement nor its claim can fail. */
+	if (!v->vehicle_flags.Test(VehicleFlag::LastLoadStationSeparate)) {
+		for (Train *head : {front_head, u}) {
+			for (Train *part = head; part != nullptr; part = part->Next()) {
+				part->last_loading_station = v->last_loading_station;
+				part->last_loading_tick = v->last_loading_tick;
+			}
+		}
 	}
 
 	/* Which physical part hosts the consist carrier? When the head side is
@@ -9312,12 +9670,7 @@ static Train *DecoupleTrain(Train *v, bool &consist_in_rear, StringID &failure_r
 
 	/* The new part has its own logical controller, independent of its physical
 	 * head. Keep the head marker even when the engine carrier sits behind it. */
-	Train *dec_primary = nullptr;
-	for (Train *w = dec_head; w != nullptr; w = w->Next()) {
-		if (w->IsEngine()) { dec_primary = w; break; }
-		if (dec_primary == nullptr && !w->IsArticulatedPart() && !w->IsRearDualheaded()) dec_primary = w;
-	}
-	if (dec_primary == nullptr) dec_primary = dec_head;
+	Train *dec_primary = GetSplitPrimary(dec_head);
 	if (!dec_primary->IsEngine()) dec_primary->SetFrontWagon();
 	BindTrainPrimary(dec_head, dec_primary);
 	BindTrainPrimary(consist_head, v);
@@ -9589,6 +9942,7 @@ void CancelTrainCoupleCheckpoint(Train *train)
 		}
 	}
 	train->couple_target = VehicleID::Invalid();
+	_underground_reservations.CancelCoupleContact(train->index);
 	/* Cancel only the reversal belonging to the overridden checkpoint. */
 	if (train->flags.Test(VehicleRailFlag::CoupleCheckReversePending)) train->reverse_distance = 0;
 	train->flags.Reset({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased, VehicleRailFlag::CoupleDirectionChecked});
@@ -9775,10 +10129,38 @@ static CoupleCandidateResult GetCoupleVolatileConditionResult(const Train *movin
 	if (!CoupleSlotGroupOk(order, carrier)) return CoupleCandidateResult::SlotGroup;
 	if (!CoupleGroupOk(order, carrier)) return CoupleCandidateResult::Group;
 	if (!CoupleServiceNumberOk(order, carrier)) return CoupleCandidateResult::ServiceNumber;
-	if (!CoupleStationOk(order, contact_tile) &&
-			(!order.HasCoupleStation() || GetTrainCouplingStation(rep) != order.GetCoupleStation())) return CoupleCandidateResult::Station;
-	if (GetTrainCouplingStation(rep) == StationID::Invalid()) return CoupleCandidateResult::Platform;
+	const StationID platform = GetTrainCouplingStation(rep);
+	if (order.HasCoupleStation() && platform != order.GetCoupleStation() &&
+			(IsTrainOnBuriedRail(rep) || !CoupleStationOk(order, contact_tile))) return CoupleCandidateResult::Station;
+	if (platform == StationID::Invalid()) return CoupleCandidateResult::Platform;
 	return CoupleCandidateResult::Valid;
+}
+
+std::vector<const Train *> GetBuriedCoupleContactEnds(const Train *moving)
+{
+	if (!moving->current_order.IsType(OT_GOTO_COUPLE)) return {};
+	if (const Train *claimed = GetClaimedCoupleTarget(moving); claimed != nullptr && GetTrainBuriedPosition(claimed).has_value()) return {claimed};
+	std::vector<const Train *> ends;
+	for (Train *carrier : Train::Iterate()) {
+		if (!carrier->IsPrimaryVehicle() || carrier == moving || !IsHoldingForCouple(carrier) || CoupleClaimBlocks(carrier, moving, UINT32_MAX)) continue;
+		Train *first = carrier->First();
+		const auto piece = GetTrainBuriedPosition(first);
+		if (!piece.has_value() || GetCoupleVolatileConditionResult(moving, moving->current_order, first, piece->tile) != CoupleCandidateResult::Valid ||
+				!IsCoupleArrangementValid(moving->First(), first)) continue;
+		ends.push_back(first);
+		if (const Train *last = carrier->Last(); last != first && GetTrainBuriedPosition(last).has_value()) ends.push_back(last);
+	}
+	return ends;
+}
+
+bool ClaimBuriedCoupleTarget(Train *moving, const Train *contact, uint32_t cost)
+{
+	if (GetClaimedCoupleTarget(moving) != nullptr && moving->couple_target != contact->index) return false;
+	moving->couple_target = contact->index;
+	ClaimCoupleTarget(moving, const_cast<Train *>(contact->Primary()), cost);
+	if (GetClaimedCoupleTarget(moving) == contact) return true;
+	moving->couple_target = VehicleID::Invalid();
+	return false;
 }
 
 /** Check passenger forecast partners without running a trial arrangement or claiming a train. */
@@ -10260,10 +10642,107 @@ static void TrialReverseChainOrder(Train *head)
 	ResetChainNonFrontMarkers(new_first);
 }
 
+/** The occupied prefix, excluding any forward route held by a waiting train. */
+static std::vector<UndergroundRouteStep> GetBuriedFootprint(const Train *train)
+{
+	const auto &claims = _underground_reservations.Claims();
+	const auto claim = claims.find(train->index);
+	if (claim == claims.end()) return {};
+	const auto &path = claim->second;
+	const auto begin = path.route.begin() + path.first, end = path.route.begin() + path.end;
+	auto front = begin;
+	for (const Train *part = train->First(); part != nullptr; part = part->Next()) {
+		if (!IsTrainOnBuriedRail(part)) return {};
+		const auto piece = FindTrainBuriedStep(part, begin, end);
+		if (piece == end) return {};
+		front = std::max(front, piece);
+	}
+	return {begin, std::next(front)};
+}
+
+static void ReverseBuriedFootprint(std::vector<UndergroundRouteStep> &route)
+{
+	std::reverse(route.begin(), route.end());
+	for (auto &piece : route) {
+		piece.direction = ReverseTrackdir(piece.direction);
+		std::swap(piece.entry_level, piece.exit_level);
+	}
+}
+
+/** Join the two bodies at a proven rail connection, oriented away from the joint. */
+static std::vector<UndergroundRouteStep> PlanBuriedCouple(const Train *moving, const Train *waiting)
+{
+	auto approach = GetBuriedFootprint(moving);
+	auto held = GetBuriedFootprint(waiting);
+	if (approach.empty() || held.empty()) return {};
+	ReverseBuriedFootprint(approach);
+	for (int i = 0; i < 2; ++i) {
+		const auto &joint = approach.front();
+		const auto &last = held.back();
+		const bool shared = last.tile == joint.tile && last.direction == joint.direction &&
+				last.entry_level == joint.entry_level && last.exit_level == joint.exit_level;
+		if (shared || joint.Continues(last)) {
+			auto combined = held;
+			combined.insert(combined.end(), approach.begin() + (shared ? 1 : 0), approach.end());
+			if (_underground_reservations.CanMerge(moving->index, waiting->index, combined)) return combined;
+		}
+		ReverseBuriedFootprint(held);
+	}
+	return {};
+}
+
+/** Test the arrangement and transfer track occupancy before consuming either order. */
+static Train *TryCommitBuriedCouple(Train *moving, Train *waiting, const Train *contact, const std::vector<UndergroundRouteStep> &footprint)
+{
+	if (footprint.empty()) return nullptr;
+	const bool flip_waiting = contact != nullptr && waiting->First() != waiting->Last() ?
+			contact == waiting->Last() : ShouldReverseWaitingForCouple(moving, waiting);
+	TrainList before_moving, before_waiting;
+	MakeTrainBackup(before_moving, moving->First());
+	MakeTrainBackup(before_waiting, waiting->First());
+	std::vector<std::tuple<Train *, VehicleRailFlags, GroundVehicleFlags>> orientation;
+	for (const TrainList *chain : {&before_moving, &before_waiting}) {
+		for (Train *part : *chain) orientation.emplace_back(part, part->flags, part->gv_flags);
+	}
+	if (!moving->IsDrivingBackwards()) ReverseCoupleChainOrder(moving->First(), true);
+	if (flip_waiting) ReverseCoupleChainOrder(waiting->First(), true);
+	Train *joint = moving->Last();
+	if (!TryTrainCouple(moving->First(), waiting->First(), [&] {
+		return _underground_reservations.Merge(moving->index, waiting->index, footprint);
+	})) {
+		RestoreTrainBackup(before_moving);
+		RestoreTrainBackup(before_waiting);
+		for (const auto &[part, flags, ground_flags] : orientation) {
+			part->flags = flags;
+			part->gv_flags = ground_flags;
+		}
+		return nullptr;
+	}
+	for (const auto &[primary, chain] : {std::pair{moving, &before_moving}, std::pair{waiting, &before_waiting}}) {
+		if (primary->vehicle_flags.Test(VehicleFlag::LastLoadStationSeparate)) continue;
+		for (Train *part : *chain) {
+			part->last_loading_station = primary->last_loading_station;
+			part->last_loading_tick = primary->last_loading_tick;
+		}
+	}
+	/* A buried flip preserves each part's physical pixels. Set the new
+	 * orientation from the merged footprint rather than snapping to the surface. */
+	for (Train *part = moving->First(); part != nullptr; part = part->Next()) {
+		const auto piece = FindTrainBuriedStep(part, footprint.begin(), footprint.end(), true);
+		if (piece != footprint.end()) {
+			part->direction = TrackdirToDirection(piece->direction);
+			part->track = TrackToTrackBits(TrackdirToTrack(piece->direction));
+		}
+		part->vehicle_flags.Reset(VehicleFlag::DrivingBackwards);
+		part->InvalidateImageCache();
+	}
+	return joint;
+}
+
 /**
  * Couple the train \a u onto the train \a v.
  */
-static void Couple(Train *v, Train *u)
+static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 {
 	/* v may arrive as the physical moving front (Last() when driving backwards,
 	 * which for an articulated train is a non-primary part). All order handling
@@ -10272,7 +10751,17 @@ static void Couple(Train *v, Train *u)
 	v = v->Primary();
 	u = u->Primary();
 	if (!IsTrainCouplingAllowed(v->owner, u->owner)) return;
-
+	const bool buried = IsTrainOnBuriedRail(v->GetMovingFront()) || IsTrainOnBuriedRail(u->GetMovingFront());
+	const StationID contact_station = buried ? GetTrainCouplingStation(u) : v->current_order.GetDestination().ToStationID();
+	Train *buried_joint = nullptr;
+	if (buried) {
+		const auto footprint = PlanBuriedCouple(v, u);
+		buried_joint = TryCommitBuriedCouple(v, u, contact, footprint);
+		if (buried_joint == nullptr) {
+			Debug(desync, 1, "buried-couple: veh={} partner={} merge rejected ({} footprint pieces)", v->index, u->index, footprint.size());
+			return;
+		}
+	}
 
 	/* Stop the order/speed carrier before processing successor orders. The
 	 * moving endpoint can be a wagon, especially after a previous coupling.
@@ -10310,12 +10799,12 @@ static void Couple(Train *v, Train *u)
 	 * point.
 	 */
 
-	const bool flip_waiting = ShouldReverseWaitingForCouple(v, u);
+	const bool flip_waiting = !buried && ShouldReverseWaitingForCouple(v, u);
 	/* Which end of v reaches the joint: v is the moving train and u is
 	 * stationary, so v's own driving state decides it. If v is driving
 	 * backwards its tail meets u (no flip needed); otherwise its head meets
 	 * u, so v must be turned around and approach tail-first. */
-	if (!v->IsDrivingBackwards()) {
+	if (!buried && !v->IsDrivingBackwards()) {
 		/* Its tail meets the waiting consist after the flip. */
 		ReverseTrainForCouple(v, true);
 		v = v->Primary();
@@ -10327,7 +10816,7 @@ static void Couple(Train *v, Train *u)
 	 * as the last visited station (the movement-loop coupling path never goes
 	 * through TrainEnterStation). Without this the implicit order bookkeeping
 	 * on departure runs with an invalid station and derails order advancement. */
-	v->last_station_visited = v->current_order.GetDestination().ToStationID();
+	v->last_station_visited = contact_station;
 
 	/* The coupled consist's front (u) becomes a non-primary wagon of the merged
 	 * consist, so any trace restrict slot it held must be transferred to the
@@ -10368,16 +10857,18 @@ static void Couple(Train *v, Train *u)
 	Train *v_phys = v->First();
 	Train *u_phys = u->First();
 
-	Train *v_last = v_phys->Last();
+	Train *v_last = buried ? buried_joint : v_phys->Last();
 
 	/* Preserve each part's last-loading-station attribution across the merge:
 	 * after coupling, VehicleIncreaseStats can keep attributing every wagon's
 	 * links to the station it actually loaded at, even though the two parts
 	 * may have loaded at different stations. */
-	PropagateLastLoadingStation(v);
-	PropagateLastLoadingStation(u);
+	if (!buried) {
+		PropagateLastLoadingStation(v);
+		PropagateLastLoadingStation(u);
+	}
 
-	if (!TryTrainCouple(v_phys, u_phys)) {
+	if (!buried && !TryTrainCouple(v_phys, u_phys)) {
 		if (v->owner == _local_company) {
 			AddVehicleAdviceNewsItem(AdviceType::Order, GetEncodedString(STR_NEWS_ORDER_COUPLE_FAILED, v->index, u->index), v->index);
 		}
@@ -10479,7 +10970,7 @@ static void Couple(Train *v, Train *u)
 	 * drop the stale entry: it can never leave the queue by itself anymore
 	 * and its load_unload_ticks would eventually hit zero and assert. */
 	u->RemoveFromLoadingQueues();
-	AdvanceWagonsAfterCouple(v_last);
+	if (!buried) AdvanceWagonsAfterCouple(v_last);
 
 	/* Stale look-ahead/reservations from before the flip: rebuild them for
 	 * the combined train's new position and direction, otherwise it drives
@@ -10526,7 +11017,7 @@ static void Couple(Train *v, Train *u)
 /**
  * Try to couple the two consists together.
  */
-static bool TryTrainCouple(Train *v, Train *u)
+static bool TryTrainCouple(Train *v, Train *u, const std::function<bool()> &commit_footprint)
 {
 	TrainList original_src;
 	TrainList original_dst;
@@ -10558,7 +11049,7 @@ static bool TryTrainCouple(Train *v, Train *u)
 	CommandCost cb_merged = CheckVehicleStartStopCallback(merged_prim);
 	ok &= !cb_merged.Failed();
 
-	if (ret.Failed() || !ok) {
+	if (ret.Failed() || !ok || (commit_footprint && !commit_footprint())) {
 		/* Restore the train we had. */
 		RestoreTrainBackup(original_src);
 		RestoreTrainBackup(original_dst);
@@ -10690,6 +11181,16 @@ static bool RepairVehicleTrackBit(Train *w, const Train *hint)
 {
 	if (w->track & TRACK_BIT_WORMHOLE) return true;
 	if (w->track == TRACK_BIT_DEPOT) return true;
+	if (IsTrainOnBuriedRail(w)) {
+		/* The primary can change during a trial; the track still belongs to
+		 * the physical position and must not be repaired from the portal tile. */
+		const TileIndex tile = TileVirtXY(w->x_pos, w->y_pos);
+		const int z = w->z_pos;
+		const int level = (z - (z < 0 ? int(TILE_HEIGHT) - 1 : 0)) / int(TILE_HEIGHT);
+		const auto rail = FindBuriedTile(level, tile);
+		return (rail != _buried_tracks.end() && (rail->second.bits & w->track)) ||
+				(_unfinished_portals.contains(tile) && z == GetTileZ(tile) * int(TILE_HEIGHT));
+	}
 	TrackBits tile_bits = TrackdirBitsToTrackBits(GetTileTrackdirBits(w->tile, TransportType::Rail, 0));
 	if (tile_bits == TRACK_BIT_NONE) return false;
 	if ((tile_bits & w->track) != TRACK_BIT_NONE) return true;
@@ -11755,6 +12256,75 @@ static bool IsBlockedWhileClearingBuriedExit(const Train *front, const GetNewVeh
 	return false;
 }
 
+/** Distance to a vehicle ahead along this piece or the one it leads into. */
+static std::optional<int> GetBuriedContactDistance(const Train *front, const UndergroundRouteStep &from, const Train *other)
+{
+	const auto position = GetTrainBuriedPosition(other);
+	if (!position.has_value()) return std::nullopt;
+
+	const int progress = GetBuriedPieceProgress(front, from.direction);
+	auto to = *position;
+	for (int i = 0; i < 2; ++i) {
+		if (to.tile == from.tile && to.direction == from.direction &&
+				to.entry_level == from.entry_level && to.exit_level == from.exit_level) {
+			return GetBuriedPieceProgress(other, to.direction) - progress;
+		}
+		if (to.Continues(from)) return BuriedTrackLength(from) - progress + GetBuriedPieceProgress(other, to.direction);
+		to.direction = ReverseTrackdir(to.direction);
+		std::swap(to.entry_level, to.exit_level);
+	}
+	return std::nullopt;
+}
+
+/** Buried trains are hashed at the mouth, not their actual location. Check the
+ * claimed end directly, and fence a shared track even if the order/claim lapses. */
+static bool CheckBuriedTrainContact(Train *front)
+{
+	if (!IsTrainOnBuriedRail(front)) return false;
+	Train *train = front->Primary();
+	const auto &claims = _underground_reservations.Claims();
+	const auto claim = claims.find(train->index);
+	if (claim == claims.end()) return false;
+	Train *target = train->current_order.IsType(OT_GOTO_COUPLE) ? Train::GetIfValid(train->couple_target) : nullptr;
+	if (target == nullptr && claim->second.shared.empty()) return false;
+	const auto from = GetTrainBuriedPosition(front);
+	if (!from.has_value()) return false;
+
+	const auto contact = [&](Train *part) {
+		if (part->Primary() == train) return false;
+		const auto distance = GetBuriedContactDistance(front, *from, part);
+		const int separation = CoupleJointOffset(front->gcache.cached_veh_length, part->gcache.cached_veh_length, front->IsDrivingBackwards());
+		if (!distance.has_value() || *distance < 0 || *distance > separation) return false;
+
+		const bool retry = train->cur_speed != 0 || train->tick_counter % RESERVATION_RETRY_TICKS == 0;
+		train->cur_speed = 0;
+		train->subspeed = 0;
+		train->progress = 0;
+		if (retry) {
+			Train *waiting = part->Primary();
+			const bool ready = part == target && waiting->cur_speed == 0 &&
+					(part == waiting->First() || part == waiting->Last()) && GetClaimedCoupleTarget(train) == part;
+			Debug(desync, 1, "buried-couple: veh={} end={} at=({}, {}, {}) td={} gap={}/{} ready={} claimant={}",
+					train->index, part->index, front->x_pos, front->y_pos, front->z_pos, static_cast<int>(from->direction),
+					*distance, separation, ready, waiting->couple_claimant);
+			if (ready) {
+				Couple(front, waiting, part);
+				if (part->Primary() == train) Debug(desync, 1, "buried-couple: veh={} coupled to end={}", train->index, part->index);
+			}
+		}
+		return true;
+	};
+	if (target != nullptr && contact(target)) return true;
+	for (const auto &share : _underground_reservations.GetSavedShares(train->index)) {
+		Train *other = Train::GetIfValid(share.peer);
+		if (other == nullptr) continue;
+		for (Train *part = other->First(); part != nullptr; part = part->Next()) {
+			if (part != target && contact(part)) return true;
+		}
+	}
+	return false;
+}
+
 static uint CheckTrainCollision(Train *v, Train *moving_front)
 {
 	/* not in depot */
@@ -11778,6 +12348,19 @@ static uint CheckTrainCollision(Train *v, Train *moving_front)
 	const int min_diff = CoupleJointOffset(moving_front->gcache.cached_veh_length, v->gcache.cached_veh_length, moving_front->IsDrivingBackwards());
 	const int dist_sq = TrainContactDistanceSquared(moving_front, v, min_diff);
 	if (dist_sq == INT_MAX) return 0;
+	if (IsTrainOnBuriedRail(moving_front) || IsTrainOnBuriedRail(v)) {
+		const auto moving = GetTrainBuriedPosition(moving_front);
+		const auto other = GetTrainBuriedPosition(v);
+		/* Ground traffic above the tunnel is not on the same railway. Portal
+		 * conflicts with ground traffic are guarded by the exit reservation. */
+		if (!moving.has_value() || !other.has_value()) return 0;
+		if (moving->tile == other->tile) {
+			if (!moving->ConflictsWith(*other)) return 0;
+		} else {
+			const UndergroundRouteStep reverse_other{other->tile, ReverseTrackdir(other->direction), other->exit_level, other->entry_level};
+			if (!other->Continues(*moving) && !reverse_other.Continues(*moving) && !moving->Continues(*other) && !moving->Continues(reverse_other)) return 0;
+		}
+	}
 
 	/* A train homing onto its coupling partner touches it: treat the contact
 	 * as a couple instead of a crash. The moving train (OT_GOTO_COUPLE) is the
@@ -11797,6 +12380,8 @@ static uint CheckTrainCollision(Train *v, Train *moving_front)
 			&& GetValidCoupleClaimant(carrier) == moving_front->Primary();
 
 	if (waiting_for_us) {
+		/* Underground, contact is detected from the directed track and exact end. */
+		if (IsTrainOnBuriedRail(moving_front)) return 0;
 		/* A centre part on a bend can enter the collision radius before the
 		 * buffers touch. Only a terminal part can form the new joint. */
 		if (v != carrier->First() && v != carrier->Last()) return 0;
@@ -11830,7 +12415,8 @@ static bool CheckTrainCollision(Train *moving_front)
 	/* can't collide in depot */
 	if (moving_front->track == TRACK_BIT_DEPOT) return false;
 
-	dbg_assert(moving_front->track & TRACK_BIT_WORMHOLE || TileVirtXY(moving_front->x_pos, moving_front->y_pos) == moving_front->tile);
+	dbg_assert(moving_front->track & TRACK_BIT_WORMHOLE || IsTrainOnBuriedRail(moving_front) ||
+			TileVirtXY(moving_front->x_pos, moving_front->y_pos) == moving_front->tile);
 
 	uint num_victims = 0;
 
@@ -12449,7 +13035,7 @@ std::optional<UndergroundReservations::BlockPlan> UndergroundReservations::PlanB
 {
 	const Train *train = Train::GetIfValid(owner);
 	size_t end = NextSignal(route, from);
-	if (!this->Free(route, from, end)) return std::nullopt;
+	if (!this->FreeForBlock(owner, route, from, end)) return std::nullopt;
 	while (end < route.size()) {
 		const auto &step = route[end];
 		const auto *program = BuriedProgramFacing(step);
@@ -12472,12 +13058,12 @@ std::optional<UndergroundReservations::BlockPlan> UndergroundReservations::PlanB
 		}
 
 		if (IsBuriedPortalExit(step)) {
-			if (end + 1 != route.size() || !step.Continues(route[end - 1]) || !this->Free(route, end, end + 1) ||
+			if (end + 1 != route.size() || !step.Continues(route[end - 1]) || !this->FreeForBlock(owner, route, end, end + 1) ||
 					!StageBuriedSignalPass(train, step)) return std::nullopt;
 			return BlockPlan{end, true};
 		}
 		const size_t next = NextSignal(route, end);
-		if (!this->Free(route, end, next)) return std::nullopt;
+		if (!this->FreeForBlock(owner, route, end, next)) return std::nullopt;
 		for (size_t i = end; i < next; ++i) {
 			const auto &piece = route[i];
 			if (!piece.Continues(route[i - 1])) return std::nullopt;
@@ -12500,6 +13086,7 @@ void UndergroundReservations::RollbackBlock(VehicleID owner, Claim &path, size_t
 	while (path.end > previous_end) {
 		const size_t step = --path.end;
 		path.ForgetPortal(path.route[step]);
+		this->ForgetSharedPiece(owner, path.route[step]);
 		const auto [begin, end] = this->occupied.equal_range(path.route[step].tile);
 		const auto found = std::find_if(begin, end, [&](const auto &entry) {
 			return entry.second.owner == owner && entry.second.step == step;
@@ -12686,6 +13273,32 @@ static bool CanAdvanceIntoBuriedEntrance(Train *consist, TileIndex approach, Til
 	return HasCommittedBuriedEntrance(consist, mouth, td);
 }
 
+/** A runout can expire even while a train is stopped at its reservation end. */
+static bool IsReverseRunoutReady(const Train *train)
+{
+	if (train->reverse_distance != 1 || (train->cur_speed > 15 && train->UsingRealisticBraking())) return false;
+	if (_underground_reservations.Claims().contains(train->index)) {
+		const bool buried = IsTrainOnBuriedRail(train->GetMovingFront());
+		for (const Train *part = train->First(); part != nullptr; part = part->Next()) {
+			/* Keep moving until the whole body is on one side of the portal. */
+			if (IsTrainOnBuriedRail(part) != buried) return false;
+		}
+	}
+	return true;
+}
+
+/** Finish the runout of an older saved stop-only waypoint without reversing. */
+static bool FinishLegacyWaypointStop(Train *train)
+{
+	const Order *waypoint = train->GetOrder(train->cur_real_order_index);
+	if (!train->current_order.IsType(OT_WAITING) || waypoint == nullptr || !waypoint->IsType(OT_GOTO_WAYPOINT) ||
+			!waypoint->GetWaypointFlags().Test(OrderWaypointFlag::Stop) || waypoint->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return false;
+	train->cur_speed = 0;
+	train->subspeed = 0;
+	train->reverse_distance = 0;
+	return true;
+}
+
 /**
  * Move a vehicle chain one movement stop forwards.
  * @param v First vehicle to move.
@@ -12700,6 +13313,9 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 	Train *prev = nullptr;
 	SCOPE_INFO_FMT([&], "TrainController: {}, {}, {}", VehicleInfoDumper(v), VehicleInfoDumper(prev), VehicleInfoDumper(nomove));
 	bool direction_changed = false; // has direction of any part changed?
+	StationID buried_arrival = StationID::Invalid();
+	StationID buried_waypoint = StationID::Invalid();
+	Trackdir buried_waypoint_direction = INVALID_TRACKDIR;
 	bool update_signal_tunbridge_exit = false;
 	Direction old_direction = Direction::Invalid;
 	TrackBits old_trackbits = TrackBits{0xFF};
@@ -12714,18 +13330,8 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		direction_changed = true;
 	};
 
-	if (reverse && consist->reverse_distance == 1 && (consist->cur_speed <= 15 || !consist->UsingRealisticBraking())) {
-		/* Finish a version-1 save already braking beyond a stop waypoint.
-		 * New stop orders use native station arrival and never enter this path. */
-		const Order *waypoint = consist->GetOrder(consist->cur_real_order_index);
-		if (consist->current_order.IsType(OT_WAITING) && waypoint != nullptr && waypoint->IsType(OT_GOTO_WAYPOINT) &&
-				waypoint->GetWaypointFlags().Test(OrderWaypointFlag::Stop) && !waypoint->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) {
-			consist->cur_speed = 0;
-			consist->subspeed = 0;
-			consist->reverse_distance = 0;
-			return false;
-		}
-		/* Train is not moving too fast and reversing distance has been reached */
+	if (reverse && IsReverseRunoutReady(consist)) {
+		if (FinishLegacyWaypointStop(consist)) return false;
 		goto reverse_train_direction;
 	}
 
@@ -12753,9 +13359,14 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 			v->tile = buried_anchor;
 			v->track = old_trackbits;
 			v->vehstatus.Set(VehState::Hidden);
+			v->flags.Set(VehicleRailFlag::OnBuriedTrack);
 			v->UpdateIsDrawn();
 		});
 		const bool inside_layered = IsTrainOnBuriedRail(v);
+		if (inside_layered && !_underground_reservations.Claims().contains(consist->index)) {
+			consist->cur_speed = consist->subspeed = 0;
+			return false;
+		}
 		const bool crossing_portal = !inside_layered && gp.new_tile != gp.old_tile && _unfinished_portals.contains(gp.new_tile) &&
 				GetUndergroundApproach(gp.old_tile, v->GetVehicleTrackdir()) == gp.new_tile;
 		if (crossing_portal && v->IsMovingFront() && CanUseUndergroundEntrance(consist, gp.new_tile) &&
@@ -12770,7 +13381,6 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 			const auto it = _underground_reservations.Claims().find(consist->index);
 			if (it != _underground_reservations.Claims().end()) {
 				const auto &path = it->second.route;
-				const TileIndex end = path.back().tile;
 				const bool inside = IsTrainOnBuriedRail(v);
 				const auto reserved_end = path.begin() + it->second.end;
 				auto entry = reserved_end;
@@ -12805,13 +13415,13 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						if (v->GetMovingNext() == nullptr) ClearPathReservation(v, gp.old_tile, v->GetVehicleTrackdir(), true);
 						if (v->IsMovingFront()) PassBuriedSignalAtFront(consist, *entry);
 						v->tile = entry->tile;
+						v->track = TrackToTrackBits(TrackdirToTrack(entry->direction));
 						v->vehstatus.Set(VehState::Hidden);
+						v->flags.Set(VehicleRailFlag::OnBuriedTrack);
 						v->UpdateIsDrawn();
 					} else {
 						const TileIndex here = TileVirtXY(v->x_pos, v->y_pos);
-						const auto piece = std::find_if(path.begin() + it->second.first, reserved_end, [&](const auto &step) {
-							return step.MatchesPosition(here, v->z_pos);
-						});
+						const auto piece = FindTrainBuriedStep(v, path.begin() + it->second.first, reserved_end);
 						if (piece == path.begin() + it->second.end) return false;
 						const auto delta = TileIndexDiffCByDiagDir(TrackdirToExitdir(piece->direction));
 						const int tx = int(TileX(here) * TILE_SIZE + TILE_SIZE / 2) + delta.x * (int(TILE_SIZE / 2) + (delta.x < 0));
@@ -12820,7 +13430,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						gp.x = v->x_pos + dx;
 						gp.y = v->y_pos + dy;
 						gp.new_tile = TileVirtXY(gp.x, gp.y);
-						if (v->IsMovingFront() && it->second.end < path.size() && gp.new_tile == path[it->second.end].tile &&
+						if (v->IsMovingFront() && std::next(piece) == reserved_end && reserved_end != path.end() && gp.new_tile != here &&
 								!ExtendBuriedAutoYieldReservation(consist)) {
 							consist->cur_speed = 0;
 							consist->subspeed = 0;
@@ -12829,7 +13439,12 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						/* Keep the sprite aligned with the physical rail even on the
 						 * one-pixel centring correction at a curve boundary. */
 						const auto next = std::next(piece);
-						const bool crossed = gp.new_tile != here && next != path.end() && next->tile == gp.new_tile;
+						const bool crossed = gp.new_tile != here && next != path.begin() + it->second.end &&
+								next->tile == gp.new_tile && next->Continues(*piece);
+						if (gp.new_tile != here && !crossed && !IsBuriedPortalExit(*piece)) {
+							consist->cur_speed = consist->subspeed = 0;
+							return false;
+						}
 						if (crossed) old_railtype = v->GetRunningRailType();
 						const auto td = crossed ? next->direction : piece->direction;
 						auto snap = gp;
@@ -12841,8 +13456,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 									if (const auto track = BuriedSignalSpeedTrack(*piece)) ApplySignalSpeed(consist, piece->tile, *track, piece->direction);
 								}
 								if (consist->current_order.IsType(OT_GOTO_STATION) && consist->last_station_visited == consist->current_order.GetDestination().ToStationID()) {
-									const auto rail = FindBuriedTile(next->entry_level, next->tile);
-									if (rail == _buried_tracks.end() || rail->second.facility != consist->last_station_visited.base()) consist->last_station_visited = StationID::Invalid();
+									if (!GetBuriedPlatformPosition(*next, consist->last_station_visited.base()).has_value()) consist->last_station_visited = StationID::Invalid();
 								}
 								PassBuriedSignalAtFront(consist, *next);
 							}
@@ -12851,8 +13465,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						direction_changed |= old_direction != v->direction;
 						/* Pixel coordinates wrap at a tile boundary. Sample the slope of
 						 * the piece containing the new pixel, including on a descent. */
-						const auto next_piece = std::next(piece);
-						const auto &height_piece = gp.new_tile != here && next_piece != path.end() && next_piece->tile == gp.new_tile ? *next_piece : *piece;
+						const auto &height_piece = crossed ? *next : *piece;
 						const int old_z = v->z_pos;
 						SetUndergroundInclination(v, height_piece.exit_level - height_piece.entry_level);
 						v->z_pos = std::min(height_piece.entry_level, height_piece.exit_level) * int(TILE_HEIGHT);
@@ -12864,14 +13477,13 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						if (v->IsMovingFront() && crossed && consist->current_order.IsType(OT_GOTO_WAYPOINT)) {
 							const auto rail = FindBuriedTile(height_piece.entry_level, gp.new_tile);
 							/* Clear the waypoint tile with the rear before selecting the return turnout. */
-							if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX) HandleRailWaypointEntry(consist, StationID{rail->second.facility}, TILE_SIZE);
-						}
-						if (gp.new_tile != here && (here == end || IsBuriedPortalExit(*piece))) {
-							if (!IsBuriedPortalExit(*piece)) {
-								consist->cur_speed = 0;
-								consist->subspeed = 0;
-								return false;
+							if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX &&
+									GetBuriedPlatformPosition(height_piece, rail->second.facility).has_value()) {
+								buried_waypoint = StationID{rail->second.facility};
+								buried_waypoint_direction = height_piece.direction;
 							}
+						}
+						if (gp.new_tile != here && IsBuriedPortalExit(*piece)) {
 							if (v->IsMovingFront() && IsBuriedExitOccupied(consist, *piece, gp.new_tile)) {
 								consist->cur_speed = 0;
 								consist->subspeed = 0;
@@ -12897,7 +13509,11 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							rebuild_surface_lookahead = v->IsMovingFront() && consist->UsingRealisticBraking() && consist->lookahead == nullptr;
 							v->track = TrackToTrackBits(TrackdirToTrack(piece->direction));
 							v->vehstatus.Reset(VehState::Hidden);
+							v->flags.Reset(VehicleRailFlag::OnBuriedTrack);
 							v->UpdateIsDrawn();
+						} else {
+							v->track = TrackToTrackBits(TrackdirToTrack(height_piece.direction));
+							v->flags.Set(VehicleRailFlag::OnBuriedTrack);
 						}
 					}
 					if (v->vehstatus.Test(VehState::Hidden)) {
@@ -12909,7 +13525,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						DecreaseReverseDistance(v);
 						if (v->flags.Test(VehicleRailFlag::PendingSpeedRestriction)) DecrementPendingSpeedRestrictions(v);
 						if (v->lookahead != nullptr) AdvanceLookAheadPosition(v);
-						if (v->IsMovingFront() && LayeredStationStopDistance(v) == 0) TrainEnterStation(consist, consist->current_order.GetDestination().ToStationID());
+						if (v->IsMovingFront() && LayeredStationStopDistance(v) == 0) buried_arrival = consist->current_order.GetDestination().ToStationID();
 						if (v->GetMovingNext() == nullptr) _underground_reservations.ObserveTail(consist->index, gp.x, gp.y, v->gcache.cached_veh_length);
 						continue;
 					}
@@ -13685,6 +14301,14 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		first->BroadcastConsistCaches();
 	}
 
+	/* Count the runout from the newly published position, after all cars have moved. */
+	if (buried_waypoint != StationID::Invalid()) {
+		const int length = IsDiagonalTrackdir(buried_waypoint_direction) ? TILE_SIZE : TILE_SIZE / 2;
+		const int remaining = std::clamp(length - GetBuriedPieceProgress(consist->GetMovingFront(), buried_waypoint_direction), 1, length);
+		if (HandleRailWaypointEntry(consist, buried_waypoint, remaining)) return true;
+	}
+	/* Arrival can change the vehicle chain. Move its tail before changing it. */
+	if (buried_arrival != StationID::Invalid()) TrainEnterStation(consist, buried_arrival);
 	return true;
 
 invalid_rail:
@@ -14238,8 +14862,11 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		CancelTrainCoupleCheckpoint(consist);
 	}
 	/* The front has left the station after decoupling, normal reversing is allowed again. */
-	if (consist->flags.Test(VehicleRailFlag::JustDecoupled) && !IsRailStationTile(consist->tile)) {
-		consist->flags.Reset(VehicleRailFlag::JustDecoupled);
+	if (consist->flags.Test(VehicleRailFlag::JustDecoupled)) {
+		const Train *front = consist->GetMovingFront();
+		int level = 0;
+		const bool at_platform = IsTrainOnBuriedRail(front) ? GetBuriedPlatformFacility(front, level) != UINT16_MAX : IsRailStationTile(consist->tile);
+		if (!at_platform) consist->flags.Reset(VehicleRailFlag::JustDecoupled);
 	}
 
 	/* train has crashed? */
@@ -14293,10 +14920,18 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	 * have last_station_visited restored to the decouple station, so neither
 	 * may gate this bypass). */
 	if (consist->cur_speed == 0 && (consist->current_order.IsType(OT_GOTO_STATION) || (consist->current_order.IsType(OT_WAIT_COUPLE) && consist->current_order.HasWaitCoupleStation() && consist->last_station_visited != consist->current_order.GetWaitCoupleStation()))
-			&& !(consist->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)
-			&& IsRailStationTile(consist->First()->tile)) {
-		StationID station = GetStationIndex(consist->First()->tile);
-		if (consist->current_order.GetDestination().ToStationID() == station && TrainFitStation(consist->First())) {
+			&& !(consist->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)) {
+		/* The platform may be a buried one, which is not in the tile map. */
+		StationID station = StationID::Invalid();
+		if (!IsTrainOnBuriedRail(consist->First()) && IsRailStationTile(consist->First()->tile)) {
+			station = GetStationIndex(consist->First()->tile);
+		} else {
+			int buried_level = 0;
+			const uint16_t facility = GetBuriedPlatformFacility(consist->First(), buried_level);
+			if (facility != UINT16_MAX) station = StationID{facility};
+		}
+		if (station != StationID::Invalid() && consist->current_order.GetDestination().ToStationID() == station &&
+				TrainFitStation(consist->First())) {
 			TrainEnterStation(consist, station);
 			/* Arrival can split the consist and change its primary. */
 			return true;
@@ -14459,7 +15094,9 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		if (mode) return true;
 		const Order *waiting_order = consist->GetOrder(consist->cur_real_order_index);
 		const bool waypoint_stop = waiting_order != nullptr && waiting_order->IsType(OT_GOTO_WAYPOINT) && waiting_order->GetWaypointFlags().Test(OrderWaypointFlag::Stop);
-		consist->HandleWaiting(false, true);
+		const bool buried_turn_without_dwell = waiting_order != nullptr && waiting_order->IsType(OT_GOTO_WAYPOINT) &&
+				waiting_order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse) && !waiting_order->IsWaitTimetabled() && IsTrainOnBuriedRail(depot_front);
+		consist->HandleWaiting(buried_turn_without_dwell, true);
 		if (consist->current_order.IsType(OT_WAITING) || StopForCoupleHold(consist)) return true;
 		if (ArriveAtStoppedLayeredWaypoint(consist)) return true;
 		if (waypoint_stop) consist->flags.Set(VehicleRailFlag::LeavingStation);
@@ -14484,6 +15121,14 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	/* We had no order but have an order now, do look ahead. */
 	if (!valid_order && !consist->current_order.IsType(OT_NOTHING)) {
 		CheckNextTrainTile(consist->GetMovingFront());
+	}
+
+	/* The last booked pixel can already be the waypoint's reversal point.
+	 * Do not wait for a forward reservation or for another movement step. */
+	if (IsTrainOnBuriedRail(consist->GetMovingFront()) && IsReverseRunoutReady(consist)) {
+		if (!CheckBuriedTrainContact(consist->GetMovingFront()) && !FinishLegacyWaypointStop(consist)) ReverseTrainDirection(consist);
+		consist->SetLastSpeed();
+		return true;
 	}
 
 	/* Handle stuck trains. */
@@ -14530,10 +15175,8 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 
 		Train *moving_front = consist->GetMovingFront();
 		bool on_departure_platform = IsRailStationTile(moving_front->tile) && GetStationIndex(moving_front->tile) == station_id;
-		if (moving_front->vehstatus.Test(VehState::Hidden) && _underground_reservations.Claims().contains(consist->index)) {
-			const auto tile = TileVirtXY(moving_front->x_pos, moving_front->y_pos);
-			const auto rail = _buried_tracks.find({moving_front->z_pos / int(TILE_HEIGHT), tile});
-			on_departure_platform = rail != _buried_tracks.end() && rail->second.facility == station_id.base();
+		if (IsTrainOnBuriedRail(moving_front)) {
+			on_departure_platform = GetBuriedPlatformPosition(moving_front, station_id.base()).has_value();
 			if (on_departure_platform && consist->current_order.IsType(OT_GOTO_STATION) && consist->current_order.GetDestination() == station_id) consist->last_station_visited = station_id;
 		}
 		if (on_departure_platform && Company::Get(consist->owner)->settings.remain_if_next_order_same_station) {
@@ -14598,7 +15241,8 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
 		}
 	}
-	if (WaitAtBuriedSignal(consist) || StillWaitingAtStructureSignal(consist) || StillWaitingAtBuriedEntrance(consist)) {
+	if (CheckBuriedTrainContact(consist->GetMovingFront()) || WaitAtBuriedSignal(consist) ||
+			StillWaitingAtStructureSignal(consist) || StillWaitingAtBuriedEntrance(consist)) {
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
 		consist->SetLastSpeed();
@@ -14647,6 +15291,10 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			j -= adv_spd;
 			TrainController(moving_front, nullptr);
 			moving_front = moving_front->GetMovingFront();
+			if (CheckBuriedTrainContact(moving_front)) {
+				j = 0;
+				break;
+			}
 			if (CheckTrainCollision(moving_front)) {
 				j = 0;
 				interrupted = true;

@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <tuple>
 #include "tile_map.h"
 #include "direction_func.h"
@@ -124,8 +125,18 @@ struct UndergroundRouteStep {
 };
 
 struct Train;
+struct FindDepotData;
+/** Resolve the actual directed underground piece occupied by an individual train part. */
+std::optional<UndergroundRouteStep> GetTrainBuriedPosition(const Train *part);
+/** Find a reachable surface depot from the consist's physical underground ends. */
+FindDepotData FindClosestDepotFromBuried(const Train *train, int max_distance);
+/** Eligible physical contact ends for the current couple order; honor existing claims. */
+std::vector<const Train *> GetBuriedCoupleContactEnds(const Train *moving);
+bool ClaimBuriedCoupleTarget(Train *moving, const Train *contact, uint32_t cost);
 UndergroundConnections FindUndergroundConnections(TileIndex entrance, TileIndex destination = INVALID_TILE, std::vector<UndergroundRouteStep> *route = nullptr, const Train *train = nullptr);
 using UndergroundPathSignal = std::tuple<TileIndex, Trackdir, int16_t>;
+/** Continue an any-depot search from an outward mouth, including the first surface step. */
+FindDepotData YapfTrainFindDepotFromBuriedExit(const Train *train, TileIndex exit, int max_cost, UndergroundPathSignal previous);
 UndergroundConnections FindUndergroundConnectionsWithSignals(TileIndex entrance, TileIndex destination,
 		std::vector<UndergroundRouteStep> *route, const Train *train, UndergroundPathSignal previous,
 		std::map<TileIndex, UndergroundPathSignal> *exit_signals = nullptr);
@@ -134,7 +145,8 @@ void AddUndergroundPortalSteps(std::vector<UndergroundRouteStep> &route, TileInd
 /** Visit directed rail pieces reachable from this piece. A false visitor result stops the search. */
 UndergroundConnections VisitBuriedRailAhead(const UndergroundRouteStep &from, const std::function<bool(const UndergroundRouteStep &)> &visit);
 /** Plan to an exact directed rail piece, honoring the train's restrictions. */
-std::vector<UndergroundRouteStep> PlanBuriedRailToStep(const Train *train, const UndergroundRouteStep &from, const UndergroundRouteStep &goal, size_t &budget);
+std::vector<UndergroundRouteStep> PlanBuriedRailToStep(const Train *train, const UndergroundRouteStep &from, const UndergroundRouteStep &goal, size_t &budget,
+		const std::function<bool(const UndergroundRouteStep &)> &allow_step = {}, uint64_t *cost = nullptr);
 bool IsFollowedTrainPartOnAdjacentLevel(const Train *part);
 bool HasIncomingUndergroundConnection(TileIndex mouth);
 bool IsTrainOnBuriedRail(const Train *part);
@@ -148,7 +160,8 @@ bool UndergroundRouteVisits(TileIndex entrance, TileIndex exit, uint16_t id, con
 bool WaitForBuriedWaypointRoute(const Train *train);
 std::vector<UndergroundRouteStep> UndergroundStationApproach(const Train *train, TileIndex from, Trackdir td);
 bool ShouldReverseForBuriedStation(const Train *train);
-bool ExtendUndergroundStationJourney(const Train *train);
+bool ShouldReverseAtBuriedDeadEnd(const Train *train);
+bool ExtendUndergroundStationJourney(Train *train);
 bool ReplanBlockedUndergroundSignal(const Train *train);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
 TileIndex FindLaidTunnelAt(TileIndex tile, int level);

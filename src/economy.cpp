@@ -2115,15 +2115,20 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 			}
 		}
 	}
-	const TileArea layered_platform = front->type == VehicleType::Train ? GetLayeredRailPlatformArea(Train::From(station_vehicle), st) : TileArea{};
+	const Train *loading = front->type == VehicleType::Train ? Train::From(station_vehicle) : nullptr;
+	const auto buried_step = loading != nullptr ? GetTrainBuriedPosition(loading) : std::nullopt;
+	const auto buried_platform = buried_step.has_value() ? GetBuriedPlatformPosition(*buried_step, st->index.base()) : std::nullopt;
+	const TileArea layered_platform = loading != nullptr && !buried_step.has_value() ? GetLayeredRailPlatformArea(loading, st) : TileArea{};
 	const bool on_layered_platform = !layered_platform.IsEmpty();
-	if (on_layered_platform) pull_through_mode = false;
 	int platform_length_left = 0;
-	if (on_layered_platform) {
+	if (buried_platform.has_value()) {
+		pull_through_mode = false;
+		platform_length_left = GetBuriedPlatformLength(buried_step->entry_level, *buried_platform, st->index.base()) - front->GetGroundVehicleCache()->cached_total_length;
+	} else if (on_layered_platform) {
+		pull_through_mode = false;
 		const Axis axis = DiagDirToAxis(DirToDiagDir(station_vehicle->GetMovingDirection()));
 		platform_length_left = (axis == Axis::X ? layered_platform.w : layered_platform.h) * TILE_SIZE - front->GetGroundVehicleCache()->cached_total_length;
-	} else if (front->type == VehicleType::Train) {
-		const Train *loading = Train::From(station_vehicle);
+	} else if (loading != nullptr && !buried_step.has_value()) {
 		const RailPlatformPosition position{station_tile, loading->GetVehicleTrackdir()};
 		platform_length_left = GetRailPlatformLengthAhead(position.Reverse());
 		if (pull_through_mode) {
@@ -2182,7 +2187,8 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 		}
 	}
 
-	if (front->type == VehicleType::Train && !on_layered_platform && (!IsTileType(station_tile, TileType::Station) || GetStationIndex(station_tile) != st->index)) {
+	if (loading != nullptr && !buried_platform.has_value() && !on_layered_platform &&
+			(buried_step.has_value() || !IsTileType(station_tile, TileType::Station) || GetStationIndex(station_tile) != st->index)) {
 		/* The train reversed in the station. Take the "easy" way
 		 * out and let the train just leave as it always did. */
 		front->vehicle_flags.Set(VehicleFlag::LoadingFinished);

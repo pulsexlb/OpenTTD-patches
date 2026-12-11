@@ -2991,7 +2991,7 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
  * @tparam T the station filter type, for stations to look for
  */
 template <class T>
-static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, TileIndex bridge_ramp)
+static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, TileIndex bridge_ramp, std::span<const RailPlatformPosition> pieces = {})
 {
 	TileArea ctx = ta;
 
@@ -3009,6 +3009,13 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, Ti
 	}
 
 	if (level != INT16_MIN) {
+		if (!distant_join) {
+			for (const auto id : GetAdjacentBuriedFacilities(ta, level, _local_company, T::IsWaypoint(), pieces)) {
+				auto *st = BaseStation::Get(id);
+				if (T::IsValidBaseStation(st) && st->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(id);
+			}
+			return;
+		}
 		for (auto *st : BaseStation::Iterate()) {
 			if (!T::IsValidBaseStation(st)) continue;
 			if (Waypoint::IsExpected(st) && Waypoint::From(st)->bridge_ramp != INVALID_TILE) continue;
@@ -3076,12 +3083,13 @@ struct SelectStationWindow : Window {
 	TileIndex bridge_ramp;
 	StationPickerCmdProc select_station_proc{};
 	TileArea area{}; ///< Location of new station
+	std::vector<RailPlatformPosition> pieces; ///< Actual footprint of a buried diagonal drag.
 	Scrollbar *vscroll = nullptr;
 
-	SelectStationWindow(WindowDesc &desc, TileArea ta, StationPickerCmdProc&& proc, int16_t level, TileIndex bridge_ramp) :
+	SelectStationWindow(WindowDesc &desc, TileArea ta, StationPickerCmdProc&& proc, int16_t level, TileIndex bridge_ramp, std::span<const RailPlatformPosition> pieces) :
 		Window(desc), level(level), bridge_ramp(bridge_ramp),
 		select_station_proc(std::move(proc)),
-		area(ta)
+		area(ta), pieces(pieces.begin(), pieces.end())
 	{
 		this->invalidation_policy = WindowInvalidationPolicy::QueueSingle;
 		this->CreateNestedTree();
@@ -3176,7 +3184,8 @@ struct SelectStationWindow : Window {
 	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
 	{
 		if (!gui_scope) return;
-		FindStationsNearby<T>(this->area, true, this->level, this->bridge_ramp);
+		const bool distant = this->level == INT16_MIN || _settings_game.station.distant_join_stations;
+		FindStationsNearby<T>(this->area, distant, this->level, this->bridge_ramp, this->pieces);
 		this->vscroll->SetCount(_stations_nearby_list.size());
 		this->SetDirty();
 	}
@@ -3208,10 +3217,10 @@ static WindowDesc _select_station_desc(__FILE__, __LINE__,
  * @param proc Callback to check whether we can build.
  * @return whether we need to show the station selection window.
  */
-static bool StationJoinerNeeded(const StationPickerCmdProc &proc)
+static bool StationJoinerNeeded(const StationPickerCmdProc &proc, bool buried)
 {
-	/* Only show selection if distant join is enabled in the settings */
-	if (!_settings_game.station.distant_join_stations) return false;
+	/* On a cut plane, a picker may still select a touching facility. */
+	if (!buried && !_settings_game.station.distant_join_stations) return false;
 
 	/* If a window is already opened and we didn't ctrl-click,
 	 * return true (i.e. just flash the old window) */
@@ -3236,15 +3245,18 @@ static bool StationJoinerNeeded(const StationPickerCmdProc &proc)
  * @tparam T the class to find stations for
  */
 template <class T>
-void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE)
+void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE, std::span<const RailPlatformPosition> pieces = {})
 {
-	if (StationJoinerNeeded(proc)) {
-		if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
-		FindStationsNearby<T>(ta, false, level, bridge_ramp);
-		new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc), level, bridge_ramp);
-	} else {
-		proc(false, StationID::Invalid());
+	const bool buried = level != INT16_MIN;
+	if (StationJoinerNeeded(proc, buried)) {
+		FindStationsNearby<T>(ta, false, level, bridge_ramp, pieces);
+		if (!buried || _settings_game.station.distant_join_stations || _stations_nearby_list.size() > 1) {
+			if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
+			new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc), level, bridge_ramp, pieces);
+			return;
+		}
 	}
+	proc(false, StationID::Invalid());
 }
 
 /**
@@ -3252,9 +3264,9 @@ void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int
  * @param ta Area to build the station in
  * @param proc Function called to execute the build command.
  */
-void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level)
+void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level, std::span<const RailPlatformPosition> pieces)
 {
-	ShowSelectBaseStationIfNeeded<StationTypeFilter>(ta, std::move(proc), level);
+	ShowSelectBaseStationIfNeeded<StationTypeFilter>(ta, std::move(proc), level, INVALID_TILE, pieces);
 }
 
 /**

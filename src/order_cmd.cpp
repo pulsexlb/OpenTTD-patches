@@ -27,6 +27,7 @@
 #include "timetable.h"
 #include "station_base.h"
 #include "station_map.h"
+#include "rail_platform_geometry.h"
 #include "station_func.h"
 #include "map_func.h"
 #include "cargotype.h"
@@ -6899,6 +6900,25 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
 	return UpdateOrderDest(v, order, conditional_depth + 1, pbs_look_ahead);
 }
 
+/** A schedule can select a reversing waypoint while the nose is already on it. */
+static bool ArmBuriedWaypointAtCurrentPosition(Vehicle *v)
+{
+	if (v->type != VehicleType::Train || !v->current_order.IsType(OT_GOTO_WAYPOINT) ||
+			!v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return false;
+	Train *train = Train::From(v);
+	if (train->reverse_distance != 0) return false;
+	const Train *front = train->GetMovingFront();
+	const auto step = GetTrainBuriedPosition(front);
+	const auto waypoint = v->current_order.GetDestination().ToStationID();
+	if (!step.has_value()) return false;
+	const auto platform = GetBuriedPlatformPosition(*step, waypoint.base());
+	if (!platform.has_value()) return false;
+
+	const int overhang = (front->gcache.cached_veh_length + !front->IsDrivingBackwards()) / 2;
+	const int clearance = std::clamp(GetTileMarginInFrontOfTrain(front) + overhang + 1, 1, int(platform->PieceLength()));
+	return HandleRailWaypointEntry(train, waypoint, clearance);
+}
+
 /**
  * Handle the orders of a vehicle and determine the next place
  * to go to if needed.
@@ -6939,6 +6959,7 @@ bool ProcessOrders(Vehicle *v)
 	 */
 	bool may_reverse = v->current_order.IsType(OT_NOTHING) || v->current_order.IsType(OT_GOTO_COUPLE) || v->current_order.IsType(OT_WAIT_COUPLE);
 	Vehicle *moving_front = v->GetMovingFront();
+	if (ArmBuriedWaypointAtCurrentPosition(v)) return false;
 	/* A selected early couple checkpoint must hold before a via order advances.
 	 * ProcessOrders also runs from path reservation, outside TrainLocoHandler. */
 	if (v->type == VehicleType::Train && (v->current_order.IsType(OT_GOTO_WAYPOINT) ||
@@ -6956,17 +6977,14 @@ bool ProcessOrders(Vehicle *v)
 			(v->current_order.IsType(OT_GOTO_WAYPOINT) && ((!v->current_order.IsWaitTimetabled() && !v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Stop)) || v->type != VehicleType::Train))) &&
 			([&]() {
 				const auto id = v->current_order.GetDestination().ToStationID();
-				if (IsTileType(moving_front->tile, TileType::Station) && GetStationIndex(moving_front->tile) == id &&
-						(v->type != VehicleType::Train || RailPlatformPosition{moving_front->tile, moving_front->GetVehicleTrackdir()}.IsPlatform())) return true;
 				if (v->type == VehicleType::Train) {
-					const auto *wp = GetTrainBridgeWaypoint(Train::From(moving_front));
+					const auto *part = Train::From(moving_front);
+					if (const auto step = GetTrainBuriedPosition(part); step.has_value()) return GetBuriedPlatformPosition(*step, id.base()).has_value();
+					const auto *wp = GetTrainBridgeWaypoint(part);
 					if (wp != nullptr && wp->index == id) return true;
 				}
-				const auto *st = BaseStation::GetIfValid(id);
-				if (v->type != VehicleType::Train || !moving_front->vehstatus.Test(VehState::Hidden) || st == nullptr || st->buried_level == INT16_MIN ||
-						moving_front->z_pos % int(TILE_HEIGHT) != 0) return false;
-				const auto it = _buried_tracks.find({moving_front->z_pos / int(TILE_HEIGHT), TileVirtXY(moving_front->x_pos, moving_front->y_pos)});
-				return it != _buried_tracks.end() && it->second.facility == id.base();
+				return IsTileType(moving_front->tile, TileType::Station) && GetStationIndex(moving_front->tile) == id &&
+						(v->type != VehicleType::Train || RailPlatformPosition{moving_front->tile, moving_front->GetVehicleTrackdir()}.IsPlatform());
 			})()) {
 		v->DeleteUnreachedImplicitOrders();
 		/* We set the last visited station here because we do not want
@@ -7057,7 +7075,9 @@ bool ProcessOrders(Vehicle *v)
 			break;
 	}
 
-	return UpdateOrderDest(v, order) && may_reverse;
+	const bool has_destination = UpdateOrderDest(v, order);
+	if (ArmBuriedWaypointAtCurrentPosition(v)) return false;
+	return has_destination && may_reverse;
 }
 
 bool Order::UseOccupancyValueForAverage() const

@@ -289,7 +289,9 @@ inline bool ReadBlueprintVector(DeserialisationBuffer &buffer, std::vector<T> &d
 	data.reserve(count);
 	for (uint32_t i = 0; i < count; i++) {
 		T item{};
-		if constexpr (std::is_same_v<T, BlueprintAirport>) {
+		if constexpr (std::is_same_v<T, Blueprint>) {
+			if (!DeserialiseBlueprintItem(buffer, item, settings)) return false;
+		} else if constexpr (std::is_same_v<T, BlueprintAirport>) {
 			DeserialiseBlueprintItem(buffer, item, settings, with_extensions, with_airport_spec);
 		} else if constexpr (std::is_same_v<T, BlueprintStationTile> || std::is_same_v<T, BlueprintRoadStop> || std::is_same_v<T, BlueprintSignal> ||
 				std::is_same_v<T, BlueprintAirportTile>) {
@@ -350,15 +352,24 @@ inline void DeserialiseBlueprintItem(DeserialisationBuffer &buffer, BlueprintAir
 
 inline void SerialiseBlueprint(BufferSerialisationRef buffer, const Blueprint &data)
 {
+	/* Keep the previous format when no road directions need to be stored. */
+	const bool with_road_directions = std::ranges::any_of(data.roads, [](const BlueprintRoad &road) {
+		return road.one_way.Any() || road.previous_one_way.has_value();
+	});
 	/* An impossible width distinguishes styled blueprints from legacy data,
 	 * including when several blueprints are nested in a slot set. */
-	buffer.Send_generic(uint16_t{UINT16_MAX - 5}); // Version 9, including airport specs and per-track station platforms.
+	buffer.Send_generic(static_cast<uint16_t>(UINT16_MAX - (with_road_directions ? 6 : 5))); // Version 10 or 9.
 	buffer.Send_generic_seq(data.width, data.height, data.name);
 	WriteBlueprintVector(buffer, data.rail_tracks);
 	WriteBlueprintVector(buffer, data.signals);
 	WriteBlueprintVector(buffer, data.rail_depots);
 	WriteBlueprintVector(buffer, data.tunnel_bridges);
 	WriteBlueprintVector(buffer, data.roads);
+	if (with_road_directions) {
+		for (const BlueprintRoad &road : data.roads) {
+			buffer.Send_generic_seq(road.one_way, road.previous_one_way ? road.previous_one_way->base() : uint8_t{UINT8_MAX});
+		}
+	}
 	WriteBlueprintVector(buffer, data.road_depots);
 	WriteBlueprintVector(buffer, data.canals);
 	WriteBlueprintVector(buffer, data.locks);
@@ -387,7 +398,8 @@ inline void SerialiseBlueprint(BufferSerialisationRef buffer, const Blueprint &d
 inline bool DeserialiseBlueprint(DeserialisationBuffer &buffer, Blueprint &data, StringValidationSettings settings)
 {
 	buffer.Recv_generic(data.width);
-	const bool with_station_tracks = data.width == UINT16_MAX - 5;
+	const bool with_road_directions = data.width == UINT16_MAX - 6;
+	const bool with_station_tracks = data.width == UINT16_MAX - 5 || with_road_directions;
 	const bool with_airport_spec = data.width == UINT16_MAX - 4 || with_station_tracks;
 	const bool with_airport_graphics = data.width == UINT16_MAX - 3 || with_airport_spec;
 	bool with_restrictions = data.width == UINT16_MAX - 2 || with_airport_graphics;
@@ -400,6 +412,17 @@ inline bool DeserialiseBlueprint(DeserialisationBuffer &buffer, Blueprint &data,
 	ok &= ReadBlueprintVector(buffer, data.rail_depots, settings);
 	ok &= ReadBlueprintVector(buffer, data.tunnel_bridges, settings);
 	ok &= ReadBlueprintVector(buffer, data.roads, settings);
+	if (with_road_directions && ok) {
+		for (BlueprintRoad &road : data.roads) {
+			uint8_t previous;
+			buffer.Recv_generic_seq(settings, road.one_way, previous);
+			if (buffer.error || road.one_way.base() > DRD_BOTH.base()) return false;
+			if (previous != UINT8_MAX) {
+				if (previous > DRD_BOTH.base()) return false;
+				road.previous_one_way = static_cast<DisallowedRoadDirections>(previous);
+			}
+		}
+	}
 	ok &= ReadBlueprintVector(buffer, data.road_depots, settings);
 	ok &= ReadBlueprintVector(buffer, data.canals, settings);
 	ok &= ReadBlueprintVector(buffer, data.locks, settings);

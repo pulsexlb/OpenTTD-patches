@@ -17,6 +17,9 @@
 #include "tilearea_type.h"
 #include "newgrf_station_id.h"
 
+#include <span>
+#include <vector>
+
 enum RailType : uint8_t;
 enum Track : uint8_t;
 enum TrackBits : uint8_t;
@@ -38,10 +41,12 @@ enum class StationNaming : uint8_t {
 
 StringID GenerateStationName(Station *st, TileIndex tile, StationNaming name_class, bool force_change = false);
 
+struct RailPlatformPosition;
+std::vector<StationID> GetAdjacentBuriedFacilities(TileArea area, int level, CompanyID company, bool waypoint, std::span<const RailPlatformPosition> pieces = {});
 CommandCost FindAdjacentUndergroundStation(TileArea area, int level, CompanyID company, Station *&st);
 
 DEF_CMD_TUPLE(Commands::ClearBuriedArea, CmdClearBuriedArea, {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, bool>)
-DEF_CMD_TUPLE(Commands::RemoveBuriedFacility, CmdRemoveBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool, TileIndex, bool>)
+DEF_CMD_TUPLE(Commands::RemoveBuriedFacility, CmdRemoveBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool, TileIndex, bool, Track>)
 DEF_CMD_TUPLE(Commands::BuriedFacility, CmdBuriedFacility, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, Axis, StationClassID, uint16_t, RailType, StationID, bool, Track>)
 DEF_CMD_TUPLE   (Commands::BridgePlatform, CmdBridgePlatform, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, StationID, bool, StationClassID, uint16_t, uint8_t>)
 DEF_CMD_TUPLE   (Commands::BridgeRoadStop, CmdBridgeRoadStop, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, bool, RoadStopType, StationID, bool, RoadStopClassID, uint16_t>)

@@ -208,13 +208,16 @@ static inline bool IsTunnelInWaySingleAxis(TileIndex tile, int z, IsTunnelInWayF
  * Is there a tunnel in the way in any direction?
  * @param tile the tile to search from.
  * @param z the 'z' to search on.
- * @param flags Tunnel and underground track types to ignore.
+ * @param flags Tunnel and buried railway/road types to ignore.
  * @param except A legacy tunnel being replaced at this position, if any.
- * @return true if and only if there is a tunnel.
+ * @return Whether that level is occupied by a tunnel or buried infrastructure.
  */
 bool IsTunnelInWay(TileIndex tile, int z, IsTunnelInWayFlags flags, const Tunnel *except)
 {
-	if (!(flags & (ITIWF_IGNORE_BURIED_TRACK | ITIWF_CHUNNEL_ONLY)) && !_buried_tracks.empty() && FindBuriedTile(z, tile) != _buried_tracks.end()) return true;
+	if (!(flags & ITIWF_CHUNNEL_ONLY)) {
+		if (!(flags & ITIWF_IGNORE_BURIED_TRACK) && !_buried_tracks.empty() && FindBuriedTile(z, tile) != _buried_tracks.end()) return true;
+		if (!(flags & ITIWF_IGNORE_BURIED_ROAD) && !_buried_roads.empty() && FindBuriedRoadTile(z, tile) != _buried_roads.end()) return true;
+	}
 	auto it = _bent_tunnels.find((uint64_t(z) << 32) | tile.base());
 	if (it != _bent_tunnels.end() && it->second != except && !(flags & ITIWF_CHUNNEL_ONLY)) return true;
 	if (z < 0 || z > 255) return false;

@@ -92,12 +92,13 @@ inline void SetTunnelReservation(TileIndex t, bool b)
 
 TileIndex GetOtherTunnelEnd(TileIndex);
 
-/** Flags for miscellaneous industry tile specialities */
+/** Kinds of underground infrastructure to skip in a clearance check. */
 enum IsTunnelInWayFlags {
 	ITIWF_NONE                  = 0,
 	ITIWF_IGNORE_CHUNNEL        = 1 << 0, ///< Chunnel mid-parts are ignored, used when terraforming.
-	ITIWF_IGNORE_BURIED_TRACK   = 1 << 2, ///< Editing laid track, or commissioning its tunnel.
-	ITIWF_CHUNNEL_ONLY          = 1 << 1, ///< Only check for chunnels
+	ITIWF_CHUNNEL_ONLY          = 1 << 1, ///< Only check for chunnels.
+	ITIWF_IGNORE_BURIED_TRACK   = 1 << 2, ///< Skip buried rail when editing or commissioning a laid railway.
+	ITIWF_IGNORE_BURIED_ROAD    = 1 << 3, ///< Skip buried road when editing a laid road.
 };
 DECLARE_ENUM_AS_BIT_SET(IsTunnelInWayFlags)
 

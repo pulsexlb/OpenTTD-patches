@@ -140,8 +140,6 @@ struct CFollowTrackT {
 			if (IsTileType(old_tile, TileType::Object) && this->veh != nullptr && this->veh->Primary()->lookahead &&
 					this->veh->Primary()->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) && _unfinished_portals.contains(old_tile) &&
 					old_td == DiagDirToDiagTrackdir(ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(old_tile))))) {
-				this->is_bridge = this->is_tunnel = false;
-				this->tiles_skipped = 0;
 				return this->FollowFromUndergroundExit(old_tile, TrackdirToExitdir(old_td));
 			}
 		}
@@ -197,12 +195,22 @@ struct CFollowTrackT {
 		this->old_tile = portal;
 		this->old_td = DiagDirToDiagTrackdir(outward);
 		this->exitdir = outward;
+		this->is_station = this->is_bridge = this->is_tunnel = false;
+		this->tiles_skipped = 0;
+		this->new_td_bits = TRACKDIR_BIT_NONE;
+		this->err = ErrorCode::None;
 		this->new_tile = AddTileIndexDiffCWrap(portal, TileIndexDiffCByDiagDir(outward));
-		if (!IsValidTile(this->new_tile)) return false;
-		this->is_station = IsRailTT() ? HasStationTileRail(this->new_tile) : IsStationRoadStopTile(this->new_tile);
-		if (!this->QueryNewTileTrackStatus()) return false;
+		if (!IsValidTile(this->new_tile) || !this->QueryNewTileTrackStatus()) {
+			this->err = ErrorCode::NoWay;
+			return false;
+		}
 		this->new_td_bits &= DiagdirReachesTrackdirs(outward);
-		return this->new_td_bits != TRACKDIR_BIT_NONE && this->CanEnterNewTile();
+		if (this->new_td_bits == TRACKDIR_BIT_NONE) {
+			this->err = ErrorCode::NoWay;
+			return false;
+		}
+		this->is_station = IsRailTT() ? HasStationTileRail(this->new_tile) : IsStationRoadStopTile(this->new_tile);
+		return this->CanEnterNewTile();
 	}
 
 	/** Place the follower on a buried destination tile: the node stands on that tile itself. */
@@ -227,8 +235,6 @@ struct CFollowTrackT {
 		uint length = 0;
 		const TileIndex exit = GetReservedUndergroundExit(tile, td, owner, length);
 		if (exit == INVALID_TILE) return false;
-		this->is_bridge = this->is_tunnel = false;
-		this->tiles_skipped = 0;
 		if (!this->FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) return false;
 		if (buried_length != nullptr) *buried_length = length;
 		return true;

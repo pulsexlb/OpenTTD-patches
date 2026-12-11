@@ -812,6 +812,39 @@ public:
 	}
 };
 
+/** Follow layered rail as separate arcs to each usable surface continuation. */
+template <class Tpf>
+static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bool prefer_ordered_facilities)
+{
+	const Train *v = pf.GetVehicle();
+	const Trackdir td = old_node.GetLastTrackdir();
+	const TileIndex entrance = GetUndergroundApproach(old_node.GetLastTile(), td);
+	if (entrance == INVALID_TILE || !CanUseUndergroundEntrance(v, entrance) ||
+			!pf.AllowsRailRouteStep(entrance, DiagDirToDiagTrackdir(TrackdirToExitdir(td)))) return;
+
+	std::map<TileIndex, UndergroundPathSignal> exit_signals;
+	const auto network = FindUndergroundConnectionsWithSignals(entrance, INVALID_TILE, nullptr, v,
+			{old_node.last_non_reserve_through_signal_tile, old_node.last_non_reserve_through_signal_td,
+					old_node.last_non_reserve_through_signal_level}, &exit_signals);
+	const auto preferred = prefer_ordered_facilities ? PreferredUndergroundExits(v, entrance, network) : std::vector<TileIndex>{};
+	for (const auto &[exit, distance] : network.exits) {
+		if (!preferred.empty() && std::ranges::find(preferred, exit) == preferred.end()) continue;
+		const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
+		typename Tpf::TrackFollower onward(v, pf.GetCompatibleRailTypes());
+		if (!pf.AllowsRailRouteStep(exit, DiagDirToDiagTrackdir(outward)) || !onward.FollowFromUndergroundExit(exit, outward)) continue;
+		pf.AddMultipleNodes(&old_node, onward, [&](auto &n) {
+			n.underground_entrance = entrance;
+			n.underground_exit = exit;
+			n.underground_distance = distance + 1;
+			n.underground_penalty = network.exit_penalty.at(exit);
+			if (const auto signal = exit_signals.find(exit); signal != exit_signals.end()) {
+				std::tie(n.last_non_reserve_through_signal_tile, n.last_non_reserve_through_signal_td,
+						n.last_non_reserve_through_signal_level) = signal->second;
+			}
+		});
+	}
+}
+
 template <class Types>
 class CYapfFollowAnyDepotRailT {
 public:
@@ -827,12 +860,30 @@ protected:
 		return *static_cast<Tpf *>(this);
 	}
 
+private:
+	std::optional<UndergroundPathSignal> buried_exit_origin;
+
 public:
+	/* Depot discovery is independent of the current order. */
+	bool CanExpandUnderground() const { return !_unfinished_portals.empty(); }
+
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
 	inline void PfFollowNode(Node &old_node)
 	{
 		const Train *v = Yapf().GetVehicle();
 		TrackFollower follower(v);
+		if (this->buried_exit_origin.has_value() && old_node.parent == nullptr) {
+			const TileIndex exit = old_node.GetLastTile();
+			if (follower.FollowFromUndergroundExit(exit, TrackdirToExitdir(old_node.GetLastTrackdir()))) {
+				Yapf().AddMultipleNodes(&old_node, follower, [&](Node &n) {
+					/* Zero-length macro arc: its buried cost was accounted for by the caller. */
+					n.underground_entrance = n.underground_exit = exit;
+					std::tie(n.last_non_reserve_through_signal_tile, n.last_non_reserve_through_signal_td,
+							n.last_non_reserve_through_signal_level) = *this->buried_exit_origin;
+				});
+			}
+			return;
+		}
 		if (old_node.flags_u.flags_s.reverse_pending && old_node.segment->end_segment_reason.Any({EndSegmentReason::SafeTile, EndSegmentReason::Depot, EndSegmentReason::DeadEnd})) {
 			Node *rev_node = &old_node;
 			uint length = 0;
@@ -854,6 +905,8 @@ public:
 		}
 		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
 			Yapf().AddMultipleNodes(&old_node, follower);
+		} else if (this->CanExpandUnderground()) {
+			ExpandUndergroundRailEdges(Yapf(), old_node, false);
 		}
 	}
 
@@ -861,6 +914,14 @@ public:
 	inline char TransportTypeChar() const
 	{
 		return 't';
+	}
+
+	static FindDepotData stFindNearestDepotFromBuriedExit(const Train *v, TileIndex exit, Trackdir td, int max_cost, UndergroundPathSignal previous)
+	{
+		Tpf pf;
+		pf.buried_exit_origin = previous;
+		if (max_cost > 0) pf.DisableCache(true);
+		return pf.FindNearestDepotTwoWay(v, exit, td, INVALID_TILE, INVALID_TRACKDIR, max_cost, 0);
 	}
 
 	static FindDepotData stFindNearestDepotTwoWay(const Train *v, TileIndex t1, Trackdir td1, TileIndex t2, Trackdir td2, int max_penalty, int reverse_penalty)
@@ -1058,32 +1119,7 @@ public:
 		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
 			Yapf().AddMultipleNodes(&old_node, follower);
 		} else if (this->CanExpandUnderground()) {
-			const TileIndex entrance = GetUndergroundApproach(old_node.GetLastTile(), old_node.GetLastTrackdir());
-			if (entrance == INVALID_TILE || !CanUseUndergroundEntrance(v, entrance)) return;
-			std::map<TileIndex, UndergroundPathSignal> exit_signals;
-			const auto network = FindUndergroundConnectionsWithSignals(entrance, INVALID_TILE, nullptr, v,
-					{old_node.last_non_reserve_through_signal_tile, old_node.last_non_reserve_through_signal_td,
-							old_node.last_non_reserve_through_signal_level}, &exit_signals);
-			/* A physical through route can cross several converted tunnels.
-			 * Even a single-exit tunnel must be reachable in the onward search. */
-			const auto preferred = PreferredUndergroundExits(v, entrance, network);
-			for (const auto &[exit, distance] : network.exits) {
-				if (!preferred.empty() && std::ranges::find(preferred, exit) == preferred.end()) continue;
-				const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
-				TrackFollower onward(v);
-				if (!Yapf().AllowsRailRouteStep(entrance, DiagDirToDiagTrackdir(TrackdirToExitdir(old_node.GetLastTrackdir()))) ||
-						!Yapf().AllowsRailRouteStep(exit, DiagDirToDiagTrackdir(outward)) || !onward.FollowFromUndergroundExit(exit, outward)) continue;
-				Yapf().AddMultipleNodes(&old_node, onward, [&](Node &n) {
-					n.underground_entrance = entrance;
-					n.underground_exit = exit;
-					n.underground_distance = distance + 1;
-					n.underground_penalty = network.exit_penalty.at(exit);
-					if (const auto signal = exit_signals.find(exit); signal != exit_signals.end()) {
-						std::tie(n.last_non_reserve_through_signal_tile, n.last_non_reserve_through_signal_td,
-								n.last_non_reserve_through_signal_level) = signal->second;
-					}
-				});
-			}
+			ExpandUndergroundRailEdges(Yapf(), old_node, true);
 		}
 	}
 
@@ -1761,14 +1797,23 @@ FindDepotData YapfTrainFindDepotFrom(const Train *v, TileIndex tile, Trackdir td
 		: CYapfAnyDepotRail::stFindNearestDepotTwoWay(v, tile, td, tile, td, max_cost, YAPF_INFINITE_PENALTY);
 }
 
+FindDepotData YapfTrainFindDepotFromBuriedExit(const Train *v, TileIndex exit, int max_cost, UndergroundPathSignal previous)
+{
+	const auto uphill = GetInclinedSlopeDirection(GetTileSlope(exit));
+	if (uphill == DiagDirection::Invalid || !CanUseUndergroundEntrance(v, exit)) return {};
+	const auto td = DiagDirToDiagTrackdir(ReverseDiagDir(uphill));
+	return _settings_game.pf.forbid_90_deg
+		? CYapfAnyDepotRailNo90::stFindNearestDepotFromBuriedExit(v, exit, td, max_cost, previous)
+		: CYapfAnyDepotRail::stFindNearestDepotFromBuriedExit(v, exit, td, max_cost, previous);
+}
+
 FindDepotData YapfTrainFindNearestDepot(const Train *v, int max_penalty)
 {
 	const Train *moving_back = v->GetMovingBack();
 
 	PBSTileInfo origin = FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::OkayUnused);
-	/* A tail on physical underground rail has no native track direction.
-	 * Keep the forward surface search and leave underground depot routing to its caller. */
-	const Trackdir rear_direction = moving_back->GetVehicleTrackdir();
+	/* A buried tail's cached vehicle tile is a portal, not a native origin. */
+	const Trackdir rear_direction = IsTrainOnBuriedRail(moving_back) ? INVALID_TRACKDIR : moving_back->GetVehicleTrackdir();
 	const Trackdir td_rev = IsValidTrackdir(rear_direction) ? ReverseTrackdir(rear_direction) : INVALID_TRACKDIR;
 	const TileIndex last_tile = td_rev == INVALID_TRACKDIR ? INVALID_TILE : moving_back->tile;
 

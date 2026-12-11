@@ -25,6 +25,17 @@
 #include "../blueprint_cmd.h"
 #include "../company_func.h"
 #include "../company_base.h"
+#include "../command_func.h"
+#include "../network/network.h"
+#include "../newgrf_roadstop.h"
+#include "../newgrf_station.h"
+#include "../rail_platform_geometry.h"
+#include "../roadstop_base.h"
+#include "../station_cmd.h"
+#include "../town.h"
+#include "../tunnelbridge_cmd.h"
+#include "../underground_rail.h"
+#include "../underground_road.h"
 #include "../tracerestrict.h"
 #include "../map_func.h"
 #include "../rail_map.h"
@@ -267,6 +278,225 @@ TEST_CASE("Blueprint - object footprints and view indices are validated before b
 	CHECK(CmdPasteBlueprint(DoCommandFlag::Execute, TileXY(10, 10), data).Failed());
 	Blueprint transformed = TransformBlueprint(data.blueprint, 1, true);
 	CHECK(transformed.objects.size() == 1); // Malformed imported views must not index a direction table.
+}
+
+TEST_CASE("Blueprint - a version nine road defaults to two-way with no undo state", "[blueprint]")
+{
+	std::vector<uint8_t> bytes;
+	BufferSerialisationRef writer(bytes);
+	writer.Send_generic_seq(uint16_t{UINT16_MAX - 5}, uint16_t{1}, uint16_t{1}, std::string{});
+	for (int i = 0; i < 4; ++i) writer.Send_generic_integer(uint32_t{0});
+	writer.Send_generic_integer(uint32_t{1});
+	SerialiseBlueprintOffset(writer, {0, 0});
+	writer.Send_generic_seq(ROAD_X, ROADTYPE_ROAD);
+	for (int i = 0; i < 11; ++i) writer.Send_generic_integer(uint32_t{0});
+
+	Blueprint restored;
+	DeserialisationBuffer reader(bytes.data(), bytes.size());
+	REQUIRE(DeserialiseBlueprint(reader, restored, {}));
+	REQUIRE(restored.roads.size() == 1);
+	CHECK(restored.roads[0].bits == ROAD_X);
+	CHECK(restored.roads[0].one_way == DRD_NONE);
+	CHECK_FALSE(restored.roads[0].previous_one_way.has_value());
+}
+
+class BuriedBlueprintFixture {
+protected:
+	static constexpr int16_t level = -2;
+	AutoRestoreBackup<bool> view{_underground_rail_view, true};
+	AutoRestoreBackup<int> slice{_rail_slice_level, level};
+	AutoRestoreBackup<bool> headless{_network_dedicated, true};
+	AutoRestoreBackup<bool> distant{_settings_game.station.distant_join_stations, false};
+	AutoRestoreBackup<uint8_t> spread{_settings_game.station.station_spread, 16};
+	AutoRestoreBackup<CompanyID> current{_current_company, AutoRestoreBackupNoNewValueTag{}};
+	AutoRestoreBackup<CompanyID> local{_local_company, AutoRestoreBackupNoNewValueTag{}};
+
+	BuriedBlueprintFixture()
+	{
+		AllocateMap(64, 64);
+		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
+		ClearBlueprintUndoStack();
+		Company *company = Company::Create();
+		_current_company = _local_company = company->index;
+		company->money = 1000000;
+		company->avail_railtypes.Set(RAILTYPE_RAIL);
+		company->avail_roadtypes.Set(ROADTYPE_ROAD);
+		Town::Create(TileXY(32, 32));
+		RebuildTownKdtree();
+		if (StationClass::GetClassCount() == 0) StationClass::Reset();
+		if (RoadStopClass::GetClassCount() == 0) RoadStopClass::Reset();
+	}
+
+	~BuriedBlueprintFixture()
+	{
+		ClearBlueprintUndoStack();
+		_buried_tracks.clear();
+		_buried_roads.clear();
+		_station_pool.CleanPool();
+		_roadstop_pool.CleanPool();
+		_town_pool.CleanPool();
+		_company_pool.CleanPool();
+		RebuildStationKdtree();
+		RebuildTownKdtree();
+		DeallocateMap();
+	}
+
+	void Undo(TileIndex origin)
+	{
+		const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
+		REQUIRE(record != nullptr);
+		REQUIRE(record->origin == origin);
+		BlueprintUndoData undo;
+		undo.built = record->built;
+		undo.underground_level = record->underground_level;
+		std::vector<uint8_t> bytes;
+		undo.Serialise(BufferSerialisationRef(bytes));
+		DeserialisationBuffer reader(bytes.data(), bytes.size());
+		BlueprintUndoData decoded;
+		REQUIRE(decoded.Deserialise(reader, {}));
+		REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, origin, decoded).Succeeded());
+	}
+};
+
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried one-way roads survive transforms and undo on existing road", "[blueprint][underground]")
+{
+	const TileIndex source = TileXY(10, 10);
+	const TileIndex target = TileXY(20, 20);
+	REQUIRE(CmdBuriedRoad(DoCommandFlag::Execute, source, source, ROADTYPE_ROAD, ROAD_X.base(), level, false, DRD_SOUTHBOUND).Succeeded());
+	Blueprint bp;
+	REQUIRE(CopyAreaToBlueprint(TileArea(source, 1, 1), bp) == 1);
+	REQUIRE(bp.roads.size() == 1);
+	CHECK(bp.roads[0].bits == ROAD_X);
+	CHECK(bp.roads[0].one_way == DRD_SOUTHBOUND);
+	BlueprintPasteOptions options;
+	options.rotation = 1;
+	options.reflected = true;
+	const auto paste = PrepareBlueprintPaste(bp, options, INVALID_RAILTYPE);
+	std::vector<uint8_t> bytes;
+	paste.Serialise(BufferSerialisationRef(bytes));
+	DeserialisationBuffer reader(bytes.data(), bytes.size());
+	BlueprintPasteData decoded;
+	REQUIRE(decoded.Deserialise(reader, {}));
+	REQUIRE(decoded.blueprint.roads.size() == 1);
+	CHECK(decoded.blueprint.roads[0].bits == ROAD_Y);
+	CHECK(decoded.blueprint.roads[0].one_way == DRD_NORTHBOUND);
+
+	const bool existing = GENERATE(false, true);
+	if (existing) REQUIRE(CmdBuriedRoad(DoCommandFlag::Execute, target, target, ROADTYPE_ROAD, ROAD_Y.base(), level, false, DRD_SOUTHBOUND).Succeeded());
+	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, decoded).Succeeded());
+	REQUIRE(_buried_roads.contains({level, target}));
+	CHECK(_buried_roads.at({level, target}).one_way == DRD_NORTHBOUND);
+	Undo(target);
+	if (existing) {
+		REQUIRE(_buried_roads.contains({level, target}));
+		CHECK(_buried_roads.at({level, target}).bits == ROAD_Y.base());
+		CHECK(_buried_roads.at({level, target}).one_way == DRD_SOUTHBOUND);
+	} else {
+		CHECK_FALSE(_buried_roads.contains({level, target}));
+	}
+}
+
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried road stops keep source station groups and retain existing road on undo", "[blueprint][underground]")
+{
+	const TileIndex source = TileXY(10, 10);
+	const TileIndex truck = TileAddXY(source, 1, 0);
+	const TileIndex other = TileAddXY(source, 2, 0);
+	const TileIndex target = TileXY(20, 20);
+	auto build_stop = [&](TileIndex tile, bool through, RoadStopType type, StationID join) {
+		return CmdBuriedRoadStation(DoCommandFlag::Execute, tile, tile, level, through ? 1 : 2, ROADTYPE_ROAD,
+				to_underlying(type), to_underlying(DiagDirection::SW), false, ROADSTOP_CLASS_DFLT, 0, join);
+	};
+	REQUIRE(build_stop(source, true, RoadStopType::Bus, NEW_STATION).Succeeded());
+	const StationID original{_buried_roads.at({level, source}).facility};
+	REQUIRE(build_stop(truck, false, RoadStopType::Truck, original).Succeeded());
+	REQUIRE(build_stop(other, true, RoadStopType::Bus, NEW_STATION).Succeeded());
+
+	SECTION("a missing NewGRF identity is kept rather than copied as a stock stop") {
+		auto &mapping = Station::Get(original)->roadstop_speclist;
+		mapping.resize(2);
+		mapping[1].grfid = TEST_GRFID_DEAD;
+		mapping[1].localidx = 12;
+		_buried_roads.at({level, truck}).stop_specindex = 1;
+		Blueprint bp;
+		CopyAreaToBlueprint(TileArea(truck, 1, 1), bp);
+		REQUIRE(bp.road_stops.size() == 1);
+		CHECK(bp.road_stops[0].spec == BlueprintSpecRef{TEST_GRFID_DEAD, 12});
+		const auto paste = PrepareBlueprintPaste(bp, {}, INVALID_RAILTYPE);
+		CHECK(CmdPasteBlueprint(DoCommandFlag::Execute, target, paste).GetErrorMessage() == STR_BLUEPRINT_ERROR_MISSING_NEWGRF);
+		CHECK_FALSE(_buried_roads.contains({level, target}));
+	}
+
+	SECTION("adjacent different source stations are not merged") {
+		Blueprint bp;
+		REQUIRE(CopyAreaToBlueprint(TileArea(source, other), bp) == 6);
+		REQUIRE(bp.road_stops.size() == 3);
+		CHECK(bp.road_stops[0].station == bp.road_stops[1].station);
+		CHECK(bp.road_stops[0].station != bp.road_stops[2].station);
+		CHECK(bp.road_stops[0].type == StationType::Bus);
+		CHECK(bp.road_stops[0].drive_through);
+		CHECK(bp.road_stops[1].type == StationType::Truck);
+		CHECK(bp.road_stops[1].dir == DiagDirection::SW);
+		REQUIRE(CmdBuriedRoad(DoCommandFlag::Execute, target, target, ROADTYPE_ROAD, ROAD_NE.base(), level, false).Succeeded());
+		const auto paste = PrepareBlueprintPaste(bp, {}, INVALID_RAILTYPE);
+		REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, paste).Succeeded());
+		const TileIndex target_truck = TileAddXY(target, 1, 0);
+		const TileIndex target_other = TileAddXY(target, 2, 0);
+		REQUIRE(_buried_roads.contains({level, target_truck}));
+		REQUIRE(_buried_roads.contains({level, target_other}));
+		const uint16_t pasted = _buried_roads.at({level, target}).facility;
+		REQUIRE(pasted != UINT16_MAX);
+		CHECK(pasted != original.base());
+		CHECK(_buried_roads.at({level, target_truck}).facility == pasted);
+		CHECK(_buried_roads.at({level, target_other}).facility != pasted);
+		CHECK(_buried_roads.at({level, target_other}).facility != UINT16_MAX);
+		Undo(target);
+		REQUIRE(_buried_roads.contains({level, target}));
+		CHECK(_buried_roads.at({level, target}).bits == ROAD_NE.base());
+		CHECK(_buried_roads.at({level, target}).facility == UINT16_MAX);
+		CHECK_FALSE(_buried_roads.contains({level, target_truck}));
+		CHECK_FALSE(_buried_roads.contains({level, target_other}));
+	}
+}
+
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - adjacent buried diagonal platforms join and undo beside an existing platform", "[blueprint][underground]")
+{
+	const RailPlatformPosition first{TileXY(10, 10), TRACKDIR_UPPER_E};
+	const std::array path = {first, first.Next(), first.Next().Next()};
+	for (const auto &p : path) {
+		REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, p.tile, p.tile, RAILTYPE_RAIL, p.GetTrack(), level, false).Succeeded());
+	}
+	REQUIRE(CmdBuriedFacility(DoCommandFlag::Execute, first.tile, path.back().tile, level, Axis::X, STAT_CLASS_DFLT, 0,
+			RAILTYPE_RAIL, NEW_STATION, true, first.GetTrack()).Succeeded());
+	Blueprint bp;
+	CopyAreaToBlueprint(TileArea(first.tile, path.back().tile), bp);
+	REQUIRE(bp.station_tiles.size() == path.size());
+	const TileIndex target = TileXY(20, 20);
+	const auto &anchor = bp.station_tiles.back();
+	const TileIndex existing_tile = TileAddXY(target, anchor.offset.x, anchor.offset.y);
+	const Track parallel = anchor.diagonal_track == TRACK_UPPER ? TRACK_LOWER : TRACK_UPPER;
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, existing_tile, existing_tile, RAILTYPE_RAIL, parallel, level, false).Succeeded());
+	REQUIRE(CmdBuriedFacility(DoCommandFlag::Execute, existing_tile, existing_tile, level, Axis::X, STAT_CLASS_DFLT, 0,
+			RAILTYPE_RAIL, NEW_STATION, true, parallel).Succeeded());
+	const uint16_t existing = _buried_tracks.at({level, existing_tile}).facility;
+
+	const auto paste = PrepareBlueprintPaste(bp, {}, INVALID_RAILTYPE);
+	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, paste).Succeeded());
+	for (const auto &piece : bp.station_tiles) {
+		const TileIndex tile = TileAddXY(target, piece.offset.x, piece.offset.y);
+		REQUIRE(_buried_tracks.contains({level, tile}));
+		CHECK(_buried_tracks.at({level, tile}).facility == existing);
+		CHECK(HasBit(_buried_tracks.at({level, tile}).platform_bits, piece.diagonal_track));
+	}
+	Undo(target);
+	for (const auto &piece : bp.station_tiles) {
+		const TileIndex tile = TileAddXY(target, piece.offset.x, piece.offset.y);
+		if (tile != existing_tile) CHECK_FALSE(_buried_tracks.contains({level, tile}));
+	}
+	REQUIRE(_buried_tracks.contains({level, existing_tile}));
+	const auto &track = _buried_tracks.at({level, existing_tile});
+	CHECK(track.bits == TrackToTrackBits(parallel));
+	CHECK(track.platform_bits == TrackToTrackBits(parallel));
+	CHECK(track.facility == existing);
 }
 
 TEST_CASE("Blueprint - copy respects area and ownership")

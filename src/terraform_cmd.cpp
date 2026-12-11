@@ -444,7 +444,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 		auto old = FindBuriedTile(old_ground.second, tile);
 		const auto old_road = FindBuriedRoadTile(old_ground.second, tile);
 		for (int z = std::min({int(level), low, old_ground.second}); z <= std::max({int(level), high, old_ground.second + int(GetSlopeMaxZ(old_ground.first))}); ++z) {
-			if (IsTunnelInWay(tile, z, ITIWF_IGNORE_BURIED_TRACK)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+			if (IsTunnelInWay(tile, z, ITIWF_IGNORE_BURIED_TRACK | ITIWF_IGNORE_BURIED_ROAD)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 			auto other = FindBuriedTile(z, tile);
 			if (other != _buried_tracks.end() && other != old) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 			/* A road on any level the edit touches is in the way, whether rail or road is being moved. */

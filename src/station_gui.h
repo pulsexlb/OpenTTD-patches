@@ -14,7 +14,9 @@
 #include "tilearea_type.h"
 #include "window_type.h"
 #include <functional>
+#include <span>
 
+struct RailPlatformPosition;
 struct Station;
 struct CargoSpec;
 void ShowPassengerTicketQuery(StationID origin = StationID::Invalid());
@@ -34,7 +36,7 @@ void CheckRedrawRoadWaypointCoverage(Window *w);
 
 using StationPickerCmdProc = std::function<bool(bool test, StationID to_join)>;
 
-void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level = INT16_MIN);
+void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level = INT16_MIN, std::span<const RailPlatformPosition> pieces = {});
 void ShowSelectRailWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE);
 void ShowSelectRoadWaypointIfNeeded(TileArea ta, StationPickerCmdProc proc);
 

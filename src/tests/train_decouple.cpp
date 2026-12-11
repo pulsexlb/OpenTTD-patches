@@ -47,6 +47,10 @@
 #include "../map_func.h"
 #include "../landscape.h"
 #include "../station_map.h"
+#include "../rail_platform_geometry.h"
+#include "../roadstop_base.h"
+#include "../underground_rail.h"
+#include "../underground_reservation.h"
 #include "../rail_map.h"
 #include "../rail_cmd.h"
 #include "../signal_func.h"
@@ -1403,6 +1407,7 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - network snapshot preserves wide
 	Train *b = Train::CreateAtIndex(VehicleID{0x20002});
 	a->engine_type = b->engine_type = engine->index;
 	a->couple_target = b->index;
+	a->split_partner = b->index;
 	a->couple_claim_cost = 123;
 	a->execute_schedule_stack = {0x00120034, 0x00560078};
 	b->couple_claimant = a->index;
@@ -1424,23 +1429,25 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - network snapshot preserves wide
 	/* SLXI also mentions CPLM by name; the actual state chunk is the last occurrence. */
 	auto chunk = std::find_end(snapshot->bytes.begin(), snapshot->bytes.end(), marker.begin(), marker.end());
 	REQUIRE(chunk != snapshot->bytes.end());
-	REQUIRE(std::distance(chunk, snapshot->bytes.end()) >= 50);
+	REQUIRE(std::distance(chunk, snapshot->bytes.end()) >= 58);
 	auto read32 = [&](size_t offset) {
 		return (uint32_t(chunk[offset]) << 24) | (uint32_t(chunk[offset + 1]) << 16) | (uint32_t(chunk[offset + 2]) << 8) | chunk[offset + 3];
 	};
-	CHECK(read32(4) == 42); // 4-byte count and two v3 19-byte records, including the acquired slot.
+	CHECK(read32(4) == 50); // Count and two v4 records, including wait slots and split partners.
 	CHECK(read32(8) == 2);
 	CHECK(read32(12) == 0x10001);
 	CHECK(read32(16) == 0x20002);
 	CHECK(read32(20) == VehicleID::Invalid().base());
 	CHECK(read32(24) == 123);
 	CHECK(chunk[28] == 0);
-	CHECK(read32(31) == 0x20002);
-	CHECK(read32(35) == VehicleID::Invalid().base());
-	CHECK(read32(39) == 0x10001);
-	CHECK(chunk[47] == 1);
 	CHECK(chunk[29] == 0xFF); CHECK(chunk[30] == 0xFF);
-	CHECK(chunk[48] == 0x12); CHECK(chunk[49] == 0x34);
+	CHECK(read32(31) == 0x20002);
+	CHECK(read32(35) == 0x20002);
+	CHECK(read32(39) == VehicleID::Invalid().base());
+	CHECK(read32(43) == 0x10001);
+	CHECK(chunk[51] == 1);
+	CHECK(chunk[52] == 0x12); CHECK(chunk[53] == 0x34);
+	CHECK(read32(54) == VehicleID::Invalid().base());
 }
 
 TEST_CASE_METHOD(TrainDecoupleFixture, "Decouple - cuts preserve legacy dual-head order counts")
@@ -7854,4 +7861,219 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - staggered par
 	CHECK(GetRailStationTrackBits(shared.tile) == TrackToTrackBits(short_start.GetTrack()));
 	CHECK(GetRailType(shared.tile) == RAILTYPE_ELECTRIC);
 	CHECK(GetTileRailTypeByTrack(shared.tile, short_start.GetTrack()) == RAILTYPE_ELECTRIC);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Buried diagonal station - selected rail and station tile counts", "[diagonal-station]")
+{
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{32});
+	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, false);
+	AutoRestoreBackup buried_tracks(_buried_tracks, BuriedTrackMap{});
+	constexpr int16_t level = -1;
+	const RailPlatformPosition first{TileXY(13, 10), TRACKDIR_UPPER_E};
+	const auto middle = first.Next();
+	const auto last = middle.Next();
+	const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
+	Company *company = Company::Get(_current_company);
+	company->avail_railtypes.Set(RAILTYPE_RAIL);
+	const auto initial_count = company->infrastructure.station;
+	for (const auto part : {first, middle, last}) {
+		_buried_tracks.emplace(std::pair{int(level), part.tile}, BuriedTrack{part.tile, level, label, TRACK_BIT_HORZ, _current_company.base()});
+	}
+	const Track bypass = TrackdirToTrack(NextTrackdir(first.td));
+	const auto signal = TrackdirToTrackdirBits(TrackToTrackdir(bypass));
+	_buried_tracks.at({level, first.tile}).signals = signal;
+
+	const auto id = station->index;
+	auto build = [&](RailPlatformPosition p, TileIndex end) {
+		return CmdBuriedFacility(DoCommandFlag::Execute, p.tile, end, level, Axis::X, STAT_CLASS_DFLT, 0, RAILTYPE_RAIL, id, true, p.GetTrack());
+	};
+	REQUIRE(build(first, last.tile).Succeeded());
+	CHECK(company->infrastructure.station == initial_count + 3);
+	CHECK(GetBuriedPlatformLength(level, middle, id.base()) == 3 * (TILE_SIZE / 2));
+	CHECK_FALSE(GetBuriedPlatformPosition(UndergroundRouteStep{first.tile, TrackToTrackdir(bypass), level, level}, id.base()).has_value());
+
+	const RailPlatformPosition other{last.tile, NextTrackdir(last.td)};
+	REQUIRE(build(other, other.tile).Succeeded());
+	CHECK(company->infrastructure.station == initial_count + 3);
+	REQUIRE(CmdRemoveBuriedFacility(DoCommandFlag::Execute, first.tile, level, false, last.tile, false, first.GetTrack()).Succeeded());
+	CHECK(company->infrastructure.station == initial_count + 1);
+	CHECK(_buried_tracks.at({level, first.tile}).bits == TrackToTrackBits(bypass));
+	CHECK(_buried_tracks.at({level, first.tile}).signals == signal);
+	CHECK(IsBuriedPlatformPosition(level, other, id.base()));
+
+	REQUIRE(CmdRemoveBuriedFacility(DoCommandFlag::Execute, other.tile, level, false, other.tile, true, other.GetTrack()).Succeeded());
+	CHECK(company->infrastructure.station == initial_count);
+	CHECK(_buried_tracks.at({level, other.tile}).bits == TrackToTrackBits(other.GetTrack()));
+	CHECK(station->train_station.Contains(station->xy));
+	CHECK_FALSE(station->buried_levels.contains(level));
+}
+
+class BuriedTrainMovementFixture : public CoupleBlockingPartnerFixture {
+protected:
+	static constexpr int16_t level = -2;
+	AutoRestoreBackup<bool> headless{_network_dedicated, true};
+	AutoRestoreBackup<BuriedTrackMap> tracks{_buried_tracks, BuriedTrackMap{}};
+	AutoRestoreBackup<UndergroundReservations> reservations{_underground_reservations, UndergroundReservations{}};
+
+	TileIndex PlaceBuried(Train *train, uint x, int offset, StationID platform = StationID::Invalid())
+	{
+		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
+		const TileIndex tile = TileXY(x, 10);
+		const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
+		auto &rail = _buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()}).first->second;
+		rail.facility = platform.base();
+		/* Leave the logical tile (and hash entry) at a remote mouth. */
+		train->x_pos = x * TILE_SIZE + offset;
+		train->z_pos = level * int(TILE_HEIGHT);
+		train->vehstatus.Set(VehState::Hidden);
+		train->flags.Set(VehicleRailFlag::OnBuriedTrack);
+		train->cur_speed = 0;
+		REQUIRE(_underground_reservations.Restore(train->index, {{tile, TRACKDIR_X_SW, level, level}}, 0));
+		return tile;
+	}
+};
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train couples at the actual buffer despite the distant portal hash", "[underground-movement]")
+{
+	PlaceBuried(moving, 24, TILE_SIZE - 1);
+	PlaceBuried(waiting, 25, VEHICLE_LENGTH - 1, station->index);
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->primary_order = moving->orders->index;
+	moving->couple_target = waiting->index;
+	waiting->couple_claimant = moving->index;
+	REQUIRE(GetCoupleClaimant(waiting) == moving);
+	REQUIRE(VehiclesNearTileXY<VehicleType::Train>(moving->x_pos, moving->y_pos, VEHICLE_LENGTH).begin() ==
+			VehiclesNearTileXY<VehicleType::Train>(moving->x_pos, moving->y_pos, VEHICLE_LENGTH).end());
+
+	for (int i = 0; i < 32 && waiting->Primary() != moving; ++i) REQUIRE(moving->Tick());
+	CHECK(waiting->Primary() == moving);
+	CHECK_FALSE(_underground_reservations.Claims().contains(waiting->index));
+	CHECK(waiting->x_pos - moving->x_pos == VEHICLE_LENGTH);
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train finishes a waypoint runout on its last reserved pixel", "[underground-movement]")
+{
+	const TileIndex tile = PlaceBuried(moving, 24, TILE_SIZE - 1);
+	moving->current_order.Free();
+	moving->reverse_distance = 1;
+	moving->flags.Set(VehicleRailFlag::Stuck);
+	REQUIRE(moving->Tick());
+	CHECK(moving->reverse_distance == 0);
+	CHECK(moving->GetMovingDirection() == Direction::NE);
+	const auto position = GetTrainBuriedPosition(moving);
+	REQUIRE(position.has_value());
+	CHECK(position->tile == tile);
+	CHECK(position->direction == TRACKDIR_X_NE);
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried reverse waypoint runs and continues the timetable", "[underground-movement]")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
+	enum class Start { Approaching, ExecutingScheduleAtWaypoint, LegacyAtBuffer };
+	const auto start = GENERATE(Start::Approaching, Start::ExecutingScheduleAtWaypoint, Start::LegacyAtBuffer);
+	const bool timed = GENERATE(false, true);
+	const TileIndex approach = PlaceBuried(moving, 24, TILE_SIZE - 1);
+	const TileIndex marker = TileXY(25, 10);
+	const TileIndex runout = TileXY(26, 10);
+	const TileIndex destination = TileXY(23, 10);
+	const auto label = _buried_tracks.at({level, approach}).label;
+	for (TileIndex tile : {marker, runout, destination}) {
+		_buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()});
+	}
+	Waypoint *waypoint = Waypoint::Create(marker);
+	waypoint->owner = _current_company;
+	waypoint->facilities.Set(StationFacility::Train);
+	waypoint->train_station = TileArea(marker, 1, 1);
+	waypoint->buried_level = level;
+	waypoint->buried_levels.insert(level);
+	_buried_tracks.at({level, marker}).facility = waypoint->index.base();
+	station->buried_level = level;
+	station->buried_levels.insert(level);
+	station->train_station.Add(destination);
+	_buried_tracks.at({level, destination}).facility = station->index.base();
+
+	Train *rear = MakeTrain();
+	rear->owner = moving->owner;
+	rear->tile = moving->tile;
+	rear->direction = moving->direction;
+	rear->z_pos = moving->z_pos;
+	rear->y_pos = moving->y_pos;
+	rear->vehstatus.Set(VehState::Hidden);
+	rear->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	moving->SetNext(rear);
+	rear->SetPrimary(moving);
+	if (start == Start::ExecutingScheduleAtWaypoint) moving->x_pos = 25 * TILE_SIZE + 2;
+	if (start == Start::LegacyAtBuffer) moving->x_pos = 27 * TILE_SIZE - 1 - VEHICLE_LENGTH / 2;
+	rear->x_pos = moving->x_pos - int(VEHICLE_LENGTH);
+	moving->gcache.cached_total_length = 2 * VEHICLE_LENGTH;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->cur_speed = start == Start::Approaching ? 18 : 0;
+	moving->acceleration = 8;
+	moving->tcache.cached_deceleration = 100;
+	moving->tcache.cached_uncapped_decel = 100;
+	moving->tcache.cached_max_curve_speed = 120;
+
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	const std::vector<UndergroundRouteStep> route{
+		{approach, TRACKDIR_X_SW, level, level}, {marker, TRACKDIR_X_SW, level, level}, {runout, TRACKDIR_X_SW, level, level}};
+	REQUIRE(_underground_reservations.Restore(moving->index, route, 0));
+	Order reverse;
+	reverse.MakeGoToWaypoint(waypoint->index);
+	reverse.SetNonStopType(ONSF_NO_STOP_AT_DESTINATION_STATION);
+	reverse.SetWaypointFlags({OrderWaypointFlag::Reverse});
+	if (timed) {
+		reverse.SetWaitTime(8);
+		reverse.SetWaitTimetabled(true);
+	}
+	Order next;
+	next.MakeGoToStation(station->index);
+	if (start == Start::ExecutingScheduleAtWaypoint) {
+		OrderList *schedule = OrderList::Create();
+		schedule->SetCompany(_current_company);
+		schedule->InitializePlayerCreated();
+		schedule->InsertOrderAt(Order(reverse), 0);
+		schedule->InsertOrderAt(Order(next), 1);
+		Order execute;
+		execute.MakeExecuteSchedule();
+		execute.SetDestination(DestinationID{schedule->index.base()});
+		moving->orders = OrderList::Create(std::move(execute), moving);
+		moving->current_order.Free();
+	} else {
+		moving->orders = OrderList::Create(Order(reverse), moving);
+		moving->orders->InsertOrderAt(Order(next), 1);
+		moving->current_order = reverse;
+		moving->dest_tile = marker;
+	}
+	moving->primary_order = moving->orders->index;
+	if (start == Start::LegacyAtBuffer) {
+		moving->last_station_visited = waypoint->index;
+		moving->reverse_distance = VEHICLE_LENGTH / 2;
+		if (timed) {
+			moving->current_order.MakeWaiting();
+		} else {
+			moving->IncrementImplicitOrderIndex();
+			moving->UpdateRealOrderIndex();
+			moving->current_order = next;
+			moving->dest_tile = destination;
+		}
+	}
+	bool armed = moving->reverse_distance != 0;
+	bool reversed = false;
+	bool executed_schedule = false;
+	for (int i = 0; i < 500 && moving->last_station_visited != station->index; ++i) {
+		REQUIRE(moving->First()->Tick());
+		armed |= moving->reverse_distance > 0;
+		reversed |= moving->GetMovingFront()->GetMovingDirection() == Direction::NE;
+		executed_schedule |= moving->IsExecutingSchedule();
+	}
+	if (start == Start::ExecutingScheduleAtWaypoint) CHECK(executed_schedule);
+	CAPTURE(timed, static_cast<int>(start), moving->reverse_distance, moving->cur_speed, moving->GetCurrentMaxSpeed(), moving->acceleration,
+			moving->GetMovingFront()->x_pos, int(moving->current_order.GetType()));
+	CHECK(armed);
+	CHECK(reversed);
+	CHECK(moving->last_station_visited == station->index);
 }

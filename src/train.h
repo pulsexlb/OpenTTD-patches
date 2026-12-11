@@ -53,6 +53,7 @@ enum class VehicleRailFlag : uint8_t {
 	CoupleCheckReversePending = 24, ///< Wait for a selected early couple target only after a waypoint reversal completes.
 	CoupleCheckReservationReleased = 25, ///< Forward reservation has already been released for an early couple checkpoint.
 	CoupleDirectionChecked    = 26, ///< The current partner's direction has been checked after it was claimed.
+	OnBuriedTrack             = 27, ///< This part is on layered rail, independent of its consist's route claim.
 };
 using VehicleRailFlags = EnumBitSet<VehicleRailFlag, uint32_t>;
 

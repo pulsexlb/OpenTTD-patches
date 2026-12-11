@@ -56,44 +56,33 @@
 /** Number of movement frames a road vehicle spends on one tile. */
 static const int RV_FRAMES_PER_TILE = 16;
 
-/**
- * Buried road is level, so the height of a vehicle on it is the cut plane alone;
- * a ramp climbs one level over the length of its tile. A portal mouth lies on
- * that same level: the road drives through the foot of the surface slope, not
- * over it. The map tile underneath may slope any way it likes: it is not what
- * the vehicle drives on.
- */
-static void ApplyBuriedRoadHeight(RoadVehicle *v)
+/** Update height from the occupied road, not the surface tile above it. */
+static int UpdateRoadVehicleInclination(RoadVehicle *v, bool new_tile, bool update_delta)
 {
-	/* Level ground of the cut plane; the buried road sprite is drawn at this height. */
-	int base;
-	if (v->buried_level != INT16_MIN) {
-		base = v->buried_level * int(TILE_HEIGHT);
-	} else if (_unfinished_road_portals.contains(v->tile)) {
-		base = GetTileZ(v->tile) * int(TILE_HEIGHT);
-	} else {
-		return;
+	const bool buried = v->buried_level != INT16_MIN;
+	if (!buried && !_unfinished_road_portals.contains(v->tile)) {
+		return v->UpdateInclination(new_tile, update_delta, !new_tile && v->state == RVSB_WORMHOLE);
 	}
-	int z = base;
-	const DiagDirection travel = DirToDiagDir(v->direction);
-	/* How far along the tile the vehicle is in the direction it faces, in pixels. */
-	const int along = DiagDirToAxis(travel) == Axis::Y ? (v->y_pos & (TILE_SIZE - 1)) : (v->x_pos & (TILE_SIZE - 1));
-	const int frac = (travel == DiagDirection::SE || travel == DiagDirection::SW) ? along : int(TILE_SIZE) - along;
 
-	/* The ramp record sits on its lower plane, whether the vehicle came up from
-	 * there or is descending onto it from the plane above. */
-	const auto road = v->buried_level == INT16_MIN ? _buried_roads.end() : FindBuriedRoadTile(v->buried_level, v->tile);
-	if (road != _buried_roads.end() && road->second.uphill != DiagDirection::Invalid) {
-		/* Interpolate between the end the vehicle drives on and the end it leaves by,
-		 * which is not always the raised one: the road may carry on on the lower plane. */
-		const int16_t exit = GetBuriedRoadExitLevel(road->second, travel);
-		const int16_t entry = std::clamp(v->buried_level, static_cast<int16_t>(road->second.level), static_cast<int16_t>(road->second.level + 1));
-		base = road->second.level * int(TILE_HEIGHT);
-		z = base + (std::clamp(entry, static_cast<int16_t>(road->second.level), static_cast<int16_t>(road->second.level + 1)) - road->second.level) * int(TILE_SIZE)
-				+ (exit - entry) * frac;
+	const int old_z = v->z_pos;
+	v->z_pos = (buried ? v->buried_level : GetTileZ(v->tile)) * int(TILE_HEIGHT);
+	if (buried) {
+		const auto it = FindBuriedRoadTile(v->buried_level, v->tile);
+		if (it != _buried_roads.end() && it->second.uphill != DiagDirection::Invalid) {
+			const BuriedRoad &road = it->second;
+			const Axis axis = DiagDirToAxis(road.uphill);
+			const int along = (axis == Axis::X ? v->x_pos : v->y_pos) & TILE_UNIT_MASK;
+			/* Sample the same physical grade in either direction, including while reversing.
+			 * Use the surface slope's rounding at the two tile boundaries. */
+			const int progress = road.uphill == AxisToDiagDir(axis) ? along + 1 : int(TILE_SIZE) - along;
+			const int low = GetBuriedRoadExitLevel(road, ReverseDiagDir(road.uphill));
+			const int high = GetBuriedRoadExitLevel(road, road.uphill);
+			v->z_pos = low * int(TILE_HEIGHT) + (high - low) * progress * int(TILE_HEIGHT) / int(TILE_SIZE);
+		}
 	}
-	v->z_pos = z;
 	v->gv_flags.Reset({GroundVehicleFlag::GoingUp, GroundVehicleFlag::GoingDown});
+	v->UpdateViewport(true, update_delta);
+	return old_z;
 }
 
 /** Surface infrastructure rules look at the map tile; a buried tile is governed by its buried road. */
@@ -445,34 +434,7 @@ CommandCost CmdBuildRoadVehicle(TileIndex tile, DoCommandFlags flags, const Engi
 
 static FindDepotData FindClosestRoadDepot(const RoadVehicle *v, int max_distance)
 {
-	if (IsRoadDepotTile(v->tile)) return FindDepotData(v->tile, 0);
-
-	if (v->buried_level != INT16_MIN) {
-		/* A buried vehicle has no surface trackdir at its own tile, so the normal
-		 * YAPF start is impossible. Walk the buried network to each reachable
-		 * mouth and run the depot search from the first surface tile beyond it,
-		 * charging the buried section as a fixed cost like the tile search does. */
-		const DiagDirection travel = DirToDiagDir(v->direction);
-		const auto network = FindBuriedRoadConnections(v, v->tile, v->buried_level, travel);
-		FindDepotData best;
-		for (const auto &[exit, distance] : network.exits) {
-			const DiagDirection outward = ReverseDiagDir(GetRoadPortalDirection(exit));
-			if (outward == DiagDirection::Invalid) continue;
-			const TileIndex next = AddTileIndexDiffCWrap(exit, TileIndexDiffCByDiagDir(outward));
-			if (!IsValidTile(next)) continue;
-			const uint buried_cost = distance * YAPF_TILE_LENGTH;
-			const int remaining = max_distance > 0 ? max_distance - static_cast<int>(buried_cost) : 0;
-			if (max_distance > 0 && remaining <= 0) continue;
-			const TrackdirBits bits = GetTileTrackdirBits(next, TransportType::Road, GetRoadTramType(v->roadtype)) & DiagdirReachesTrackdirs(outward);
-			for (Trackdir td : SetTrackdirBitIterator(bits)) {
-				FindDepotData surface = YapfRoadVehicleFindNearestDepotFrom(v, next, td, remaining);
-				if (surface.tile == INVALID_TILE) continue;
-				const uint total = buried_cost + surface.best_length;
-				if (best.best_length == UINT_MAX || total < best.best_length) best = FindDepotData(surface.tile, total);
-			}
-		}
-		return best;
-	}
+	if (v->buried_level == INT16_MIN && IsRoadDepotTile(v->tile)) return FindDepotData(v->tile, 0);
 
 	return YapfRoadVehicleFindNearestDepot(v, max_distance);
 }
@@ -1318,74 +1280,50 @@ static Trackdir BuriedCachedTrackdir(TrackdirBits reachable, Trackdir cached)
 	return INVALID_TRACKDIR;
 }
 
-static Trackdir RoadFindPathToDestBuried(RoadVehicle *v, TileIndex tile, DiagDirection enterdir, int16_t level)
+static Trackdir RoadFindPathToDestBuried(RoadVehicle *v, TileIndex tile, DiagDirection enterdir, int16_t level, TrackdirBits trackdirs)
 {
-	TrackStatus ts{GetBuriedRoadTrackdirs(v, tile, level), TRACKDIR_BIT_NONE};
-	ts.trackdirs &= DiagdirReachesTrackdirs(enterdir);
-	if (ts.trackdirs == TRACKDIR_BIT_NONE) {
-		if (v->cached_path != nullptr && !v->cached_path->empty() && v->cached_path->front_tile() == tile) v->cached_path->clear();
+	if (trackdirs == TRACKDIR_BIT_NONE) {
+		if (v->cached_path != nullptr) v->cached_path->clear();
 		return _road_reverse_table[enterdir];
 	}
-	if (v->dest_tile == INVALID_TILE) return static_cast<Trackdir>(PickRandomBit(ts.trackdirs));
-	if (KillFirstBit(ts.trackdirs) == TRACKDIR_BIT_NONE) {
-		RoadVehPathCache &cache = v->GetOrCreatePathCache();
-		if (!cache.empty() && cache.front_tile() == tile) cache.pop_front();
-		return static_cast<Trackdir>(FindFirstBit(ts.trackdirs));
-	}
+	if (v->dest_tile == INVALID_TILE) return static_cast<Trackdir>(PickRandomBit(trackdirs));
 
 	RoadVehPathCache &cache = v->GetOrCreatePathCache();
-	if (!cache.empty() && (cache.layout_ctr != _road_layout_change_counter || cache.front_tile() != tile)) cache.clear();
-	if (!cache.empty()) {
+	if (!cache.empty() && cache.layout_ctr != _road_layout_change_counter) cache.clear();
+	if (KillFirstBit(trackdirs) == TRACKDIR_BIT_NONE) {
+		if (!cache.empty() && cache.front_tile() == tile && cache.front_level() == level) cache.pop_front();
+		return static_cast<Trackdir>(FindFirstBit(trackdirs));
+	}
+
+	auto take_cached = [&]() -> Trackdir {
+		if (cache.empty() || cache.front_tile() != tile || cache.front_level() != level) return INVALID_TRACKDIR;
 		Trackdir cached = cache.front_td();
-		if (!HasBit(ts.trackdirs, cached)) cached = BuriedCachedTrackdir(ts.trackdirs, cached);
-		if (cached != INVALID_TRACKDIR) {
-			cache.pop_front();
-			return cached;
-		}
-		cache.clear();
-	}
-
-	/* A junction the cached path does not describe. Aim for the destination
-	 * station's own buried stop when the network reaches it, otherwise for the
-	 * mouth that lies nearest to the destination. */
-	const Station *st = v->current_order.IsType(OT_GOTO_STATION) ? Station::GetIfValid(v->current_order.GetDestination().ToStationID()) : nullptr;
-	const auto network = FindBuriedRoadConnections(v, v->tile, level, enterdir, st);
-	std::vector<BuriedRoadStep> route;
-	TileIndex chosen = network.goal;
-	if (chosen == INVALID_TILE && !network.exits.empty()) {
-		if (v->dest_tile != INVALID_TILE) {
-			uint best = UINT_MAX;
-			for (const auto &[exit, cost] : network.exits) {
-				const uint distance = DistanceManhattan(exit, v->dest_tile);
-				if (distance < best) {
-					best = distance;
-					chosen = exit;
-				}
-			}
-		} else {
-			chosen = network.exits.begin()->first;
-		}
-		route = FindBuriedRoadConnections(v, v->tile, level, enterdir, st, chosen).route;
-	} else {
-		route = network.route;
-	}
-
-	/* The ring keeps the sixteen newest entries: pushing the far tiles first
-	 * lets a long section overflow at its far end, like the pathfinder does. */
+		if (!HasTrackdir(trackdirs, cached)) cached = BuriedCachedTrackdir(trackdirs, cached);
+		if (cached != INVALID_TRACKDIR) cache.pop_front();
+		return cached;
+	};
+	if (const Trackdir cached = take_cached(); cached != INVALID_TRACKDIR) return cached;
 	cache.clear();
-	for (auto it = route.rbegin(); it != route.rend(); ++it) {
-		cache.push_front(it->tile, DiagDirToDiagTrackdir(it->direction), it->entry_level);
-	}
-	cache.layout_ctr = _road_layout_change_counter;
-	if (!cache.empty() && cache.front_tile() == tile) {
-		Trackdir cached = cache.front_td();
-		if (!HasBit(ts.trackdirs, cached)) cached = BuriedCachedTrackdir(ts.trackdirs, cached);
-		if (cached != INVALID_TRACKDIR) {
-			cache.pop_front();
-			return cached;
+
+	/* A junction the cached path does not describe. Compare the surface routes
+	 * after the mouths using YAPF, rather than ranking mouths by map distance. */
+	if (tile != v->tile) {
+		const bool station_order = v->current_order.IsType(OT_GOTO_STATION);
+		const Station *st = station_order ? Station::GetIfValid(v->current_order.GetDestination().ToStationID()) : nullptr;
+		const auto goal_dir = station_order ? v->current_order.GetRoadVehTravelDirection() : DiagDirection::Invalid;
+		auto network = FindBuriedRoadConnections(v, v->tile, v->buried_level, enterdir, st, INVALID_TILE, goal_dir);
+		if (network.goal == INVALID_TILE) {
+			const TileIndex exit = YapfRoadVehicleChooseBuriedExit(v, network.exits);
+			if (exit != INVALID_TILE) network = FindBuriedRoadConnections(v, v->tile, v->buried_level, enterdir, nullptr, exit);
 		}
+		/* Push the far end first so the bounded ring retains the next steps. */
+		for (auto it = network.route.rbegin(); it != network.route.rend(); ++it) {
+			cache.push_front(it->tile, DiagDirToDiagTrackdir(it->direction), it->entry_level);
+		}
+		cache.layout_ctr = _road_layout_change_counter;
+		if (const Trackdir cached = take_cached(); cached != INVALID_TRACKDIR) return cached;
 	}
-	return static_cast<Trackdir>(PickRandomBit(ts.trackdirs));
+	return static_cast<Trackdir>(PickRandomBit(trackdirs));
 }
 
 static Trackdir RoadFindPathToDest(RoadVehicle *v, TileIndex tile, DiagDirection enterdir)
@@ -1703,36 +1641,26 @@ static Trackdir FollowPreviousRoadVehicle(const RoadVehicle *v, const RoadVehicl
  * part in front. Same reading of the leading part's state as on the surface,
  * with the sanity check done against the buried road instead of the map tile.
  */
-static Trackdir FollowPreviousRoadVehicleBuried(const RoadVehicle *v, const RoadVehicle *prev, TileIndex tile, DiagDirection entry_dir, int16_t level)
+static Trackdir FollowPreviousRoadVehicleBuried(const RoadVehicle *v, const RoadVehicle *prev, DiagDirection entry_dir,
+		TrackdirBits trackdirs, bool already_reversed = false)
 {
-	if (prev->tile == v->tile) {
+	if (prev->tile == v->tile && !already_reversed) {
 		/* The previous part is still on the same tile, so it must have reversed. */
 		return _road_reverse_table[entry_dir];
 	}
-	const uint8_t prev_state = prev->state;
-	if (prev_state == RVSB_WORMHOLE || prev_state == RVSB_IN_DEPOT) return INVALID_TRACKDIR;
+	if (trackdirs == TRACKDIR_BIT_NONE) return INVALID_TRACKDIR;
+	if (KillFirstBit(trackdirs) == TRACKDIR_BIT_NONE) return FindFirstTrackdir(trackdirs);
 
+	const uint8_t prev_state = prev->state;
 	Trackdir dir;
-	if (HasBit(prev_state, RVS_IN_DT_ROAD_STOP)) {
+	if (HasBit(prev_state, RVS_IN_DT_ROAD_STOP) && prev_state != RVSB_WORMHOLE && prev_state != RVSB_IN_DEPOT) {
 		dir = (Trackdir)(prev_state & RVSB_ROAD_STOP_TRACKDIR_MASK);
 	} else if (prev_state < TRACKDIR_END) {
 		dir = (Trackdir)prev_state;
 	} else {
 		return INVALID_TRACKDIR;
 	}
-
-	if (level != INT16_MIN) {
-		static const RoadBits required_roadbits[] = {
-			ROAD_X, ROAD_Y,
-			{RoadBit::NW, RoadBit::NE}, {RoadBit::SW, RoadBit::SE},
-			{RoadBit::NW, RoadBit::SW}, {RoadBit::NE, RoadBit::SE},
-			ROAD_X, ROAD_Y,
-		};
-		const auto road = FindBuriedRoadTile(level, tile);
-		if (road == _buried_roads.end() ||
-				!required_roadbits[dir & 0x07].All(static_cast<RoadBits>(road->second.bits))) return INVALID_TRACKDIR;
-	}
-	return dir;
+	return IsValidTrackdir(dir) && HasTrackdir(trackdirs, dir) ? dir : INVALID_TRACKDIR;
 }
 
 static bool CanBuildTramTrackOnTile(CompanyID c, TileIndex t, RoadType rt, RoadBits r)
@@ -2095,32 +2023,31 @@ bool IndividualRoadVehicleController(RoadVehicle *v, const RoadVehicle *prev)
 		if (!no_advance_tile) tile += TileOffsByDiagDir(diagdir);
 		Trackdir dir;
 
-		/* Buried road has no map tile. Where the vehicle is going decides which rules apply:
-		 * into a mouth (surface tile, the pathfinder picks the exit), on a buried
-		 * level (directions come from the buried road), or out of a mouth back to the surface. */
-		const bool into_mouth = v->buried_level == INT16_MIN && IsRoadPortalEntrance(v, tile, diagdir);
-		const bool out_of_mouth = IsRoadPortalExit(tile, diagdir, v->buried_level);
-		/* The level of the tile that is being entered. */
-		const int16_t tile_level = (into_mouth || out_of_mouth) ? INT16_MIN : GetBuriedRoadLevelAhead(v, diagdir);
-		const bool buried = tile_level != INT16_MIN;
+		/* Both YAPF and the controller cross a buried tile boundary with the same
+		 * endpoint query. Even a vehicle still on an entrance may reach an exit. */
+		const bool in_buried_section = v->buried_level != INT16_MIN || IsRoadPortalEntrance(v, v->tile, diagdir);
+		const auto step = in_buried_section ? FollowBuriedRoad(v, v->tile, v->buried_level, diagdir) : BuriedRoadTransition{};
+		const bool into_mouth = !in_buried_section && IsRoadPortalEntrance(v, tile, diagdir);
+		const bool out_of_mouth = step.tile != INVALID_TILE && step.level == INT16_MIN;
+		int16_t tile_level = step.level;
 		if (v->IsFrontEngine()) {
-			/* If this is the front engine, look for the right path. */
 			if (out_of_mouth) {
 				dir = DiagDirToDiagTrackdir(diagdir);
-			} else if (into_mouth) {
-				dir = RoadFindPathToDest(v, tile, diagdir);
-			} else if (buried) {
-				dir = RoadFindPathToDestBuried(v, tile, diagdir, tile_level);
-			} else if (HasTileAnyRoadType(tile, v->compatible_roadtypes)) {
+				if (v->cached_path != nullptr && !v->cached_path->empty() && v->cached_path->front_tile() == tile &&
+						v->cached_path->front_level() == INT16_MIN) v->cached_path->pop_front();
+			} else if (in_buried_section) {
+				dir = RoadFindPathToDestBuried(v, tile, diagdir, tile_level, step.trackdirs);
+			} else if (into_mouth || (IsValidTile(tile) && HasTileAnyRoadType(tile, v->compatible_roadtypes))) {
 				dir = RoadFindPathToDest(v, tile, diagdir);
 			} else {
 				dir = _road_reverse_table[diagdir];
 			}
-		} else if (no_advance_tile && !buried && !into_mouth && !out_of_mouth) {
+		} else if (in_buried_section || into_mouth) {
+			const auto trackdirs = into_mouth ? TrackdirToTrackdirBits(DiagDirToDiagTrackdir(diagdir)) : step.trackdirs;
+			dir = FollowPreviousRoadVehicleBuried(v, prev, diagdir, trackdirs);
+		} else if (no_advance_tile) {
 			/* Follow previous vehicle out of custom bridge wormhole */
 			dir = (Trackdir) prev->state;
-		} else if (buried || into_mouth || out_of_mouth) {
-			dir = FollowPreviousRoadVehicleBuried(v, prev, tile, diagdir, tile_level);
 		} else {
 			dir = FollowPreviousRoadVehicle(v, prev, tile, diagdir, false);
 		}
@@ -2192,11 +2119,17 @@ again:
 					v->cur_speed = 0;
 					return false;
 				}
-			} else if (v->buried_level == INT16_MIN && IsOneWayRoadTile(v->tile) && !MayReverseOnOneWayRoadTile(v->tile, (DiagDirection)(rd.x & 3))) {
-				v->cur_speed = 0;
-				return false;
 			} else {
+				const auto road = v->buried_level == INT16_MIN ? _buried_roads.end() : FindBuriedRoadTile(v->buried_level, v->tile);
+				const auto reversing = DiagdirReachesTrackdirs(ReverseDiagDir(diagdir));
+				if ((road != _buried_roads.end() && road->second.one_way.Any() &&
+						(GetBuriedRoadTrackdirs(v, v->tile, v->buried_level) & reversing) == TRACKDIR_BIT_NONE) ||
+						(v->buried_level == INT16_MIN && IsOneWayRoadTile(v->tile) && !MayReverseOnOneWayRoadTile(v->tile, diagdir))) {
+					v->cur_speed = 0;
+					return false;
+				}
 				tile = v->tile;
+				tile_level = v->buried_level;
 			}
 		}
 
@@ -2212,16 +2145,16 @@ again:
 			if (u != nullptr) {
 				v->cur_speed = u->First()->cur_speed;
 				/* We might be blocked, prevent pathfinding rerun as we already know where we are heading to. */
-				v->GetOrCreatePathCache().push_front(tile, dir);
+				v->GetOrCreatePathCache().push_front(tile, dir, tile_level);
 				return false;
 			}
 		}
 
 		const uint8_t state_before_enter = v->state;
-		auto vets = RoadVehicleEnterTile(v, tile, x, y, tile_level, !buried && !into_mouth && !out_of_mouth);
+		auto vets = RoadVehicleEnterTile(v, tile, x, y, tile_level, tile_level == INT16_MIN);
 		const uint8_t state_after_enter = v->state;
 		if (vets.Test(VehicleEnterTileState::CannotEnter)) {
-			if (buried || !IsTileType(tile, TileType::TunnelBridge)) {
+			if (tile_level != INT16_MIN || !IsTileType(tile, TileType::TunnelBridge)) {
 				v->cur_speed = 0;
 				return false;
 			}
@@ -2269,7 +2202,7 @@ again:
 			v->frame = start_frame;
 			v->buried_level = tile_level;
 			RoadTramType rtt = GetRoadTramType(v->roadtype);
-			if (!buried && GetRoadType(old_tile, rtt) != GetRoadType(tile, rtt)) {
+			if (tile_level == INT16_MIN && GetRoadType(old_tile, rtt) != GetRoadType(tile, rtt)) {
 				if (v->IsFrontEngine()) {
 					RoadVehUpdateCache(v);
 				}
@@ -2283,8 +2216,7 @@ again:
 		v->x_pos = x;
 		v->y_pos = y;
 		v->UpdatePosition();
-		RoadZPosAffectSpeed(v, v->UpdateInclination(true, true));
-		ApplyBuriedRoadHeight(v);
+		RoadZPosAffectSpeed(v, UpdateRoadVehicleInclination(v, true, true));
 		return true;
 	}
 
@@ -2312,13 +2244,14 @@ again:
 				case DiagDirection::SW: dir = TRACKDIR_RVREV_NE; break;
 			}
 		} else {
-				/* The vehicle stays on its tile, so the plane it is on now decides the rules. */
-				if (v->IsFrontEngine()) {
-					/* If this is the front engine, look for the right path. */
-					dir = v->buried_level == INT16_MIN ? RoadFindPathToDest(v, v->tile, (DiagDirection)(rd.x & 3))
-							: RoadFindPathToDestBuried(v, v->tile, (DiagDirection)(rd.x & 3), v->buried_level);
-				} else {
-				dir = FollowPreviousRoadVehicle(v, prev, v->tile, (DiagDirection)(rd.x & 3), true);
+			/* This turnaround stays on the same physical piece and cut plane. */
+			const auto entry = static_cast<DiagDirection>(rd.x & 3);
+			if (v->buried_level != INT16_MIN) {
+				const auto trackdirs = GetBuriedRoadTrackdirs(v, v->tile, v->buried_level) & DiagdirReachesTrackdirs(entry);
+				dir = v->IsFrontEngine() ? RoadFindPathToDestBuried(v, v->tile, entry, v->buried_level, trackdirs) :
+						FollowPreviousRoadVehicleBuried(v, prev, entry, trackdirs, true);
+			} else {
+				dir = v->IsFrontEngine() ? RoadFindPathToDest(v, v->tile, entry) : FollowPreviousRoadVehicle(v, prev, v->tile, entry, true);
 			}
 		}
 
@@ -2361,8 +2294,7 @@ again:
 		v->x_pos = x;
 		v->y_pos = y;
 		v->UpdatePosition();
-		RoadZPosAffectSpeed(v, v->UpdateInclination(true, true));
-		ApplyBuriedRoadHeight(v);
+		RoadZPosAffectSpeed(v, UpdateRoadVehicleInclination(v, true, true));
 		return true;
 	}
 
@@ -2523,8 +2455,7 @@ again:
 	v->x_pos = x;
 	v->y_pos = y;
 		v->UpdatePosition();
-	RoadZPosAffectSpeed(v, v->UpdateInclination(false, true, v->state == RVSB_WORMHOLE));
-	ApplyBuriedRoadHeight(v);
+	RoadZPosAffectSpeed(v, UpdateRoadVehicleInclination(v, false, true));
 	return true;
 }
 

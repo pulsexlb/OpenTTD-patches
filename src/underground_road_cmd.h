@@ -11,10 +11,11 @@
 #define UNDERGROUND_ROAD_CMD_H
 
 #include "command_type.h"
+#include "road_type.h"
 
-DEF_CMD_TUPLE(Commands::BuriedRoad, CmdBuriedRoad, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, uint8_t, uint8_t, int16_t, bool>)
-DEF_CMD_TUPLE(Commands::BuildLongBuriedRoad, CmdBuildLongBuriedRoad, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, uint8_t, uint8_t, bool, bool, bool, int16_t>)
+DEF_CMD_TUPLE(Commands::BuriedRoad, CmdBuriedRoad, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, uint8_t, uint8_t, int16_t, bool, DisallowedRoadDirections>)
+DEF_CMD_TUPLE(Commands::BuildLongBuriedRoad, CmdBuildLongBuriedRoad, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, uint8_t, uint8_t, bool, bool, bool, int16_t, DisallowedRoadDirections>)
 DEF_CMD_TUPLE(Commands::RoadUndergroundPortal, CmdRoadUndergroundPortal, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, int16_t>)
-DEF_CMD_TUPLE(Commands::BuriedRoadStation, CmdBuriedRoadStation, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, uint8_t, uint8_t, uint8_t, uint8_t, bool, RoadStopClassID, uint16_t>)
+DEF_CMD_TUPLE(Commands::BuriedRoadStation, CmdBuriedRoadStation, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, uint8_t, uint8_t, uint8_t, uint8_t, bool, RoadStopClassID, uint16_t, StationID>)
 
 #endif /* UNDERGROUND_ROAD_CMD_H */

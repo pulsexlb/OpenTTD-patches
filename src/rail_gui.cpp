@@ -58,6 +58,7 @@
 #include "bridge_map.h"
 
 #include "station_map.h"
+#include "rail_platform_geometry.h"
 #include "tunnelbridge_map.h"
 
 #include "widgets/rail_widget.h"
@@ -387,14 +388,27 @@ static void PlaceRail_Station(TileIndex tile)
 			tracks = it == _buried_tracks.end() ? TRACK_BIT_NONE : static_cast<TrackBits>(it->second.bits);
 		} else {
 			tracks = TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0));
-			if (tracks == TRACK_BIT_VERT) {
-				tracks = _tile_fract_coords.x <= _tile_fract_coords.y ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
-			} else if (tracks == TRACK_BIT_HORZ) {
-				tracks = _tile_fract_coords.x + _tile_fract_coords.y < TILE_SIZE ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
-			}
 		}
-		/* A diagonal platform occupies one half-track (UPPER/LOWER/LEFT/RIGHT). */
-		const TrackBits half = tracks & (TRACK_BIT_HORZ | TRACK_BIT_VERT);
+		/* A diagonal platform occupies one half-track (UPPER/LOWER/LEFT/RIGHT).
+		 * Choose the lane under the cursor on both the surface and the cut plane. */
+		TrackBits half = tracks & (TRACK_BIT_HORZ | TRACK_BIT_VERT);
+		if (tracks == TRACK_BIT_VERT || (buried_here && half == TRACK_BIT_VERT)) {
+			half = _tile_fract_coords.x <= _tile_fract_coords.y ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
+		} else if (tracks == TRACK_BIT_HORZ || (buried_here && half == TRACK_BIT_HORZ)) {
+			half = _tile_fract_coords.x + _tile_fract_coords.y < TILE_SIZE ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
+		} else if (buried_here && TracksOverlap(half)) {
+			/* If more than one orientation is laid, select the nearest lane. */
+			const int sum = _tile_fract_coords.x + _tile_fract_coords.y;
+			const int diff = _tile_fract_coords.x - _tile_fract_coords.y;
+			constexpr int half_tile = TILE_SIZE / 2;
+			const std::array distances{std::abs(sum - half_tile), std::abs(sum - 3 * half_tile),
+					std::abs(diff - half_tile), std::abs(diff + half_tile)};
+			Track closest = FindFirstTrack(half);
+			for (Track lane : SetTrackBitIterator(half)) {
+				if (distances[lane - TRACK_UPPER] < distances[closest - TRACK_UPPER]) closest = lane;
+			}
+			half = TrackToTrackBits(closest);
+		}
 		if (half == TRACK_BIT_NONE) {
 			const StringID title = _remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_PART_OF_STATION : STR_ERROR_CAN_T_BUILD_RAILROAD_STATION;
 			ShowErrorMessage(GetEncodedString(title), GetEncodedString(STR_ERROR_DIAGONAL_STATION_NEEDS_TRACK), WarningLevel::Info);
@@ -1309,23 +1323,27 @@ struct BuildRailToolbarWindow : Window {
 					/* Match the start-tile test in PlaceRail_Station: rail at or above the
 					 * slice level is on the surface even in the underground view. */
 					const bool buried_here = _underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level;
+					const int16_t level = buried_here ? int16_t(_rail_slice_level) : INT16_MIN;
 					if (_remove_button_clicked) {
 						if (buried_here) {
-							Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, int16_t(_rail_slice_level), false, end_tile, !_ctrl_pressed);
+							Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, level, false, end_tile, !_ctrl_pressed, track);
 						} else {
 							Command<Commands::RemoveDiagonalRailStation>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, CommandCallback::PlaySound_CONSTRUCTION_RAIL, start_tile, end_tile, track, !_ctrl_pressed);
 						}
 					} else {
 						const bool adjacent = _ctrl_pressed;
+						const auto selection = _station_gui;
+						const RailType rt = _cur_railtype;
 						auto proc = [=](bool test, StationID to_join) {
 							if (buried_here) {
-								if (test) return Command<Commands::BuriedFacility>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuriedFacility>()), start_tile, end_tile, int16_t(_rail_slice_level), Axis::X, _station_gui.sel_class, _station_gui.sel_type, _cur_railtype, to_join, adjacent, track).Succeeded();
-								return Command<Commands::BuriedFacility>::Post(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, int16_t(_rail_slice_level), Axis::X, _station_gui.sel_class, _station_gui.sel_type, _cur_railtype, to_join, adjacent, track);
+								if (test) return Command<Commands::BuriedFacility>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuriedFacility>()), start_tile, end_tile, level, Axis::X, selection.sel_class, selection.sel_type, rt, to_join, adjacent, track).Succeeded();
+								return Command<Commands::BuriedFacility>::Post(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, level, Axis::X, selection.sel_class, selection.sel_type, rt, to_join, adjacent, track);
 							}
 							if (test) return Command<Commands::BuildDiagonalRailStation>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildDiagonalRailStation>()), start_tile, end_tile, track, StationID::Invalid(), adjacent).Succeeded();
 							return Command<Commands::BuildDiagonalRailStation>::Post(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, track, to_join, adjacent);
 						};
-						ShowSelectStationIfNeeded(TileArea(start_tile, end_tile), proc);
+						const auto pieces = buried_here ? GetDiagonalStationDrag(start_tile, end_tile, track) : std::vector<RailPlatformPosition>{};
+						ShowSelectStationIfNeeded(TileArea(start_tile, end_tile), proc, level, pieces);
 					}
 					break;
 				}
@@ -1334,7 +1352,7 @@ struct BuildRailToolbarWindow : Window {
 				case DDSP_BUILD_STATION:
 					if (_underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
 						if (_remove_button_clicked) {
-							Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, int16_t(_rail_slice_level), this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT), end_tile, !_ctrl_pressed);
+								Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, int16_t(_rail_slice_level), this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT), end_tile, !_ctrl_pressed, INVALID_TRACK);
 							break;
 						}
 						const auto it = FindBuriedTile(_rail_slice_level, start_tile);

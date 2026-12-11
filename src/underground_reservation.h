@@ -2,10 +2,13 @@
 #ifndef UNDERGROUND_RESERVATION_H
 #define UNDERGROUND_RESERVATION_H
 
+#include <algorithm>
 #include <optional>
 #include <set>
 #include <span>
+#include <utility>
 
+#include "track_func.h"
 #include "underground_rail.h"
 #include "vehicle_type.h"
 
@@ -19,6 +22,11 @@ void MarkPreviousBuriedSignalsDirty(const std::vector<UndergroundRouteStep> &rou
 /** A committed underground path. The caller advances first only after the rear
  * of the last vehicle clears the corresponding rail piece. */
 class UndergroundReservations {
+	using PhysicalPiece = std::tuple<TileIndex, Track, int16_t, int16_t>;
+	struct SharedPiece {
+		VehicleID peer;
+		bool contact_stop; ///< The approaching train may not extend past this coupling contact.
+	};
 	struct Claim {
 		std::vector<UndergroundRouteStep> route;
 		size_t first = 0;
@@ -26,9 +34,16 @@ class UndergroundReservations {
 		TileIndex joined_exit = INVALID_TILE; ///< Most recently joined native PBS continuation.
 		std::vector<TileIndex> earlier_exits{};
 		std::vector<TileIndex> announced_entries{}; ///< Detector actions already executed at committed portal entries.
+		std::map<PhysicalPiece, SharedPiece> shared{}; ///< Reciprocal grants on exact, direction-independent pieces.
 		bool HasJoinedExit(TileIndex tile) const
 		{
 			return tile != INVALID_TILE && (tile == joined_exit || std::ranges::find(earlier_exits, tile) != earlier_exits.end());
+		}
+		void AddJoinedExit(TileIndex exit)
+		{
+			if (exit == INVALID_TILE || this->HasJoinedExit(exit)) return;
+			if (this->joined_exit != INVALID_TILE) this->earlier_exits.push_back(this->joined_exit);
+			this->joined_exit = exit;
 		}
 		void ForgetExit(TileIndex tile)
 		{
@@ -53,8 +68,62 @@ class UndergroundReservations {
 		VehicleID owner;
 		size_t step;
 	};
+	struct CoupleContact {
+		VehicleID waiting;
+		UndergroundRouteStep goal;
+	};
 	std::map<VehicleID, Claim> claims;
 	std::multimap<TileIndex, Occupant> occupied;
+	std::map<VehicleID, CoupleContact> couple_contacts; ///< Uncommitted approach authorisations, by approaching train.
+
+	static PhysicalPiece GetPhysicalPiece(const UndergroundRouteStep &step)
+	{
+		return {step.tile, TrackdirToTrack(step.direction), std::min(step.entry_level, step.exit_level), std::max(step.entry_level, step.exit_level)};
+	}
+
+	static bool SameStep(const UndergroundRouteStep &a, const UndergroundRouteStep &b)
+	{
+		return a.tile == b.tile && a.direction == b.direction && a.entry_level == b.entry_level && a.exit_level == b.exit_level;
+	}
+
+	static std::span<const UndergroundRouteStep> Reserved(const Claim &claim)
+	{
+		return std::span(claim.route).subspan(claim.first, claim.end - claim.first);
+	}
+
+	const UndergroundRouteStep &GetStep(const Occupant &occupant) const
+	{
+		return this->claims.at(occupant.owner).route[occupant.step];
+	}
+
+	auto FindOccupied(VehicleID owner, size_t step, TileIndex tile)
+	{
+		const auto [begin, end] = this->occupied.equal_range(tile);
+		const auto found = std::find_if(begin, end, [=](const auto &item) {
+			return item.second.owner == owner && item.second.step == step;
+		});
+		assert(found != end);
+		return found;
+	}
+
+	/** Copy portal state, not its side effects. Only identical, still-held portal faces carry it. */
+	static void KeepPortals(Claim &to, const Claim &from)
+	{
+		const auto has_portal = [&](TileIndex tile, bool exit) {
+			return std::ranges::any_of(Reserved(to), [=](const auto &step) {
+				return step.tile == tile && IsBuriedPortal(step) && IsBuriedPortalExit(step) == exit;
+			});
+		};
+		for (TileIndex exit : from.earlier_exits) {
+			if (has_portal(exit, true)) to.AddJoinedExit(exit);
+		}
+		if (from.joined_exit != INVALID_TILE && has_portal(from.joined_exit, true)) to.AddJoinedExit(from.joined_exit);
+		for (TileIndex entry : from.announced_entries) {
+			if (has_portal(entry, false) && std::ranges::find(to.announced_entries, entry) == to.announced_entries.end()) {
+				to.announced_entries.push_back(entry);
+			}
+		}
+	}
 
 	static size_t NextSignal(const std::vector<UndergroundRouteStep> &route, size_t from)
 	{
@@ -75,21 +144,94 @@ class UndergroundReservations {
 	bool JoinRequiredOutlet(VehicleID owner, size_t outlet);
 	void RollbackBlock(VehicleID owner, Claim &path, size_t previous_end);
 
-	bool Free(std::span<const UndergroundRouteStep> route, size_t first, size_t end) const
+	template <typename Ignore>
+	bool Free(std::span<const UndergroundRouteStep> route, size_t first, size_t end, Ignore ignore) const
 	{
 		for (size_t i = first; i < end; ++i) {
 			const auto [a, b] = this->occupied.equal_range(route[i].tile);
 			for (auto it = a; it != b; ++it) {
 				const auto &other = it->second;
-				if (route[i].ConflictsWith(this->claims.at(other.owner).route[other.step])) return false;
+				if (route[i].ConflictsWith(this->GetStep(other)) && !ignore(i, other)) return false;
 			}
 		}
 		return true;
 	}
 
+	bool Free(std::span<const UndergroundRouteStep> route, size_t first, size_t end) const
+	{
+		return this->Free(route, first, end, [](size_t, const Occupant &) { return false; });
+	}
+
+	/** A coupling contact is the only overlapping piece at the named endpoint. */
+	std::optional<Occupant> FindContactOccupant(VehicleID waiting, const UndergroundRouteStep &goal) const
+	{
+		std::optional<Occupant> target;
+		const auto [a, b] = this->occupied.equal_range(goal.tile);
+		for (auto it = a; it != b; ++it) {
+			const auto &other = it->second;
+			const auto &piece = this->GetStep(other);
+			if (!goal.ConflictsWith(piece)) continue;
+			if (target.has_value() || other.owner != waiting || GetPhysicalPiece(goal) != GetPhysicalPiece(piece)) return std::nullopt;
+			target = other;
+		}
+		return target;
+	}
+
+	std::optional<Occupant> GetContactOccupant(VehicleID moving, const UndergroundRouteStep &goal) const
+	{
+		const auto contact = this->couple_contacts.find(moving);
+		if (contact == this->couple_contacts.end() || !SameStep(contact->second.goal, goal)) return std::nullopt;
+		return this->FindContactOccupant(contact->second.waiting, goal);
+	}
+
+	bool FreeForBlock(VehicleID owner, std::span<const UndergroundRouteStep> route, size_t first, size_t end) const
+	{
+		const auto contact = end == route.size() && first < end ? this->GetContactOccupant(owner, route.back()) : std::nullopt;
+		return this->Free(route, first, end, [&](size_t i, const Occupant &other) {
+			return i + 1 == route.size() && contact && other.owner == contact->owner && other.step == contact->step;
+		});
+	}
+
+	void SharePiece(VehicleID owner, VehicleID peer, const UndergroundRouteStep &step, bool contact_stop)
+	{
+		const auto key = GetPhysicalPiece(step);
+		this->claims.at(owner).shared.emplace(key, SharedPiece{peer, contact_stop});
+		this->claims.at(peer).shared.emplace(key, SharedPiece{owner, false});
+	}
+
+	/** Remove active sharing on a released piece and discard stale approach grants. */
+	void ForgetSharedPiece(VehicleID owner, const UndergroundRouteStep &step)
+	{
+		if (this->couple_contacts.empty() && this->claims.at(owner).shared.empty()) return;
+		const auto key = GetPhysicalPiece(step);
+		auto &shared = this->claims.at(owner).shared;
+		const auto found = shared.find(key);
+		if (found != shared.end()) {
+			this->claims.at(found->second.peer).shared.erase(key);
+			shared.erase(found);
+		}
+		std::erase_if(this->couple_contacts, [&](const auto &item) {
+			return item.second.waiting == owner && GetPhysicalPiece(item.second.goal) == key;
+		});
+	}
+
+	void AddOccupancy(VehicleID owner, const Claim &claim)
+	{
+		for (size_t i = claim.first; i < claim.end; ++i) {
+			this->occupied.emplace(claim.route[i].tile, Occupant{owner, i});
+			MarkUndergroundReservationDirty(claim.route[i]);
+		}
+	}
+
 	void CommitBlock(VehicleID owner, Claim &claim, size_t end)
 	{
 		MarkPreviousBuriedSignalsDirty(claim.route, claim.first, claim.end);
+		if (end > claim.end && end == claim.route.size()) {
+			if (const auto target = this->GetContactOccupant(owner, claim.route.back())) {
+				this->SharePiece(owner, target->owner, claim.route.back(), true);
+				this->couple_contacts.erase(owner);
+			}
+		}
 		for (size_t i = claim.end; i < end; ++i) {
 			this->occupied.emplace(claim.route[i].tile, Occupant{owner, i});
 			MarkUndergroundReservationDirty(claim.route[i]);
@@ -97,20 +239,93 @@ class UndergroundReservations {
 		claim.end = end;
 	}
 
+	bool CanAppendTo(VehicleID owner, std::span<const UndergroundRouteStep> retained, std::span<const UndergroundRouteStep> suffix) const
+	{
+		if (suffix.empty()) return true;
+		const auto &shared = this->claims.at(owner).shared;
+		if (!shared.empty() && std::ranges::any_of(retained, [&](const auto &step) {
+			const auto it = shared.find(GetPhysicalPiece(step));
+			return it != shared.end() && it->second.contact_stop;
+		})) return false;
+
+		/* Positions must be unique while they can still be occupied. A
+		 * return trip may legitimately cross a tile cleared on the outward run. */
+		std::set<TileIndex> tiles;
+		for (const auto &step : retained) tiles.insert(step.tile);
+		const auto contact = this->GetContactOccupant(owner, suffix.back());
+		for (const auto &step : suffix) {
+			if (!tiles.insert(step.tile).second) return false;
+			for (const auto &[other, booked] : this->claims) {
+				if (other == owner) continue;
+				for (size_t i = booked.first; i < booked.route.size(); ++i) {
+					if (step.direction != ReverseTrackdir(booked.route[i].direction) || !step.ConflictsWith(booked.route[i])) continue;
+					if (&step != &suffix.back() || !contact || other != contact->owner || i != contact->step) return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	/** Drop the forward reservation only, leaving the claim and its held prefix in place. */
+	void ReleaseSuffix(VehicleID owner, Claim &claim, size_t end)
+	{
+		MarkPreviousBuriedSignalsDirty(claim.route, claim.first, claim.end);
+		while (claim.end > end) {
+			const size_t i = --claim.end;
+			const auto &piece = claim.route[i];
+			this->occupied.erase(this->FindOccupied(owner, i, piece.tile));
+			this->ForgetSharedPiece(owner, piece);
+			claim.ForgetPortal(piece);
+			MarkUndergroundReservationDirty(piece);
+		}
+	}
+
 public:
+	struct SavedShare {
+		size_t step;
+		VehicleID peer;
+		bool contact_stop;
+	};
+
+	struct SavedClaim {
+		VehicleID owner;
+		std::vector<UndergroundRouteStep> route;
+		size_t first;
+		size_t end;
+		TileIndex joined_exit = INVALID_TILE;
+		std::vector<TileIndex> earlier_exits{};
+		std::vector<TileIndex> announced_entries{};
+		std::vector<SavedShare> shared{};
+	};
+
 	const auto &Claims() const { return this->claims; }
+
+	bool HasSharedPieces() const
+	{
+		return std::ranges::any_of(this->claims, [](const auto &item) { return !item.second.shared.empty(); });
+	}
+
+	std::vector<SavedShare> GetSavedShares(VehicleID owner) const
+	{
+		std::vector<SavedShare> result;
+		const auto &claim = this->claims.at(owner);
+		if (claim.shared.empty()) return result;
+		for (size_t i = claim.first; i < claim.end; ++i) {
+			const auto share = claim.shared.find(GetPhysicalPiece(claim.route[i]));
+			if (share != claim.shared.end()) result.push_back({i, share->second.peer, share->second.contact_stop});
+		}
+		return result;
+	}
 
 	void MarkEntryAnnounced(VehicleID owner, TileIndex entry)
 	{
-		this->claims.at(owner).announced_entries.push_back(entry);
+		auto &entries = this->claims.at(owner).announced_entries;
+		if (std::ranges::find(entries, entry) == entries.end()) entries.push_back(entry);
 	}
 
 	void SetJoinedExit(VehicleID owner, TileIndex exit)
 	{
-		auto &claim = this->claims.at(owner);
-		if (exit == INVALID_TILE || claim.HasJoinedExit(exit)) return;
-		if (claim.joined_exit != INVALID_TILE) claim.earlier_exits.push_back(claim.joined_exit);
-		claim.joined_exit = exit;
+		this->claims.at(owner).AddJoinedExit(exit);
 	}
 
 	void ForgetJoinedExit(VehicleID owner, TileIndex exit)
@@ -156,40 +371,212 @@ public:
 	bool TryReserve(VehicleID owner, const std::vector<UndergroundRouteStep> &route, TileIndex *required_outlet = nullptr);
 
 	/** The cleared prefix remains part of the driven route but may already be
-	 * reserved by a following train when restoring a game. */
+	 * reserved by a following train. Ordinary claims are always exclusive. */
 	bool Restore(VehicleID owner, const std::vector<UndergroundRouteStep> &route, size_t first, size_t end = SIZE_MAX)
 	{
 		if (end == SIZE_MAX) end = route.size();
-		if (owner == VehicleID::Invalid() || first >= end || end > route.size() || this->claims.contains(owner) || !Free(route, first, end)) return false;
-		this->claims.emplace(owner, Claim{route, first, end});
-		for (size_t i = first; i < end; ++i) {
-			this->occupied.emplace(route[i].tile, Occupant{owner, i});
-			MarkUndergroundReservationDirty(route[i]);
+		if (owner == VehicleID::Invalid() || first >= end || end > route.size() || this->claims.contains(owner) || !this->Free(route, first, end)) return false;
+		const auto claim = this->claims.emplace(owner, Claim{route, first, end}).first;
+		this->AddOccupancy(owner, claim->second);
+		return true;
+	}
+
+	/** Validate all saved ownership and mutual sharing before making any claim live. */
+	bool RestoreBatch(std::vector<SavedClaim> records)
+	{
+		if (!this->claims.empty()) return false;
+		UndergroundReservations staged;
+		for (auto &record : records) {
+			if (record.owner == VehicleID::Invalid() || record.first >= record.end || record.end > record.route.size()) return false;
+			if (!std::ranges::all_of(record.route, [](const auto &step) { return IsValidTrackdir(step.direction); })) return false;
+			Claim claim{std::move(record.route), record.first, record.end, record.joined_exit,
+					std::move(record.earlier_exits), std::move(record.announced_entries)};
+			std::set<VehicleID> peers;
+			for (const auto &share : record.shared) {
+				if (share.step < claim.first || share.step >= claim.end || share.peer == record.owner || share.peer == VehicleID::Invalid() ||
+						(share.contact_stop && share.step + 1 != claim.route.size()) || !peers.insert(share.peer).second ||
+						!claim.shared.emplace(GetPhysicalPiece(claim.route[share.step]), SharedPiece{share.peer, share.contact_stop}).second) return false;
+			}
+			if (!staged.claims.emplace(record.owner, std::move(claim)).second) return false;
 		}
+		for (const auto &[owner, claim] : staged.claims) {
+			for (size_t i = claim.first; i < claim.end; ++i) {
+				const auto &piece = claim.route[i];
+				staged.occupied.emplace(piece.tile, Occupant{owner, i});
+			}
+		}
+		for (const auto &[owner, claim] : staged.claims) {
+			size_t confirmed_shares = 0;
+			for (const auto &step : Reserved(claim)) {
+				const auto key = GetPhysicalPiece(step);
+				const auto share = claim.shared.find(key);
+				const auto [a, b] = staged.occupied.equal_range(step.tile);
+				bool matched_peer = false;
+				for (auto it = a; it != b; ++it) {
+					const auto &other = it->second;
+					if (other.owner == owner || !step.ConflictsWith(staged.GetStep(other))) continue;
+					if (matched_peer || share == claim.shared.end() || other.owner != share->second.peer || GetPhysicalPiece(staged.GetStep(other)) != key) return false;
+					const auto &other_shares = staged.claims.at(other.owner).shared;
+					const auto reciprocal = other_shares.find(key);
+					if (reciprocal == other_shares.end() || reciprocal->second.peer != owner || (share->second.contact_stop && reciprocal->second.contact_stop)) return false;
+					matched_peer = true;
+				}
+				if (matched_peer) ++confirmed_shares;
+			}
+			if (confirmed_shares != claim.shared.size()) return false;
+		}
+		*this = std::move(staged);
+		return true;
+	}
+
+	/** Reserve at most one exact endpoint already held by the selected waiting consist.
+	 * Nothing is shared until that final piece is actually booked by the approach. */
+	bool AuthorizeCoupleContact(VehicleID moving, VehicleID waiting, const UndergroundRouteStep &goal)
+	{
+		const auto claim = this->claims.find(moving);
+		if (moving == waiting || claim == this->claims.end() || !IsValidTrackdir(goal.direction) ||
+				goal.tile >= Map::Size() || IsBuriedPortal(goal)) return false;
+		const auto key = GetPhysicalPiece(goal);
+		for (const auto &[piece, share] : claim->second.shared) {
+			if (share.peer == waiting) return piece == key;
+		}
+		if (!this->FindContactOccupant(waiting, goal)) return false;
+		this->couple_contacts.insert_or_assign(moving, CoupleContact{waiting, goal});
+		return true;
+	}
+
+	void CancelCoupleContact(VehicleID moving) { this->couple_contacts.erase(moving); }
+
+	/** A split consists of two successive slices of the old path, overlapping
+	 * at their cut at most. A cleared piece must still be free to reacquire it. */
+	bool CanSplit(VehicleID owner, std::span<const UndergroundRouteStep> rear, std::span<const UndergroundRouteStep> front) const
+	{
+		const auto found = this->claims.find(owner);
+		if (found == this->claims.end() || rear.empty() || front.empty()) return false;
+		const auto &claim = found->second;
+		const bool shared_cut = SameStep(rear.back(), front.front());
+		const size_t rear_prefix = rear.size() - shared_cut;
+		if (claim.first >= claim.end || front.size() > claim.end) return false;
+		const size_t cut = claim.end - front.size();
+		if (rear_prefix > cut || cut - rear_prefix > claim.first ||
+				!std::equal(rear.begin(), rear.end(), claim.route.begin() + cut - rear_prefix, SameStep) ||
+				!std::equal(front.begin(), front.end(), claim.route.begin() + cut, SameStep)) return false;
+
+		std::multimap<TileIndex, const UndergroundRouteStep *> rear_by_tile;
+		for (const auto &piece : rear) rear_by_tile.emplace(piece.tile, &piece);
+		for (const auto &piece : front) {
+			const auto [a, b] = rear_by_tile.equal_range(piece.tile);
+			for (auto it = a; it != b; ++it) {
+				if (piece.ConflictsWith(*it->second) && !(shared_cut && &piece == &front.front() && it->second == &rear.back())) return false;
+			}
+		}
+		const auto replaced = [=](size_t, const Occupant &other) { return other.owner == owner; };
+		return this->Free(rear, 0, rear.size(), replaced) && this->Free(front, 0, front.size(), replaced);
+	}
+
+	bool Split(VehicleID owner, VehicleID rear_owner, VehicleID front_owner, const std::vector<UndergroundRouteStep> &rear, const std::vector<UndergroundRouteStep> &front)
+	{
+		if (rear_owner == front_owner || rear_owner == VehicleID::Invalid() || front_owner == VehicleID::Invalid() ||
+				(rear_owner != owner && this->claims.contains(rear_owner)) || (front_owner != owner && this->claims.contains(front_owner)) ||
+				!this->CanSplit(owner, rear, front)) return false;
+		const auto &original = this->claims.at(owner);
+		Claim back{rear, 0, rear.size()}, nose{front, 0, front.size()};
+		KeepPortals(back, original);
+		KeepPortals(nose, original);
+		const bool shared_cut = SameStep(back.route.back(), nose.route.front());
+		/* A duplicated portal exit has one native continuation: it belongs to the front. */
+		if (shared_cut && IsBuriedPortalExit(back.route.back())) back.ForgetExit(back.route.back().tile);
+
+		this->ReleaseThrough(owner, original.route.size());
+		const auto a = this->claims.emplace(rear_owner, std::move(back)).first;
+		const auto b = this->claims.emplace(front_owner, std::move(nose)).first;
+		if (shared_cut) this->SharePiece(rear_owner, front_owner, a->second.route.back(), false);
+		this->AddOccupancy(rear_owner, a->second);
+		this->AddOccupancy(front_owner, b->second);
+		return true;
+	}
+
+	bool CanMerge(VehicleID keeper, VehicleID other, std::span<const UndergroundRouteStep> footprint) const
+	{
+		if (keeper == other || footprint.empty() || !this->claims.contains(keeper) || !this->claims.contains(other)) return false;
+		bool has_keeper = false, has_other = false;
+		const bool free = this->Free(footprint, 0, footprint.size(), [&](size_t i, const Occupant &occupant) {
+			if (occupant.owner != keeper && occupant.owner != other) return false;
+			if (GetPhysicalPiece(footprint[i]) == GetPhysicalPiece(this->GetStep(occupant))) {
+				(occupant.owner == keeper ? has_keeper : has_other) = true;
+			}
+			return true;
+		});
+		if (!free || !has_keeper || !has_other) return false;
+		/* Reject interleaved or repeated physical pieces in the new footprint. */
+		std::multimap<TileIndex, const UndergroundRouteStep *> seen;
+		for (const auto &step : footprint) {
+			const auto [a, b] = seen.equal_range(step.tile);
+			if (std::any_of(a, b, [&](const auto &item) { return step.ConflictsWith(*item.second); })) return false;
+			seen.emplace_hint(b, step.tile, &step);
+		}
+		return std::adjacent_find(footprint.begin(), footprint.end(), [](const auto &a, const auto &b) {
+			return !b.Continues(a) && !(IsBuriedPortalExit(a) && IsBuriedPortal(b) && !IsBuriedPortalExit(b));
+		}) == footprint.end();
+	}
+
+	bool Merge(VehicleID keeper, VehicleID other, const std::vector<UndergroundRouteStep> &footprint)
+	{
+		if (!this->CanMerge(keeper, other, footprint)) return false;
+		auto &claim = this->claims.at(keeper);
+		const auto &second = this->claims.at(other);
+		Claim merged{footprint, 0, footprint.size()};
+		/* Rebuild exit order from the surviving route, irrespective of which
+		 * vehicle ID was chosen to keep the combined consist. */
+		for (const auto &step : footprint) {
+			if (IsBuriedPortalExit(step) && (claim.HasJoinedExit(step.tile) || second.HasJoinedExit(step.tile))) merged.AddJoinedExit(step.tile);
+		}
+		KeepPortals(merged, claim);
+		KeepPortals(merged, second);
+		this->ReleaseThrough(other, second.route.size());
+		this->ReleaseSuffix(keeper, claim, claim.first);
+		this->CancelCoupleContact(keeper);
+		claim = std::move(merged);
+		this->AddOccupancy(keeper, claim);
 		return true;
 	}
 
 	/** Reverse only the occupied part. The next block in the new travel
 	 * direction must be acquired normally, including after a save/reload. */
-	bool ReverseOccupied(VehicleID owner, TileIndex head, int z)
+	bool ReverseOccupied(VehicleID owner, TileIndex head, int z, Trackdir motion = INVALID_TRACKDIR)
 	{
-		const auto &claim = this->claims.at(owner);
+		const auto it = this->claims.find(owner);
+		if (it == this->claims.end()) return false;
+		auto &claim = it->second;
 		const auto begin = claim.route.begin() + claim.first;
 		const auto end = claim.route.begin() + claim.end;
-		const auto front = std::find_if(begin, end, [head, z](const auto &step) { return step.MatchesPosition(head, z); });
-		if (front == end) return false;
-		const auto nose = std::next(front) == end ? end : std::next(front, 2);
+		/* The nose stands on the most recent pass of its directed track. */
+		const bool match_direction = IsValidTrackdir(motion);
+		const auto front = std::find_if(std::make_reverse_iterator(end), std::make_reverse_iterator(begin), [=](const auto &step) {
+			return (!match_direction || step.direction == motion) && step.MatchesPosition(head, z);
+		});
+		if (front == std::make_reverse_iterator(begin)) return false;
+		const auto nose = front.base() == end ? end : std::next(front.base());
 		std::vector<UndergroundRouteStep> footprint(begin, nose);
 		std::reverse(footprint.begin(), footprint.end());
 		for (auto &piece : footprint) {
 			piece.direction = ReverseTrackdir(piece.direction);
 			std::swap(piece.entry_level, piece.exit_level);
 		}
-		this->ReleaseThrough(owner, claim.route.size());
-		/* These pieces were owned by this train until this same operation. */
-		const bool restored = this->Restore(owner, footprint, 0);
-		assert(restored);
-		return restored;
+		Claim reversed{std::move(footprint), 0, static_cast<size_t>(nose - begin)};
+		KeepPortals(reversed, claim);
+		this->ReleaseSuffix(owner, claim, nose - claim.route.begin());
+		this->CancelCoupleContact(owner);
+		reversed.shared = std::move(claim.shared);
+		/* Reversing away from a booked contact does not grant forward passage
+		 * through the waiting train, nor does it revoke their standing overlap. */
+		for (auto &item : reversed.shared) item.second.contact_stop = false;
+		std::vector<decltype(this->occupied)::iterator> pieces;
+		for (size_t i = claim.first; i < claim.end; ++i) pieces.push_back(this->FindOccupied(owner, i, claim.route[i].tile));
+		for (size_t i = 0; i < pieces.size(); ++i) pieces[i]->second.step = pieces.size() - 1 - i;
+		claim = std::move(reversed);
+		for (const auto &piece : claim.route) MarkUndergroundReservationDirty(piece);
+		return true;
 	}
 
 	/** Reserve the next entrance while the tail still owns the preceding exit.
@@ -209,20 +596,7 @@ public:
 	bool Append(VehicleID owner, const std::vector<UndergroundRouteStep> &suffix)
 	{
 		auto &claim = this->claims.at(owner);
-		if (claim.end != claim.route.size() || suffix.empty()) return false;
-		/* Positions must be unique while they can still be occupied. A
-		 * return trip may legitimately cross a tile cleared on the outward run. */
-		std::set<TileIndex> tiles;
-		for (size_t i = claim.first; i < claim.end; ++i) tiles.insert(claim.route[i].tile);
-		for (const auto &step : suffix) {
-			if (!tiles.insert(step.tile).second) return false;
-			for (const auto &[other, booked] : this->claims) {
-				if (other == owner) continue;
-				for (size_t i = booked.first; i < booked.route.size(); ++i) {
-					if (step.direction == ReverseTrackdir(booked.route[i].direction) && step.ConflictsWith(booked.route[i])) return false;
-				}
-			}
-		}
+		if (claim.end != claim.route.size() || suffix.empty() || !this->CanAppendTo(owner, Reserved(claim), suffix)) return false;
 		/* Retain one released approach piece so first == 0 still means
 		 * that the train has not cleared the original entry. */
 		if (claim.first > 1) {
@@ -268,37 +642,65 @@ public:
 		return false;
 	}
 
-	/** At a standstill retain the physical footprint, including the nose, while
-	 * replacing a forward reservation for an obsolete order. Roll back on conflict. */
+	/** Trim ahead of a stopped footprint without touching its held pieces. */
+	bool TrimTo(VehicleID owner, size_t last)
+	{
+		const auto found = this->claims.find(owner);
+		if (found == this->claims.end() || last < found->second.first || last >= found->second.end) return false;
+		auto &claim = found->second;
+		this->ReleaseSuffix(owner, claim, last + 1);
+		claim.route.resize(last + 1);
+		this->CancelCoupleContact(owner);
+		return true;
+	}
+
+	/** Redirect forward rail without rebooking the old footprint or any
+	 * unchanged forward pieces. Put the same occupancy nodes back on failure. */
 	bool RedirectAhead(VehicleID owner, size_t pivot, const std::vector<UndergroundRouteStep> &suffix)
 	{
-		const Claim saved = this->claims.at(owner);
-		if (pivot < saved.first || pivot >= saved.end || suffix.empty()) return false;
-		std::vector<UndergroundRouteStep> footprint(saved.route.begin(), saved.route.begin() + pivot + 1);
-		this->ReleaseThrough(owner, saved.route.size());
-		const bool held = this->Restore(owner, footprint, saved.first);
-		assert(held);
-		const auto retained = std::span(footprint).subspan(saved.first);
-		const auto has_portal = [&](TileIndex tile, bool exit) {
-			return std::ranges::any_of(retained, [=](const auto &step) {
-				return step.tile == tile && IsBuriedPortal(step) && IsBuriedPortalExit(step) == exit;
+		const auto found = this->claims.find(owner);
+		if (found == this->claims.end()) return false;
+		auto &claim = found->second;
+		if (pivot < claim.first || pivot >= claim.end || suffix.empty() || !suffix.front().Continues(claim.route[pivot])) return false;
+		size_t held = 0;
+		while (held < suffix.size() && pivot + 1 + held < claim.end && SameStep(suffix[held], claim.route[pivot + 1 + held])) ++held;
+		const size_t retained_end = pivot + 1 + held;
+		if (!this->CanAppendTo(owner, Reserved(claim).first(retained_end - claim.first), std::span(suffix).subspan(held))) return false;
+
+		Claim replacement{std::vector(claim.route.begin(), claim.route.begin() + retained_end), claim.first, retained_end};
+		replacement.route.insert(replacement.route.end(), suffix.begin() + held, suffix.end());
+		KeepPortals(replacement, claim);
+		replacement.shared = claim.shared;
+		auto old_contacts = this->couple_contacts;
+		std::vector<decltype(this->occupied)::node_type> detached;
+		std::vector<std::pair<VehicleID, decltype(claim.shared)::node_type>> detached_shares;
+		for (size_t i = retained_end; i < claim.end; ++i) {
+			const auto &step = claim.route[i];
+			const auto key = GetPhysicalPiece(step);
+			const auto share = replacement.shared.find(key);
+			if (share != replacement.shared.end()) {
+				const auto peer = share->second.peer;
+				detached_shares.emplace_back(peer, this->claims.at(peer).shared.extract(key));
+				replacement.shared.erase(share);
+			}
+			std::erase_if(this->couple_contacts, [&](const auto &item) {
+				return item.second.waiting == owner && GetPhysicalPiece(item.second.goal) == key;
 			});
-		};
-		for (TileIndex exit : saved.earlier_exits) {
-			if (has_portal(exit, true)) this->SetJoinedExit(owner, exit);
+			detached.push_back(this->occupied.extract(this->FindOccupied(owner, i, step.tile)));
 		}
-		if (has_portal(saved.joined_exit, true)) this->SetJoinedExit(owner, saved.joined_exit);
-		for (TileIndex entrance : saved.announced_entries) {
-			if (has_portal(entrance, false)) this->MarkEntryAnnounced(owner, entrance);
+		Claim saved = std::exchange(claim, std::move(replacement));
+		if (!this->ExtendAtSignal(owner)) {
+			claim = std::move(saved);
+			for (auto &node : detached) this->occupied.insert(std::move(node));
+			for (auto &[peer, grant] : detached_shares) this->claims.at(peer).shared.insert(std::move(grant));
+			this->couple_contacts = std::move(old_contacts);
+			return false;
 		}
-		if (this->Append(owner, suffix) && this->ExtendAtSignal(owner)) return true;
-		this->ReleaseThrough(owner, this->claims.at(owner).route.size());
-		const bool restored = this->Restore(owner, saved.route, saved.first, saved.end);
-		assert(restored);
-		this->claims.at(owner).earlier_exits = saved.earlier_exits;
-		this->claims.at(owner).joined_exit = saved.joined_exit;
-		this->claims.at(owner).announced_entries = saved.announced_entries;
-		return false;
+		if (const auto contact = this->couple_contacts.find(owner); contact != this->couple_contacts.end() &&
+				!SameStep(contact->second.goal, claim.route.back())) this->couple_contacts.erase(contact);
+		if (!detached.empty()) MarkPreviousBuriedSignalsDirty(saved.route, saved.first, saved.end);
+		for (size_t i = retained_end; i < saved.end; ++i) MarkUndergroundReservationDirty(saved.route[i]);
+		return true;
 	}
 
 	bool ExtendAtSignal(VehicleID owner);
@@ -331,17 +733,17 @@ public:
 		if (claim == this->claims.end() || cleared_count > claim->second.route.size()) return false;
 		auto &path = claim->second;
 		while (path.first < std::min(cleared_count, path.end)) {
-			const auto [begin, end] = this->occupied.equal_range(path.route[path.first].tile);
-			auto it = std::find_if(begin, end, [&](const auto &entry) {
-				return entry.second.owner == owner && entry.second.step == path.first;
-			});
-			assert(it != end);
-			path.ForgetPortal(path.route[path.first]);
-			this->occupied.erase(it);
-			MarkUndergroundReservationDirty(path.route[path.first]);
+			const auto &piece = path.route[path.first];
+			this->occupied.erase(this->FindOccupied(owner, path.first, piece.tile));
+			this->ForgetSharedPiece(owner, piece);
+			path.ForgetPortal(piece);
+			MarkUndergroundReservationDirty(piece);
 			++path.first;
 		}
-		if (cleared_count == path.route.size()) this->claims.erase(claim);
+		if (cleared_count == path.route.size()) {
+			this->CancelCoupleContact(owner);
+			this->claims.erase(claim);
+		}
 		return true;
 	}
 };

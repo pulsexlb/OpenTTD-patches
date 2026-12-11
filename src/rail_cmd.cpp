@@ -1679,7 +1679,19 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		if (it != _buried_tracks.end()) {
 			auto owner = CheckOwnership(static_cast<Owner>(it->second.owner));
 			if (owner.Failed()) return owner;
-			if (it->second.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+			if (it->second.facility != UINT16_MAX) {
+				/* A diagonal platform occupies individual half-tracks. An unused
+				 * parallel rail can still be built or removed, as on the surface. */
+				const auto platform = static_cast<TrackBits>(it->second.platform_bits);
+				const auto existing = static_cast<TrackBits>(it->second.bits);
+				if (platform == TRACK_BIT_NONE || HasBit(platform, added_track) ||
+						(!remove && !HasBit(existing, added_track) && TrackOverlapsTracks(existing, added_track))) {
+					return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+				}
+			}
+			if (remove && HasBit(_underground_reservations.GetReservedTracks(t, it->second.level), added_track)) {
+				return CommandCost(STR_ERROR_UNDERGROUND_TRACK_RESERVED);
+			}
 			if (it->second.uphill != DiagDirection::Invalid && bit != TrackToTrackBits(DiagDirToDiagTrack(it->second.uphill))) return CMD_ERROR;
 			if (!remove && it->second.bits != 0 && it->second.label != label) return CMD_ERROR;
 		}
