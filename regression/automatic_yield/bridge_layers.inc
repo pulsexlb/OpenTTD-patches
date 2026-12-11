@@ -254,21 +254,25 @@ static void Build(Train *&lead, Train *&following, Train *&ground, bool platform
 							const auto selected = TileXY(56,80);
 							const auto id = _buried_tracks.at({z-3,selected}).facility;
 							const auto original_size = Company::Get(company->index)->infrastructure.station;
-							DemoRequire(CmdClearBuriedArea({}, end_low, selected, z-3, false), "estimate bulldozing selected floor");
-							assert(_buried_tracks.at({z-3,selected}).facility == id);
-							DemoRequire(CmdClearBuriedArea(DoCommandFlag::Execute, end_low, selected, z-3, false), "clear only lower two platform tiles");
-							assert(!_buried_tracks.contains({z-3,selected}) && !_buried_tracks.contains({z-3,end_low}));
-							assert(_buried_tracks.at({z-3,low}).facility == id && _buried_tracks.at({z,selected}).facility == id && GetStationIndex(selected) == dest);
-							assert(Company::Get(company->index)->infrastructure.station + 2 == original_size);
+							const auto estimate = CmdClearBuriedArea({}, end_low, selected, z-3, false);
+							DemoRequire(estimate, "estimate bulldozing the whole lower station floor");
+							assert(_buried_tracks.at({z-3,low}).facility == id && _buried_tracks.at({z-3,selected}).facility == id);
+							const auto clear = CmdClearBuriedArea(DoCommandFlag::Execute, end_low, selected, z-3, false);
+							DemoRequire(clear, "bulldoze the whole lower station floor from a partial selection");
+							assert(clear.GetCost() == estimate.GetCost());
+							for (TileIndex tile : TileArea(low, end_low)) assert(!_buried_tracks.contains({z-3,tile}));
+							assert(_buried_tracks.at({z,selected}).facility == id && GetStationIndex(selected) == dest);
+							assert(Company::Get(company->index)->infrastructure.station + 5 == original_size);
 						}
 
 						if (std::getenv("PXP_UPGRADE_PLATFORM")) {
 							const auto size = Company::Get(company->index)->infrastructure.station;
 							const auto initial = _buried_tracks.at({z,low}).label;
+							const auto middle = _buried_tracks.at({z-1,low}).label;
 							DemoRequire(CmdConvertBuriedRail({}, end_low, low, RAILTYPE_ELECTRIC, z, INVALID_TRACK, false), "estimate underground electrification");
 							assert(_buried_tracks.at({z,low}).label == initial);
 							DemoRequire(CmdConvertBuriedRail(DoCommandFlag::Execute, end_low, low, RAILTYPE_ELECTRIC, z, INVALID_TRACK, false), "electrify station rectangle");
-							assert(_buried_tracks.at({z,low}).label != initial && _buried_tracks.at({z-3,low}).label == initial && GetRailType(low)==RAILTYPE_RAIL);
+							assert(_buried_tracks.at({z,low}).label != initial && _buried_tracks.at({z-1,low}).label == middle && GetRailType(low)==RAILTYPE_RAIL);
 							DemoRequire(CmdConvertBuriedRail(DoCommandFlag::Execute, end_low, low, RAILTYPE_RAIL, z, TRACK_X, false), "convert along track");
 							DemoRequire(CmdBuriedFacility(DoCommandFlag::Execute, low, end_low, z, Axis::X, cls, spec, RAILTYPE_ELECTRIC, StationID::Invalid(), false), "electrify during station replacement");
 							assert(_buried_tracks.at({z,low}).facility == dest.base() && _buried_tracks.at({z,low}).label != initial && Company::Get(company->index)->infrastructure.station == size);

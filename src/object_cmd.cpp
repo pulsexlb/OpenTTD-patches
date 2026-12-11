@@ -29,6 +29,7 @@
 #include "object.h"
 #include "underground_rail.h"
 #include "underground_road.h"
+#include "signal_func.h"
 #include "tracerestrict.h"
 #include "object_cmd.h"
 #include "cargopacket.h"
@@ -722,7 +723,14 @@ static void ReallyClearObjectTile(Object *o)
 		if (road != _buried_roads.end()) road->second.portal_mouth = false;
 		NotifyBuriedRoadLayoutChange();
 	}
+	const auto rail_portal = GetBuriedRailPortal(mouth);
 	if (_unfinished_portals.erase(mouth) != 0) {
+		if (rail_portal && Company::IsValidID(GetTileOwner(mouth))) {
+			const Owner owner = GetTileOwner(mouth);
+			UpdateSignalsInBufferIfOwnerNotAddable(owner);
+			AddSideToSignalBuffer(mouth, ReverseDiagDir(TrackdirToExitdir(rail_portal->direction)), owner);
+		}
+		NotifyBuriedTrackLayoutChange();
 		const auto rail = _buried_tracks.find({GetTileZ(mouth), mouth});
 		if (rail != _buried_tracks.end()) {
 			for (Track track : SetTrackBitIterator(static_cast<TrackBits>(rail->second.bits))) RemoveBuriedSignalProgram(rail->second, track);

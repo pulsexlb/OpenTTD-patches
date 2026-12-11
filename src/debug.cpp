@@ -79,6 +79,7 @@ std::array<const char *, DebugLevelCount> _debug_level_names {
 	"random",
 	"statecsum",
 #endif
+	"buried",
 };
 
 const char *GetDebugLevelName(DebugLevelID id) { return _debug_level_names[static_cast<uint>(id)]; }

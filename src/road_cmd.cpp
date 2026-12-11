@@ -57,6 +57,8 @@
 #include "table/strings.h"
 #include "table/roadtypes.h"
 
+#include <set>
+
 #include "safeguards.h"
 
 /** Helper type for lists/vectors of road vehicles */
@@ -3235,9 +3237,10 @@ static void ConvertRoadTypeOwner(TileIndex tile, uint num_pieces, Owner owner, R
  * @param area_start start tile of drag
  * @param to_type new roadtype to convert to.
  * @param diagonal Whether a diagonal or orthogonal area is to be converted.
+ * @param level The selected cut plane, or INT16_MIN in the ground view.
  * @return the cost of this operation or an error
  */
-CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex area_start, RoadType to_type, bool diagonal)
+static CommandCost ConvertRoadArea(DoCommandFlags flags, TileIndex tile, TileIndex area_start, RoadType to_type, bool diagonal, int16_t level)
 {
 	TileIndex area_end = tile;
 
@@ -3250,9 +3253,25 @@ CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex area_
 	CommandCost cost(ExpensesType::Construction);
 	CommandCost error = CommandCost((rtt == RoadTramType::Tram) ? STR_ERROR_NO_SUITABLE_TRAMWAY : STR_ERROR_NO_SUITABLE_ROAD); // by default, there is no road to convert.
 	bool found_convertible_road = false; // whether we actually did convert any road/tram (see bug #7633)
+	bool changed_layered_road = false;
+	std::set<TileIndex> spans;
 
 	OrthogonalOrDiagonalTileIterator iter(area_start, area_end, diagonal);
 	for (; (tile = *iter) != INVALID_TILE; ++iter) {
+		const bool surface = IsSurfaceTileVisibleAtLevel(tile, level);
+		if (!surface || _unfinished_road_portals.contains(tile)) {
+			const auto ret = ConvertUndergroundRoadType(flags, tile, surface ? INT16_MIN : level, to_type);
+			if (ret.has_value()) {
+				if (ret->Failed()) {
+					error = *ret;
+				} else {
+					found_convertible_road = changed_layered_road = true;
+					cost.AddCost(ret->GetCost());
+				}
+			}
+			continue;
+		}
+
 		/* Is road present on tile? */
 		if (!MayHaveRoad(tile)) continue;
 
@@ -3374,17 +3393,14 @@ CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex area_
 
 			const bool include_middle = !IsBridge(tile) || (GetCustomBridgeHeadRoadBits(tile, rtt) & DiagDirToRoadBits(GetTunnelBridgeDirection(tile))).Any();
 
-			/* If both ends of tunnel/bridge are in the range, do not try to convert twice -
-			 * it would cause assert because of different test and exec runs */
-			if (include_middle && endtile < tile) {
-				if (diagonal) {
-					if (DiagonalTileArea(area_start, area_end).Contains(endtile)) continue;
-				} else {
-					if (OrthogonalTileArea(area_start, area_end).Contains(endtile)) continue;
-				}
-			}
+			/* A pair is one logical target, even if both mouths are selected from the cut. */
+			if (include_middle && !spans.insert(std::min(tile, endtile)).second) continue;
 
-			if (IsBridge(tile) && include_middle) {
+			if (include_middle && GetRoadType(endtile, rtt) == INVALID_ROADTYPE) {
+				error = CMD_ERROR;
+				continue;
+			}
+			if (include_middle) {
 				/* Also check owner of the other side of the bridge, in case it differs */
 				Owner end_owner = GetRoadOwner(endtile, rtt);
 				if (!CanConvertUnownedRoadType(end_owner, rtt)) {
@@ -3396,14 +3412,28 @@ CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex area_
 				}
 			}
 
-			/* When not converting rail <-> el. rail, any vehicle cannot be in tunnel/bridge */
-			if (!HasPowerOnRoad(from_type, to_type)) {
-				CommandCost ret = TunnelBridgeIsFree(tile, endtile);
-				if (ret.Failed()) {
-					error = std::move(ret);
-					continue;
+			CommandCost free;
+			if (IsTunnel(tile)) {
+				/* Check actual power on the new type, on this span and subtype only. */
+				for (TileIndex head : {tile, endtile}) {
+					for (const RoadVehicle *v : VehiclesOnTile<VehicleType::Road>(head)) {
+						const RoadType vehicle_type = v->First()->roadtype;
+						if (v->buried_level == INT16_MIN && GetRoadTramType(vehicle_type) == rtt && !HasPowerOnRoad(vehicle_type, to_type)) {
+							free = CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
+							break;
+						}
+					}
+					if (free.Failed()) break;
 				}
+			} else if (!HasPowerOnRoad(from_type, to_type)) {
+				free = TunnelBridgeIsFree(tile, endtile);
+			}
+			if (free.Failed()) {
+				error = std::move(free);
+				continue;
+			}
 
+			if (!HasPowerOnRoad(from_type, to_type)) {
 				if (rtt == RoadTramType::Road && owner == OWNER_TOWN) {
 					error.MakeError(STR_ERROR_OWNED_BY);
 					if (IsLocalCompany()) {
@@ -3414,46 +3444,26 @@ CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex area_
 				}
 			}
 
-			/* There are 2 pieces on *every* tile of the bridge or tunnel */
-			uint num_pieces = (GetTunnelBridgeLength(tile, endtile) + 2) * 2;
+			/* Use road bits for the conversion cost, not the maintenance multiplier. */
+			auto head_pieces = [rtt](TileIndex t) -> uint { return IsBridge(t) ? CountBits(GetCustomBridgeHeadRoadBits(t, rtt)) : 2; };
 			found_convertible_road = true;
-			cost.AddCost(num_pieces * RoadConvertCost(from_type, to_type));
-
-			uint tunnel_length = GetTunnelBridgeLength(tile, endtile);
-			auto num_pieces_per_side = [tunnel_length, rtt](TileIndex t, bool middle) -> uint {
-				uint num_pieces = 0;
-				if (IsBridge(t)) {
-					const RoadBits bits = GetCustomBridgeHeadRoadBits(t, rtt);
-					num_pieces += CountBits(bits) * TUNNELBRIDGE_TRACKBIT_FACTOR;
-				} else {
-					num_pieces += 2 * TUNNELBRIDGE_TRACKBIT_FACTOR;
-				}
-				if (middle) {
-					num_pieces += 2 * tunnel_length * TUNNELBRIDGE_TRACKBIT_FACTOR;
-				}
-				return num_pieces;
-			};
-			uint tile_pieces = num_pieces_per_side(tile, include_middle);
-			uint end_pieces = include_middle ? num_pieces_per_side(endtile, false) : 0;
-			cost.AddCost((tile_pieces + end_pieces) * RoadConvertCost(from_type, to_type));
+			cost.AddCost(head_pieces(tile) * RoadConvertCost(from_type, to_type));
+			if (include_middle) {
+				cost.AddCost(2 * GetTunnelBridgeLength(tile, endtile) * RoadConvertCost(from_type, to_type));
+				cost.AddCost(head_pieces(endtile) * RoadConvertCost(GetRoadType(endtile, rtt), to_type));
+			}
 
 			if (flags.Test(DoCommandFlag::Execute)) {
-				/* Update the company infrastructure counters. */
+				/* Type conversion must not change either subtype's owner. */
 				SubtractRoadTunnelBridgeInfrastructure(tile, endtile);
-
-				if (owner == _current_company) {
-					ConvertRoadTypeOwner(tile, 0, owner, from_type, to_type);
-					if (include_middle) {
-						ConvertRoadTypeOwner(endtile, 0, owner, from_type, to_type);
-						SetTunnelBridgeOwner(tile, endtile, _current_company);
-					}
-				}
-
-				/* Perform the conversion */
 				SetRoadType(tile, rtt, to_type);
 				if (include_middle) SetRoadType(endtile, rtt, to_type);
-
 				AddRoadTunnelBridgeInfrastructure(tile, endtile);
+				if (Company::IsValidID(owner)) DirtyCompanyInfrastructureWindows(owner);
+				if (include_middle) {
+					const Owner end_owner = GetRoadOwner(endtile, rtt);
+					if (end_owner != owner && Company::IsValidID(end_owner)) DirtyCompanyInfrastructureWindows(end_owner);
+				}
 
 				for (RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {
 					include(affected_rvs, rv->First());
@@ -3467,14 +3477,27 @@ CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex area_
 		}
 	}
 
-	if (flags.Test(DoCommandFlag::Execute)) {
-		/* Roadtype changed, update roadvehicles as when entering different track */
+	if (flags.Test(DoCommandFlag::Execute) && found_convertible_road) {
+		if (changed_layered_road) NotifyBuriedRoadLayoutChange();
+		else NotifyRoadLayoutChanged();
+		/* Roadtype changed, update road vehicles as when entering different track. */
 		for (RoadVehicle *v : affected_rvs) {
 			v->CargoChanged();
 		}
 	}
 
 	return found_convertible_road ? cost : error;
+}
+
+CommandCost CmdConvertRoad(DoCommandFlags flags, TileIndex tile, TileIndex start, RoadType to_type, bool diagonal)
+{
+	return ConvertRoadArea(flags, tile, start, to_type, diagonal, INT16_MIN);
+}
+
+CommandCost CmdConvertRoadAtLevel(DoCommandFlags flags, TileIndex tile, TileIndex start, RoadType to_type, bool diagonal, int16_t level)
+{
+	if (level < -16 || level > _settings_game.construction.map_height_limit || !IsValidTile(start) || !IsValidTile(tile)) return CMD_ERROR;
+	return ConvertRoadArea(flags, tile, start, to_type, diagonal, level);
 }
 
 /** TileTypeProcs definitions for TileType::Road tiles. */

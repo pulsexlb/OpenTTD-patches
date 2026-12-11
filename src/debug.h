@@ -51,6 +51,7 @@ enum class DebugLevelID : uint8_t {
 	random,
 	statecsum,
 #endif
+	buried,
 	END,
 };
 static constexpr uint DebugLevelCount = static_cast<uint>(DebugLevelID::END);

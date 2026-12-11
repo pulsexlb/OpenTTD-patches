@@ -110,12 +110,70 @@ struct StationPickerSelection {
 
 	bool SupportsDiagonal() const { return this->sel_class == STAT_CLASS_DFLT && this->sel_type == 0; }
 	bool IsDiagonal() const { return this->diagonal && this->SupportsDiagonal(); }
+	const StationSpec *GetSpec() const
+	{
+		return this->sel_class.base() < StationClass::GetClassCount() ? StationClass::Get(this->sel_class)->GetSpec(this->sel_type) : nullptr;
+	}
 };
 static Track _diagonal_station_drag_track = INVALID_TRACK;
 static StationPickerSelection _station_gui; ///< Settings of the station picker.
+static bool _build_bridge_platform = false;
 
+/** Bridge platforms always drag; only ordinary station placement uses the saved mode. */
+static bool IsStationDragDrop()
+{
+	return _build_bridge_platform || (!_station_gui.IsDiagonal() && _settings_client.gui.station_dragdrop);
+}
 
-static void HandleStationPlacement(TileIndex start, TileIndex end);
+struct RailStationSize {
+	uint8_t tracks;
+	uint8_t length;
+
+	Dimension GetFootprint(Axis axis) const
+	{
+		return axis == Axis::X ? Dimension{this->length, this->tracks} : Dimension{this->tracks, this->length};
+	}
+};
+
+static constexpr uint8_t MAX_FIXED_STATION_SIZE = 7; ///< Sizes offered by the fixed-size buttons.
+
+static bool IsFixedStationDimensionAllowed(uint8_t size, uint8_t disallowed)
+{
+	return size > 0 && size <= MAX_FIXED_STATION_SIZE && size <= _settings_game.station.station_spread && !HasBit(disallowed, size - 1);
+}
+
+/** Derive a usable size without overwriting the user's preference. */
+static uint8_t GetFixedStationDimension(uint8_t preferred, uint8_t disallowed)
+{
+	if (IsFixedStationDimensionAllowed(preferred, disallowed)) return preferred;
+	for (uint8_t size = 1; size <= MAX_FIXED_STATION_SIZE; ++size) {
+		if (IsFixedStationDimensionAllowed(size, disallowed)) return size;
+	}
+	return 0;
+}
+
+static RailStationSize GetFixedStationSize(const StationSpec *spec)
+{
+	return {
+		GetFixedStationDimension(_settings_client.gui.station_numtracks, spec == nullptr ? 0 : spec->disallowed_platforms),
+		GetFixedStationDimension(_settings_client.gui.station_platlength, spec == nullptr ? 0 : spec->disallowed_lengths),
+	};
+}
+
+static void SetRailStationSelectionSize()
+{
+	Dimension footprint{1, 1};
+	if (!_station_gui.IsDiagonal() && !IsStationDragDrop() && !_remove_button_clicked) {
+		const auto size = GetFixedStationSize(_station_gui.GetSpec());
+		if (size.tracks != 0 && size.length != 0) footprint = size.GetFootprint(_station_gui.axis);
+	}
+	SetTileSelectSize(footprint.width, footprint.height);
+
+	const int rad = (_settings_game.station.modified_catchment ? CA_TRAIN : CA_UNMODIFIED) + _settings_game.station.catchment_increase;
+	if (_settings_client.gui.station_show_coverage) SetTileSelectBigSize(-rad, -rad, 2 * rad, 2 * rad);
+}
+
+static void HandleStationPlacement(TileArea area);
 static void ShowBuildTrainDepotPicker(Window *parent);
 static void ShowBuildWaypointPicker(Window *parent);
 static Window *ShowStationBuilder(Window *parent);
@@ -302,12 +360,6 @@ void CcStation(const CommandCost &result, TileIndex tile)
 	if (_station_gui.sel_class == STAT_CLASS_DFLT && _station_gui.sel_type == 0 && !_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
 }
 
-/**
- * Place a rail station.
- * @param tile Position to place or start dragging a station.
- */
-static bool _build_bridge_platform = false;
-
 static void PlaceBridgePlatform(TileIndex tile, uint8_t length, bool remove, uint8_t tracks = 1)
 {
 	const bool adjacent = _ctrl_pressed;
@@ -352,6 +404,10 @@ static void PlaceBridgeWaypoint(TileIndex tile, uint8_t length, bool remove)
 	}
 }
 
+/**
+ * Place a rail station.
+ * @param tile Position to place or start dragging a station.
+ */
 static void PlaceRail_Station(TileIndex tile)
 {
 	if (_build_bridge_platform) {
@@ -364,7 +420,7 @@ static void PlaceRail_Station(TileIndex tile)
 			}
 			return;
 		}
-		if (_settings_client.gui.station_dragdrop && (IsBridgeAbove(tile) || IsRailBridgeHeadTile(tile))) {
+		if (IsBridgeAbove(tile) || IsRailBridgeHeadTile(tile)) {
 			const TileIndex north = IsBridgeAbove(tile) ? GetNorthernBridgeEnd(tile) : std::min(tile, GetOtherBridgeEnd(tile));
 			const TileIndex south = GetOtherBridgeEnd(north);
 			if (GetTunnelBridgeTransportType(north) == TransportType::Rail && DistanceManhattan(north, south) > 1) {
@@ -375,7 +431,7 @@ static void PlaceRail_Station(TileIndex tile)
 				return;
 			}
 		}
-		PlaceBridgePlatform(tile, _settings_client.gui.station_platlength, false, _settings_client.gui.station_numtracks);
+		ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION), {}, WarningLevel::Info);
 		return;
 	}
 	if (_station_gui.IsDiagonal()) {
@@ -420,29 +476,18 @@ static void PlaceRail_Station(TileIndex tile)
 	} else if (_remove_button_clicked) {
 		VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_REMOVE_RAIL_STATION);
 		VpSetPlaceSizingLimit(-1);
-	} else if (_settings_client.gui.station_dragdrop) {
+	} else if (IsStationDragDrop()) {
 		VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_BUILD_STATION);
 		VpSetPlaceSizingLimit(_settings_game.station.station_spread);
 	} else {
-		int w = _settings_client.gui.station_numtracks;
-		int h = _settings_client.gui.station_platlength;
-		if (_station_gui.axis == Axis::X) std::swap(w, h);
-
-		StationPickerSelection params = _station_gui;
-		RailType rt = _cur_railtype;
-		uint8_t numtracks = _settings_client.gui.station_numtracks;
-		uint8_t platlength = _settings_client.gui.station_platlength;
-		bool adjacent = _ctrl_pressed;
-
-		auto proc = [=](bool test, StationID to_join) -> bool {
-			if (test) {
-				return Command<Commands::BuildRailStation>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildRailStation>()), tile, rt, params.axis, numtracks, platlength, params.sel_class, params.sel_type, StationID::Invalid(), adjacent).Succeeded();
-			} else {
-				return Command<Commands::BuildRailStation>::Post(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, tile, rt, params.axis, numtracks, platlength, params.sel_class, params.sel_type, to_join, adjacent);
-			}
-		};
-
-		ShowSelectStationIfNeeded(TileArea(tile, w, h), proc);
+		const auto size = GetFixedStationSize(_station_gui.GetSpec());
+		if (size.tracks == 0 || size.length == 0) {
+			ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION),
+					GetEncodedString(size.tracks == 0 ? STR_ERROR_STATION_DISALLOWED_NUMBER_TRACKS : STR_ERROR_STATION_DISALLOWED_LENGTH), WarningLevel::Info);
+			return;
+		}
+		const auto footprint = size.GetFootprint(_station_gui.axis);
+		HandleStationPlacement(TileArea(tile, footprint.width, footprint.height));
 	}
 }
 
@@ -637,26 +682,10 @@ static void BuildRailClick_Remove(Window *w)
 	ToggleRailButton_Remove(w);
 	SndClickBeep();
 
-	/* handle station builder */
+	/* Handle the station builder's preview when changing between build and remove. */
 	if (w->IsWidgetLowered(WID_RAT_BUILD_STATION)) {
-		if (_remove_button_clicked) {
-			/* starting drag & drop remove */
-			if (!_settings_client.gui.station_dragdrop) {
-				SetTileSelectSize(1, 1);
-			} else {
-				VpSetPlaceSizingLimit(-1);
-			}
-		} else {
-			/* starting station build mode */
-			if (!_settings_client.gui.station_dragdrop) {
-				int x = _settings_client.gui.station_numtracks;
-				int y = _settings_client.gui.station_platlength;
-				if (_station_gui.axis == Axis::X) std::swap(x, y);
-				SetTileSelectSize(x, y);
-			} else {
-				VpSetPlaceSizingLimit(_settings_game.station.station_spread);
-			}
-		}
+		SetRailStationSelectionSize();
+		if (IsStationDragDrop()) VpSetPlaceSizingLimit(_remove_button_clicked ? -1 : _settings_game.station.station_spread);
 	}
 }
 
@@ -721,20 +750,23 @@ static void HandleAutoSignalPlacement()
 	Track track = (Track)GB(_thd.drawstyle, 0, 3); // 0..5
 
 	const TileIndex selection = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
-	if (_underground_rail_view && FindBuriedTile(_rail_slice_level, selection) != _buried_tracks.end()) {
+	const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
+	const bool autofill = selection != end && _ctrl_pressed;
+	const bool surface = !_underground_rail_view || IsSurfaceTileVisibleAtLevel(selection, _rail_slice_level);
+	const int level = surface ? _rail_slice_level : GetUndergroundGround(_rail_slice_level, selection).second;
+	const auto buried = !surface ? FindBuriedTile(level, selection) :
+			_underground_rail_view && _unfinished_portals.contains(selection) ? _buried_tracks.find({level, selection}) : _buried_tracks.end();
+	if (buried != _buried_tracks.end() && buried->second.bits != TRACK_BIT_NONE) {
 		const TileIndex start = selection;
-		const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
 		if (start == end) {
-			const auto rail = FindBuriedTile(_rail_slice_level, end);
-			if (rail == _buried_tracks.end()) return;
-			TrackBits bits = static_cast<TrackBits>(rail->second.bits);
+			TrackBits bits = static_cast<TrackBits>(buried->second.bits);
 			if ((bits & TRACK_BIT_VERT) == TRACK_BIT_VERT) bits &= (_tile_fract_coords.x <= _tile_fract_coords.y) ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
 			if ((bits & TRACK_BIT_HORZ) == TRACK_BIT_HORZ) bits &= (_tile_fract_coords.x + _tile_fract_coords.y <= 15) ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
 			track = FindFirstTrack(bits);
 		}
 		const bool picker = FindWindowById(WindowClass::BuildSignal, 0) != nullptr;
 		if (picker && !_remove_button_clicked && _trace_restrict_button && start == end && IsValidTrack(track)) {
-			const auto &rail = FindBuriedTile(_rail_slice_level, end)->second;
+			const auto &rail = buried->second;
 			if (HasBit(rail.signals | (rail.signals >> 8), track)) ShowTraceRestrictProgramWindow(end, track, rail.level);
 			else ShowErrorMessage(GetEncodedString(STR_ERROR_THERE_ARE_NO_SIGNALS), {}, WarningLevel::Error);
 			return;
@@ -745,14 +777,14 @@ static void HandleAutoSignalPlacement()
 			return;
 		}
 		Command<Commands::BuriedSignal>::Post(_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_SIGNALS_FROM : STR_ERROR_CAN_T_BUILD_SIGNALS_HERE,
-				CommandCallback::PlaySound_CONSTRUCTION_RAIL, end, start, _rail_slice_level, track, to_underlying(picker && !_remove_button_clicked ? _cur_signal_type : SignalType::Path),
+				CommandCallback::PlaySound_CONSTRUCTION_RAIL, end, start, level, track, to_underlying(picker && !_remove_button_clicked ? _cur_signal_type : SignalType::Path),
 				to_underlying(picker ? _cur_signal_variant : SignalVariant::Electric), _settings_client.gui.drag_signals_density, _remove_button_clicked, picker ? _cur_signal_style : 0, picker && _convert_signal_button,
-				(start != end && _ctrl_pressed ? SignalDragFlags::Autofill : SignalDragFlags{}) |
+				(autofill ? SignalDragFlags::Autofill : SignalDragFlags{}) |
 				(_settings_client.gui.drag_signals_skip_stations ? SignalDragFlags::SkipOverStations : SignalDragFlags{}) |
 				(!_settings_client.gui.drag_signals_fixed_distance ? SignalDragFlags::MinimiseGaps : SignalDragFlags{}));
 		return;
 	}
-	if (_underground_rail_view && ClassifyUndergroundRailDrag(selection, TileVirtXY(_thd.selend.x, _thd.selend.y), track, _rail_slice_level) != 1) {
+	if (!surface || (_underground_rail_view && !autofill && ClassifyUndergroundRailDrag(selection, end, track, _rail_slice_level) != 1)) {
 		ShowErrorMessage(GetEncodedString(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK), {}, WarningLevel::Error);
 		return;
 	}
@@ -1189,18 +1221,13 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_STATION:
-				/* A diagonal station needs its own placement mode even underground; the
-				 * generic buried-station drag below would ignore the chosen half-track. */
-				if (_station_gui.IsDiagonal()) {
-					PlaceRail_Station(tile);
-					break;
-				}
-				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+				/* Bridge and diagonal stations use their own placement modes, even in slice view. */
+				if (!_build_bridge_platform && !_station_gui.IsDiagonal() && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 					VpStartPlaceSizing(tile, VPM_X_AND_Y_LIMITED, DDSP_BUILD_STATION);
 					VpSetPlaceSizingLimit(_settings_game.station.station_spread);
-					break;
+				} else {
+					PlaceRail_Station(tile);
 				}
-				PlaceRail_Station(tile);
 				break;
 
 			case WID_RAT_BUILD_SIGNALS:
@@ -1301,7 +1328,7 @@ struct BuildRailToolbarWindow : Window {
 					break;
 
 				case DDSP_CONVERT_RAIL:
-					if (_underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
+					if (_underground_rail_view) {
 						Command<Commands::ConvertBuriedRail>::Post(STR_ERROR_CAN_T_CONVERT_RAIL, CommandCallback::PlaySound_CONSTRUCTION_RAIL, end_tile, start_tile, _cur_railtype, int16_t(_rail_slice_level), INVALID_TRACK, _ctrl_pressed);
 						break;
 					}
@@ -1310,7 +1337,7 @@ struct BuildRailToolbarWindow : Window {
 
 				case DDSP_CONVERT_RAIL_TRACK: {
 					Track track = (Track)(_thd.drawstyle & HT_DIR_MASK); // 0..5
-					if (_underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
+					if (_underground_rail_view) {
 						Command<Commands::ConvertBuriedRail>::Post(STR_ERROR_CAN_T_CONVERT_RAIL, CommandCallback::PlaySound_CONSTRUCTION_RAIL, end_tile, (_thd.drawstyle & HT_RAIL) ? end_tile : start_tile, _cur_railtype, int16_t(_rail_slice_level), track, false);
 						break;
 					}
@@ -1349,8 +1376,18 @@ struct BuildRailToolbarWindow : Window {
 				}
 				case DDSP_REMOVE_RAIL_STATION:
 				case DDSP_REMOVE_STATION:
-				case DDSP_BUILD_STATION:
-					if (_underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
+				case DDSP_BUILD_STATION: {
+					const bool bridge_station = _build_bridge_platform && this->IsWidgetLowered(WID_RAT_BUILD_STATION);
+					if (bridge_station && select_proc == DDSP_BUILD_STATION) {
+						if (select_method != VPM_X_AND_Y_LIMITED || !IsBridgeAbove(start_tile)) break;
+						const TileArea area(start_tile, end_tile);
+						const Axis axis = GetBridgeAxis(start_tile);
+						if (area.w <= UINT8_MAX && area.h <= UINT8_MAX) {
+							PlaceBridgePlatform(area.tile, axis == Axis::X ? area.w : area.h, false, axis == Axis::X ? area.h : area.w);
+						}
+						break;
+					}
+					if (!bridge_station && _underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
 						if (_remove_button_clicked) {
 								Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, int16_t(_rail_slice_level), this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT), end_tile, !_ctrl_pressed, INVALID_TRACK);
 							break;
@@ -1371,15 +1408,6 @@ struct BuildRailToolbarWindow : Window {
 						else ShowSelectStationIfNeeded(TileArea(start_tile, end_tile), place, level);
 						break;
 					}
-					if (select_proc == DDSP_BUILD_STATION && _build_bridge_platform && this->IsWidgetLowered(WID_RAT_BUILD_STATION) && select_method == VPM_X_AND_Y_LIMITED) {
-						if (!IsBridgeAbove(start_tile)) break;
-						const TileArea area(start_tile, end_tile);
-						const Axis axis = GetBridgeAxis(start_tile);
-						if (area.w <= UINT8_MAX && area.h <= UINT8_MAX) {
-							PlaceBridgePlatform(area.tile, axis == Axis::X ? area.w : area.h, false, axis == Axis::X ? area.h : area.w);
-						}
-						break;
-					}
 					if (select_method == VPM_FIX_X || select_method == VPM_FIX_Y) {
 						if (!IsBridgeAbove(start_tile) || !IsBridgeAbove(end_tile) || GetNorthernBridgeEnd(start_tile) != GetNorthernBridgeEnd(end_tile)) break;
 						const uint length = DistanceManhattan(start_tile, end_tile) + 1;
@@ -1398,7 +1426,7 @@ struct BuildRailToolbarWindow : Window {
 							bool keep_rail = !_ctrl_pressed;
 							Command<Commands::RemoveFromRailStation>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, CommandCallback::PlaySound_CONSTRUCTION_RAIL, end_tile, start_tile, keep_rail);
 						} else {
-							HandleStationPlacement(start_tile, end_tile);
+							HandleStationPlacement(TileArea(start_tile, end_tile));
 						}
 					} else {
 						/* Waypoint */
@@ -1422,6 +1450,7 @@ struct BuildRailToolbarWindow : Window {
 						}
 					}
 					break;
+				}
 			}
 		}
 	}
@@ -1823,9 +1852,8 @@ void CloseLinkedUndergroundView()
 /* TODO: For custom stations, respect their allowed platforms/lengths bitmasks!
  * --pasky */
 
-static void HandleStationPlacement(TileIndex start, TileIndex end)
+static void HandleStationPlacement(TileArea ta)
 {
-	TileArea ta(start, end);
 	uint numtracks = ta.w;
 	uint platlength = ta.h;
 
@@ -1950,56 +1978,28 @@ struct BuildRailStationWindow : public PickerWindow {
 private:
 	uint coverage_height = 0; ///< Height of the coverage texts.
 
-	/**
-	 * Verify whether the currently selected station size is allowed after selecting a new station class/type.
-	 * If not, change the station size variables ( _settings_client.gui.station_numtracks and _settings_client.gui.station_platlength ).
-	 * @param statspec Specification of the new station class/type
-	 */
-	void CheckSelectedSize(const StationSpec *statspec)
+	void UpdatePlacementWidgets(const StationSpec *statspec)
 	{
-		if (statspec == nullptr || _settings_client.gui.station_dragdrop) return;
+		const bool diagonal = _station_gui.IsDiagonal();
+		const bool dragdrop = IsStationDragDrop();
+		const bool fixed_size = !diagonal && !dragdrop;
+		const auto size = GetFixedStationSize(statspec);
+		const uint8_t disallowed_tracks = statspec == nullptr ? 0 : statspec->disallowed_platforms;
+		const uint8_t disallowed_lengths = statspec == nullptr ? 0 : statspec->disallowed_lengths;
 
-		/* If current number of tracks is not allowed, make it as big as possible */
-		if (HasBit(statspec->disallowed_platforms, _settings_client.gui.station_numtracks - 1)) {
-			this->RaiseWidget(_settings_client.gui.station_numtracks + WID_BRAS_PLATFORM_NUM_BEGIN);
-			_settings_client.gui.station_numtracks = 1;
-			if (statspec->disallowed_platforms != UINT8_MAX) {
-				while (HasBit(statspec->disallowed_platforms, _settings_client.gui.station_numtracks - 1)) {
-					_settings_client.gui.station_numtracks++;
-				}
-				this->LowerWidget(_settings_client.gui.station_numtracks + WID_BRAS_PLATFORM_NUM_BEGIN);
-			}
+		this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, _build_bridge_platform);
+		this->SetWidgetDisabledState(WID_BRAS_PLATFORM_DIAGONAL, !_station_gui.SupportsDiagonal());
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, diagonal);
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIR_X, !diagonal && _station_gui.axis == Axis::X);
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIR_Y, !diagonal && _station_gui.axis == Axis::Y);
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DRAG_N_DROP, dragdrop);
+		this->SetWidgetDisabledState(WID_BRAS_PLATFORM_DRAG_N_DROP, _build_bridge_platform);
+		for (uint8_t n = 1; n <= MAX_FIXED_STATION_SIZE; ++n) {
+			this->SetWidgetLoweredState(WID_BRAS_PLATFORM_NUM_BEGIN + n, fixed_size && n == size.tracks);
+			this->SetWidgetLoweredState(WID_BRAS_PLATFORM_LEN_BEGIN + n, fixed_size && n == size.length);
+			this->SetWidgetDisabledState(WID_BRAS_PLATFORM_NUM_BEGIN + n, _build_bridge_platform || !IsFixedStationDimensionAllowed(n, disallowed_tracks));
+			this->SetWidgetDisabledState(WID_BRAS_PLATFORM_LEN_BEGIN + n, _build_bridge_platform || !IsFixedStationDimensionAllowed(n, disallowed_lengths));
 		}
-
-		if (HasBit(statspec->disallowed_lengths, _settings_client.gui.station_platlength - 1)) {
-			this->RaiseWidget(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN);
-			_settings_client.gui.station_platlength = 1;
-			if (statspec->disallowed_lengths != UINT8_MAX) {
-				while (HasBit(statspec->disallowed_lengths, _settings_client.gui.station_platlength - 1)) {
-					_settings_client.gui.station_platlength++;
-				}
-				this->LowerWidget(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN);
-			}
-		}
-	}
-
-	/**
-	 * Set the build station tile highlight to current station size.
-	 */
-	void SetSelectedSize()
-	{
-		if (_build_bridge_platform || _station_gui.IsDiagonal() || _settings_client.gui.station_dragdrop || _remove_button_clicked) {
-			SetTileSelectSize(1, 1);
-		} else {
-			int x = _settings_client.gui.station_numtracks;
-			int y = _settings_client.gui.station_platlength;
-			if (_station_gui.axis == Axis::X) std::swap(x, y);
-			SetTileSelectSize(x, y);
-		}
-
-		int rad = (_settings_game.station.modified_catchment) ? CA_TRAIN : CA_UNMODIFIED;
-		rad += _settings_game.station.catchment_increase;
-		if (_settings_client.gui.station_show_coverage) SetTileSelectBigSize(-rad, -rad, 2 * rad, 2 * rad);
 	}
 
 public:
@@ -2009,40 +2009,13 @@ public:
 		this->ConstructWindow();
 	}
 
-	/** Drag-and-drop and diagonal placement are mutually exclusive; diagonal and bridge-platform are exclusive too. */
-	void SelectStationMode(bool dragdrop, bool diagonal)
-	{
-		_settings_client.gui.station_dragdrop = dragdrop;
-		_station_gui.diagonal = diagonal;
-		/* A diagonal station cannot share a bridge platform's placement mode. */
-		if (diagonal && _build_bridge_platform) {
-			_build_bridge_platform = false;
-			this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, false);
-		}
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DRAG_N_DROP, dragdrop);
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, diagonal);
-		this->SetSelectedSize();
-		this->SetDirty();
-	}
-
 	void OnInit() override
 	{
-		this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, _build_bridge_platform);
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, _station_gui.IsDiagonal());
-		if (!_station_gui.IsDiagonal()) {
-			this->LowerWidget(WID_BRAS_PLATFORM_DIR_X + to_underlying(_station_gui.axis));
-			if (_settings_client.gui.station_dragdrop) {
-				this->LowerWidget(WID_BRAS_PLATFORM_DRAG_N_DROP);
-			} else {
-				this->LowerWidget(WID_BRAS_PLATFORM_NUM_BEGIN + _settings_client.gui.station_numtracks);
-				this->LowerWidget(WID_BRAS_PLATFORM_LEN_BEGIN + _settings_client.gui.station_platlength);
-			}
-		}
+		this->PickerWindow::OnInit();
+		this->UpdatePlacementWidgets(_station_gui.GetSpec());
 		this->SetWidgetLoweredState(WID_BRAS_HIGHLIGHT_OFF, !_settings_client.gui.station_show_coverage);
 		this->SetWidgetLoweredState(WID_BRAS_HIGHLIGHT_ON, _settings_client.gui.station_show_coverage);
-		this->SetSelectedSize();
-
-		this->PickerWindow::OnInit();
+		SetRailStationSelectionSize();
 	}
 
 	void Close([[maybe_unused]] int data = 0) override
@@ -2053,43 +2026,20 @@ public:
 
 	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
 	{
-		if (gui_scope) {
-			const StationSpec *statspec = StationClass::Get(_station_gui.sel_class)->GetSpec(_station_gui.sel_type);
-			this->CheckSelectedSize(statspec);
-		}
-
 		this->PickerWindow::OnInvalidateData(data, gui_scope);
-		if (gui_scope && _station_gui.diagonal && !_station_gui.SupportsDiagonal()) {
-			_station_gui.diagonal = false;
-			this->SetSelectedSize();
-		}
+		if (!gui_scope) return;
+
+		if (!_station_gui.SupportsDiagonal()) _station_gui.diagonal = false;
+		this->UpdatePlacementWidgets(_station_gui.GetSpec());
+		SetRailStationSelectionSize();
 	}
 
 	void OnPaint() override
 	{
-		const StationSpec *statspec = StationClass::Get(_station_gui.sel_class)->GetSpec(_station_gui.sel_type);
-		const bool diagonal = _station_gui.IsDiagonal();
-		const bool fixed_size = !diagonal && !_settings_client.gui.station_dragdrop;
-		this->SetWidgetDisabledState(WID_BRAS_PLATFORM_DIAGONAL, !_station_gui.SupportsDiagonal());
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, diagonal);
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIR_X, !diagonal && _station_gui.axis == Axis::X);
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIR_Y, !diagonal && _station_gui.axis == Axis::Y);
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DRAG_N_DROP, !diagonal && _settings_client.gui.station_dragdrop);
+		const StationSpec *statspec = _station_gui.GetSpec();
+		this->UpdatePlacementWidgets(statspec);
 		int rad = (_settings_game.station.modified_catchment) ? CA_TRAIN : CA_UNMODIFIED;
 		rad += _settings_game.station.catchment_increase;
-
-		for (uint bits = 0; bits < 7; bits++) {
-			const bool disable = bits >= _settings_game.station.station_spread;
-			this->SetWidgetLoweredState(bits + WID_BRAS_PLATFORM_NUM_1, fixed_size && bits + 1 == _settings_client.gui.station_numtracks);
-			this->SetWidgetLoweredState(bits + WID_BRAS_PLATFORM_LEN_1, fixed_size && bits + 1 == _settings_client.gui.station_platlength);
-			if (statspec == nullptr) {
-				this->SetWidgetDisabledState(bits + WID_BRAS_PLATFORM_NUM_1, disable);
-				this->SetWidgetDisabledState(bits + WID_BRAS_PLATFORM_LEN_1, disable);
-			} else {
-				this->SetWidgetDisabledState(bits + WID_BRAS_PLATFORM_NUM_1, HasBit(statspec->disallowed_platforms, bits) || disable);
-				this->SetWidgetDisabledState(bits + WID_BRAS_PLATFORM_LEN_1, HasBit(statspec->disallowed_lengths,   bits) || disable);
-			}
-		}
 
 		this->DrawWidgets();
 
@@ -2173,24 +2123,15 @@ public:
 	{
 		switch (widget) {
 			case WID_BRAS_PLATFORM_DIAGONAL:
-				this->SelectStationMode(false, !_station_gui.diagonal);
-				UpdateTileSelection();
-				SndClickBeep();
-				CloseWindowById(WindowClass::JoinStation, 0);
+				if (!_station_gui.SupportsDiagonal()) return;
+				_station_gui.diagonal = !_station_gui.diagonal;
+				if (_station_gui.diagonal) _build_bridge_platform = false;
 				break;
 
 			case WID_BRAS_PLATFORM_DIR_X:
 			case WID_BRAS_PLATFORM_DIR_Y:
 				_station_gui.diagonal = false;
-				_settings_client.gui.station_dragdrop = false;
-				this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, false);
-				this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DRAG_N_DROP, false);
 				_station_gui.axis = static_cast<Axis>(widget - WID_BRAS_PLATFORM_DIR_X);
-				this->SetSelectedSize();
-				UpdateTileSelection();
-				SndClickBeep();
-				this->SetDirty();
-				CloseWindowById(WindowClass::JoinStation, 0);
 				break;
 
 			case WID_BRAS_PLATFORM_NUM_1:
@@ -2199,113 +2140,34 @@ public:
 			case WID_BRAS_PLATFORM_NUM_4:
 			case WID_BRAS_PLATFORM_NUM_5:
 			case WID_BRAS_PLATFORM_NUM_6:
-			case WID_BRAS_PLATFORM_NUM_7: {
-				_station_gui.diagonal = false;
-				this->RaiseWidget(WID_BRAS_PLATFORM_NUM_BEGIN + _settings_client.gui.station_numtracks);
-				this->RaiseWidget(WID_BRAS_PLATFORM_DRAG_N_DROP);
-
-				_settings_client.gui.station_numtracks = widget - WID_BRAS_PLATFORM_NUM_BEGIN;
-				_settings_client.gui.station_dragdrop = false;
-
-				const StationSpec *statspec = StationClass::Get(_station_gui.sel_class)->GetSpec(_station_gui.sel_type);
-				if (statspec != nullptr && HasBit(statspec->disallowed_lengths, _settings_client.gui.station_platlength - 1)) {
-					/* The previously selected number of platforms in invalid */
-					for (uint i = 0; i < 7; i++) {
-						if (!HasBit(statspec->disallowed_lengths, i)) {
-							this->RaiseWidget(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN);
-							_settings_client.gui.station_platlength = i + 1;
-							break;
-						}
-					}
-				}
-
-				this->LowerWidget(_settings_client.gui.station_numtracks + WID_BRAS_PLATFORM_NUM_BEGIN);
-				this->LowerWidget(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN);
-				this->SetSelectedSize();
-				SndClickBeep();
-				this->SetDirty();
-				CloseWindowById(WindowClass::JoinStation, 0);
-				break;
-			}
-
+			case WID_BRAS_PLATFORM_NUM_7:
 			case WID_BRAS_PLATFORM_LEN_1:
 			case WID_BRAS_PLATFORM_LEN_2:
 			case WID_BRAS_PLATFORM_LEN_3:
 			case WID_BRAS_PLATFORM_LEN_4:
 			case WID_BRAS_PLATFORM_LEN_5:
 			case WID_BRAS_PLATFORM_LEN_6:
-			case WID_BRAS_PLATFORM_LEN_7: {
-				_station_gui.diagonal = false;
-				this->RaiseWidget(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN);
-				this->RaiseWidget(WID_BRAS_PLATFORM_DRAG_N_DROP);
-
-				_settings_client.gui.station_platlength = widget - WID_BRAS_PLATFORM_LEN_BEGIN;
-				_settings_client.gui.station_dragdrop = false;
-
-				const StationSpec *statspec = StationClass::Get(_station_gui.sel_class)->GetSpec(_station_gui.sel_type);
-				if (statspec != nullptr && HasBit(statspec->disallowed_platforms, _settings_client.gui.station_numtracks - 1)) {
-					/* The previously selected number of tracks in invalid */
-					for (uint i = 0; i < 7; i++) {
-						if (!HasBit(statspec->disallowed_platforms, i)) {
-							this->RaiseWidget(_settings_client.gui.station_numtracks + WID_BRAS_PLATFORM_NUM_BEGIN);
-							_settings_client.gui.station_numtracks = i + 1;
-							break;
-						}
-					}
+			case WID_BRAS_PLATFORM_LEN_7:
+				if (this->IsWidgetDisabled(widget)) return;
+				if (widget <= WID_BRAS_PLATFORM_NUM_7) {
+					_settings_client.gui.station_numtracks = widget - WID_BRAS_PLATFORM_NUM_BEGIN;
+				} else {
+					_settings_client.gui.station_platlength = widget - WID_BRAS_PLATFORM_LEN_BEGIN;
 				}
-
-				this->LowerWidget(_settings_client.gui.station_numtracks + WID_BRAS_PLATFORM_NUM_BEGIN);
-				this->LowerWidget(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN);
-				this->SetSelectedSize();
-				SndClickBeep();
-				this->SetDirty();
-				CloseWindowById(WindowClass::JoinStation, 0);
+				_settings_client.gui.station_dragdrop = false;
+				_station_gui.diagonal = false;
 				break;
-			}
 
 			case WID_BRAS_BRIDGE_PLATFORM:
 				_build_bridge_platform = !_build_bridge_platform;
-				if (_build_bridge_platform && _station_gui.diagonal) {
-					_station_gui.diagonal = false;
-					this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, false);
-				}
-				this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, _build_bridge_platform);
-				this->SetSelectedSize();
-				this->SetDirty();
-				SndClickBeep();
+				if (_build_bridge_platform) _station_gui.diagonal = false;
 				break;
 
-			case WID_BRAS_PLATFORM_DRAG_N_DROP: {
-				this->SelectStationMode(!_settings_client.gui.station_dragdrop, false);
-
-				/* get the first allowed length/number of platforms */
-				const StationSpec *statspec = StationClass::Get(_station_gui.sel_class)->GetSpec(_station_gui.sel_type);
-				if (statspec != nullptr && HasBit(statspec->disallowed_lengths, _settings_client.gui.station_platlength - 1)) {
-					for (uint i = 0; i < 7; i++) {
-						if (!HasBit(statspec->disallowed_lengths, i)) {
-							this->RaiseWidget(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN);
-							_settings_client.gui.station_platlength = i + 1;
-							break;
-						}
-					}
-				}
-				if (statspec != nullptr && HasBit(statspec->disallowed_platforms, _settings_client.gui.station_numtracks - 1)) {
-					for (uint i = 0; i < 7; i++) {
-						if (!HasBit(statspec->disallowed_platforms, i)) {
-							this->RaiseWidget(_settings_client.gui.station_numtracks + WID_BRAS_PLATFORM_NUM_BEGIN);
-							_settings_client.gui.station_numtracks = i + 1;
-							break;
-						}
-					}
-				}
-
-				this->SetWidgetLoweredState(_settings_client.gui.station_numtracks + WID_BRAS_PLATFORM_NUM_BEGIN, !_settings_client.gui.station_dragdrop);
-				this->SetWidgetLoweredState(_settings_client.gui.station_platlength + WID_BRAS_PLATFORM_LEN_BEGIN, !_settings_client.gui.station_dragdrop);
-				this->SetSelectedSize();
-				SndClickBeep();
-				CloseWindowById(WindowClass::JoinStation, 0);
+			case WID_BRAS_PLATFORM_DRAG_N_DROP:
+				if (_build_bridge_platform) return;
+				_settings_client.gui.station_dragdrop = !IsStationDragDrop();
+				_station_gui.diagonal = false;
 				break;
-			}
 
 			case WID_BRAS_HIGHLIGHT_OFF:
 			case WID_BRAS_HIGHLIGHT_ON:
@@ -2313,16 +2175,22 @@ public:
 
 				this->SetWidgetLoweredState(WID_BRAS_HIGHLIGHT_OFF, !_settings_client.gui.station_show_coverage);
 				this->SetWidgetLoweredState(WID_BRAS_HIGHLIGHT_ON, _settings_client.gui.station_show_coverage);
-				this->SetSelectedSize();
+				SetRailStationSelectionSize();
 				SndClickBeep();
 				this->SetDirty();
 				SetViewportCatchmentStation(nullptr, true);
-				break;
+				return;
 
 			default:
 				this->PickerWindow::OnClick(pt, widget, click_count);
-				break;
+				return;
 		}
+		this->UpdatePlacementWidgets(_station_gui.GetSpec());
+		SetRailStationSelectionSize();
+		UpdateTileSelection();
+		SndClickBeep();
+		this->SetDirty();
+		CloseWindowById(WindowClass::JoinStation, 0);
 	}
 
 	void OnRealtimeTick([[maybe_unused]] uint delta_ms) override

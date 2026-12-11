@@ -19,6 +19,7 @@
 #include "legacy_tunnel_migration.h"
 #include "underground_detector.h"
 #include "viewport_func.h"
+#include "signal_func.h"
 #include "settings_type.h"
 #include "safeguards.h"
 
@@ -34,6 +35,12 @@ void MarkUndergroundReservationDirty(const UndergroundRouteStep &piece)
 		if (rail == _buried_tracks.end() || rail->second.signals == 0) return;
 	}
 	MarkTileDirtyByTile(piece.tile, VMDF_NOT_MAP_MODE, 0, level);
+}
+
+void MarkUndergroundReservationChanged(const UndergroundRouteStep &piece)
+{
+	AddBuriedTrackToSignalBuffer(piece);
+	MarkUndergroundReservationDirty(piece);
 }
 
 BuriedTrackMap _buried_tracks;
@@ -155,6 +162,7 @@ void Tunnel::PreCleanPool()
 	_underground_detector_approaches.clear();
 	_unfinished_portals.clear();
 	_buried_tracks.clear();
+	ResetBuriedSignalBlocks();
 	_unfinished_road_portals.clear();
 	_buried_roads.clear();
 	_underground_corners.clear();

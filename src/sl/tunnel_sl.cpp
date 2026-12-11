@@ -16,6 +16,7 @@
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
 #include "../underground_road.h"
+#include "../signal_func.h"
 #include "../train.h"
 
 #include "saveload.h"
@@ -120,6 +121,7 @@ static void Load_BTRK()
 		if (track.tile >= Map::Size() || track.level < -16 || track.level > 255 || (track.bits == 0 && track.uphill == DiagDirection::Invalid) || (track.uphill != DiagDirection::Invalid && track.uphill >= DiagDirection::End) || track.bits > 63 ||
 				!_buried_tracks.emplace(std::make_pair(track.level, track.tile), track).second) SlErrorCorrupt("Invalid buried track");
 	}
+	InvalidateBuriedSignalBlocks();
 }
 
 struct SavedPortal { TileIndex tile; uint32_t label; };
@@ -145,6 +147,7 @@ static void Load_UPRT()
 		SlObjectLoadFiltered(&portal, table);
 		if (portal.tile >= Map::Size() || !_unfinished_portals.emplace(portal.tile, portal.label).second) SlErrorCorrupt("Invalid underground portal");
 	}
+	InvalidateBuriedSignalBlocks();
 }
 
 struct SavedGroundCorner { TileIndex tile; int16_t level, height; };

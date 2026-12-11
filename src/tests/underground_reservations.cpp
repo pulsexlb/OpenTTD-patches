@@ -2,8 +2,20 @@
 
 #include "../stdafx.h"
 #include "../3rdparty/catch2/catch.hpp"
+#include "../command_func.h"
+#include "../company_base.h"
+#include "../company_func.h"
+#include "../core/backup_type.hpp"
+#include "../economy_func.h"
 #include "../map_func.h"
+#include "../newgrf_newsignals.h"
+#include "../rail_cmd.h"
+#include "../rail_map.h"
 #include "../scope.h"
+#include "../settings_type.h"
+#include "../signal_func.h"
+#include "../table/strings.h"
+#include "../tunnelbridge_cmd.h"
 #include "../underground_reservation.h"
 
 #include "../safeguards.h"
@@ -145,6 +157,30 @@ TEST_CASE("Underground coupling only shares the selected final piece", "[undergr
 	CHECK(saved.Append(moving, {beyond}));
 }
 
+TEST_CASE("Buried continuation does not treat an opposing plan as a reservation", "[underground-reservations]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] { DeallocateMap(); });
+	UndergroundReservations reservations;
+	const VehicleID a{1}, b{2};
+	const std::vector suffix{StraightPiece(11), StraightPiece(12)};
+	std::vector opposing{StraightPiece(14), StraightPiece(13), StraightPiece(12)};
+	for (auto &step : opposing) step.direction = ReverseTrackdir(step.direction);
+	REQUIRE(reservations.Restore(a, {StraightPiece(10)}, 0));
+	REQUIRE(reservations.Restore(b, opposing, 0, 1));
+
+	/* A new entrance is still held back, while a train already on the
+	 * line can plan and book the free pieces. The second train must then stop. */
+	CHECK_FALSE(reservations.Append(a, suffix, true));
+	REQUIRE(reservations.Append(a, suffix));
+	CHECK(reservations.IsFree(suffix));
+	REQUIRE(reservations.ExtendAtSignal(a));
+	CHECK_FALSE(reservations.ExtendAtSignal(b));
+	CHECK(reservations.Claims().at(b).end == 1);
+	CHECK(reservations.IsDirectionReserved(suffix.back().tile, -2, TRACKDIR_X_SW));
+	CHECK_FALSE(reservations.IsDirectionReserved(suffix.back().tile, -2, TRACKDIR_X_NE));
+}
+
 TEST_CASE("Underground batch restore rejects undeclared or malformed overlaps", "[underground-reservations]")
 {
 	AllocateMap(64, 64);
@@ -168,4 +204,195 @@ TEST_CASE("Underground batch restore rejects undeclared or malformed overlaps", 
 	second.route.front().direction = ReverseTrackdir(flat.direction);
 	REQUIRE(reservations.RestoreBatch({second, first}));
 	CHECK(reservations.HasSharedPieces());
+}
+
+struct PortalSignalFixture {
+	AutoRestoreBackup<BuriedTrackMap> rails{_buried_tracks, BuriedTrackMap{}};
+	AutoRestoreBackup<std::map<TileIndex, uint32_t>> portals{_unfinished_portals, std::map<TileIndex, uint32_t>{}};
+	AutoRestoreBackup<UndergroundReservations> reservations{_underground_reservations, UndergroundReservations{}};
+	AutoRestoreBackup<CompanyID> company{_current_company, AutoRestoreBackupNoNewValueTag{}};
+	AutoRestoreBackup<uint8_t> height_limit{_settings_game.construction.map_height_limit, 15};
+	AutoRestoreBackup<uint16_t> styles{_enabled_new_signal_styles_mask, 1};
+
+	PortalSignalFixture()
+	{
+		AllocateMap(64, 64);
+		_current_company = Company::Create()->index;
+		for (uint y : {10u, 11u}) {
+			SetTileHeight(TileXY(13, y), 1); // Inward slope on the left mouth.
+			SetTileHeight(TileXY(20, y), 2); // Outward slope at the top of the buried grade.
+			for (uint x = 21; x <= 23; ++x) SetTileHeight(TileXY(x, y), 1);
+		}
+		for (uint x : {12u, 20u}) {
+			const auto tile = TileXY(x, 10);
+			SetTileType(tile, TileType::Object);
+			SetTileOwner(tile, _current_company);
+			_unfinished_portals.emplace(tile, 0);
+		}
+		for (uint x : {10u, 11u, 21u, 22u}) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		for (uint x = 13; x < 20; ++x) this->AddBuriedRail(x, x < 18 ? 0 : 1, x == 17 ? DiagDirection::SW : DiagDirection::Invalid);
+		this->AddBuriedRail(18, 0); // Independent rail directly below the high route.
+	}
+
+	~PortalSignalFixture()
+	{
+		UpdateSignalsInBuffer();
+		ResetBuriedSignalBlocks();
+		_company_pool.CleanPool();
+		DeallocateMap();
+	}
+
+	BuriedTrack &AddBuriedRail(uint x, int16_t level, DiagDirection uphill = DiagDirection::Invalid)
+	{
+		const auto tile = TileXY(x, 10);
+		return _buried_tracks.emplace(std::pair{level, tile}, BuriedTrack{tile, level, 0, TRACK_BIT_X, _current_company.base(), uphill}).first->second;
+	}
+};
+
+TEST_CASE_METHOD(PortalSignalFixture, "Ctrl signal autofill crosses a graded rail portal in either direction", "[buried-signals]")
+{
+	const auto inlet = GetBuriedRailPortal(TileXY(12, 10));
+	const auto outlet = GetBuriedRailPortal(TileXY(20, 10));
+	REQUIRE(inlet.has_value());
+	REQUIRE(outlet.has_value());
+	REQUIRE(inlet->direction == TRACKDIR_X_SW);
+	REQUIRE(outlet->direction == TRACKDIR_X_NE);
+	REQUIRE(outlet->entry_level == 1);
+
+	SECTION("Surface start") {
+		auto drag = [&](DoCommandFlags flags) {
+			return Command<Commands::BuildSignalLong>::Do(flags, TileXY(10, 10), TileXY(11, 10), TRACK_X, SignalType::PathOneWay,
+					SignalVariant::Electric, 0, false, SignalDragFlags::Autofill, 2);
+		};
+		const auto estimate = drag({});
+		REQUIRE(estimate.Succeeded());
+		CHECK_FALSE(HasSignalOnTrackdir(TileXY(22, 10), TRACKDIR_X_SW));
+		const auto result = drag(DoCommandFlag::Execute);
+		REQUIRE(result.Succeeded());
+		CHECK(result.GetCost() == estimate.GetCost());
+		CHECK(HasBit(_buried_tracks.at({0, TileXY(14, 10)}).signals, TRACKDIR_X_SW));
+		CHECK(HasBit(_buried_tracks.at({1, TileXY(18, 10)}).signals, TRACKDIR_X_SW));
+		CHECK(HasSignalOnTrackdir(TileXY(22, 10), TRACKDIR_X_SW));
+	}
+	SECTION("Buried start down the grade") {
+		REQUIRE(Command<Commands::BuriedSignal>::Do(DoCommandFlag::Execute, TileXY(18, 10), TileXY(19, 10), 1, TRACK_X,
+				to_underlying(SignalType::PathOneWay), to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags::Autofill).Succeeded());
+		CHECK(HasBit(_buried_tracks.at({0, TileXY(15, 10)}).signals, TRACKDIR_X_NE));
+		CHECK(HasSignalOnTrackdir(TileXY(11, 10), TRACKDIR_X_NE));
+	}
+	CHECK(_buried_tracks.at({0, TileXY(18, 10)}).signals == 0);
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "Clicking a buried signal to change direction does not charge for construction", "[buried-signals]")
+{
+	AutoRestoreBackup<Money> build_price{_price[Price::BuildSignals], Money{80}};
+	AutoRestoreBackup<Money> clear_price{_price[Price::ClearSignals], Money{20}};
+	const auto tile = TileXY(14, 10);
+	const Trackdir facing = TrackToTrackdir(TRACK_X);
+	const auto edit = [&](DoCommandFlags flags, bool remove = false) {
+		return Command<Commands::BuriedSignal>::Do(flags, tile, tile, 0, TRACK_X, to_underlying(SignalType::Path),
+				to_underlying(SignalVariant::Electric), 1, remove, 0, false, {});
+	};
+	Company::Get(_current_company)->money = 1000;
+	const auto check_click = [&](Trackdir expected, Money expected_cost) {
+		const auto estimate = edit({});
+		REQUIRE(estimate.Succeeded());
+		CHECK(estimate.GetCost() == expected_cost);
+		const auto result = edit(DoCommandFlag::Execute);
+		REQUIRE(result.Succeeded());
+		CHECK(result.GetCost() == expected_cost);
+		const auto signals = _buried_tracks.at({0, tile}).signals;
+		CHECK(HasBit(signals, expected));
+		CHECK_FALSE(HasBit(signals, ReverseTrackdir(expected)));
+	};
+	check_click(facing, Money{80});
+	check_click(ReverseTrackdir(facing), Money{});
+	check_click(facing, Money{});
+	const auto remove = edit(DoCommandFlag::Execute, true);
+	REQUIRE(remove.Succeeded());
+	CHECK(remove.GetCost() == Money{20});
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "Buried signal edits ignore planned rail but revalidate it at reservation", "[buried-signals]")
+{
+	const auto facing = TrackToTrackdir(TRACK_X);
+	const auto against = ReverseTrackdir(facing);
+	const auto back = ReverseDiagDir(TrackdirToExitdir(against));
+	const auto tile = TileXY(15, 10);
+	const auto approach = TileAddByDiagDir(tile, back);
+	const bool inside_block = GENERATE(false, true);
+	std::vector<UndergroundRouteStep> route{{approach, against, 0, 0}, {tile, against, 0, 0}};
+	if (inside_block) route.insert(route.begin(), {TileAddByDiagDir(approach, back), against, 0, 0});
+	const VehicleID train{42};
+	REQUIRE(_underground_reservations.Restore(train, route, 0, 1));
+
+	const auto edit = [&](DoCommandFlags flags, SignalType type, bool convert = false) {
+		return Command<Commands::BuriedSignal>::Do(flags, tile, tile, 0, TRACK_X, to_underlying(type),
+				to_underlying(SignalVariant::Electric), 1, false, 0, convert, {});
+	};
+	REQUIRE(edit({}, SignalType::PathOneWay).Succeeded());
+	REQUIRE(edit(DoCommandFlag::Execute, SignalType::PathOneWay).Succeeded());
+	CHECK(HasBit(_buried_tracks.at({0, tile}).signals, facing));
+	CHECK_FALSE(_underground_reservations.ExtendAtSignal(train));
+	CHECK(_underground_reservations.Claims().at(train).end == 1);
+	CHECK_FALSE(_underground_reservations.IsDirectionReserved(tile, 0, against));
+
+	/* The head still faces the other way, but the converted signal now allows passage. */
+	REQUIRE(edit(DoCommandFlag::Execute, SignalType::Path, true).Succeeded());
+	REQUIRE(_underground_reservations.ExtendAtSignal(train));
+	CHECK(_underground_reservations.IsDirectionReserved(tile, 0, against));
+	CHECK(edit({}, SignalType::PathOneWay).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "Buried signal edits use the selected track and layer", "[buried-signals]")
+{
+	const auto parallels = TileXY(15, 10);
+	const auto stacked = TileXY(18, 10);
+	_buried_tracks.at({0, parallels}).bits = TRACK_BIT_HORZ;
+	REQUIRE(_underground_reservations.Restore(VehicleID{42}, {{parallels, TrackToTrackdir(TRACK_LOWER), 0, 0}}, 0));
+	REQUIRE(_underground_reservations.Restore(VehicleID{43}, {StraightPiece(18, 0)}, 0));
+	const auto edit = [&](TileIndex tile, int16_t level, Track track, bool remove = false) {
+		return Command<Commands::BuriedSignal>::Do(DoCommandFlag::Execute, tile, tile, level, track, to_underlying(SignalType::Path),
+				to_underlying(SignalVariant::Electric), 1, remove, 0, false, {});
+	};
+	REQUIRE(edit(parallels, 0, TRACK_UPPER).Succeeded());
+	CHECK(edit(parallels, 0, TRACK_UPPER, true).Succeeded());
+	CHECK(edit(parallels, 0, TRACK_LOWER).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+	CHECK(edit(stacked, 1, TRACK_X).Succeeded());
+	CHECK(edit(stacked, 0, TRACK_X).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "Rail portal signals use real cross-layer block occupancy", "[buried-signals]")
+{
+	const Trackdir facing = TRACKDIR_X_SW;
+	const auto approach = TileXY(11, 10);
+	const auto below = TileXY(16, 10);
+	REQUIRE(Command<Commands::BuildSignal>::Do(DoCommandFlag::Execute, approach, TRACK_X, SignalType::PathOneWay, SignalVariant::Electric,
+			0, 1, BuildSignalFlags{}, SCG_CURRENT_GROUP, 0, SignalAlongTrackdir(facing)).Succeeded());
+	auto &rail = _buried_tracks.at({0, below});
+	SetBit(rail.signals, facing);
+	SetBit(rail.one_way, TRACK_X);
+	InvalidateBuriedSignalBlocks();
+	UpdateSignalsInBuffer();
+	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Green);
+	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 1);
+
+	const VehicleID first{42}, second{43};
+	REQUIRE(_underground_reservations.Restore(first, {StraightPiece(14, 0)}, 0));
+	REQUIRE(_underground_reservations.Restore(second, {{TileXY(20, 10), facing, 1, 1}}, 0));
+	UpdateSignalsInBuffer();
+	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Red);
+	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 0);
+
+	REQUIRE(_underground_reservations.ReleaseThrough(first, 1));
+	REQUIRE(_underground_reservations.ReleaseThrough(second, 1));
+	REQUIRE(_underground_reservations.Restore(second, {StraightPiece(18, 0)}, 0));
+	UpdateSignalsInBuffer();
+	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Green);
+	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 1);
+
+	ClrBit(rail.one_way, TRACK_X);
+	InvalidateBuriedSignalBlocks();
+	UpdateSignalsInBuffer();
+	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 0);
 }

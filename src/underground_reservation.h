@@ -6,17 +6,20 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string_view>
 #include <utility>
 
 #include "track_func.h"
 #include "underground_rail.h"
 #include "vehicle_type.h"
 
+bool IsWrongWayBuriedSignal(const UndergroundRouteStep &step);
 bool ReserveBuriedSignalProgram(VehicleID train, const UndergroundRouteStep &step);
 void AnnounceBuriedPortalReservation(const Train *train, const UndergroundRouteStep &entry);
 void RecoverDetachedPortalPrefix(const Train *train);
 void ReleaseBuriedSignalAtTail(VehicleID train, const UndergroundRouteStep &step);
 void MarkUndergroundReservationDirty(const UndergroundRouteStep &piece);
+void MarkUndergroundReservationChanged(const UndergroundRouteStep &piece);
 void MarkPreviousBuriedSignalsDirty(const std::vector<UndergroundRouteStep> &route, size_t first, size_t end);
 
 /** A committed underground path. The caller advances first only after the rear
@@ -184,13 +187,9 @@ class UndergroundReservations {
 		return this->FindContactOccupant(contact->second.waiting, goal);
 	}
 
-	bool FreeForBlock(VehicleID owner, std::span<const UndergroundRouteStep> route, size_t first, size_t end) const
-	{
-		const auto contact = end == route.size() && first < end ? this->GetContactOccupant(owner, route.back()) : std::nullopt;
-		return this->Free(route, first, end, [&](size_t i, const Occupant &other) {
-			return i + 1 == route.size() && contact && other.owner == contact->owner && other.step == contact->step;
-		});
-	}
+	bool FreeForBlock(VehicleID owner, std::span<const UndergroundRouteStep> route, size_t first, size_t end) const;
+	const Occupant *FindOpposingReservation(VehicleID owner, const UndergroundRouteStep &step, const std::optional<Occupant> &contact = std::nullopt) const;
+	void DebugBlockRejection(VehicleID owner, std::string_view reason, const UndergroundRouteStep &step, size_t index, const Occupant *blocker = nullptr) const;
 
 	void SharePiece(VehicleID owner, VehicleID peer, const UndergroundRouteStep &step, bool contact_stop)
 	{
@@ -219,7 +218,7 @@ class UndergroundReservations {
 	{
 		for (size_t i = claim.first; i < claim.end; ++i) {
 			this->occupied.emplace(claim.route[i].tile, Occupant{owner, i});
-			MarkUndergroundReservationDirty(claim.route[i]);
+			MarkUndergroundReservationChanged(claim.route[i]);
 		}
 	}
 
@@ -234,37 +233,12 @@ class UndergroundReservations {
 		}
 		for (size_t i = claim.end; i < end; ++i) {
 			this->occupied.emplace(claim.route[i].tile, Occupant{owner, i});
-			MarkUndergroundReservationDirty(claim.route[i]);
+			MarkUndergroundReservationChanged(claim.route[i]);
 		}
 		claim.end = end;
 	}
 
-	bool CanAppendTo(VehicleID owner, std::span<const UndergroundRouteStep> retained, std::span<const UndergroundRouteStep> suffix) const
-	{
-		if (suffix.empty()) return true;
-		const auto &shared = this->claims.at(owner).shared;
-		if (!shared.empty() && std::ranges::any_of(retained, [&](const auto &step) {
-			const auto it = shared.find(GetPhysicalPiece(step));
-			return it != shared.end() && it->second.contact_stop;
-		})) return false;
-
-		/* Positions must be unique while they can still be occupied. A
-		 * return trip may legitimately cross a tile cleared on the outward run. */
-		std::set<TileIndex> tiles;
-		for (const auto &step : retained) tiles.insert(step.tile);
-		const auto contact = this->GetContactOccupant(owner, suffix.back());
-		for (const auto &step : suffix) {
-			if (!tiles.insert(step.tile).second) return false;
-			for (const auto &[other, booked] : this->claims) {
-				if (other == owner) continue;
-				for (size_t i = booked.first; i < booked.route.size(); ++i) {
-					if (step.direction != ReverseTrackdir(booked.route[i].direction) || !step.ConflictsWith(booked.route[i])) continue;
-					if (&step != &suffix.back() || !contact || other != contact->owner || i != contact->step) return false;
-				}
-			}
-		}
-		return true;
-	}
+	bool CanAppendTo(VehicleID owner, std::span<const UndergroundRouteStep> retained, std::span<const UndergroundRouteStep> suffix, bool entering_portal = false) const;
 
 	/** Drop the forward reservation only, leaving the claim and its held prefix in place. */
 	void ReleaseSuffix(VehicleID owner, Claim &claim, size_t end)
@@ -276,7 +250,7 @@ class UndergroundReservations {
 			this->occupied.erase(this->FindOccupied(owner, i, piece.tile));
 			this->ForgetSharedPiece(owner, piece);
 			claim.ForgetPortal(piece);
-			MarkUndergroundReservationDirty(piece);
+			MarkUndergroundReservationChanged(piece);
 		}
 	}
 
@@ -334,6 +308,7 @@ public:
 	}
 
 	bool IsFree(std::span<const UndergroundRouteStep> route) const { return this->Free(route, 0, route.size()); }
+	bool HasOpposingReservation(VehicleID owner, const UndergroundRouteStep &step) const { return this->FindOpposingReservation(owner, step) != nullptr; }
 	uint8_t GetSignalAspect(TileIndex tile, int level, Trackdir td) const;
 
 	/** Can the entire train wait before the first protected underground signal? */
@@ -575,7 +550,7 @@ public:
 		for (size_t i = claim.first; i < claim.end; ++i) pieces.push_back(this->FindOccupied(owner, i, claim.route[i].tile));
 		for (size_t i = 0; i < pieces.size(); ++i) pieces[i]->second.step = pieces.size() - 1 - i;
 		claim = std::move(reversed);
-		for (const auto &piece : claim.route) MarkUndergroundReservationDirty(piece);
+		for (const auto &piece : claim.route) MarkUndergroundReservationChanged(piece);
 		return true;
 	}
 
@@ -593,10 +568,11 @@ public:
 		path.route.resize(previous_end);
 	}
 
-	bool Append(VehicleID owner, const std::vector<UndergroundRouteStep> &suffix)
+	/** Plan a continuation; only a fresh portal admission considers other trains' plans. */
+	bool Append(VehicleID owner, const std::vector<UndergroundRouteStep> &suffix, bool entering_portal = false)
 	{
 		auto &claim = this->claims.at(owner);
-		if (claim.end != claim.route.size() || suffix.empty() || !this->CanAppendTo(owner, Reserved(claim), suffix)) return false;
+		if (claim.end != claim.route.size() || suffix.empty() || !this->CanAppendTo(owner, Reserved(claim), suffix, entering_portal)) return false;
 		/* Retain one released approach piece so first == 0 still means
 		 * that the train has not cleared the original entry. */
 		if (claim.first > 1) {
@@ -699,7 +675,7 @@ public:
 		if (const auto contact = this->couple_contacts.find(owner); contact != this->couple_contacts.end() &&
 				!SameStep(contact->second.goal, claim.route.back())) this->couple_contacts.erase(contact);
 		if (!detached.empty()) MarkPreviousBuriedSignalsDirty(saved.route, saved.first, saved.end);
-		for (size_t i = retained_end; i < saved.end; ++i) MarkUndergroundReservationDirty(saved.route[i]);
+		for (size_t i = retained_end; i < saved.end; ++i) MarkUndergroundReservationChanged(saved.route[i]);
 		return true;
 	}
 
@@ -737,7 +713,7 @@ public:
 			this->occupied.erase(this->FindOccupied(owner, path.first, piece.tile));
 			this->ForgetSharedPiece(owner, piece);
 			path.ForgetPortal(piece);
-			MarkUndergroundReservationDirty(piece);
+			MarkUndergroundReservationChanged(piece);
 			++path.first;
 		}
 		if (cleared_count == path.route.size()) {

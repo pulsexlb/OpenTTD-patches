@@ -3,6 +3,7 @@
 #define UNDERGROUND_ROAD_H
 
 #include <map>
+#include <optional>
 #include <vector>
 #include "tile_map.h"
 #include "direction_func.h"
@@ -95,6 +96,9 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 /** Lay or remove a dragged buried road, mirroring CmdBuildLongRoad. */
 CommandCost CmdBuildLongBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, uint8_t type, uint8_t axis, bool start_half, bool end_half, bool remove, int16_t level,
 		DisallowedRoadDirections one_way = {});
+
+/** Convert a selected buried piece or, for INT16_MIN, a surface mouth. Empty means no matching change. */
+std::optional<CommandCost> ConvertUndergroundRoadType(DoCommandFlags flags, TileIndex tile, int16_t level, RoadType to_type);
 
 /** Open a surface mouth, or mark an existing buried tile as a mouth. */
 CommandCost CmdRoadUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t type, int16_t level);

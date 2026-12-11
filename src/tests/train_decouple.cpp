@@ -51,6 +51,7 @@
 #include "../roadstop_base.h"
 #include "../underground_rail.h"
 #include "../underground_reservation.h"
+#include "../underground_road.h"
 #include "../rail_map.h"
 #include "../rail_cmd.h"
 #include "../signal_func.h"
@@ -7907,6 +7908,100 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Buried diagonal station - select
 	CHECK(_buried_tracks.at({level, other.tile}).bits == TrackToTrackBits(other.GetTrack()));
 	CHECK(station->train_station.Contains(station->xy));
 	CHECK_FALSE(station->buried_levels.contains(level));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Buried station bulldozer - whole selected level and platform tracks only", "[buried-station-clear]")
+{
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup local(_local_company, OWNER_NONE);
+	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{32});
+	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, true);
+	AutoRestoreBackup buried_tracks(_buried_tracks, BuriedTrackMap{});
+	AutoRestoreBackup buried_roads(_buried_roads, BuriedRoadMap{});
+	AutoRestoreBackup corners(_underground_corners, decltype(_underground_corners){});
+	AutoRestoreBackup reservations(_underground_reservations, UndergroundReservations{});
+	AutoRestoreBackup clear_station(_price[Price::ClearStationRail], Money{50});
+	AutoRestoreBackup clear_rail(_price[Price::ClearRail], Money{70});
+	AutoRestoreBackup clear_signals(_price[Price::ClearSignals], Money{30});
+	constexpr int16_t level = -2, lower = -4;
+	const RailPlatformPosition first{TileXY(13, 10), TRACKDIR_UPPER_E};
+	const auto next = first.Next(), last = next.Next();
+	const TileIndex road = TileXY(16, 11), approach = TileXY(17, 11), remote = TileXY(18, 11), remote_end = TileXY(19, 11);
+	const auto id = station->index;
+	const auto surface = station->xy;
+	Company *company = Company::Get(_current_company);
+	company->avail_railtypes.Set(RAILTYPE_RAIL);
+	if (StationClass::GetClassCount() == 0) StationClass::Reset();
+	if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
+	const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
+	auto lay = [&](int16_t z, TileIndex tile, TrackBits bits) {
+		_buried_tracks.emplace(std::pair{int(z), tile}, BuriedTrack{tile, z, label, static_cast<uint8_t>(bits), company->index.base()});
+	};
+	for (const auto &p : {first, next, last}) lay(level, p.tile, TRACK_BIT_HORZ);
+	for (TileIndex tile : {approach, remote, remote_end}) lay(level, tile, TRACK_BIT_X);
+	lay(lower, first.tile, TRACK_BIT_X);
+	_buried_roads.emplace(std::pair{int(level), road}, BuriedRoad{road, level, ROAD_X.base(), company->index.base(), to_underlying(ROADTYPE_ROAD)});
+
+	const auto initial_count = company->infrastructure.station;
+	auto build = [&](TileIndex start, TileIndex end, int16_t z, Track track) {
+		return CmdBuriedFacility(DoCommandFlag::Execute, start, end, z, Axis::X, STAT_CLASS_DFLT, 0, RAILTYPE_RAIL, id, true, track);
+	};
+	REQUIRE(build(first.tile, last.tile, level, first.GetTrack()).Succeeded());
+	REQUIRE(build(last.tile, last.tile, level, TrackdirToTrack(NextTrackdir(last.td))).Succeeded());
+	REQUIRE(build(remote, remote_end, level, INVALID_TRACK).Succeeded());
+	REQUIRE(build(first.tile, first.tile, lower, INVALID_TRACK).Succeeded());
+	const Trackdir bypass = NextTrackdir(first.td);
+	const auto signal = TrackdirToTrackdirBits(bypass);
+	_buried_tracks.at({level, first.tile}).signals = signal;
+	REQUIRE(_underground_reservations.Restore(moving->index, {{first.tile, bypass, level, level}}, 0));
+	/* A locally lowered cut exposes the actual platform below the selected slice. */
+	constexpr int16_t cut = level + 1;
+	const TileArea selected(first.tile, next.tile);
+	for (TileIndex corner : TileArea(selected.tile, selected.w + 1, selected.h + 1)) _underground_corners.emplace(std::pair{int(cut), corner}, level);
+	auto clear = [&](DoCommandFlags flags, TileIndex end) { return CmdClearBuriedArea(flags, end, first.tile, cut, false); };
+	auto check_unchanged = [&] {
+		for (TileIndex tile : {first.tile, next.tile, last.tile, remote, remote_end}) CHECK(_buried_tracks.at({level, tile}).facility == id.base());
+		CHECK(company->infrastructure.station == initial_count + 6);
+	};
+
+	_buried_tracks.at({level, remote}).owner = OWNER_NONE.base();
+	CHECK(clear(DoCommandFlag::Execute, first.tile).GetErrorMessage() == STR_ERROR_OWNED_BY);
+	check_unchanged();
+	_buried_tracks.at({level, remote}).owner = company->index.base();
+
+	const std::vector<UndergroundRouteStep> route{{approach, TRACKDIR_X_SW, level, level}, {remote, TRACKDIR_X_SW, level, level}};
+	for (size_t end : {1, 2}) {
+		/* The distant platform blocks clearing both when reserved and when only planned. */
+		REQUIRE(_underground_reservations.Restore(waiting->index, route, 0, end));
+		CHECK(clear(DoCommandFlag::Execute, first.tile).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+		check_unchanged();
+		REQUIRE(_underground_reservations.ReleaseThrough(waiting->index, route.size()));
+	}
+
+	const auto estimate = clear({}, next.tile); // Two touched tiles must not charge for the same floor twice.
+	REQUIRE(estimate.Succeeded());
+	CHECK(estimate.GetCost() == Money{6 * (50 + 70)});
+	check_unchanged();
+	const auto result = clear(DoCommandFlag::Execute, first.tile);
+	REQUIRE(result.Succeeded());
+	CHECK(result.GetCost() == estimate.GetCost());
+	CHECK(company->infrastructure.station == initial_count + 1);
+	CHECK_FALSE(station->buried_levels.contains(level));
+	CHECK(station->buried_levels.contains(lower));
+	CHECK(station->facilities.Test(StationFacility::Train));
+	CHECK(GetStationIndex(surface) == id);
+	CHECK(_buried_tracks.at({lower, first.tile}).facility == id.base());
+	CHECK(_buried_roads.contains({level, road}));
+	CHECK(_buried_tracks.at({level, approach}).bits == TRACK_BIT_X);
+	CHECK_FALSE(_buried_tracks.contains({level, last.tile}));
+	CHECK_FALSE(_buried_tracks.contains({level, remote}));
+	CHECK_FALSE(_buried_tracks.contains({level, remote_end}));
+	CHECK(_buried_tracks.at({level, next.tile}).facility == UINT16_MAX);
+	const auto &remaining = _buried_tracks.at({level, first.tile});
+	CHECK(remaining.facility == UINT16_MAX);
+	CHECK(remaining.bits == TrackToTrackBits(TrackdirToTrack(bypass)));
+	CHECK(remaining.signals == signal);
+	CHECK(_underground_reservations.IsDirectionReserved(first.tile, level, bypass));
 }
 
 class BuriedTrainMovementFixture : public CoupleBlockingPartnerFixture {

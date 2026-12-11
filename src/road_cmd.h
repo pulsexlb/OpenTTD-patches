@@ -31,5 +31,6 @@ DEF_CMD_TUPLE(Commands::BuildRoad,       CmdBuildRoad,      CMD_DEITY | CMD_NO_W
 DEF_CMD_TUPLE(Commands::BuildRoadDepot,  CmdBuildRoadDepot,             CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<RoadType, DiagDirection>)
 DEF_CMD_TUPLE(Commands::BuildExternalRoadConnection, CmdBuildExternalRoadConnection, CMD_NO_WATER | CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<RoadType, DiagDirection>)
 DEF_CMD_TUPLE(Commands::ConvertRoad,     CmdConvertRoad,                                     {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, RoadType, bool>)
+DEF_CMD_TUPLE(Commands::ConvertRoadAtLevel, CmdConvertRoadAtLevel,                          {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, RoadType, bool, int16_t>)
 
 #endif /* ROAD_CMD_H */

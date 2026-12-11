@@ -824,6 +824,7 @@ enum class Commands : uint16_t {
 	BuildLegacyRailTunnel,                  ///< Explicitly build a native rail tunnel.
 	BuildDiagonalRailStation,
 	RemoveDiagonalRailStation,
+	ConvertRoadAtLevel,                     ///< Convert roads visible at a selected underground level.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 

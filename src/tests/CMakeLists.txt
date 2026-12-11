@@ -31,6 +31,7 @@ add_test_files(
     test_window_desc.cpp
     tilearea.cpp
     train_decouple.cpp
+    underground_conversion.cpp
     underground_reservations.cpp
     utf8.cpp
 )

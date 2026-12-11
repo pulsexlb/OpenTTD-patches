@@ -81,6 +81,7 @@ struct BuriedTrack {
 	uint32_t signal_programs[6]{}; ///< Pool index plus one, zero denotes no restriction.
 	uint8_t signal_styles[6]{}; ///< NewGRF style per track.
 	BuriedLegacySignal legacy_signal = BuriedLegacySignal::None; ///< Execution context of a transferred native signal.
+	uint16_t auto_green = 0; ///< Derived aspects for unreserved one-way signals in a free block.
 };
 
 using BuriedTrackMap = std::map<std::pair<int, TileIndex>, BuriedTrack>;
@@ -123,6 +124,11 @@ struct UndergroundRouteStep {
 	bool ConflictsWith(const UndergroundRouteStep &other) const;
 	bool Continues(const UndergroundRouteStep &previous) const;
 };
+
+/** The inward face of a surface mouth, independent of rail type or reservations. */
+std::optional<UndergroundRouteStep> GetBuriedRailPortal(TileIndex tile);
+/** The physical traversal of a buried piece from the given level and direction. */
+std::optional<UndergroundRouteStep> GetBuriedRailStep(const BuriedTrack &rail, int level, Trackdir direction);
 
 struct Train;
 struct FindDepotData;
@@ -175,6 +181,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);
 
 extern bool _underground_rail_view;
 extern int _rail_slice_level; ///< Absolute elevation of the local cut plane, in terrain levels.
+bool IsSurfaceTileVisibleAtLevel(TileIndex tile, int level);
 void SetUndergroundRailView(bool enabled, int level);
 /** A route step actually using a portal, at the elevation of its mouth. */
 bool IsBuriedPortal(const UndergroundRouteStep &step);

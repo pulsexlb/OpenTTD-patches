@@ -20,6 +20,7 @@
 #include "window_type.h"
 #include "object.h"
 #include "object_base.h"
+#include "object_map.h"
 #include "object_type.h"
 #include "road.h"
 #include "road_func.h"
@@ -554,6 +555,53 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 		cost.AddCost(_price[Price::BuildTunnel] * static_cast<int>(new_tiles));
 	}
 	return cost;
+}
+
+/* Type conversion does not rebuild the road: keep the ramp, one-way state and any stop. */
+std::optional<CommandCost> ConvertUndergroundRoadType(DoCommandFlags flags, TileIndex tile, int16_t level, RoadType to_type)
+{
+	const bool surface = level == INT16_MIN;
+	const auto mouth = surface ? _unfinished_road_portals.find(tile) : _unfinished_road_portals.end();
+	if (surface && mouth == _unfinished_road_portals.end()) return std::nullopt;
+	const int floor = surface ? GetTileZ(tile) : GetUndergroundGround(level, tile).second;
+	auto road = surface ? _buried_roads.find({floor, tile}) : FindBuriedRoadTile(floor, tile);
+	BuriedRoad *piece = road == _buried_roads.end() ? nullptr : &road->second;
+	if (!surface && (piece == nullptr || piece->bits == 0)) return std::nullopt;
+	const auto from_type = static_cast<RoadType>(surface ? mouth->second : piece->roadtype);
+	if (from_type >= ROADTYPE_END || GetRoadTypeInfo(from_type)->label.Empty()) return CMD_ERROR;
+	if (GetRoadTramType(from_type) != GetRoadTramType(to_type) || from_type == to_type) return std::nullopt;
+	if (RoadNoTunnels(to_type)) return CommandCost(STR_ERROR_TUNNEL_DISALLOWED_ROAD);
+
+	if (surface && (!IsTileType(tile, TileType::Object) || !IsObjectType(tile, OBJECT_OWNED_LAND))) return CMD_ERROR;
+	const Owner owner = surface ? GetTileOwner(tile) : Owner{piece->owner};
+	if (auto ret = CheckOwnership(owner, tile); ret.Failed()) return ret;
+	const auto dir = surface ? GetRoadPortalDirection(tile) : DiagDirection::Invalid;
+	if (surface) {
+		if (dir == DiagDirection::Invalid) return CMD_ERROR;
+		/* Only the exact, flat approach on the mouth's axis can share its type. */
+		if (piece != nullptr && (piece->owner != owner.base() || piece->roadtype != mouth->second || piece->level != floor ||
+				piece->uphill != DiagDirection::Invalid || piece->facility != UINT16_MAX ||
+				piece->bits != AxisToRoadBits(DiagDirToAxis(dir)).base())) piece = nullptr;
+	}
+
+	std::vector<RoadVehicle *> affected;
+	for (RoadVehicle *v : VehiclesOnTile<VehicleType::Road>(tile)) {
+		const bool on_mouth = surface && v->buried_level == INT16_MIN && v->z_pos == floor * int(TILE_HEIGHT);
+		const auto occupied = v->buried_level == INT16_MIN ? _buried_roads.end() : FindBuriedRoadTile(v->buried_level, tile);
+		if (!on_mouth && (piece == nullptr || occupied == _buried_roads.end() || &occupied->second != piece)) continue;
+		RoadVehicle *front = v->First();
+		if (!HasPowerOnRoad(front->roadtype, to_type)) return CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
+		if (flags.Test(DoCommandFlag::Execute) && std::ranges::find(affected, front) == affected.end()) affected.push_back(front);
+	}
+
+	if (flags.Test(DoCommandFlag::Execute)) {
+		if (surface) mouth->second = static_cast<uint8_t>(to_type);
+		if (piece != nullptr) piece->roadtype = static_cast<uint8_t>(to_type);
+		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, surface ? floor : piece->level);
+		for (RoadVehicle *v : affected) v->CargoChanged();
+	}
+	/* A mouth and its metadata are one road, not two separately billable pieces. */
+	return CommandCost(ExpensesType::Construction, (surface ? 2 : CountBits(piece->bits)) * RoadConvertCost(from_type, to_type));
 }
 
 /** Whether buried road on the far side can connect through this face. */

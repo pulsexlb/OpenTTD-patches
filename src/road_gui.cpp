@@ -1117,9 +1117,15 @@ struct BuildRoadToolbarWindow : Window {
 					break;
 				}
 
-				case DDSP_CONVERT_ROAD:
-					Command<Commands::ConvertRoad>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_convert_road, CommandCallback::PlaySound_CONSTRUCTION_OTHER, end_tile, start_tile, _cur_roadtype, _ctrl_pressed);
+				case DDSP_CONVERT_ROAD: {
+					const StringID error = GetRoadTypeInfo(this->roadtype)->strings.err_convert_road;
+					if (_underground_rail_view) {
+						Command<Commands::ConvertRoadAtLevel>::Post(error, CommandCallback::PlaySound_CONSTRUCTION_OTHER, end_tile, start_tile, _cur_roadtype, _ctrl_pressed, int16_t(_rail_slice_level));
+					} else {
+						Command<Commands::ConvertRoad>::Post(error, CommandCallback::PlaySound_CONSTRUCTION_OTHER, end_tile, start_tile, _cur_roadtype, _ctrl_pressed);
+					}
 					break;
+				}
 			}
 		}
 	}

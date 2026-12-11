@@ -2071,13 +2071,14 @@ CommandCost CmdRemoveBuriedFacility(DoCommandFlags flags, TileIndex tile, int16_
 	return cost;
 }
 
-/** Bulldoze only features physically present on the selected cut. Validate the entire selection before changing it. */
+/** Bulldoze features on the selected cut, including each touched rail station's whole level. */
 CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level, bool diagonal)
 {
 	if (!IsValidTile(start) || !IsValidTile(end) || !Company::IsValidID(_current_company) || level < -16 || level > _settings_game.construction.map_height_limit) return CMD_ERROR;
 	std::vector<std::pair<int, TileIndex>> tiles;
 	std::vector<TileIndex> roads;
 	std::set<TileIndex> mouths;
+	std::map<std::pair<StationID, int16_t>, BuriedPlatformSelection> stations;
 	CommandCost cost(ExpensesType::Construction);
 	bool road_only = true;
 	for (OrthogonalOrDiagonalTileIterator it(start, end, diagonal); *it != INVALID_TILE; ++it) {
@@ -2096,6 +2097,12 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 		road_only = false;
 		const auto &piece = rail->second;
 		if (auto owner = CheckOwnership(static_cast<Owner>(piece.owner)); owner.Failed()) return owner;
+		const StationID facility{piece.facility};
+		if (Station::IsValidID(facility) && GetBuriedPlatformTrackBits(piece) != TRACK_BIT_NONE) {
+			stations.try_emplace({facility, piece.level});
+			continue;
+		}
+		/* Ordinary tracks and waypoints keep the tile-by-tile bulldozer behavior. */
 		for (const auto &[id, claim] : _underground_reservations.Claims()) {
 			if (std::any_of(claim.route.begin() + claim.first, claim.route.end(), [&](const auto &step) {
 				return step.tile == t && std::min(step.entry_level, step.exit_level) == piece.level;
@@ -2103,14 +2110,35 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 		}
 		if (auto mouth = FindLaidTunnelAt(t, piece.level); mouth != INVALID_TILE) mouths.insert(mouth);
 		if (piece.facility != UINT16_MAX) {
-			auto ret = RemoveBuriedFacility({}, BaseStation::GetIfValid(StationID{piece.facility}), piece.level, {{t, GetBuriedPlatformTrackBits(piece)}}, true);
+			auto ret = RemoveBuriedFacility({}, BaseStation::GetIfValid(facility), piece.level, {{t, GetBuriedPlatformTrackBits(piece)}}, true);
 			if (ret.Failed()) return ret;
 			cost.AddCost(ret.GetCost());
 		}
 		cost.AddCost(CountBits(piece.bits) * _price[Price::ClearRail] + CountBits(piece.signals) * _price[Price::ClearSignals]);
 		tiles.push_back(rail->first);
 	}
-	if (tiles.empty() && roads.empty()) return CommandCost(road_only ? STR_ERROR_THERE_IS_NO_ROAD : STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+	if (tiles.empty() && roads.empty() && stations.empty()) return CommandCost(road_only ? STR_ERROR_THERE_IS_NO_ROAD : STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+
+	/* Expand once per station and actual rail level. Only the platform tracks are
+	 * removed; other track in the same slot need not be clear of trains. */
+	for (auto &[key, removed] : stations) {
+		const auto [id, station_level] = key;
+		Station *st = Station::Get(id);
+		for (TileIndex tile : st->train_station) {
+			const auto rail = _buried_tracks.find({station_level, tile});
+			if (rail == _buried_tracks.end() || rail->second.facility != id.base()) continue;
+			const TrackBits tracks = GetBuriedPlatformTrackBits(rail->second);
+			if (tracks == TRACK_BIT_NONE) continue;
+			if (auto owner = CheckOwnership(static_cast<Owner>(rail->second.owner)); owner.Failed()) return owner;
+			if (auto mouth = FindLaidTunnelAt(tile, station_level); mouth != INVALID_TILE) mouths.insert(mouth);
+			removed.emplace(tile, tracks);
+		}
+		if (removed.empty()) return CMD_ERROR;
+		auto ret = RemoveBuriedFacility({}, st, station_level, removed, false);
+		if (ret.Failed()) return ret;
+		cost.AddCost(ret.GetCost());
+	}
+
 	if (!roads.empty() && !Object::CanAllocateItem(2 * mouths.size())) return CMD_ERROR;
 	for (TileIndex mouth : mouths) {
 		if (auto ret = OpenLaidTunnelForSignals({}, mouth); ret.Failed()) return ret;
@@ -2118,6 +2146,10 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 	if (!mouths.empty() && !Object::CanAllocateItem(2 * mouths.size())) return CMD_ERROR;
 	if (flags.Test(DoCommandFlag::Execute)) {
 		for (TileIndex mouth : mouths) OpenLaidTunnelForSignals(flags, mouth);
+		for (const auto &[key, removed] : stations) {
+			const auto [id, station_level] = key;
+			RemoveBuriedFacility(flags, Station::Get(id), station_level, removed, false);
+		}
 		for (const auto &key : tiles) {
 			auto it = _buried_tracks.find(key);
 			auto &piece = it->second;
@@ -5827,9 +5859,10 @@ bool HandleRailWaypointEntry(Train *consist, StationID station_id, uint clearanc
 			 * is already measured to the leading buffer, not the vehicle centre. */
 			const uint overhang = (front->gcache.cached_veh_length + !front->IsDrivingBackwards()) / 2;
 			consist->reverse_distance -= std::min(length, overhang);
-			Debug(desync, 1, "buried-reverse: veh={} waypoint={} armed at ({},{},{}) order_index={} clearance={} distance={}",
-					consist->index, station_id, front->x_pos, front->y_pos, front->z_pos, consist->cur_real_order_index, clearance,
-					consist->reverse_distance);
+			const Train *primary = consist->Primary();
+			Debug(buried, 1, "unit={} company={} veh={} buried-reverse: waypoint={} armed at ({},{},{}) order_index={} clearance={} distance={}",
+					primary->unitnumber, primary->owner, primary->index, station_id, front->x_pos, front->y_pos, front->z_pos,
+					consist->cur_real_order_index, clearance, consist->reverse_distance);
 		}
 		/* Keep the reversing waypoint current through the runout and turn.
 		 * Untimed buried orders use the same arrival path with no dwell. */
