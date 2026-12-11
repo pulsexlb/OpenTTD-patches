@@ -74,6 +74,7 @@
 #include "table/strings.h"
 #include "table/bridge_land.h"
 
+#include "roadstop_base.h"
 #include "station_base.h"
 #include "waypoint_base.h"
 #include "underground_rail.h"
@@ -983,7 +984,7 @@ CommandCost CmdBuildBridge(DoCommandFlags flags, TileIndex tile_end, TileIndex t
 		MarkBridgeDirty(tile_start, tile_end, AxisToDiagDir(direction), z_start);
 		DirtyCompanyInfrastructureWindows(company);
 
-		RecordBlueprintUndoTunnelBridge(tile_start, tile_end, true, transport_type);
+		if (!is_upgrade) RecordBlueprintUndoTunnelBridge(tile_start, tile_end, true, transport_type);
 	}
 
 	if (flags.Test(DoCommandFlag::Execute) && transport_type == TransportType::Rail) {
@@ -3423,7 +3424,8 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 
 	Station *deck = GetBridgePlatformByRamp(tile);
 	if ((deck != nullptr || GetBridgeWaypointByRamp(tile) != nullptr) && !flags.Test(DoCommandFlag::Bankrupt)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
-	if (BridgeHasRoadStop(tile) && !flags.Test(DoCommandFlag::Bankrupt)) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
+	const bool has_road_stops = GetTunnelBridgeTransportType(tile) == TransportType::Road && BridgeHasRoadStop(tile);
+	if (has_road_stops && !flags.Test(DoCommandFlag::Bankrupt)) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
 	TileIndex endtile = GetOtherBridgeEnd(tile);
 
 	ret = TunnelBridgeIsFree(tile, endtile);
@@ -3485,12 +3487,13 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 			if (Company *company = Company::GetIfValid(wp->owner)) company->infrastructure.station -= static_cast<uint>(wp->bridge_waypoint_tiles.size());
 			delete wp;
 		}
-		/* Bus and truck stops on the deck go with the bridge in bankruptcy. */
-		{
-			const TileIndex north = GetNorthernBridgeEnd(tile), south = GetOtherBridgeEnd(north);
-			const TileIndexDiff step = TileOffsByAxis(DiagDirToAxis(GetTunnelBridgeDirection(north)));
-			for (TileIndex part = north + step; part != south; part += step) {
-				if (const BridgeRoadStopEntry entry = GetBridgeRoadStop(part); entry.rs != nullptr) RemoveBridgeRoadStop(entry.st, part);
+		/* Bus and truck stops on this deck go with the bridge in bankruptcy. */
+		if (has_road_stops) {
+			const TileIndex north = std::min(tile, endtile);
+			for (TileIndex part = tile + delta; part != endtile; part += delta) {
+				if (const BridgeRoadStopEntry entry = GetBridgeRoadStop(part); entry.rs != nullptr && entry.rs->deck_ramp == north) {
+					RemoveBridgeRoadStop(entry.st, part);
+				}
 			}
 		}
 		/* read this value before actual removal of bridge */

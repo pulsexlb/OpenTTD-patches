@@ -465,6 +465,8 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 		DiagDirection uphill;
 		RoadBits bits;
 		DisallowedRoadDirections one_way;
+		RoadBits added;
+		DisallowedRoadDirections old_one_way;
 	};
 	std::vector<Change> changes;
 	uint changed_pieces = 0;
@@ -525,7 +527,7 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 		}
 
 		if (old == updated && old_one_way == updated_one_way) continue;
-		changes.push_back({tile, static_cast<int16_t>(z), uphill, updated, updated_one_way});
+		changes.push_back({tile, static_cast<int16_t>(z), uphill, updated, updated_one_way, updated & ~old, old_one_way});
 		if (old != updated) ++changed_pieces;
 		if (road == nullptr) ++new_tiles;
 		if (updated.None()) ++removed_tiles;
@@ -533,7 +535,7 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 	if (changes.empty()) return CommandCost(remove ? STR_ERROR_THERE_IS_NO_ROAD : STR_ERROR_ALREADY_BUILT);
 
 	if (flags.Test(DoCommandFlag::Execute)) {
-		for (const auto &[tile, z, uphill, updated, restrictions] : changes) {
+		for (const auto &[tile, z, uphill, updated, restrictions, added, old_one_way] : changes) {
 			auto it = _buried_roads.find({z, tile});
 			if (updated.None()) {
 				_buried_roads.erase(it);
@@ -545,6 +547,8 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 				it->second.bits = updated.base();
 				it->second.one_way = restrictions;
 			}
+			/* Undo resolves the selected cut again; z may be the bottom of a ramp. */
+			if (!remove) RecordBlueprintUndoBuriedRoad(tile, level, rt, added, old_one_way, restrictions);
 		}
 		NotifyBuriedRoadLayoutChange();
 	}
@@ -934,6 +938,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 		road->second.stop_specindex = static_cast<uint8_t>(specindex);
 		road->second.stop_axis = static_cast<uint8_t>(DiagDirToAxis(dir));
 		road->second.bay_dir = kind == 2 ? dir : DiagDirection::Invalid;
+		RecordBlueprintUndoBuriedRoadStop(tile, level, stop_type, kind == 1, dir, rt, st->index);
 		/* MoveSign() short-circuits when xy is unchanged (Station::Create already
 		 * set it to this tile), so force the sign/kdtree update explicitly, as
 		 * the buried rail facility does. */

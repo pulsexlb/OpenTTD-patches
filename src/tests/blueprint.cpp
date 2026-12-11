@@ -23,14 +23,18 @@
 #include "../core/random_func.hpp"
 #include "../blueprint.h"
 #include "../blueprint_cmd.h"
+#include "../bridge_map.h"
 #include "../company_func.h"
 #include "../company_base.h"
 #include "../command_func.h"
+#include "../landscape_cmd.h"
 #include "../network/network.h"
 #include "../newgrf_roadstop.h"
 #include "../newgrf_station.h"
 #include "../rail_platform_geometry.h"
+#include "../road.h"
 #include "../roadstop_base.h"
+#include "../signal_func.h"
 #include "../station_cmd.h"
 #include "../town.h"
 #include "../tunnelbridge_cmd.h"
@@ -298,6 +302,384 @@ TEST_CASE("Blueprint - a version nine road defaults to two-way with no undo stat
 	CHECK(restored.roads[0].bits == ROAD_X);
 	CHECK(restored.roads[0].one_way == DRD_NONE);
 	CHECK_FALSE(restored.roads[0].previous_one_way.has_value());
+}
+
+TEST_CASE("Blueprint - only deck records require the version eleven format", "[blueprint][bridge]")
+{
+	Blueprint bp;
+	bp.width = 5;
+	bp.height = 2;
+	bp.tunnel_bridges.push_back({{0, 0}, {4, 0}, TransportType::Rail, true, 0, RAILTYPE_RAIL, INVALID_ROADTYPE, INVALID_ROADTYPE});
+	bp.roads.push_back({{1, 1}, ROAD_X, ROADTYPE_ROAD});
+	Blueprint decoded;
+	auto round_trip = [&](uint16_t expected_marker) {
+		std::vector<uint8_t> bytes;
+		SerialiseBlueprint(BufferSerialisationRef(bytes), bp);
+		DeserialisationBuffer prefix(bytes.data(), bytes.size());
+		uint16_t marker = 0;
+		prefix.Recv_generic(marker);
+		CHECK(marker == expected_marker);
+		DeserialisationBuffer reader(bytes.data(), bytes.size());
+		REQUIRE(DeserialiseBlueprint(reader, decoded, {}));
+		REQUIRE(decoded.roads.size() == 1);
+		CHECK(decoded.roads.front().one_way == bp.roads.front().one_way);
+	};
+
+	round_trip(UINT16_MAX - 5);
+	CHECK(decoded.bridge_stations.empty());
+	bp.roads.front().one_way = DRD_NORTHBOUND;
+	round_trip(UINT16_MAX - 6);
+	CHECK(decoded.bridge_stations.empty());
+
+	const BlueprintBridgeStation deck{{1, 0}, {0, 0}, {4, 0}, StationType::Rail, StationID{42}, {TEST_GRFID, 321}};
+	bp.bridge_stations.push_back(deck);
+	round_trip(UINT16_MAX - 7);
+	REQUIRE(decoded.bridge_stations.size() == 1);
+	const auto copy = decoded.bridge_stations.front();
+	CHECK(copy.offset == deck.offset);
+	CHECK(copy.ramp == deck.ramp);
+	CHECK(copy.other_end == deck.other_end);
+	CHECK(copy.type == deck.type);
+	CHECK(copy.station == deck.station);
+	CHECK(copy.spec == deck.spec);
+
+	bp.bridge_stations.clear();
+	round_trip(UINT16_MAX - 6);
+	CHECK(decoded.bridge_stations.empty());
+}
+
+class BridgeBlueprintFixture {
+protected:
+	AutoRestoreBackup<bool> view{_underground_rail_view, false};
+	AutoRestoreBackup<bool> headless{_network_dedicated, true};
+	AutoRestoreBackup<bool> slopes{_settings_game.construction.build_on_slopes, true};
+	AutoRestoreBackup<uint8_t> max_height{_settings_game.construction.max_bridge_height, 16};
+	AutoRestoreBackup<uint16_t> max_length{_settings_game.construction.max_bridge_length, 16};
+	AutoRestoreBackup<uint8_t> spread{_settings_game.station.station_spread, 16};
+	AutoRestoreBackup<CompanyID> current{_current_company, AutoRestoreBackupNoNewValueTag{}};
+	AutoRestoreBackup<CompanyID> local{_local_company, AutoRestoreBackupNoNewValueTag{}};
+	AutoRestoreBackup<BridgeSpec> bridge_spec{_bridge[0], AutoRestoreBackupNoNewValueTag{}};
+	SavedRandomSeeds saved_seeds;
+	Company *company;
+
+	BridgeBlueprintFixture()
+	{
+		SaveRandomSeeds(&saved_seeds);
+		AllocateMap(64, 64);
+		ClearBlueprintUndoStack();
+		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
+		if (GetRoadTypeInfo(ROADTYPE_ROAD)->label.Empty()) ResetRoadTypes();
+		if (StationClass::GetClassCount() == 0) StationClass::Reset();
+		if (RoadStopClass::GetClassCount() == 0) RoadStopClass::Reset();
+		company = Company::Create();
+		_current_company = _local_company = company->index;
+		company->money = 1000000;
+		company->clear_limit = 64U << 16;
+		company->avail_railtypes.Set(RAILTYPE_RAIL);
+		company->avail_roadtypes.Set(ROADTYPE_ROAD);
+		Town::Create(TileXY(32, 32));
+		RebuildTownKdtree();
+
+		_bridge[0].avail_year = CalTime::MIN_YEAR;
+		_bridge[0].min_length = 1;
+		_bridge[0].max_length = 16;
+		ClrBit(_bridge[0].ctrl_flags, BSCF_INVALID_PILLAR_FLAGS);
+		std::ranges::fill(_bridge[0].pillar_flags, BPPF_ALL_CORNERS);
+	}
+
+	~BridgeBlueprintFixture()
+	{
+		UpdateSignalsInBuffer();
+		ClearBlueprintUndoStack();
+		_station_pool.CleanPool();
+		_roadstop_pool.CleanPool();
+		_town_pool.CleanPool();
+		_company_pool.CleanPool();
+		RebuildStationKdtree();
+		RebuildTownKdtree();
+		DeallocateMap();
+		RestoreRandomSeeds(saved_seeds);
+	}
+
+	static void RaiseRamps(TileIndex north, TileIndex south)
+	{
+		for (TileIndex ramp : {north, south}) {
+			for (TileIndex corner : TileArea(ramp, 2, 2)) SetTileHeight(corner, 1);
+		}
+	}
+
+	static void BuildBridge(TileIndex north, TileIndex south, TransportType transport)
+	{
+		const uint8_t type = transport == TransportType::Rail ? static_cast<uint8_t>(RAILTYPE_RAIL) : static_cast<uint8_t>(ROADTYPE_ROAD);
+		const auto result = Command<Commands::BuildBridge>::Do(DoCommandFlag::Execute, south, north, transport, 0, type, BuildBridgeFlags::None);
+		CAPTURE(result.GetErrorMessage().base());
+		REQUIRE(result.Succeeded());
+	}
+
+	static void CheckBridgeSpan(TileIndex north, TileIndex south, bool present)
+	{
+		if (present) {
+			REQUIRE(IsBridgeTile(north));
+			REQUIRE(IsBridgeTile(south));
+			CHECK(GetOtherBridgeEnd(north) == south);
+		} else {
+			CHECK(IsTileType(north, TileType::Clear));
+			CHECK(IsTileType(south, TileType::Clear));
+		}
+		for (TileIndex tile : TileArea(north, south)) {
+			if (tile != north && tile != south) CHECK(IsBridgeAbove(tile) == present);
+		}
+	}
+
+	static Station *GetDeckStation(TileIndex tile, StationType type)
+	{
+		return type == StationType::Rail ? GetBridgePlatform(tile) : GetBridgeRoadStop(tile).st;
+	}
+
+	static StationID BuildDeckStation(TileIndex tile, StationType type)
+	{
+		const auto result = type == StationType::Rail ?
+				Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, tile, 1, false, NEW_STATION, true, STAT_CLASS_DFLT, 0, 1) :
+				Command<Commands::BridgeRoadStop>::Do(DoCommandFlag::Execute, tile, 1, false,
+						type == StationType::Bus ? RoadStopType::Bus : RoadStopType::Truck, NEW_STATION, true, ROADSTOP_CLASS_DFLT, 0);
+		CAPTURE(result.GetErrorMessage().base());
+		REQUIRE(result.Succeeded());
+		const Station *station = GetDeckStation(tile, type);
+		REQUIRE(station != nullptr);
+		return station->index;
+	}
+
+	static StationID BuildGroundStation(TileIndex tile, Axis axis)
+	{
+		const auto result = Command<Commands::BuildRailStation>::Do(DoCommandFlag::Execute, tile, RAILTYPE_RAIL, axis, 1, 1, STAT_CLASS_DFLT, 0, NEW_STATION, true);
+		CAPTURE(result.GetErrorMessage().base());
+		REQUIRE(result.Succeeded());
+		REQUIRE(IsRailStationTile(tile));
+		return GetStationIndex(tile);
+	}
+
+	static void Undo(const BlueprintUndoRecord &record)
+	{
+		BlueprintUndoData undo;
+		undo.built = record.built;
+		undo.underground_level = record.underground_level;
+		std::vector<uint8_t> bytes;
+		undo.Serialise(BufferSerialisationRef(bytes));
+		DeserialisationBuffer reader(bytes.data(), bytes.size());
+		BlueprintUndoData decoded;
+		REQUIRE(decoded.Deserialise(reader, {}));
+		const auto result = Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, record.origin, decoded);
+		CAPTURE(result.GetErrorMessage().base());
+		REQUIRE(result.Succeeded());
+	}
+};
+
+TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - undo and demolition clear a plain bridge from a ramp", "[blueprint][bridge][bridge-undo]")
+{
+	const auto transport = GENERATE(TransportType::Rail, TransportType::Road);
+	const TileIndex north = TileXY(10, 10), south = TileXY(17, 10);
+	BuildBridge(north, south, transport);
+	CheckBridgeSpan(north, south, true);
+
+	SECTION("undo the actual build command") {
+		const auto *record = GetBlueprintUndoRecord();
+		REQUIRE(record != nullptr);
+		CHECK(record->origin == north);
+		REQUIRE(record->built.tunnel_bridges.size() == 1);
+		CHECK(record->built.tunnel_bridges.front().transport == transport);
+		Undo(*record);
+	}
+	SECTION("clear the northern ramp") {
+		REQUIRE(Command<Commands::LandscapeClear>::Do(DoCommandFlag::Execute, north).Succeeded());
+	}
+	SECTION("clear the southern ramp") {
+		REQUIRE(Command<Commands::LandscapeClear>::Do(DoCommandFlag::Execute, south).Succeeded());
+	}
+
+	CheckBridgeSpan(north, south, false);
+}
+
+TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - bridge demolition refuses attached facilities except in bankruptcy", "[blueprint][bridge][bridge-undo]")
+{
+	const auto type = GENERATE(StationType::Rail, StationType::Bus, StationType::Truck);
+	const bool clear_from_south = GENERATE(false, true);
+	const TileIndex north = TileXY(10, 10), south = TileXY(17, 10), deck = TileXY(12, 10);
+	BuildBridge(north, south, type == StationType::Rail ? TransportType::Rail : TransportType::Road);
+	const StationID lower = BuildDeckStation(deck, type);
+
+	/* The northern ramp is also below a different bridge's truck stop. Clear
+	 * only the lower bridge and its facility, even when invoked from that ramp. */
+	const TileIndex upper_north = TileXY(10, 7), upper_south = TileXY(10, 13);
+	RaiseRamps(upper_north, upper_south);
+	BuildBridge(upper_north, upper_south, TransportType::Road);
+	const StationID upper = BuildDeckStation(north, StationType::Truck);
+	CHECK(company->infrastructure.station == 2);
+
+	for (TileIndex ramp : {north, south}) {
+		const auto result = Command<Commands::LandscapeClear>::Do(DoCommandFlag::Execute, ramp);
+		REQUIRE(result.Failed());
+		CHECK(result.GetErrorMessage() == (type == StationType::Rail ? STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST : STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST));
+	}
+	CheckBridgeSpan(north, south, true);
+	CHECK(GetDeckStation(deck, type) == Station::Get(lower));
+
+	REQUIRE(Command<Commands::LandscapeClear>::Do({DoCommandFlag::Execute, DoCommandFlag::Bankrupt}, clear_from_south ? south : north).Succeeded());
+	CheckBridgeSpan(north, south, false);
+	CHECK(GetDeckStation(deck, type) == nullptr);
+	CHECK(company->infrastructure.station == 1);
+	CHECK(RoadStop::GetNumItems() == 1);
+	CHECK_FALSE(BridgeHasRoadStop(north));
+	CHECK_FALSE(BridgeHasRoadStop(south));
+	CHECK(GetBridgePlatformByRamp(north) == nullptr);
+	CHECK(GetBridgePlatformByRamp(south) == nullptr);
+	CheckBridgeSpan(upper_north, upper_south, true);
+	const auto remaining = GetBridgeRoadStop(north);
+	REQUIRE(remaining.rs != nullptr);
+	REQUIRE(remaining.st != nullptr);
+	CHECK(remaining.st->index == upper);
+	CHECK(remaining.rs->deck_ramp == upper_north);
+}
+
+TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - transformed bridge stations paste and undo separately from the ground", "[blueprint][bridge][bridge-undo]")
+{
+	const auto transport = GENERATE(TransportType::Rail, TransportType::Road);
+	const bool existing = GENERATE(false, true);
+	const bool rail = transport == TransportType::Rail;
+	const StationType first_type = rail ? StationType::Rail : StationType::Bus;
+	const StationType second_type = rail ? StationType::Rail : StationType::Truck;
+	const TileIndex source = TileXY(10, 10), source_end = TileXY(17, 10);
+	const TileIndex source_first = TileXY(12, 10), source_second = TileXY(14, 10);
+	RaiseRamps(source, source_end);
+	BuildBridge(source, source_end, transport);
+	const StationID first = BuildDeckStation(source_first, first_type);
+	const StationID second = BuildDeckStation(source_second, second_type);
+	const StationID ground = BuildGroundStation(source_first, Axis::Y);
+	CHECK(ground != first);
+
+	/* A partial copy can still see the ground station, but not either deck
+	 * facility since one of the supporting ramps is outside the selection. */
+	Blueprint bp;
+	CHECK(CopyAreaToBlueprint(TileArea(source, source_second), bp) == 1);
+	CHECK(bp.tunnel_bridges.empty());
+	CHECK(bp.bridge_stations.empty());
+	REQUIRE(bp.station_tiles.size() == 1);
+	CHECK(bp.station_tiles.front().station == ground);
+
+	/* Both supporting ramps must also be owned, even if the station is ours. */
+	{
+		auto restore_owner = scope_guard([&] { SetTileOwner(source_end, _current_company); });
+		SetTileOwner(source_end, OWNER_NONE);
+		CopyAreaToBlueprint(TileArea(source, source_end), bp);
+		CHECK(bp.bridge_stations.empty());
+	}
+
+	CHECK(CopyAreaToBlueprint(TileArea(TileXY(9, 9), TileXY(18, 11)), bp) == 4);
+	REQUIRE(bp.tunnel_bridges.size() == 1);
+	REQUIRE(bp.bridge_stations.size() == 2);
+	REQUIRE(bp.station_tiles.size() == 1);
+	CHECK(bp.road_stops.empty());
+	CHECK(bp.station_tiles.front().offset == TileIndexDiffC{2, 0});
+	CHECK(bp.station_tiles.front().station == ground);
+
+	BlueprintPasteOptions options;
+	options.rotation = 1;
+	options.reflected = true;
+	const auto paste = PrepareBlueprintPaste(bp, options, INVALID_RAILTYPE);
+	std::vector<uint8_t> bytes;
+	paste.Serialise(BufferSerialisationRef(bytes));
+	DeserialisationBuffer reader(bytes.data(), bytes.size());
+	BlueprintPasteData decoded;
+	REQUIRE(decoded.Deserialise(reader, {}));
+	const auto &transformed = decoded.blueprint;
+	CHECK(transformed.width == 1);
+	CHECK(transformed.height == 8);
+	REQUIRE(transformed.bridge_stations.size() == 2);
+	auto check_deck = [&](TileIndexDiffC offset, StationType type, StationID station) {
+		const auto it = std::ranges::find(transformed.bridge_stations, offset, &BlueprintBridgeStation::offset);
+		REQUIRE(it != transformed.bridge_stations.end());
+		CHECK(it->type == type);
+		CHECK(it->station == station);
+		CHECK(it->ramp == TileIndexDiffC{0, 0});
+		CHECK(it->other_end == TileIndexDiffC{0, 7});
+	};
+	check_deck({0, 5}, first_type, first);
+	check_deck({0, 3}, second_type, second);
+
+	const TileIndex target = TileXY(20, 20), target_end = TileXY(20, 27);
+	const TileIndex target_first = TileXY(20, 25), target_second = TileXY(20, 23);
+	RaiseRamps(target, target_end);
+	/* The pre-existing ground station is under a newly pasted deck tile, not
+	 * the ground tile copied from the source, and must survive either undo. */
+	const StationID existing_ground = BuildGroundStation(target_second, Axis::X);
+	StationID existing_deck = StationID::Invalid();
+	if (existing) {
+		BuildBridge(target, target_end, transport);
+		existing_deck = BuildDeckStation(target_first, first_type);
+	}
+	ClearBlueprintUndoStack();
+	const auto result = Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, decoded);
+	CAPTURE(result.GetErrorMessage().base());
+	REQUIRE(result.Succeeded());
+	CheckBridgeSpan(target, target_end, true);
+	const Station *pasted_first = GetDeckStation(target_first, first_type);
+	const Station *pasted_second = GetDeckStation(target_second, second_type);
+	REQUIRE(pasted_first != nullptr);
+	REQUIRE(pasted_second != nullptr);
+	if (existing) CHECK(pasted_first->index == existing_deck);
+	CHECK(pasted_second->index != existing_ground);
+	if (!rail) {
+		CHECK(GetBridgeRoadStop(target_first).type == RoadStopType::Bus);
+		CHECK(GetBridgeRoadStop(target_second).type == RoadStopType::Truck);
+	}
+	REQUIRE(IsRailStationTile(target_first));
+	CHECK(GetStationIndex(target_first) != pasted_first->index);
+	CHECK(GetRailStationAxis(target_first) == Axis::X);
+	REQUIRE(IsRailStationTile(target_second));
+	CHECK(GetStationIndex(target_second) == existing_ground);
+
+	const auto *record = GetBlueprintUndoRecord();
+	REQUIRE(record != nullptr);
+	CHECK(record->built.tunnel_bridges.size() == (existing ? 0 : 1));
+	CHECK(record->built.bridge_stations.size() == (existing ? 1 : 2));
+	Undo(*record);
+	CheckBridgeSpan(target, target_end, existing);
+	CHECK(GetDeckStation(target_second, second_type) == nullptr);
+	const Station *remaining = GetDeckStation(target_first, first_type);
+	if (existing) {
+		REQUIRE(remaining != nullptr);
+		CHECK(remaining->index == existing_deck);
+	} else {
+		CHECK(remaining == nullptr);
+	}
+	CHECK_FALSE(IsRailStationTile(target_first));
+	REQUIRE(IsRailStationTile(target_second));
+	CHECK(GetStationIndex(target_second) == existing_ground);
+}
+
+TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - a locally joined station stays joined across the deck and ground", "[blueprint][bridge]")
+{
+	const TileIndex source = TileXY(10, 10), source_end = TileXY(17, 10);
+	const TileIndex platform = TileXY(12, 10);
+	RaiseRamps(source, source_end);
+	BuildBridge(source, source_end, TransportType::Rail);
+	const StationID station = BuildGroundStation(platform, Axis::Y);
+	REQUIRE(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, platform, 2, false, station, true, STAT_CLASS_DFLT, 0, 1).Succeeded());
+	REQUIRE(GetBridgePlatform(platform) != nullptr);
+	CHECK(GetBridgePlatform(platform)->index == station);
+
+	Blueprint bp;
+	REQUIRE(CopyAreaToBlueprint(TileArea(source, source_end), bp) == 4);
+	const TileIndex target = TileXY(25, 25), target_end = TileXY(32, 25);
+	const TileIndex target_platform = TileXY(27, 25);
+	RaiseRamps(target, target_end);
+	ClearBlueprintUndoStack();
+	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, PrepareBlueprintPaste(bp, {}, INVALID_RAILTYPE)).Succeeded());
+	const Station *deck = GetBridgePlatform(target_platform);
+	REQUIRE(deck != nullptr);
+	CHECK(GetBridgePlatform(TileXY(28, 25)) == deck);
+	REQUIRE(IsRailStationTile(target_platform));
+	CHECK(GetStationIndex(target_platform) == deck->index);
+	CHECK(deck->index != station);
 }
 
 class BuriedBlueprintFixture {

@@ -1757,7 +1757,7 @@ static bool DrawBlueprintPastePreview(const TileInfo *ti)
 	if (index < preview->blocked.size() && preview->blocked[index]) {
 		/* This part cannot be built at the current position. */
 		DrawTileSelectionRect(ti, PALETTE_SEL_TILE_RED);
-	} else if (HasBit(overlay, BLUEPRINT_PREVIEW_HIGHLIGHT_BIT)) {
+	} else if (HasBit(overlay, BLUEPRINT_PREVIEW_HIGHLIGHT_BIT) || HasBit(overlay, BLUEPRINT_PREVIEW_DECK_BIT)) {
 		DrawTileSelectionRect(ti, PALETTE_SEL_TILE_BLUE);
 	}
 

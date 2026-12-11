@@ -774,6 +774,7 @@ static void RebuildPastePreview()
 		for (uint y = 0; y < v.h; ++y) for (uint x = 0; x < v.w; ++x) highlight(v.offset.x + x, v.offset.y + y);
 	}
 	for (const BlueprintRoadStop &stop : bp.road_stops) highlight(stop.offset.x, stop.offset.y);
+	for (const BlueprintBridgeStation &st : bp.bridge_stations) mark(st.offset.x, st.offset.y, 1 << BLUEPRINT_PREVIEW_DECK_BIT);
 	for (const BlueprintDock &dock : bp.docks) {
 		TileIndexDiffC d = TileIndexDiffCByDiagDir(dock.dir);
 		highlight(dock.offset.x, dock.offset.y);
@@ -876,7 +877,9 @@ static void RecomputePasteBlocked(TileIndex origin)
 				uint16_t overlay = _paste_preview.tiles[static_cast<size_t>(y) * bp.width + x];
 				if (overlay == 0) continue;
 				TileIndexDiffC offset = {static_cast<int16_t>(x), static_cast<int16_t>(y)};
-				if (!tile_valid(offset) || BlueprintTileBlocked(target(offset), GB(overlay, 0, 6) != 0)) block(x, y);
+				/* A deck-only footprint does not touch the ground below the bridge. */
+				const auto ground_overlay = overlay & ~(1 << BLUEPRINT_PREVIEW_DECK_BIT);
+				if (!tile_valid(offset) || (ground_overlay != 0 && BlueprintTileBlocked(target(offset), GB(ground_overlay, 0, 6) != 0))) block(x, y);
 			}
 		}
 		return;
@@ -1122,6 +1125,7 @@ struct BlueprintSchematic {
 			mark(st.offset.x, st.offset.y, BlueprintPreviewCell::Station, platforms, platforms);
 		}
 		for (const BlueprintRoadStop &stop : bp.road_stops) mark(stop.offset.x, stop.offset.y, BlueprintPreviewCell::Station);
+		for (const BlueprintBridgeStation &st : bp.bridge_stations) mark(st.offset.x, st.offset.y, BlueprintPreviewCell::Station);
 		for (const BlueprintDock &dock : bp.docks) {
 			TileIndexDiffC d = TileIndexDiffCByDiagDir(dock.dir);
 			mark(dock.offset.x, dock.offset.y, BlueprintPreviewCell::Station);

@@ -33,5 +33,6 @@ add_test_files(
     train_decouple.cpp
     underground_conversion.cpp
     underground_reservations.cpp
+    underground_undo.cpp
     utf8.cpp
 )

@@ -218,6 +218,22 @@ inline void DeserialiseBlueprintItem(DeserialisationBuffer &buffer, BlueprintRoa
 	if (with_specs) buffer.Recv_generic_seq(settings, data.spec.grfid, data.spec.local_id);
 }
 
+inline void SerialiseBlueprintItem(BufferSerialisationRef buffer, const BlueprintBridgeStation &data)
+{
+	SerialiseBlueprintOffset(buffer, data.offset);
+	SerialiseBlueprintOffset(buffer, data.ramp);
+	SerialiseBlueprintOffset(buffer, data.other_end);
+	buffer.Send_generic_seq(data.type, data.station, data.spec.grfid, data.spec.local_id);
+}
+
+inline void DeserialiseBlueprintItem(DeserialisationBuffer &buffer, BlueprintBridgeStation &data, StringValidationSettings settings)
+{
+	DeserialiseBlueprintOffset(buffer, data.offset, settings);
+	DeserialiseBlueprintOffset(buffer, data.ramp, settings);
+	DeserialiseBlueprintOffset(buffer, data.other_end, settings);
+	buffer.Recv_generic_seq(settings, data.type, data.station, data.spec.grfid, data.spec.local_id);
+}
+
 inline void SerialiseBlueprintItem(BufferSerialisationRef buffer, const BlueprintDock &data)
 {
 	SerialiseBlueprintOffset(buffer, data.offset);
@@ -352,13 +368,14 @@ inline void DeserialiseBlueprintItem(DeserialisationBuffer &buffer, BlueprintAir
 
 inline void SerialiseBlueprint(BufferSerialisationRef buffer, const Blueprint &data)
 {
-	/* Keep the previous format when no road directions need to be stored. */
-	const bool with_road_directions = std::ranges::any_of(data.roads, [](const BlueprintRoad &road) {
+	/* Keep the previous formats for blueprints that do not need the new fields. */
+	const bool with_bridge_stations = !data.bridge_stations.empty();
+	const bool with_road_directions = with_bridge_stations || std::ranges::any_of(data.roads, [](const BlueprintRoad &road) {
 		return road.one_way.Any() || road.previous_one_way.has_value();
 	});
 	/* An impossible width distinguishes styled blueprints from legacy data,
 	 * including when several blueprints are nested in a slot set. */
-	buffer.Send_generic(static_cast<uint16_t>(UINT16_MAX - (with_road_directions ? 6 : 5))); // Version 10 or 9.
+	buffer.Send_generic(static_cast<uint16_t>(UINT16_MAX - (with_bridge_stations ? 7 : with_road_directions ? 6 : 5))); // Version 11, 10 or 9.
 	buffer.Send_generic_seq(data.width, data.height, data.name);
 	WriteBlueprintVector(buffer, data.rail_tracks);
 	WriteBlueprintVector(buffer, data.signals);
@@ -393,12 +410,14 @@ inline void SerialiseBlueprint(BufferSerialisationRef buffer, const Blueprint &d
 			SerialiseBlueprintOffset(buffer, ref.offset);
 		}
 	}
+	if (with_bridge_stations) WriteBlueprintVector(buffer, data.bridge_stations);
 }
 
 inline bool DeserialiseBlueprint(DeserialisationBuffer &buffer, Blueprint &data, StringValidationSettings settings)
 {
 	buffer.Recv_generic(data.width);
-	const bool with_road_directions = data.width == UINT16_MAX - 6;
+	const bool with_bridge_stations = data.width == UINT16_MAX - 7;
+	const bool with_road_directions = data.width == UINT16_MAX - 6 || with_bridge_stations;
 	const bool with_station_tracks = data.width == UINT16_MAX - 5 || with_road_directions;
 	const bool with_airport_spec = data.width == UINT16_MAX - 4 || with_station_tracks;
 	const bool with_airport_graphics = data.width == UINT16_MAX - 3 || with_airport_spec;
@@ -459,6 +478,8 @@ inline bool DeserialiseBlueprint(DeserialisationBuffer &buffer, Blueprint &data,
 		}
 		if (buffer.error) return false;
 	}
+	data.bridge_stations.clear();
+	if (with_bridge_stations && ok) ok = ReadBlueprintVector(buffer, data.bridge_stations, settings) && BlueprintBridgeStationOffsetsValid(data);
 	return ok && !buffer.error;
 }
 

@@ -1554,12 +1554,19 @@ CommandCost FindJoiningAirport(StationID existing_station, StationID station_to_
 	return FindJoiningBaseStation<Station>(existing_station, station_to_join, adjacent, ta, st, STR_ERROR_MUST_DEMOLISH_AIRPORT_FIRST, [](const Station *st) -> bool { return true; });
 }
 
-/** Explicitly joining a touching platform does not require distant joining. */
+static bool IsDeckStationTileOf(TileIndex tile, StationID station)
+{
+	const Station *rail = GetBridgePlatform(tile);
+	const Station *road = GetBridgeRoadStop(tile).st;
+	return (rail != nullptr && rail->index == station) || (road != nullptr && road->index == station);
+}
+
+/** Explicitly joining a touching rail platform or deck station does not require distant joining. */
 static bool HasRailStationInArea(TileArea ta, StationID station)
 {
 	ta.Expand(1);
 	for (TileIndex tile : ta) {
-		if (IsRailStationTile(tile) && GetStationIndex(tile) == station) return true;
+		if ((IsRailStationTile(tile) && GetStationIndex(tile) == station) || IsDeckStationTileOf(tile, station)) return true;
 	}
 	return false;
 }
@@ -1787,6 +1794,17 @@ void RemoveBridgeRoadStop(Station *st, TileIndex tile)
 	st->AfterStationTileSetChange(false, truck ? StationType::Truck : StationType::Bus);
 }
 
+/** Check a requested deck join without allowing distant joining when it is disabled. */
+static bool CanJoinBridgeStation(TileArea area, StationID station)
+{
+	if (station == StationID::Invalid() || station == NEW_STATION) return true;
+	if (!Station::IsValidID(station)) return false;
+	if (_settings_game.station.distant_join_stations) return true;
+	Station *nearby = nullptr;
+	GetStationAround(area, StationID::Invalid(), _current_company, &nearby, [&](const Station *st) { return st->index == station; });
+	return nearby != nullptr;
+}
+
 /**
  * Build or remove drive-through bus/truck stops on the deck of an existing road bridge.
  * The bridge keeps its tiles; the station owns only stop records addressed by deck tile.
@@ -1862,7 +1880,7 @@ CommandCost CmdBridgeRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t leng
 
 	const bool reuse = station_to_join != NEW_STATION;
 	if (!reuse) station_to_join = StationID::Invalid();
-	if (station_to_join != StationID::Invalid() && (!_settings_game.station.distant_join_stations || !Station::IsValidID(station_to_join))) return CMD_ERROR;
+	if (!CanJoinBridgeStation(area, station_to_join)) return CMD_ERROR;
 
 	Station *st = nullptr;
 	CommandCost ret = FindJoiningStation(existing, station_to_join, adjacent, area, &st, STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
@@ -2394,11 +2412,16 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		for (TileIndex part : area) {
 			auto [it, inserted] = _buried_tracks.try_emplace({level, part}, BuriedTrack{part, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid});
 			auto &rail = it->second;
+			const bool new_facility = rail.facility == UINT16_MAX;
 			const uint dx = TileX(part) - TileX(area.tile), dy = TileY(part) - TileY(area.tile);
 			const uint offset = axis == Axis::X ? dy * length + dx : dx * length + dy;
 			rail.style = (index << 8) | (layouts[offset] & ~1u);
 			rail.facility = facility->index.base();
 			if (!waypoint) rail.label = label;
+			if (new_facility) {
+				const RailType rt = waypoint ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) : requested_type;
+				RecordBlueprintUndoBuriedRailStation(part, level, waypoint, axis, rt, facility->index, INVALID_TRACK, inserted);
+			}
 			MarkTileDirtyByTile(part);
 			YapfNotifyTrackLayoutChange(part, AxisToTrack(axis));
 		}
@@ -2481,6 +2504,8 @@ static CommandCost BuildBuriedDiagonalFacility(DoCommandFlags flags, TileIndex s
 			auto &rail = _buried_tracks.at({level, p.tile});
 			rail.facility = st->index.base();
 			rail.platform_bits |= TrackToTrackBits(p.GetTrack());
+			const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
+			RecordBlueprintUndoBuriedRailStation(p.tile, level, false, Axis::X, rt, st->index, p.GetTrack(), false);
 			st->train_station.Add(p.tile);
 			DirtyBuriedPlatformPiece(p.tile, p.GetTrack());
 		}
@@ -2754,7 +2779,7 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 				}
 			}
 		}
-		if (join != StationID::Invalid() && join != NEW_STATION && (!_settings_game.station.distant_join_stations || !Station::IsValidID(join))) return CMD_ERROR;
+		if (!CanJoinBridgeStation(area, join)) return CMD_ERROR;
 		st = nullptr;
 		CommandCost ret = FindJoiningStation(existing, join, adjacent, area, &st);
 		if (ret.Failed()) return ret;
@@ -3808,7 +3833,20 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 
 	TileArea roadstop_area(tile, width, length);
 
-	if (distant_join && (!_settings_game.station.distant_join_stations || !Station::IsValidID(station_to_join))) return CMD_ERROR;
+	if (distant_join) {
+		if (!Station::IsValidID(station_to_join)) return CMD_ERROR;
+		if (!_settings_game.station.distant_join_stations) {
+			TileArea nearby = roadstop_area;
+			nearby.Expand(1);
+			bool touching_deck = false;
+			for (TileIndex part : nearby) {
+				if (!IsDeckStationTileOf(part, station_to_join)) continue;
+				touching_deck = true;
+				break;
+			}
+			if (!touching_deck) return CMD_ERROR;
+		}
+	}
 
 	/* Trams only have drive through stops */
 	if (!is_drive_through && RoadTypeIsTram(rt)) return CMD_ERROR;

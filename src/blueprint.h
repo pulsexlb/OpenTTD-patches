@@ -228,6 +228,16 @@ struct BlueprintRoadStop {
 	BlueprintSpecRef spec{}; ///< NewGRF stop or road waypoint style.
 };
 
+/** One station tile on a bridge deck, independent of any facility on the ground below. */
+struct BlueprintBridgeStation {
+	TileIndexDiffC offset;    ///< Deck tile relative to the blueprint origin.
+	TileIndexDiffC ramp;      ///< Northern ramp of the supporting bridge.
+	TileIndexDiffC other_end; ///< Southern ramp of the supporting bridge.
+	StationType type;         ///< Rail, bus or truck.
+	StationID station;        ///< Original station group, or the built station in an undo record.
+	BlueprintSpecRef spec{};  ///< Stable NewGRF platform or stop style.
+};
+
 /** A dock (anchored at its land part). */
 struct BlueprintDock {
 	TileIndexDiffC offset; ///< Tile offset of the land part.
@@ -283,6 +293,7 @@ struct Blueprint {
 	std::vector<BlueprintShipDepot> ship_depots;
 	std::vector<BlueprintStationTile> station_tiles;
 	std::vector<BlueprintRoadStop> road_stops;
+	std::vector<BlueprintBridgeStation> bridge_stations;
 	std::vector<BlueprintDock> docks;
 	std::vector<BlueprintBuoy> buoys;
 	std::vector<BlueprintAirport> airports;
@@ -408,6 +419,7 @@ struct BlueprintUndoRecord {
 };
 
 Blueprint &GetBlueprint(uint slot);
+bool BlueprintBridgeStationOffsetsValid(const Blueprint &blueprint);
 uint CopyAreaToBlueprint(TileArea area, Blueprint &blueprint);
 void ClearBlueprintUndoStack();
 const BlueprintUndoRecord *GetBlueprintUndoRecord();
@@ -447,6 +459,9 @@ void RecordBlueprintUndoAirport(TileIndex tile, uint8_t type, uint8_t layout, ui
 void RecordBlueprintUndoCustomAirportTile(TileIndex tile, AirType air_type);
 void RecordBlueprintUndoStationTile(TileIndex tile, bool is_waypoint, Axis axis, RailType railtype, Track diagonal_track = INVALID_TRACK);
 void RecordBlueprintUndoRoadStop(TileIndex tile, StationType type, bool drive_through, DiagDirection dir, Axis axis);
+void RecordBlueprintUndoBuriedRailStation(TileIndex tile, int16_t level, bool is_waypoint, Axis axis, RailType railtype, StationID station, Track diagonal_track, bool built_track);
+void RecordBlueprintUndoBuriedRoad(TileIndex tile, int16_t level, RoadType roadtype, RoadBits added, DisallowedRoadDirections old_one_way, DisallowedRoadDirections one_way);
+void RecordBlueprintUndoBuriedRoadStop(TileIndex tile, int16_t level, RoadStopType type, bool drive_through, DiagDirection dir, RoadType roadtype, StationID station);
 void RecordBlueprintUndoTerraform(TileIndex corner, uint8_t height_before);
 std::vector<BlueprintStationRect> GroupStationTiles(const Blueprint &blueprint);
 std::optional<uint8_t> ResolveBlueprintSignalStyle(const BlueprintSpecRef &spec);
