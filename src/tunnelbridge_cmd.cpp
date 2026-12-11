@@ -1515,6 +1515,7 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 			rail->second.portal_mouth = true;
 			RecordBlueprintUndoPortal(tile, level);
 			MarkTileDirtyByTile(tile);
+			if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
 		}
 		return cost;
 	}
@@ -1529,6 +1530,7 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 		RecordBlueprintUndoPortal(tile, INT16_MIN);
 		NotifyBuriedTrackLayoutChange();
 		MarkTileDirtyByTile(tile);
+		if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
 	}
 	clear.AddCost(_price[Price::BuildTunnel] + RailBuildCost(rt));
 	return clear;

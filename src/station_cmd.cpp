@@ -99,7 +99,6 @@ extern CommandCost RemoveAirport(TileIndex tile, DoCommandFlags flags);
 
 #include "safeguards.h"
 
-static StationSpec::TileFlags GetStationTileFlags(StationGfx gfx, const StationSpec *statspec);
 
 bool _town_noise_no_update = false;
 
@@ -1633,7 +1632,7 @@ static void RestoreTrainReservation(Train *v)
  * @param statspec Station spec of station tile.
  * @return Tile flags to apply.
  */
-static StationSpec::TileFlags GetStationTileFlags(StationGfx gfx, const StationSpec *statspec)
+StationSpec::TileFlags GetStationTileFlags(StationGfx gfx, const StationSpec *statspec)
 {
 	/* Default stations do not draw pylons under roofs (gfx >= 4) */
 	if (statspec == nullptr || gfx >= statspec->tileflags.size()) return gfx < 4 ? StationSpec::TileFlag::Pylons : StationSpec::TileFlags{};
@@ -2085,6 +2084,7 @@ CommandCost CmdRemoveBuriedFacility(DoCommandFlags flags, TileIndex tile, int16_
 		for (const auto &[id, removed] : affected) RemoveBuriedFacility(flags, BaseStation::Get(id), level, removed, keep_rail);
 		NotifyBuriedTrackLayoutChange();
 		MarkAllViewportMapLandscapesDirty();
+		if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
 	}
 	return cost;
 }
@@ -2436,6 +2436,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		}
 		facility->UpdateVirtCoord();
 		MarkAllViewportMapLandscapesDirty();
+		if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
 	}
 	cost.AddCost((_price[Price::BuildStationRail] + _price[Price::BuildStationRailLength]) * area.w * area.h);
 	return cost;

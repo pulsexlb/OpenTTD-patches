@@ -3523,6 +3523,8 @@ static CommandCost ConvertRailArea(DoCommandFlags flags, TileIndex tile, TileInd
 		if (changed_layered_rail) {
 			NotifyBuriedTrackLayoutChange();
 			MarkAllViewportMapLandscapesDirty();
+			/* Changing electrification can move supports on adjacent tiles. */
+			if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
 		}
 		/* Railtype changed, update trains as when entering different track */
 		for (Train *v : affected_trains) {
@@ -3863,6 +3865,8 @@ static CommandCost ConvertRailStretch(DoCommandFlags flags, TileIndex end_tile, 
 		if (changed_layered_rail) {
 			NotifyBuriedTrackLayoutChange();
 			MarkAllViewportMapLandscapesDirty();
+			/* Changing electrification can move supports on adjacent tiles. */
+			if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
 		}
 		/* Railtype changed, update trains as when entering different track */
 		for (Train *v : affected_trains) {
@@ -5791,6 +5795,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 			AddSortableSpriteToDraw(sprite, custom.sprite != 0 ? custom.pal : PAL_NONE, x, y, ti->z + GetPartialPixelZ(x & 15,y & 15,ti->tileh), {{},{1,1,10},{}});
 		}
 	}
+	DrawBuriedRailCatenary(ti, track, pieces, rt);
 	if (rti->UsesOverlay()) {
 		DrawTrackBitsOverlay(ti, pieces, rti, RailGroundType::Barren, false, Corner::Invalid, Corner::Invalid, true);
 		return;

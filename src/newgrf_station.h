@@ -226,6 +226,7 @@ static const StationClass::GlobalID STATION_CLASS_LABEL_DEFAULT{"DFLT"}; ///< Cl
 static const StationClass::GlobalID STATION_CLASS_LABEL_WAYPOINT{"WAYP"}; ///< Class label for default rail waypoints.
 
 const StationSpec *GetStationSpec(TileIndex t);
+StationSpec::TileFlags GetStationTileFlags(StationGfx gfx, const StationSpec *statspec);
 
 /**
  * Get the station layout key for a given station layout size.
