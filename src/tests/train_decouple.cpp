@@ -8736,6 +8736,24 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans fro
 		CHECK(plan.back().entry_level == levels[i]);
 		CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[1 - i]).empty());
 	}
+	/* A through order cannot cross either face of a depot. A direct order
+	 * may enter only through the door, independently on both layers. */
+	for (size_t i = 0; i < facing.size(); ++i) {
+		_buried_tracks.erase({levels[i], steps[i]});
+		const auto middle = add_waypoint(steps[i], levels[i], 1);
+		auto &rail = _buried_tracks.at({levels[i], steps[i]});
+		for (const auto door : facing) {
+			rail.style = (to_underlying(door) << 1) | 1;
+			slow->current_order.MakeGoToWaypoint(targets[i]);
+			CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[i]).empty());
+			slow->current_order.MakeGoToWaypoint(middle);
+			const auto direct = PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[i]);
+			CHECK(direct.size() == (door == facing[i] ? 0 : 2));
+		}
+		rail.facility = UINT16_MAX;
+		rail.style = 0;
+		slow->current_order.MakeGoToWaypoint(targets[i]);
+	}
 	_buried_tracks.at({levels[1], steps[1]}).one_way = TRACK_BIT_X;
 	_buried_tracks.at({levels[1], steps[1]}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
 	CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[1]).empty());
@@ -9023,7 +9041,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 		auto &rail = _buried_tracks.emplace(std::pair{level, here}, BuriedTrack{here, level, label, static_cast<uint8_t>(TRACK_BIT_X), _current_company.base()}).first->second;
 		if (here == tile) {
 			rail.facility = depot->index.base();
-			rail.style = 5;
+			rail.style = (to_underlying(DiagDirection::NE) << 1) | 1;
 		}
 		approach.push_back({here, TRACKDIR_X_SW, level, level});
 	}
@@ -9045,6 +9063,29 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 		part->flags.Set(VehicleRailFlag::OnBuriedTrack);
 	}
 	const int centre = slow->x_pos;
+	if (!adjacent) {
+		const int restored = GENERATE(0, 1, 2);
+		if (restored == 1) // Cannot exit through the back wall.
+		{
+			slow->x_pos = centre + TILE_SIZE / 2 - 1;
+			slow->cur_speed = 20;
+			CHECK_FALSE(TrainController(slow, nullptr, false));
+			CHECK(slow->x_pos == centre + TILE_SIZE / 2 - 1);
+			CHECK(slow->cur_speed == 0);
+			return;
+		}
+		if (restored == 2) // Cannot enter from the back.
+		{
+			_buried_tracks.at({level, tile}).style = (to_underlying(DiagDirection::SW) << 1) | 1;
+			slow->x_pos = centre - TILE_SIZE / 2 - 1;
+			slow->tile = mouth;
+			slow->cur_speed = 20;
+			CHECK_FALSE(TrainController(slow, nullptr, false));
+			CHECK(slow->x_pos == centre - TILE_SIZE / 2 - 1);
+			CHECK(slow->cur_speed == 0);
+			return;
+		}
+	}
 	slow->x_pos--;
 	const int spacing = slow->CalcNextVehicleOffset();
 	tail->x_pos = slow->x_pos - spacing;

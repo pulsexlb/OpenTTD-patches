@@ -13598,6 +13598,16 @@ static void EnterBuriedWorkshop(Train &part, TileIndex tile)
 	InvalidateVehicleDepotWindow(&part);
 }
 
+/** A saved reservation may still run through a workshop. Only the moving
+ * front tests the door, so a tail already committed to a crossing can clear. */
+static bool CanCrossBuriedDepotDoor(const UndergroundRouteStep &step, bool entering)
+{
+	const auto rail = _buried_tracks.find({step.entry_level, step.tile});
+	if (rail == _buried_tracks.end() || rail->second.facility == UINT16_MAX || !(rail->second.style & 1)) return true;
+	const auto travel = TrackdirToExitdir(step.direction);
+	return (rail->second.style >> 1) == to_underlying(entering ? ReverseDiagDir(travel) : travel);
+}
+
 static void TryEnterBuriedWorkshop(Train &train, Train &part, const Train *prev)
 {
 	const auto tile = TileVirtXY(part.x_pos, part.y_pos);
@@ -13611,7 +13621,8 @@ static void TryEnterBuriedWorkshop(Train &train, Train &part, const Train *prev)
 	}
 	const int16_t level = part.z_pos / int(TILE_HEIGHT);
 	if (!IsScheduledBuriedDepotStop(train, tile, level) ||
-			!HasBuriedDepotApproach(train, tile, level, train.current_order.IsType(OT_GOTO_DEPOT))) return;
+			!HasBuriedDepotApproach(train, tile, level, train.current_order.IsType(OT_GOTO_DEPOT)) ||
+			(_buried_tracks.at({level, tile}).style >> 1) != to_underlying(ReverseDiagDir(TrackdirToExitdir(part.GetVehicleTrackdir())))) return;
 	if (train.current_order.IsType(OT_GOTO_WAYPOINT) &&
 			!train.current_order.ShouldStopAtStation(&train, train.current_order.GetDestination().ToStationID(), true)) return;
 	/* Keep the native approach until the moving rear crosses the mouth.
@@ -14105,6 +14116,10 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						const auto next = std::next(piece);
 						const bool crossed = gp.new_tile != here && next != path.begin() + it->second.end &&
 								next->tile == gp.new_tile && next->Continues(*piece);
+						if (crossed && v->IsMovingFront() && (!CanCrossBuriedDepotDoor(*piece, false) || !CanCrossBuriedDepotDoor(*next, true))) {
+							consist->cur_speed = consist->subspeed = 0;
+							return false;
+						}
 						if (gp.new_tile != here && !crossed && !IsBuriedPortalExit(*piece)) {
 							consist->cur_speed = consist->subspeed = 0;
 							return false;

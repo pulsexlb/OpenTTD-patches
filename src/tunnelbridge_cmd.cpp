@@ -2327,6 +2327,8 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 	if (portal == _unfinished_portals.end() && origin_rail == _buried_tracks.end()) return result;
 	const DiagDirection dir = from == nullptr ? GetInclinedSlopeDirection(GetTileSlope(entrance)) : TrackdirToExitdir(from->direction);
 	if (dir == DiagDirection::Invalid) return result;
+	if (origin_rail != _buried_tracks.end() && origin_rail->second.facility != UINT16_MAX &&
+			(origin_rail->second.style & 1) && (origin_rail->second.style >> 1) != to_underlying(dir)) return result;
 	const Owner owner = portal != _unfinished_portals.end() ? GetTileOwner(portal->first) : Owner{origin_rail->second.owner};
 	if (train != nullptr && !IsInfraUsageAllowed(VehicleType::Train, train->owner, owner)) return result;
 	const uint32_t label = portal != _unfinished_portals.end() ? portal->second : origin_rail->second.label;
@@ -2471,13 +2473,16 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 			const TileIndex next_tile = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(exit));
 			const auto &current = *physical;
 			const int next_level = current.exit_level;
+			/* The back wall is closed even when the next tile carries matching rail.
+			 * Check before exposing the step to incoming and outgoing searches. */
+			const bool depot = rail.facility != UINT16_MAX && (rail.style & 1);
+			if (depot && ((rail.style >> 1) != to_underlying(ReverseDiagDir(exit)) || level != next_level)) continue;
 			if (visit != nullptr && !(*visit)(current)) return result;
 			if (allow_step != nullptr && !(*allow_step)(current)) continue;
 			const auto cost = node.cost + YAPF_TILE_LENGTH + *penalty;
 			/* Price workshops during the same directed search as outlets. Only
 			 * compatible, signal-permitted rail reaches this point. */
-			if (workshop != nullptr && cost < workshop->best_length && rail.facility != UINT16_MAX && (rail.style & 1) &&
-					current.entry_level == current.exit_level) {
+			if (workshop != nullptr && cost < workshop->best_length && depot) {
 				const auto *wp = FindLegacyBuriedRailDepot(tile, current.entry_level);
 				if (wp != nullptr && wp->owner.base() == rail.owner && IsInfraUsageAllowed(VehicleType::Train, train->owner, wp->owner)) {
 					if (const auto *d = GetBuriedDepot(*wp)) {
@@ -2499,15 +2504,13 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 				if (from == nullptr) route->push_back({entrance, DiagDirToDiagTrackdir(dir), int16_t(GetTileZ(entrance)), int16_t(GetTileZ(entrance))});
 				std::reverse(route->begin(), route->end());
 			};
-			/* A depot door terminates this branch. Keep the cheapest facing
-			 * workshop using the normal direction, layer and signal costs. */
-			if (seek_workshop && rail.facility != UINT16_MAX && (rail.style & 1)) {
+			/* Only a destination may consume this terminal step. Never enqueue
+			 * its successor, including for a station or portal beyond the depot. */
+			if (depot) {
+				if ((!seek_workshop && station.base() != rail.facility) || cost >= best_facility_cost ||
+						(seek_workshop && from != nullptr && tile == from->tile && level == from->entry_level)) continue;
 				const auto *wp = FindLegacyBuriedRailDepot(tile, current.entry_level);
-				if (wp == nullptr || (rail.style >> 1) != to_underlying(ReverseDiagDir(exit)) ||
-						current.entry_level != current.exit_level || wp->owner.base() != rail.owner ||
-						(from != nullptr && tile == from->tile && level == from->entry_level) ||
-						cost >= best_facility_cost) continue;
-				save_facility_route();
+				if (wp != nullptr && wp->owner.base() == rail.owner) save_facility_route();
 				continue;
 			}
 			if (goal != nullptr && current.tile == goal->tile && current.direction == goal->direction &&
