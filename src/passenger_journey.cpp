@@ -34,6 +34,75 @@
 
 static constexpr uint PASSENGER_BOARDING_CIRCUITS = 2;
 
+#if defined(__SIZEOF_INT128__)
+using FareWide = unsigned __int128;
+#else
+/**
+ * Software stand-in for the 128 bit unsigned integer MSVC lacks. Only the
+ * arithmetic the fare formulas need is provided.
+ */
+struct FareWideSoftware {
+	uint64_t lo = 0; ///< Least significant 64 bits.
+	uint64_t hi = 0; ///< Most significant 64 bits.
+
+	constexpr FareWideSoftware(uint64_t value = 0) : lo(value) {} // NOLINT: implicit conversion is intended, so that literals can be used.
+	constexpr FareWideSoftware(uint64_t lo, uint64_t hi) : lo(lo), hi(hi) {}
+
+	constexpr explicit operator uint64_t() const { return this->lo; }
+
+	constexpr FareWideSoftware operator+(const FareWideSoftware &other) const
+	{
+		const uint64_t lo = this->lo + other.lo;
+		return FareWideSoftware{lo, this->hi + other.hi + (lo < this->lo)};
+	}
+
+	constexpr FareWideSoftware operator-(const FareWideSoftware &other) const
+	{
+		const uint64_t lo = this->lo - other.lo;
+		return FareWideSoftware{lo, this->hi - other.hi - (lo > this->lo)};
+	}
+
+	constexpr FareWideSoftware operator*(const FareWideSoftware &other) const
+	{
+		const uint64_t al = uint32_t(this->lo), ah = this->lo >> 32;
+		const uint64_t bl = uint32_t(other.lo), bh = other.lo >> 32;
+		const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh;
+		const uint64_t mid = lh + (ll >> 32);
+		const uint64_t upper = (mid & 0xFFFFFFFFU) + hl;
+		const uint64_t lo = (upper << 32) | (ll & 0xFFFFFFFFU);
+		const uint64_t hi = hh + (mid >> 32) + (upper >> 32) + this->hi * other.lo + this->lo * other.hi;
+		return FareWideSoftware{lo, hi};
+	}
+
+	constexpr FareWideSoftware operator/(const FareWideSoftware &other) const
+	{
+		/* Long division, one bit at a time, so that it also works for divisors of more than 64 bits. */
+		FareWideSoftware remainder{0, 0}, quotient{0, 0};
+		for (int bit = 127; bit >= 0; bit--) {
+			remainder = FareWideSoftware{remainder.lo << 1, (remainder.hi << 1) | (remainder.lo >> 63)};
+			if (bit >= 64 ? (this->hi >> (bit - 64)) & 1 : (this->lo >> bit) & 1) remainder.lo |= 1;
+			if (remainder < other) continue;
+			remainder = remainder - other;
+			if (bit >= 64) {
+				quotient.hi |= uint64_t(1) << (bit - 64);
+			} else {
+				quotient.lo |= uint64_t(1) << bit;
+			}
+		}
+		return quotient;
+	}
+
+	constexpr bool operator<(const FareWideSoftware &other) const
+	{
+		return this->hi < other.hi || (this->hi == other.hi && this->lo < other.lo);
+	}
+
+	constexpr bool operator>(const FareWideSoftware &other) const { return other < *this; }
+};
+
+using FareWide = FareWideSoftware;
+#endif
+
 uint PassengerFareDistance(const Station &from, const Station &to)
 {
 	uint external1 = 0, external2 = 0;
@@ -70,10 +139,10 @@ uint64_t PassengerTariff::Price(uint distance, uint64_t travel_time, uint aging_
 	if (per_tile == 0 || distance == 0) return 0;
 	const uint64_t time = std::max<uint64_t>(1, travel_time);
 	const uint64_t period = std::max(1U, aging_period);
-	const __uint128_t num = __uint128_t(per_tile) * _economy.inflation_payment * distance * distance * REFERENCE_TICKS_PER_TILE * period;
-	const __uint128_t den = __uint128_t(65536ULL) * time * CARGO_AGING_TICKS;
-	const __uint128_t cents = (num + den / 2) / den;
-	constexpr __uint128_t MAX_CENTS = __uint128_t(INT32_MAX) * 100U;
+	const FareWide num = FareWide(per_tile) * _economy.inflation_payment * distance * distance * REFERENCE_TICKS_PER_TILE * period;
+	const FareWide den = FareWide(65536ULL) * time * CARGO_AGING_TICKS;
+	const FareWide cents = (num + den / 2) / den;
+	constexpr FareWide MAX_CENTS = FareWide(INT32_MAX) * 100U;
 	return static_cast<uint64_t>(std::min(cents, MAX_CENTS));
 }
 
@@ -83,7 +152,7 @@ int32_t ApplyPassengerFareLatePenalty(int32_t locked_fare, int64_t late_ticks, u
 	if (locked_fare <= 0 || late_ticks <= 0 || factor == 0) return locked_fare;
 	const uint64_t period = std::max(1U, aging_period);
 	const uint64_t rate = _settings_game.economy.cargo_aging_rate;
-	const __uint128_t late_periods = (__uint128_t(late_ticks) * factor * rate) / (__uint128_t(period) * 100U);
+	const FareWide late_periods = (FareWide(late_ticks) * factor * rate) / (FareWide(period) * 100U);
 	int periods1 = 0;
 	int periods2 = 24;
 	if (const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS); pax != INVALID_CARGO) {
@@ -92,11 +161,14 @@ int32_t ApplyPassengerFareLatePenalty(int32_t locked_fare, int64_t late_ticks, u
 			periods2 = cs->transit_periods[1];
 		}
 	}
-	const __uint128_t over1 = late_periods > static_cast<uint64_t>(periods1) ? late_periods - periods1 : 0;
-	const __uint128_t over2 = over1 > static_cast<uint64_t>(periods2) ? over1 - periods2 : 0;
-	const __uint128_t deduction = (__uint128_t(locked_fare) * (over1 + over2)) / 255U;
-	const __int128 net = __int128(locked_fare) - __int128(std::min<__uint128_t>(deduction, __uint128_t(INT32_MAX) * 2U));
-	return static_cast<int32_t>(std::clamp<__int128>(net, INT32_MIN, INT32_MAX));
+	const FareWide over1 = late_periods > static_cast<uint64_t>(periods1) ? late_periods - static_cast<uint64_t>(periods1) : FareWide(0);
+	const FareWide over2 = over1 > static_cast<uint64_t>(periods2) ? over1 - static_cast<uint64_t>(periods2) : FareWide(0);
+	const FareWide deduction = (FareWide(locked_fare) * (over1 + over2)) / 255U;
+	/* The capped deduction is at most 2^33, so the remainder fits in 64 bits. */
+	constexpr uint64_t MAX_DEDUCTION = uint64_t(INT32_MAX) * 2U;
+	const uint64_t deducted = static_cast<uint64_t>(std::min(deduction, FareWide(MAX_DEDUCTION)));
+	const int64_t net = int64_t(locked_fare) - int64_t(deducted);
+	return static_cast<int32_t>(std::clamp<int64_t>(net, INT32_MIN, INT32_MAX));
 }
 
 static int32_t ReferenceFare(uint distance, const PassengerTariff &company = {}, uint aging_period = CARGO_AGING_TICKS)

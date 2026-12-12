@@ -5532,7 +5532,20 @@ struct ClientRoute {
 };
 
 /* Set on the game thread, read by the drawing thread; the shared pointer keeps a drawn route alive. */
-static std::atomic<std::shared_ptr<const ClientRoute>> _vp_client_route{nullptr};
+static std::mutex _vp_client_route_lock;
+static std::shared_ptr<const ClientRoute> _vp_client_route;
+
+static std::shared_ptr<const ClientRoute> GetViewportClientRoute()
+{
+	std::lock_guard<std::mutex> lock(_vp_client_route_lock);
+	return _vp_client_route;
+}
+
+static void StoreViewportClientRoute(std::shared_ptr<const ClientRoute> route)
+{
+	std::lock_guard<std::mutex> lock(_vp_client_route_lock);
+	_vp_client_route = std::move(route);
+}
 
 /** Pixel width and height of a label box, in the unscaled coordinates the vehicle route steps use. */
 static Point GetClientRouteLabelSize(const ClientRouteLabel &label)
@@ -5598,7 +5611,7 @@ static void DrawClientRouteLabel(const Viewport * const vp, ViewportDrawerDynami
 /** Draw the stops as ViewportRouteOverlay::DrawVehicleRoutePath() draws a vehicle's orders. */
 static void ViewportDrawClientRoute(const Viewport *vp, ViewportDrawerDynamic *vdd)
 {
-	std::shared_ptr<const ClientRoute> route = _vp_client_route.load(std::memory_order_acquire);
+	std::shared_ptr<const ClientRoute> route = GetViewportClientRoute();
 	if (route == nullptr) return;
 
 	DrawPixelInfo dpi_for_text = vdd->MakeDPIForText();
@@ -5629,7 +5642,7 @@ static void ViewportDrawClientRoute(const Viewport *vp, ViewportDrawerDynamic *v
 
 static void ViewportDrawClientRouteLabels(const Viewport * const vp)
 {
-	std::shared_ptr<const ClientRoute> route = _vp_client_route.load(std::memory_order_acquire);
+	std::shared_ptr<const ClientRoute> route = GetViewportClientRoute();
 	if (route == nullptr) return;
 	for (const auto &label : route->labels) DrawClientRouteLabel(vp, _vdd.get(), label);
 }
@@ -5672,13 +5685,13 @@ void SetViewportClientRoute(const std::vector<StationID> &stations, const std::v
 		const auto found = label_colours.find(stations[i]);
 		route->lines.push_back({from, to, found != label_colours.end() ? found->second : colour});
 	}
-	_vp_client_route.store(std::move(route), std::memory_order_release);
+	StoreViewportClientRoute(std::move(route));
 }
 
 /** Remove the route set by SetViewportClientRoute(). */
 void RemoveViewportClientRoute()
 {
-	_vp_client_route.exchange(nullptr);
+	StoreViewportClientRoute(nullptr);
 	MarkWholeScreenDirty();
 }
 
