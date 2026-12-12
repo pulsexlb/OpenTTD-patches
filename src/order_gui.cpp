@@ -28,6 +28,7 @@
 #include "station_base.h"
 #include "bridge_map.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
 #include "external_city.h"
 #include "depot_map.h"
 #include "roadveh_transport.h"
@@ -3111,7 +3112,7 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 			VehicleType dvt = v != nullptr ? v->type : VehicleType::Train;
 			if (v == nullptr) {
 				const Depot *dep = Depot::GetIfValid(order->GetDestination().ToDepotID());
-				if (dep != nullptr) {
+				if (dep != nullptr && !dep->IsBuried()) {
 					TileIndex dt = dep->xy;
 					if (IsHangarTile(dt))               dvt = VehicleType::Aircraft;
 					else if (IsShipDepotTile(dt))       dvt = VehicleType::Ship;
@@ -3779,6 +3780,17 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 	}
 }
 
+static bool MakeBuriedDepotOrder(Order &order, StationID id)
+{
+	const auto *wp = Waypoint::GetIfValid(id);
+	const auto *depot = wp == nullptr ? nullptr : GetBuriedDepot(*wp);
+	if (depot == nullptr) return false;
+	order.MakeGoToDepot(depot->index, {OrderDepotTypeFlag::PartOfOrders},
+			(_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) ? ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS : ONSF_STOP_EVERYWHERE);
+	if (_ctrl_pressed) order.SetDepotOrderType({OrderDepotTypeFlag::PartOfOrders, OrderDepotTypeFlag::Service});
+	return true;
+}
+
 /**
  * Get the order command a vehicle can do in a given tile.
  * @param v Vehicle involved.
@@ -3815,6 +3827,7 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
 				const StationID id{it->second.facility};
 				if (!IsInfraUsageAllowed(v->type, v->owner, BaseStation::Get(id)->owner)) return order;
+				if (MakeBuriedDepotOrder(order, id)) return order;
 				if (Waypoint::IsValidID(id)) return MakeRailWaypointOrder(id);
 				order.MakeGoToStation(id);
 				if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
@@ -3953,6 +3966,7 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 		auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 		if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
 			const StationID id{it->second.facility};
+			if (MakeBuriedDepotOrder(order, id)) return order;
 			if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
 			else {
 				order.MakeGoToStation(id);

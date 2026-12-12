@@ -1213,7 +1213,12 @@ struct BuildRailToolbarWindow : Window {
 				break;
 
 			case WID_RAT_BUILD_DEPOT:
-				Command<Commands::BuildRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, CommandCallback::RailDepot, tile, _cur_railtype, _build_depot_direction);
+				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+					Command<Commands::BuildBuriedRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, CommandCallback::PlaySound_CONSTRUCTION_RAIL,
+							tile, int16_t(_rail_slice_level), _cur_railtype, _build_depot_direction);
+				} else {
+					Command<Commands::BuildRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, CommandCallback::RailDepot, tile, _cur_railtype, _build_depot_direction);
+				}
 				break;
 
 			case WID_RAT_BUILD_WAYPOINT:

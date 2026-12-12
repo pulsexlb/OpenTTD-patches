@@ -11,6 +11,7 @@
 #include "../debug.h"
 #include "../vehicle_func.h"
 #include "../train.h"
+#include "../buried_rail_depot.h"
 #include "../train_cmd.h"
 #include "../roadveh.h"
 #include "../underground_road.h"
@@ -632,6 +633,14 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 	SCOPE_INFO_FMT([&si_v], "AfterLoadVehiclesPhase1: {}", VehicleInfoDumper(si_v));
 	for (Vehicle *v : Vehicle::Iterate()) {
 		si_v = v;
+		if (part_of_load && v->type == VehicleType::Train) {
+			auto *train = Train::From(v);
+			if (train->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
+				if (SlXvIsFeatureMissing(XSLFI_BURIED_DEPOT_SHELTER) || GetShelteredBuriedRailDepot(*train) == nullptr) {
+					SlErrorCorrupt("Invalid sheltered underground depot vehicle");
+				}
+			}
+		}
 		/* Reinstate the previous pointer */
 		if (v->Next() != nullptr) {
 			v->Next()->previous = v;

@@ -814,7 +814,7 @@ public:
 
 /** Follow layered rail as separate arcs to each usable surface continuation. */
 template <class Tpf>
-static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bool prefer_ordered_facilities)
+static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bool prefer_ordered_facilities, FindDepotData *workshop = nullptr)
 {
 	const Train *v = pf.GetVehicle();
 	const Trackdir td = old_node.GetLastTrackdir();
@@ -825,7 +825,7 @@ static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bo
 	std::map<TileIndex, UndergroundPathSignal> exit_signals;
 	const auto network = FindUndergroundConnectionsWithSignals(entrance, INVALID_TILE, nullptr, v,
 			{old_node.last_non_reserve_through_signal_tile, old_node.last_non_reserve_through_signal_td,
-					old_node.last_non_reserve_through_signal_level}, &exit_signals);
+					old_node.last_non_reserve_through_signal_level}, &exit_signals, workshop);
 	const auto preferred = prefer_ordered_facilities ? PreferredUndergroundExits(v, entrance, network) : std::vector<TileIndex>{};
 	for (const auto &[exit, distance] : network.exits) {
 		if (!preferred.empty() && std::ranges::find(preferred, exit) == preferred.end()) continue;
@@ -862,6 +862,7 @@ protected:
 
 private:
 	std::optional<UndergroundPathSignal> buried_exit_origin;
+	FindDepotData best_workshop;
 
 public:
 	/* Depot discovery is independent of the current order. */
@@ -906,7 +907,17 @@ public:
 		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
 			Yapf().AddMultipleNodes(&old_node, follower);
 		} else if (this->CanExpandUnderground()) {
-			ExpandUndergroundRailEdges(Yapf(), old_node, false);
+			FindDepotData workshop;
+			ExpandUndergroundRailEdges(Yapf(), old_node, false, &workshop);
+			if (workshop.best_length == UINT_MAX) return;
+			/* Include the entry mouth once, just as for a through arc. */
+			const int64_t total = int64_t{old_node.cost} + YAPF_TILE_LENGTH + workshop.best_length;
+			if (total >= this->best_workshop.best_length || total > INT_MAX) return;
+			const Node *origin = &old_node;
+			while (origin->parent != nullptr) origin = origin->parent;
+			this->best_workshop = workshop;
+			this->best_workshop.best_length = static_cast<uint>(total);
+			this->best_workshop.reverse = origin->cost != 0;
 		}
 	}
 
@@ -943,7 +954,7 @@ public:
 			Tpf pf2;
 			pf2.DisableCache(true);
 			FindDepotData result2 = pf2.FindNearestDepotTwoWay(v, t1, td1, t2, td2, max_penalty, reverse_penalty);
-			if (result1.tile != result2.tile || (result1.reverse != result2.reverse)) {
+			if (result1.tile != result2.tile || result1.buried_depot != result2.buried_depot || result1.reverse != result2.reverse) {
 				Debug(desync, 0, "CACHE ERROR: FindNearestDepotTwoWay() = [{}, {}]",
 						result1.tile != INVALID_TILE ? "T" : "F",
 						result2.tile != INVALID_TILE ? "T" : "F");
@@ -963,9 +974,14 @@ public:
 		Yapf().SetMaxCost(max_penalty);
 
 		/* find the best path */
-		if (!Yapf().FindPath(v)) return FindDepotData();
+		const bool found_surface = Yapf().FindPath(v);
+		if (this->best_workshop.best_length != UINT_MAX &&
+				(max_penalty <= 0 || this->best_workshop.best_length <= static_cast<uint>(max_penalty)) &&
+				(!found_surface || this->best_workshop.best_length < static_cast<uint>(Yapf().GetBestNode()->cost))) {
+			return this->best_workshop;
+		}
+		if (!found_surface) return FindDepotData();
 
-		/* Some path found. */
 		Node *n = Yapf().GetBestNode();
 
 		/* walk through the path back to the origin */

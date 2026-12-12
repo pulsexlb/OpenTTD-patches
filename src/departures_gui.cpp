@@ -34,6 +34,7 @@
 #include "cargotype.h"
 #include "zoom_func.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
 #include "depot_map.h"
 #include "tilehighlight_func.h"
 #include "viewport_func.h"
@@ -169,6 +170,7 @@ static std::string GetDepartureBoardServiceNumber(const Departure &d, Departures
 struct DeparturesWindow : public Window {
 protected:
 	DepartureSourceType source_type{};          ///< Source type.
+	TileIndex depot_tile = INVALID_TILE; ///< Location is independent of the board identifier.
 	VehicleType depot_type = VehicleType::Invalid; ///< Vehicle type of the source depot, independent of list filters.
 	DepartureOrderDestinationDetector source{}; ///< Source order detector.
 	DepartureList departures{};                 ///< The current list of departures and/or arrivals from this station.
@@ -488,10 +490,10 @@ public:
 	}
 
 	struct DepotTag{};
-	DeparturesWindow(WindowDesc &desc, DepotTag, TileIndex tile, VehicleType vt, DestinationID destination) : Window(desc)
+	DeparturesWindow(WindowDesc &desc, DepotTag, TileIndex tile, VehicleType vt, DestinationID destination, WindowNumber number) : Window(desc), depot_tile(tile)
 	{
 		this->invalidation_policy = WindowInvalidationPolicy::NoQueueZero;
-		this->ConstructWidgetLayout(DeparturesWindow::GetDepotWindowNumber(tile));
+		this->ConstructWidgetLayout(number);
 
 		this->source_type = DST_DEPOT;
 		this->depot_type = vt;
@@ -742,7 +744,7 @@ public:
 			case WID_DB_LOCATION: {
 				TileIndex tile;
 				if (this->source_type == DST_DEPOT) {
-					tile = TileIndex(this->window_number & (Map::Size() - 1));
+					tile = this->depot_tile;
 				} else {
 					tile = BaseStation::Get(this->window_number)->xy;
 				}
@@ -1007,10 +1009,21 @@ public:
 	void CloneWindow() const
 	{
 		if (this->source_type == DST_DEPOT) {
-			const TileIndex tile(this->window_number & (Map::Size() - 1));
+			const TileIndex tile = this->depot_tile;
+			if (this->depot_type == VehicleType::Train) {
+				const auto *d = Depot::GetIfValid(this->source.destination.ToDepotID());
+				if (d == nullptr || d->xy != tile) return;
+				if (d->IsBuried()) {
+					const auto *wp = FindLegacyBuriedRailDepot(tile, d->buried_level);
+					if (wp != nullptr && GetBuriedDepot(*wp) == d) {
+						new DeparturesWindow(_departures_desc, DepotTag{}, tile, this->depot_type, this->source.destination, this->window_number);
+					}
+					return;
+				}
+			}
 			const auto destination = GetDepotSource(tile, this->depot_type);
 			if (destination.has_value() && *destination == this->source.destination) {
-				new DeparturesWindow(_departures_desc, DepotTag{}, tile, this->depot_type, *destination);
+				new DeparturesWindow(_departures_desc, DepotTag{}, tile, this->depot_type, *destination, this->window_number);
 			}
 		} else {
 			const StationID station = (StationID)this->window_number;
@@ -1059,7 +1072,16 @@ void ShowDepotDeparturesWindow(TileIndex tile, VehicleType vt)
 		}
 		CloseDepotDeparturesWindow(tile);
 	}
-	new DeparturesWindow(_departures_desc, DeparturesWindow::DepotTag{}, tile, vt, *destination);
+	new DeparturesWindow(_departures_desc, DeparturesWindow::DepotTag{}, tile, vt, *destination, number);
+}
+
+void ShowBuriedDepotDepartures(const Waypoint &wp)
+{
+	const auto *d = GetBuriedDepot(wp);
+	if (d == nullptr) return;
+	const auto number = BuriedDepotBoardNumber(d->index);
+	if (BringWindowToFrontById(WindowClass::DepartureBoard, number) != nullptr) return;
+	new DeparturesWindow(_departures_desc, DeparturesWindow::DepotTag{}, d->xy, VehicleType::Train, DestinationID(d->index), number);
 }
 
 void CloseStationDeparturesWindow(StationID station)

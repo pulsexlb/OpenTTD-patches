@@ -32,6 +32,12 @@ INSTANTIATE_POOL_METHODS(Depot)
 Depot::~Depot()
 {
 	if (CleaningPool()) return;
+	if (this->IsBuried()) {
+		OrderBackup::ResetWorkshop(this->index);
+		RemoveOrderFromAllVehicles(OT_GOTO_DEPOT, this->index);
+		TraceRestrictRemoveDestinationID(TROCAF_DEPOT, this->index);
+		return;
+	}
 
 	if (!IsDepotTile(this->xy) || (!IsHangarTile(this->xy) && GetDepotIndex(this->xy) != this->index)) {
 		/* It can happen there is no depot here anymore (TTO/TTD savegames) */

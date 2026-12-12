@@ -50,6 +50,9 @@
 #include "tracerestrict.h"
 #include "tracerestrict_cmd.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
+#include "underground_rail.h"
+#include "waypoint_base.h"
 #include "external_city.h"
 #include "hotkeys.h"
 #include "schdispatch.h"
@@ -3133,6 +3136,19 @@ void ShowVehicleListWindow(CompanyID company, VehicleType vehicle_type, TileInde
 	ShowVehicleListWindowLocal(company, VehicleListType::Depot, vehicle_type, GetDepotDestinationIndex(depot_tile).base());
 }
 
+void ShowBuriedDepotVehicleList(const Waypoint &wp)
+{
+	if (const auto *d = GetBuriedDepot(wp)) ShowVehicleListWindowLocal(wp.owner, VehicleListType::Depot, VehicleType::Train, d->index.base());
+}
+
+void CloseBuriedDepotVehicleList(const Waypoint &wp)
+{
+	const auto *d = GetBuriedDepot(wp);
+	if (d == nullptr) return;
+	const VehicleListIdentifier list(VehicleListType::Depot, VehicleType::Train, wp.owner, d->index);
+	CloseAllWindowsById(WindowClass::TrainList, list.ToWindowNumber());
+}
+
 void DirtyVehicleListWindowForVehicle(const Vehicle *v)
 {
 	const VehicleType vt = v->type;
@@ -5123,7 +5139,15 @@ public:
 	virtual void OnPlaceObject(Point pt, TileIndex tile) override
 	{
 		const Vehicle *v = Vehicle::Get(this->window_number);
-		if (IsDepotTile(tile) && GetDepotVehicleType(tile) == v->type && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {
+		if (v->type == VehicleType::Train && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (rail == _buried_tracks.end()) return;
+			const auto *wp = FindLegacyBuriedRailDepot(tile, rail->second.level);
+			if (wp == nullptr || GetBuriedDepot(*wp) == nullptr || !IsInfraUsageAllowed(v->type, v->owner, wp->owner)) return;
+			Command<Commands::SendTrainToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), tile, wp->buried_level, wp->workshop_id, v->index, this->depot_select_ctrl_pressed);
+			ResetObjectToPlace();
+			this->UpdateButtons();
+		} else if (IsDepotTile(tile) && GetDepotVehicleType(tile) == v->type && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {
 			if (v->type == VehicleType::Road && (GetPresentRoadTypes(tile) & RoadVehicle::From(v)->compatible_roadtypes).None()) return;
 			if (v->type == VehicleType::Train && !Train::From(v)->compatible_railtypes.Test(GetRailType(tile))) return;
 			Command<Commands::SendVehicleToDepot>::Post(GetCmdSendToDepotMsg(v), v->index, this->depot_select_ctrl_pressed ? DepotCommandFlags{DepotCommandFlag::Specific, DepotCommandFlag::Service} : DepotCommandFlags{DepotCommandFlag::Specific}, tile);

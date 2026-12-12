@@ -825,6 +825,13 @@ enum class Commands : uint16_t {
 	BuildDiagonalRailStation,
 	RemoveDiagonalRailStation,
 	ConvertRoadAtLevel,                     ///< Convert roads visible at a selected underground level.
+	BuildBuriedRailVehicle,                 ///< Buy a train in an explicitly identified underground workshop.
+	CloneBuriedRailVehicle,                 ///< Clone a train into an underground workshop.
+	BuriedDepotStartStop,                   ///< Start or stop trains in one underground workshop.
+	BuriedDepotSellAll,                     ///< Sell eligible consists in one underground workshop.
+	BuildBuriedRailDepot,                   ///< Build at an explicit underground level.
+	BuriedDepotMassAutoreplace,             ///< Apply replacement rules in one underground rail depot.
+	SendTrainToBuriedDepot,                 ///< Send a train to one particular underground workshop.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };
 

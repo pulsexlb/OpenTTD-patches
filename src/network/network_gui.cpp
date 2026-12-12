@@ -13,6 +13,8 @@
 #include "../fios.h"
 #include "network_client.h"
 #include "network_gui.h"
+#include "network_internal.h"
+#include "../debug_port/debug_port.h"
 #include "network_gamelist.h"
 #include "network.h"
 #include "network_base.h"
@@ -57,6 +59,176 @@
 #include <map>
 
 #include "../safeguards.h"
+
+namespace {
+
+enum DebugWindowWidgets : WidgetID {
+	WID_DBG_SESSION,
+	WID_DBG_SERVER,
+	WID_DBG_LOCAL,
+	WID_DBG_API,
+	WID_DBG_CAPTURE,
+	WID_DBG_REFRESH,
+	WID_DBG_TOGGLE,
+	WID_DBG_LOGOUT,
+	WID_DBG_TOOL,
+	WID_DBG_FOLDER,
+};
+
+/** One read-only session. Closing the panel leaves both authorization and the local API alone. */
+struct NetworkDebugWindow : Window {
+	uint32_t server_frame = 0;
+	uint64_t server_tick = 0;
+	uint elapsed = 0;
+
+	NetworkDebugWindow(WindowDesc &desc, WindowNumber number) : Window(desc)
+	{
+		this->InitNested(number);
+	}
+
+	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
+	{
+		switch (widget) {
+			case WID_DBG_SESSION: return GetString(STR_PXP_DEBUG_SESSION, to_underlying(_network_own_client_id));
+			case WID_DBG_SERVER: return GetString(STR_PXP_DEBUG_SERVER, this->server_frame, this->server_tick);
+			case WID_DBG_LOCAL: return GetString(STR_PXP_DEBUG_LOCAL, _frame_counter, _state_ticks.base());
+			case WID_DBG_API:
+				if (auto port = DebugPort::ListeningPort()) return GetString(STR_PXP_DEBUG_ONLINE, port);
+				return GetString(MyClient::IsDebugPortStopped() ? STR_PXP_DEBUG_OFFLINE : STR_PXP_DEBUG_UNAVAILABLE);
+			case WID_DBG_CAPTURE: {
+				const auto status = DebugPort::GetRecordingStatus();
+				if (status.failed) return GetString(STR_PXP_DEBUG_FAILED);
+				if (status.native && DebugPort::HasFleetScanner()) return GetString(STR_PXP_DEBUG_COUNTS, status.trains, status.events);
+				return GetString(DebugPort::HasFleetScanner() ? STR_PXP_DEBUG_SCANNING : STR_PXP_DEBUG_IDLE);
+			}
+			case WID_DBG_TOOL: return GetString(DebugPort::GetRecordingStatus().tool_active ? STR_PXP_DEBUG_TOOL_ACTIVE : STR_PXP_DEBUG_TOOL_IDLE);
+			case WID_DBG_TOGGLE: return GetString(DebugPort::Enabled() ? STR_PXP_DEBUG_STOP : STR_PXP_DEBUG_START);
+			default: return Window::GetWidgetString(widget, stringid);
+		}
+	}
+
+	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, Dimension &, Dimension &) override
+	{
+		switch (widget) {
+			case WID_DBG_SERVER:
+			case WID_DBG_LOCAL:
+				size = maxdim(size, GetStringBoundingBox(GetString(widget == WID_DBG_LOCAL ? STR_PXP_DEBUG_LOCAL : STR_PXP_DEBUG_SERVER,
+						GetParamMaxDigits(10), GetParamMaxDigits(18))));
+				break;
+			case WID_DBG_API:
+				size = maxdim(size, GetStringBoundingBox(STR_PXP_DEBUG_UNAVAILABLE));
+				size = maxdim(size, GetStringBoundingBox(STR_PXP_DEBUG_OFFLINE));
+				size = maxdim(size, GetStringBoundingBox(GetString(STR_PXP_DEBUG_ONLINE, 65535)));
+				break;
+			case WID_DBG_CAPTURE:
+				size = maxdim(size, GetStringBoundingBox(STR_PXP_DEBUG_SCANNING));
+				size = maxdim(size, GetStringBoundingBox(STR_PXP_DEBUG_IDLE));
+				size = maxdim(size, GetStringBoundingBox(STR_PXP_DEBUG_FAILED));
+				size = maxdim(size, GetStringBoundingBox(GetString(STR_PXP_DEBUG_COUNTS, GetParamMaxDigits(7), GetParamMaxDigits(10))));
+				break;
+			case WID_DBG_TOOL:
+				size = maxdim(size, GetStringBoundingBox(STR_PXP_DEBUG_TOOL_ACTIVE));
+				size = maxdim(size, GetStringBoundingBox(STR_PXP_DEBUG_TOOL_IDLE));
+				break;
+			case WID_DBG_TOGGLE:
+				size.width = std::max(size.width, padding.width + std::max(GetStringBoundingBox(STR_PXP_DEBUG_START).width, GetStringBoundingBox(STR_PXP_DEBUG_STOP).width));
+				break;
+		}
+	}
+
+	void OnRealtimeTick(uint delta_ms) override
+	{
+		this->elapsed += delta_ms;
+		if (this->elapsed < 250) return;
+		this->elapsed = 0;
+		this->SetWidgetDirty(WID_DBG_LOCAL);
+		this->SetWidgetDirty(WID_DBG_CAPTURE);
+		this->SetWidgetDirty(WID_DBG_TOOL);
+#ifdef _WIN32
+		this->SetWidgetDisabledState(WID_DBG_FOLDER, !DebugPort::GetRecordingStatus().native || !DebugPort::HasFleetScanner());
+#endif
+	}
+
+	void OnClick(Point, WidgetID widget, int) override
+	{
+		if (!MyClient::HasDebugAccess()) {
+			this->Close();
+			return;
+		}
+		switch (widget) {
+			case WID_DBG_REFRESH:
+				MyClient::DebugControl(DebugAccessControl::Status);
+				break;
+			case WID_DBG_TOGGLE:
+				MyClient::ToggleDebugPort();
+				this->SetDirty();
+				break;
+			case WID_DBG_FOLDER:
+				DebugPort::OpenCaptureDirectory();
+				break;
+			case WID_DBG_LOGOUT:
+				MyClient::DebugControl(DebugAccessControl::Logout);
+				break;
+		}
+	}
+};
+
+static constexpr std::initializer_list<NWidgetPart> _network_debug_widgets = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::LightBlue),
+		NWidget(WWT_CAPTION, Colours::LightBlue), SetStringTip(STR_PXP_DEBUG_CAPTION),
+	EndContainer(),
+	NWidget(WWT_PANEL, Colours::Grey),
+		NWidget(NWID_VERTICAL), SetPIP(0, WidgetDimensions::unscaled.vsep_normal, 0), SetPadding(WidgetDimensions::unscaled.modalpopup),
+			NWidget(WWT_TEXT, Colours::Invalid, WID_DBG_SESSION), SetFill(1, 0),
+			NWidget(WWT_TEXT, Colours::Invalid, WID_DBG_SERVER), SetFill(1, 0),
+			NWidget(WWT_TEXT, Colours::Invalid, WID_DBG_LOCAL), SetFill(1, 0),
+			NWidget(WWT_TEXT, Colours::Invalid, WID_DBG_API), SetFill(1, 0),
+			NWidget(WWT_TEXT, Colours::Invalid, WID_DBG_CAPTURE), SetFill(1, 0),
+			NWidget(WWT_TEXT, Colours::Invalid, WID_DBG_TOOL), SetFill(1, 0),
+		EndContainer(),
+	EndContainer(),
+	NWidget(WWT_PANEL, Colours::Grey),
+		NWidget(NWID_VERTICAL), SetPIP(0, WidgetDimensions::unscaled.vsep_normal, 0), SetPadding(WidgetDimensions::unscaled.modalpopup),
+			NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize), SetPIP(0, WidgetDimensions::unscaled.hsep_normal, 0),
+				NWidget(WWT_PUSHTXTBTN, Colours::LightBlue, WID_DBG_REFRESH), SetStringTip(STR_PXP_DEBUG_REFRESH), SetFill(1, 1),
+				NWidget(WWT_PUSHTXTBTN, Colours::LightBlue, WID_DBG_TOGGLE), SetFill(1, 1),
+				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_DBG_LOGOUT), SetStringTip(STR_PXP_DEBUG_LOGOUT), SetFill(1, 1),
+			EndContainer(),
+#ifdef _WIN32
+			NWidget(WWT_PUSHTXTBTN, Colours::LightBlue, WID_DBG_FOLDER), SetStringTip(STR_PXP_DEBUG_FOLDER), SetFill(1, 1),
+#endif
+			NWidget(WWT_TEXT, Colours::Invalid), SetStringTip(STR_PXP_DEBUG_NOTE), SetFill(1, 0),
+		EndContainer(),
+	EndContainer(),
+};
+
+static WindowDesc _network_debug_desc(__FILE__, __LINE__,
+	WindowPosition::Center, nullptr, 0, 0,
+	WindowClass::Network, WindowClass::None,
+	WindowDefaultFlag::Network, _network_debug_widgets
+);
+
+} // namespace
+
+/** Only a new grant or an explicit debug_window request may open the panel.
+ * A late status reply must not reopen a panel the player closed. */
+void UpdateNetworkDebugWindow(uint32_t frame, uint64_t tick, bool open)
+{
+	if (!MyClient::HasDebugAccess()) return;
+	const auto number = NetworkWindowNumber::Debug;
+	NetworkDebugWindow *window;
+	if (open) {
+		CloseWindowById(WindowClass::Console, 0);
+		window = AllocateWindowDescFront<NetworkDebugWindow, true>(_network_debug_desc, number);
+	} else {
+		window = static_cast<NetworkDebugWindow *>(FindWindowById(WindowClass::Network, number));
+		if (window == nullptr) return;
+	}
+	window->server_frame = frame;
+	window->server_tick = tick;
+	window->SetWidgetDirty(WID_DBG_SERVER);
+}
 
 static void ShowNetworkStartServerWindow();
 

@@ -442,8 +442,10 @@ static SigInfo ExploreSegment(Owner owner, std::optional<BuriedSignalNode> seed 
 		const auto next = AddTileIndexDiffCWrap(mouth, TileIndexDiffCByDiagDir(outward));
 		const auto side = ReverseDiagDir(outward);
 		if (IsValidTile(next) && surface_outlets.emplace(next, side).second && !_tbdset.IsIn(next, side)) {
-			_globset.Remove(next, side);
-			if (!_tbdset.Add(next, side)) info.flags |= SF_FULL;
+			/* The surface search may already be approaching this mouth from the
+			 * other side of a loop. Meet that frontier on the same physical edge
+			 * just as two surface branches would, without traversing it twice. */
+			if (!MaybeAddToTodoSet(next, side, mouth, outward)) info.flags |= SF_FULL;
 		}
 	};
 	if (seed) {

@@ -16,6 +16,7 @@
 #include "debug.h"
 #include "debug_desync.h"
 #include "debug_settings.h"
+#include "depot_base.h"
 #include "industry.h"
 #include "object_base.h"
 #include "roadstop_base.h"
@@ -41,6 +42,26 @@
 extern void AfterLoadCompanyStats();
 extern void RebuildTownCaches(bool cargo_update_required);
 extern void WriteVehicleInfo(format_target &buffer, const Vehicle *u, const Vehicle *v, uint length);
+
+/** Check each part against the controller, which need not be the physical chain head. */
+VehicleRailFlags GetMissingTrainConsistFlags(const Train *part)
+{
+	const auto &flags = part->Primary()->flags;
+	VehicleRailFlags missing{};
+	if (part->breakdown_ctr != 0 && (part->IsEngine() || part->IsMultiheaded()) && !flags.Test(VehicleRailFlag::ConsistBreakdown)) {
+		missing.Set(VehicleRailFlag::ConsistBreakdown);
+	}
+
+	/* Match Train::GetCurrentMaxSpeedInfoInternal. External connections use depot
+	 * track bits without imposing a depot speed limit. */
+	const bool on_bridge = (part->track & TRACK_BIT_WORMHOLE) && !part->vehstatus.Test(VehState::Hidden);
+	const bool in_depot = part->track == TRACK_BIT_DEPOT &&
+			(part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) || !Depot::IsExternalConnection(part->tile));
+	if ((on_bridge || in_depot) && !flags.Test(VehicleRailFlag::ConsistSpeedReduction)) {
+		missing.Set(VehicleRailFlag::ConsistSpeedReduction);
+	}
+	return missing;
+}
 
 static bool SignalInfraTotalMatches()
 {
@@ -410,11 +431,14 @@ void CheckCaches(bool force_check, std::function<void(std::string_view)> log, Ch
 				if (u->IsGroundVehicle() && (u->GetGroundVehicleFlags().Test(GroundVehicleFlag::GoingUp) || u->GetGroundVehicleFlags().Test(GroundVehicleFlag::GoingDown)) && u->GetGroundVehicleCache()->cached_slope_resistance && HasBit(v->vcache.cached_veh_flags, VCF_GV_ZERO_SLOPE_RESIST)) {
 					CCLOGV("VCF_GV_ZERO_SLOPE_RESIST set incorrectly (1)");
 				}
-				if (u->type == VehicleType::Train && u->breakdown_ctr != 0 && !Train::From(v)->flags.Test(VehicleRailFlag::ConsistBreakdown) && (Train::From(u)->IsEngine() || Train::From(u)->IsMultiheaded())) {
-					CCLOGV("VehicleRailFlag::ConsistBreakdown incorrectly not set");
-				}
-				if (u->type == VehicleType::Train && ((Train::From(u)->track & TRACK_BIT_WORMHOLE && !Train::From(u)->vehstatus.Test(VehState::Hidden)) || Train::From(u)->track == TRACK_BIT_DEPOT) && !Train::From(v)->flags.Test(VehicleRailFlag::ConsistSpeedReduction)) {
-					CCLOGV("VehicleRailFlag::ConsistSpeedReduction incorrectly not set");
+				if (u->type == VehicleType::Train) {
+					const auto missing = GetMissingTrainConsistFlags(Train::From(u));
+					if (missing.Test(VehicleRailFlag::ConsistBreakdown)) {
+						CCLOGV("VehicleRailFlag::ConsistBreakdown incorrectly not set");
+					}
+					if (missing.Test(VehicleRailFlag::ConsistSpeedReduction)) {
+						CCLOGV("VehicleRailFlag::ConsistSpeedReduction incorrectly not set");
+					}
 				}
 			}
 

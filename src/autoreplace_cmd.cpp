@@ -551,7 +551,7 @@ static CommandCost BuildReplacementVehicle(const Vehicle *old_veh, Vehicle **new
 
 	/* Build the new vehicle in the same depot as the original. */
 	const DoCommandFlags build_flags{DoCommandFlag::Execute, DoCommandFlag::AutoReplace};
-	cost = Command<Commands::BuildVehicle>::Do(build_flags, old_veh->tile, e, false, INVALID_CARGO, ClientID::Invalid);
+	cost = BuildReplacementAtDepot(build_flags, *old_veh, e);
 	if (cost.Failed()) return cost;
 
 	auto veh_id = cost.GetResultData<VehicleID>();

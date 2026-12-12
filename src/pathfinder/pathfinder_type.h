@@ -11,6 +11,7 @@
 #define PATHFINDER_TYPE_H
 
 #include "../tile_type.h"
+#include "../depot_type.h"
 #include "aystar.h"
 
 /** Length (penalty) of one tile with YAPF */
@@ -37,6 +38,7 @@ struct FindDepotData {
 	TileIndex tile;   ///< The tile of the depot
 	uint best_length; ///< The distance towards the depot in penalty, or UINT_MAX if not found
 	bool reverse;     ///< True if reversing is necessary for the train to get to this depot
+	DepotID buried_depot = DepotID::Invalid(); ///< Surface depots can be resolved by tile, buried ones cannot.
 
 	/**
 	 * Create an instance of this structure.

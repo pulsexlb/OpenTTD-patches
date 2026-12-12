@@ -47,6 +47,7 @@
 
 #include "waypoint_base.h"
 #include "underground_rail.h"
+#include "buried_rail_depot.h"
 #include "waypoint_cmd.h"
 #include "autoreplace_cmd.h"
 #include "safeguards.h"
@@ -330,7 +331,16 @@ struct DepotWindow : Window {
 
 	TileIndex depot_tile;
 
-	DepotWindow(WindowDesc &desc, TileIndex tile, VehicleType type) : Window(desc), depot_tile(tile)
+	std::optional<RailDepotIdentity> workshop;
+
+	const Waypoint *Workshop() const
+	{
+		if (!this->workshop) return nullptr;
+		const auto *wp = FindLegacyBuriedRailDepot(this->depot_tile, *this->workshop->level);
+		return wp != nullptr && ResolveRailDepotIdentity(this->depot_tile, this->workshop->level) == this->workshop ? wp : nullptr;
+	}
+
+	DepotWindow(WindowDesc &desc, TileIndex tile, VehicleType type, const Waypoint *wp = nullptr) : Window(desc), depot_tile(tile)
 	{
 		assert(IsCompanyBuildableVehicleType(type)); // ensure that we make the call with a valid type
 
@@ -346,15 +356,19 @@ struct DepotWindow : Window {
 		this->GetWidget<NWidgetStacked>(WID_D_SHOW_H_SCROLL)->SetDisplayedPlane(type == VehicleType::Train ? 0 : SZSP_HORIZONTAL);
 		this->GetWidget<NWidgetStacked>(WID_D_SHOW_SELL_CHAIN)->SetDisplayedPlane(type == VehicleType::Train ? 0 : SZSP_NONE);
 		this->SetupWidgetData(type);
-		this->FinishInitNested(tile.base());
-
-		this->owner = GetTileOwner(tile);
-		OrderBackup::Reset();
+		if (wp != nullptr) this->workshop = ResolveRailDepotIdentity(tile, wp->buried_level);
+		this->FinishInitNested(wp != nullptr ? BuriedDepotWindowNumber(wp->index) : tile.base());
+		this->owner = wp != nullptr ? wp->owner : GetTileOwner(tile);
+		if (wp == nullptr) OrderBackup::Reset();
 	}
 
 	void Close([[maybe_unused]] int data = 0) override
 	{
 		CloseWindowById(WindowClass::BuildVehicle, this->window_number);
+		if (this->workshop) {
+			this->Window::Close();
+			return;
+		}
 		/* An aircraft list belongs to the airport, not to this hangar. */
 		if (this->type != VehicleType::Aircraft) {
 			CloseWindowById(GetWindowClassForVehicleType(this->type), VehicleListIdentifier(VehicleListType::Depot, this->type, this->owner, this->GetDestinationIndex()).ToWindowNumber(), false);
@@ -522,7 +536,14 @@ struct DepotWindow : Window {
 
 	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
 	{
-		if (widget == WID_D_RENAME && this->type == VehicleType::Train && Depot::GetByTile(this->depot_tile)->is_external_connection) return GetString(STR_EXTERNAL_CITY_TITLE);
+		if (this->workshop && widget == WID_D_CAPTION) {
+			const auto *wp = this->Workshop();
+			if (wp == nullptr) return {};
+			const auto *d = GetBuriedDepot(*wp);
+			const auto title = d != nullptr && d->town != nullptr ? GetString(STR_DEPOT_CAPTION, VehicleType::Train, d->index) : GetString(STR_WAYPOINT_VIEW_CAPTION, wp->index);
+			return title + " (Z=" + std::to_string(wp->buried_level) + ")";
+		}
+		if (!this->workshop && widget == WID_D_RENAME && this->type == VehicleType::Train && Depot::GetByTile(this->depot_tile)->is_external_connection) return GetString(STR_EXTERNAL_CITY_TITLE);
 		if (widget == WID_D_CAPTION) return GetString(STR_DEPOT_CAPTION, this->type, this->GetDestinationIndex());
 
 		return this->Window::GetWidgetString(widget, stringid);
@@ -816,12 +837,21 @@ struct DepotWindow : Window {
 		if (this->generate_list) {
 			/* Generate the vehicle list
 			 * It's ok to use the wagon pointers for non-trains as they will be ignored */
-			BuildDepotVehicleList(this->type, this->depot_tile, &this->vehicle_list, &this->wagon_list, false);
+			if (this->workshop) {
+				BuildRailDepotVehicleList(*this->workshop, &this->vehicle_list, &this->wagon_list);
+			} else {
+				BuildDepotVehicleList(this->type, this->depot_tile, &this->vehicle_list, &this->wagon_list, false);
+			}
 			this->generate_list = false;
 			DepotSortList(&this->vehicle_list);
 
 			this->check_unitnumber_digits = true;
 		}
+	}
+
+	void OnGameTick() override
+	{
+		if (this->workshop && this->Workshop() == nullptr) this->Close();
 	}
 
 	void OnPaint() override
@@ -868,6 +898,11 @@ struct DepotWindow : Window {
 			WID_D_CLONE,
 			WID_D_RENAME,
 			WID_D_AUTOREPLACE);
+		if (this->workshop) {
+			const auto *wp = this->Workshop();
+			this->SetWidgetsDisabledState(wp == nullptr || GetBuriedDepot(*wp) == nullptr, WID_D_VEHICLE_LIST, WID_D_DEPARTURES);
+			this->SetWidgetDisabledState(WID_D_RENAME, this->owner != _local_company);
+		}
 		this->DrawWidgets();
 	}
 
@@ -880,7 +915,11 @@ struct DepotWindow : Window {
 
 			case WID_D_BUILD: // Build vehicle
 				ResetObjectToPlace();
-				ShowBuildVehicleWindow(this->depot_tile, this->type);
+				if (this->workshop) {
+					if (const auto *wp = this->Workshop()) ShowBuriedPurchaseWindow(*wp);
+				} else {
+					ShowBuildVehicleWindow(this->depot_tile, this->type);
+				}
 				break;
 
 			case WID_D_CLONE: // Clone button
@@ -909,6 +948,11 @@ struct DepotWindow : Window {
 				break;
 
 			case WID_D_RENAME: // Rename button
+				if (this->workshop) {
+					if (const auto *wp = this->Workshop()) ShowQueryString(GetString(STR_WAYPOINT_NAME, wp->index), STR_DEPOT_RENAME_DEPOT_CAPTION,
+							MAX_LENGTH_STATION_NAME_CHARS, this, CS_ALPHANUMERAL, {QueryStringFlag::EnableDefault, QueryStringFlag::LengthIsInChars});
+					break;
+				}
 				if (this->type == VehicleType::Train && Depot::GetByTile(this->depot_tile)->is_external_connection) {
 					ShowExternalCityWindow(Depot::GetByTile(this->depot_tile)->index);
 					break;
@@ -919,16 +963,22 @@ struct DepotWindow : Window {
 
 			case WID_D_STOP_ALL:
 			case WID_D_START_ALL: {
+				if (this->workshop) {
+					if (const auto *wp = this->Workshop()) Command<Commands::BuriedDepotStartStop>::Post(wp->xy, wp->buried_level, wp->index, widget == WID_D_START_ALL);
+					break;
+				}
 				VehicleListIdentifier vli(VehicleListType::Depot, this->type, this->owner);
 				Command<Commands::MassStartStop>::Post(this->depot_tile, widget == WID_D_START_ALL, false, vli, INVALID_CARGO);
 				break;
 			}
 
 			case WID_D_SELL_ALL:
+				if (this->workshop && this->Workshop() == nullptr) break;
 				/* Only open the confirmation window if there are anything to sell */
 				if (!this->vehicle_list.empty() || !this->wagon_list.empty()) {
 					ShowQuery(
-						GetEncodedString(STR_DEPOT_CAPTION, this->type, this->GetDestinationIndex()),
+						this->workshop ? GetEncodedString(STR_WAYPOINT_VIEW_CAPTION, this->Workshop()->index) :
+								GetEncodedString(STR_DEPOT_CAPTION, this->type, this->GetDestinationIndex()),
 						GetEncodedString(STR_DEPOT_SELL_CONFIRMATION_TEXT),
 						this,
 						DepotSellAllConfirmationCallback
@@ -937,15 +987,27 @@ struct DepotWindow : Window {
 				break;
 
 			case WID_D_VEHICLE_LIST:
-				ShowVehicleListWindow(GetTileOwner(this->depot_tile), this->type, this->depot_tile);
+				if (this->workshop) {
+					if (const auto *wp = this->Workshop()) ShowBuriedDepotVehicleList(*wp);
+				} else {
+					ShowVehicleListWindow(GetTileOwner(this->depot_tile), this->type, this->depot_tile);
+				}
 				break;
 
 			case WID_D_AUTOREPLACE:
-				Command<Commands::DepotMassAutoreplace>::Post(GetCmdAutoreplaceVehMsg(this->type), this->depot_tile, this->type);
+				if (this->workshop) {
+					if (const auto *wp = this->Workshop()) Command<Commands::BuriedDepotMassAutoreplace>::Post(GetCmdAutoreplaceVehMsg(this->type), wp->xy, wp->buried_level, wp->index);
+				} else {
+					Command<Commands::DepotMassAutoreplace>::Post(GetCmdAutoreplaceVehMsg(this->type), this->depot_tile, this->type);
+				}
 				break;
 
 			case WID_D_DEPARTURES:
-				ShowDepotDeparturesWindow(this->depot_tile, this->type);
+				if (this->workshop) {
+					if (const auto *wp = this->Workshop()) ShowBuriedDepotDepartures(*wp);
+				} else {
+					ShowDepotDeparturesWindow(this->depot_tile, this->type);
+				}
 				break;
 		}
 	}
@@ -955,6 +1017,10 @@ struct DepotWindow : Window {
 		if (!str.has_value()) return;
 
 		/* Do depot renaming */
+		if (this->workshop) {
+			if (const auto *wp = this->Workshop()) Command<Commands::RenameWaypoint>::Post(STR_ERROR_CAN_T_CHANGE_WAYPOINT_NAME, wp->index, *str);
+			return;
+		}
 		Command<Commands::RenameDepot>::Post(STR_ERROR_CAN_T_RENAME_DEPOT, this->GetDestinationIndex().ToDepotID(), *str);
 	}
 
@@ -1017,6 +1083,13 @@ struct DepotWindow : Window {
 	 */
 	bool OnVehicleSelect(const Vehicle *v) override
 	{
+		if (this->workshop) {
+			const auto *wp = this->Workshop();
+			if (wp == nullptr || v->type != VehicleType::Train) return false;
+			const auto callback = _ctrl_pressed && !_settings_client.gui.open_vehicle_gui_clone_share ? CommandCallback::None : CommandCallback::CloneVehicle;
+			if (Command<Commands::CloneBuriedRailVehicle>::Post(STR_ERROR_CAN_T_BUY_TRAIN, callback, wp->xy, wp->buried_level, wp->index, v->index, _ctrl_pressed) && !_ctrl_pressed) ResetObjectToPlace();
+			return true;
+		}
 		if (_ctrl_pressed) {
 			/* Share-clone, do not open new viewport, and keep tool active */
 			Command<Commands::CloneVehicle>::Post(STR_ERROR_CAN_T_BUY_TRAIN + to_underlying(v->type), _settings_client.gui.open_vehicle_gui_clone_share ? CommandCallback::CloneVehicle : CommandCallback::None, this->depot_tile, v->index, true);
@@ -1037,6 +1110,7 @@ struct DepotWindow : Window {
 	 */
 	bool OnTemplateVehicleSelect(const TemplateVehicle *tv) override
 	{
+		if (this->workshop) return false;
 		/* Copy-clone, open viewport for new vehicle, and deselect the tool (assume player wants to change things on new vehicle) */
 		if (Command<Commands::CloneVehicleFromTemplate>::Post(STR_ERROR_CAN_T_BUY_TRAIN, CommandCallback::CloneVehicle, this->depot_tile, tv->index)) {
 			ResetObjectToPlace();
@@ -1305,6 +1379,10 @@ static void DepotSellAllConfirmationCallback(Window *win, bool confirmed)
 {
 	if (confirmed) {
 		DepotWindow *w = (DepotWindow*)win;
+		if (w->workshop) {
+			if (const auto *wp = w->Workshop()) Command<Commands::BuriedDepotSellAll>::Post(GetCmdSellAllVehMsg(w->type), wp->xy, wp->buried_level, wp->index);
+			return;
+		}
 		TileIndex tile(w->window_number);
 		VehicleType vehtype = w->type;
 		Command<Commands::DepotMassSell>::Post(GetCmdSellAllVehMsg(vehtype), tile, vehtype);
@@ -1330,12 +1408,22 @@ void ShowDepotWindow(TileIndex tile, VehicleType type)
 	}
 }
 
+void ShowBuriedDepotWindow(const Waypoint &wp)
+{
+	if (BringWindowToFrontById(WindowClass::VehicleDepot, BuriedDepotWindowNumber(wp.index)) == nullptr) {
+		new DepotWindow(_train_depot_desc, wp.xy, VehicleType::Train, &wp);
+	}
+}
+
 /**
  * Removes the highlight of a vehicle in a depot window
  * @param *v Vehicle to remove all highlights from
  */
 static WindowNumber VehicleDepotWindowNumber(const Vehicle *v)
 {
+	if (v->type == VehicleType::Train) {
+		if (const auto *wp = GetShelteredBuriedRailDepot(*Train::From(v))) return BuriedDepotWindowNumber(wp->index);
+	}
 	return v->tile.base();
 }
 

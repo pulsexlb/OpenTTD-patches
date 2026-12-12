@@ -144,6 +144,7 @@ class UndergroundReservations {
 		bool requires_surface;
 	};
 	std::optional<BlockPlan> PlanBlock(VehicleID owner, const std::vector<UndergroundRouteStep> &route, size_t from);
+	bool TryReserveInitial(VehicleID owner, const std::vector<UndergroundRouteStep> &route, TileIndex *required_outlet, bool depot_departure);
 	bool JoinRequiredOutlet(VehicleID owner, size_t outlet);
 	void RollbackBlock(VehicleID owner, Claim &path, size_t previous_end);
 
@@ -344,6 +345,9 @@ public:
 	}
 
 	bool TryReserve(VehicleID owner, const std::vector<UndergroundRouteStep> &route, TileIndex *required_outlet = nullptr);
+
+	/** Book the first physical block for a fully sheltered underground consist. */
+	bool TryReserveDepotDeparture(const Train &train, TileIndex tile, int16_t level);
 
 	/** The cleared prefix remains part of the driven route but may already be
 	 * reserved by a following train. Ordinary claims are always exclusive. */

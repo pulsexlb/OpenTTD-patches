@@ -182,7 +182,9 @@ struct IConsoleWindow : Window
 		/* If we have a marked area, draw a background highlight. */
 		if (_iconsole_cmdline.marklength != 0) GfxFillRect(this->line_offset + delta + _iconsole_cmdline.markxoffs, this->height - this->line_height, this->line_offset + delta + _iconsole_cmdline.markxoffs + _iconsole_cmdline.marklength, this->height - 1, PC_DARK_RED);
 
-		DrawString(this->line_offset + delta, right, this->height - this->line_height, _iconsole_cmdline.GetText(), CC_COMMAND, AlignmentH::ForceLeft);
+		const std::string_view input = _iconsole_cmdline.GetText();
+		const auto displayed = IConsoleContainsDebugPassword(input) ? std::string_view{"[debug password hidden]"} : input;
+		DrawString(this->line_offset + delta, right, this->height - this->line_height, displayed, CC_COMMAND, AlignmentH::ForceLeft);
 
 		if (_focused_window == this && _iconsole_cmdline.caret) {
 			DrawString(this->line_offset + delta + _iconsole_cmdline.caretxoffs, right, this->height - this->line_height, "_", TextColour::White, AlignmentH::ForceLeft);
@@ -248,6 +250,13 @@ struct IConsoleWindow : Window
 				/* We always want the ] at the left side; we always force these strings to be left
 				 * aligned anyway. So enforce this in all cases by adding a left-to-right marker,
 				 * otherwise it will be drawn at the wrong side with right-to-left texts. */
+				if (IConsoleContainsDebugPassword(_iconsole_cmdline.GetText())) {
+					const std::string command(_iconsole_cmdline.GetText());
+					IConsoleClearCommand();
+					IConsoleResetHistoryPos();
+					IConsoleCmdExec(command);
+					break;
+				}
 				IConsolePrint(CC_COMMAND, LRM "] {}", _iconsole_cmdline.GetText());
 				auto cmd = IConsoleHistoryAdd(_iconsole_cmdline.GetText());
 				IConsoleClearCommand();

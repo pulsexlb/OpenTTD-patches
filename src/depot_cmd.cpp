@@ -47,7 +47,7 @@ static bool IsUniqueDepotName(std::string_view name)
 CommandCost CmdRenameDepot(DoCommandFlags flags, DepotID depot_id, const std::string &text)
 {
 	Depot *d = Depot::GetIfValid(depot_id);
-	if (d == nullptr) return CMD_ERROR;
+	if (d == nullptr || d->IsBuried()) return CMD_ERROR;
 
 	CommandCost ret = CheckTileOwnership(d->xy);
 	if (ret.Failed()) return ret;

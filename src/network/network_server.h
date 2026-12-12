@@ -47,6 +47,8 @@ protected:
 	NetworkRecvStatus ReceiveClientSetName(Packet &p) override;
 	NetworkRecvStatus ReceiveClientQuit(Packet &p) override;
 	NetworkRecvStatus ReceiveClientError(Packet &p) override;
+	NetworkRecvStatus ReceiveClientDebugAccess(Packet &p) override;
+	NetworkRecvStatus ReceiveClientDebugControl(Packet &p) override;
 	NetworkRecvStatus ReceiveClientDesyncLog(Packet &p) override;
 	NetworkRecvStatus ReceiveClientDesyncMessage(Packet &p) override;
 	NetworkRecvStatus ReceiveClientDesyncSyncData(Packet &p) override;
@@ -118,6 +120,7 @@ public:
 	NetworkRecvStatus SendQuit(ClientID client_id);
 	NetworkRecvStatus SendShutdown();
 	NetworkRecvStatus SendNewGame();
+	NetworkRecvStatus SendDebugAccess(DebugAccessReply result);
 	NetworkRecvStatus SendRConResult(uint16_t colour, std::string_view command);
 	NetworkRecvStatus SendRConDenied();
 	NetworkRecvStatus SendMove(ClientID client_id, CompanyID company_id);
@@ -173,6 +176,10 @@ private:
 	uint32_t join_phase_start_frame = 0; ///< Start of map processing or of catch-up, whichever is current.
 };
 
+void NetworkDebugConfigure(std::string_view password);
+void NetworkDebugReset();
+void NetworkDebugServerStatus(bool list);
+bool NetworkDebugRevoke(ClientID id);
 void NetworkServer_Tick(bool send_frame);
 void ChangeNetworkRestartTime(bool reset);
 void NetworkServerSetCompanyPassword(CompanyID company_id, std::string_view password, bool already_hashed = true);

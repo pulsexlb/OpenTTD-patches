@@ -282,6 +282,9 @@ Train *TemplateDepotVehicles::ContainsEngine(EngineID eid, Train *not_in)
 	for (VehicleID id : this->vehicles) {
 		Train *t = Train::GetIfValid(id);
 		if (t == nullptr) continue;
+		/* VehiclesOnTile includes the surface and every underground level. */
+		if (not_in != nullptr && (t->z_pos != not_in->z_pos ||
+				t->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) != not_in->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot))) continue;
 		/* Conditions: v is stopped in the given depot, has the right engine and if 'not_in' is given v must not be contained within 'not_in'.
 		 * If 'not_in' is nullptr, no check is needed. */
 		if (t->owner == _current_company

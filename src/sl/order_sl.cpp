@@ -606,6 +606,7 @@ NamedSaveLoadTable GetOrderBackupDescription()
 		NSL("fare_template_id", SLE_CONDVAR_X(OrderBackup, passenger_tariff.template_id, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 12))),
 		NSL("user",                            SLE_VAR(OrderBackup, user,                      SLE_UINT32)),
 		NSL("tile",                            SLE_VAR(OrderBackup, tile,                      SLE_UINT32)),
+		NSL("workshop",                        SLE_CONDVAR_X(OrderBackup, workshop, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_TABLE_MISC_SL, 2))),
 		NSL("group",                           SLE_VAR(OrderBackup, group,                     SLE_UINT16)),
 		NSL("service_interval",            SLE_CONDVAR(OrderBackup, service_interval,          SLE_FILE_U32 | SLE_VAR_U16,  SL_MIN_VERSION, SLV_192)),
 		NSL("service_interval",            SLE_CONDVAR(OrderBackup, service_interval,          SLE_UINT16,                  SLV_192, SL_MAX_VERSION)),

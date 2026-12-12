@@ -13,9 +13,11 @@
 #include "command_type.h"
 #include "engine_type.h"
 #include "vehicle_type.h"
+#include "depot_type.h"
 #include "vehiclelist.h"
 
 CommandCost CheckVehicleStartStopCallback(const Vehicle *v);
+CommandCost BuildReplacementAtDepot(DoCommandFlags flags, const Vehicle &source, EngineID engine);
 
 enum class SellVehicleFlags : uint8_t {
 	None                  = 0,         ///< No flag set.
@@ -25,6 +27,12 @@ enum class SellVehicleFlags : uint8_t {
 };
 DECLARE_ENUM_AS_BIT_SET(SellVehicleFlags)
 
+DEF_CMD_TUPLE    (Commands::CloneBuriedRailVehicle,   CmdCloneBuriedRailVehicle,      CMD_NO_TEST, CommandType::VehicleConstruction, CmdDataT<int16_t, StationID, VehicleID, bool>)
+DEF_CMD_TUPLE    (Commands::BuriedDepotStartStop,     CmdBuriedDepotStartStop,                 {}, CommandType::VehicleManagement,   CmdDataT<int16_t, StationID, bool>)
+DEF_CMD_TUPLE    (Commands::BuriedDepotMassAutoreplace, CmdBuriedDepotMassAutoReplace, CMD_NO_TEST, CommandType::VehicleConstruction, CmdDataT<int16_t, StationID>)
+DEF_CMD_TUPLE    (Commands::SendTrainToBuriedDepot,   CmdSendTrainToBuriedDepot,                 {}, CommandType::VehicleManagement, CmdDataT<int16_t, DepotID, VehicleID, bool>)
+DEF_CMD_TUPLE    (Commands::BuriedDepotSellAll,       CmdBuriedDepotSellAll,                   {}, CommandType::VehicleManagement,   CmdDataT<int16_t, StationID>)
+DEF_CMD_TUPLE    (Commands::BuildBuriedRailVehicle,   CmdBuildBuriedRailVehicle,    CMD_CLIENT_ID, CommandType::VehicleConstruction, CmdDataT<int16_t, StationID, EngineID, bool, CargoType, ClientID>)
 DEF_CMD_TUPLE    (Commands::BuildVehicle,             CmdBuildVehicle,              CMD_CLIENT_ID, CommandType::VehicleConstruction, CmdDataT<EngineID, bool, CargoType, ClientID>)
 DEF_CMD_TUPLE    (Commands::SellVehicle,              CmdSellVehicle,               CMD_CLIENT_ID, CommandType::VehicleConstruction, CmdDataT<VehicleID, SellVehicleFlags, ClientID>)
 DEF_CMD_TUPLE_LT (Commands::RefitVehicle,             CmdRefitVehicle,                         {}, CommandType::VehicleConstruction, CmdDataT<VehicleID, CargoType, uint8_t, bool, bool, uint8_t>)

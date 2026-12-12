@@ -54,6 +54,7 @@ enum class VehicleRailFlag : uint8_t {
 	CoupleCheckReservationReleased = 25, ///< Forward reservation has already been released for an early couple checkpoint.
 	CoupleDirectionChecked    = 26, ///< The current partner's direction has been checked after it was claimed.
 	OnBuriedTrack             = 27, ///< This part is on layered rail, independent of its consist's route claim.
+	ShelteredInBuriedDepot    = 28, ///< Hidden in a buried depot, even without an approach or departure claim.
 };
 using VehicleRailFlags = EnumBitSet<VehicleRailFlag, uint32_t>;
 

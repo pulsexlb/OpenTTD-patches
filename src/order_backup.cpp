@@ -13,6 +13,9 @@
 #include "network/network.h"
 #include "network/network_func.h"
 #include "order_backup.h"
+#include "train.h"
+#include "buried_rail_depot.h"
+#include "depot_base.h"
 #include "order_cmd.h"
 #include "vehicle_base.h"
 #include "window_func.h"
@@ -103,6 +106,17 @@ void OrderBackup::DoRestore(Vehicle *v)
 	Command<Commands::AddVehicleToGroup>::Do(DoCommandFlag::Execute, this->group, v->index, false);
 }
 
+/** A missing binding must not silently fall back to a surface backup. */
+static std::optional<DepotID> GetBackupWorkshop(const Vehicle *v)
+{
+	if (v->type != VehicleType::Train || !Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return DepotID::Invalid();
+	const auto *wp = GetShelteredBuriedRailDepot(*Train::From(v));
+	if (wp != nullptr) {
+		if (const auto *d = GetBuriedDepot(*wp)) return d->index;
+	}
+	return std::nullopt;
+}
+
 /**
  * Create an order backup for the given vehicle.
  * @param v    The vehicle to make a backup of.
@@ -111,13 +125,15 @@ void OrderBackup::DoRestore(Vehicle *v)
  */
 /* static */ void OrderBackup::Backup(const Vehicle *v, ClientID user)
 {
+	const auto workshop = GetBackupWorkshop(v);
+	if (!workshop) return;
 	/* Don't use reset as that broadcasts over the network to reset the variable,
 	 * which is what we are doing at the moment. */
 	for (OrderBackup *ob : OrderBackup::Iterate()) {
 		if (ob->user == user) delete ob;
 	}
 	if (OrderBackup::CanAllocateItem()) {
-		OrderBackup::Create(v, user);
+		OrderBackup::Create(v, user)->workshop = *workshop;
 	}
 }
 
@@ -131,6 +147,7 @@ void OrderBackup::DoRestore(Vehicle *v)
 {
 	for (OrderBackup *ob : OrderBackup::Iterate()) {
 		if (v->tile != ob->tile || ob->user != user) continue;
+		if (GetBackupWorkshop(v) != ob->workshop) continue;
 
 		ob->DoRestore(v);
 		delete ob;
@@ -202,7 +219,7 @@ CommandCost CmdClearOrderBackup(DoCommandFlags flags, TileIndex tile, ClientID u
 		/* If this is a GUI action, and it's not a backup of us, ignore it. */
 		if (from_gui && ob->user != user) continue;
 		/* If it's not for our chosen tile either, ignore it. */
-		if (t != INVALID_TILE && t != ob->tile) continue;
+		if (t != INVALID_TILE && (t != ob->tile || ob->workshop != DepotID::Invalid())) continue;
 
 		if (from_gui) {
 			/* We need to circumvent the "prevention" from this command being executed
@@ -214,6 +231,13 @@ CommandCost CmdClearOrderBackup(DoCommandFlags flags, TileIndex tile, ClientID u
 			 * In that case we have no need to actually sync this, just do it. */
 			delete ob;
 		}
+	}
+}
+
+void OrderBackup::ResetWorkshop(DepotID workshop)
+{
+	for (OrderBackup *ob : OrderBackup::Iterate()) {
+		if (ob->workshop == workshop) delete ob;
 	}
 }
 

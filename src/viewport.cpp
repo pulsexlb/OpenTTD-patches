@@ -150,6 +150,7 @@
 
 #include "train.h"
 #include "underground_rail.h"
+#include "buried_rail_depot.h"
 #include "underground_road.h"
 #include "roadveh.h"
 #include "safeguards.h"
@@ -6090,7 +6091,9 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 			if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX) {
 				const StationID id{rail->second.facility};
-				if (Waypoint::IsValidID(id)) ShowWaypointWindow(Waypoint::Get(id));
+				if (const auto *workshop = FindLegacyBuriedRailDepot(tile, rail->second.level); workshop != nullptr && !_ctrl_pressed) {
+					ShowBuriedDepotWindow(*workshop);
+				} else if (Waypoint::IsValidID(id)) ShowWaypointWindow(Waypoint::Get(id));
 				else ShowStationViewWindow(id);
 				return true;
 			}

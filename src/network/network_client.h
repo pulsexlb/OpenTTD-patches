@@ -74,6 +74,7 @@ protected:
 	NetworkRecvStatus ReceiveServerExternalChat(Packet &p) override;
 	NetworkRecvStatus ReceiveServerQuit(Packet &p) override;
 	NetworkRecvStatus ReceiveServerErrorQuit(Packet &p) override;
+	NetworkRecvStatus ReceiveServerDebugAccess(Packet &p) override;
 	NetworkRecvStatus ReceiveServerDesyncLog(Packet &p) override;
 	NetworkRecvStatus ReceiveServerShutdown(Packet &p) override;
 	NetworkRecvStatus ReceiveServerNewGame(Packet &p) override;
@@ -127,6 +128,12 @@ public:
 	static NetworkRecvStatus SendChat(NetworkAction action, NetworkChatDestinationType type, int dest, std::string_view msg, NetworkTextMessageData data);
 	static NetworkRecvStatus SendSetPassword(std::string_view password);
 	static NetworkRecvStatus SendSetName(std::string_view name);
+	static void RequestDebugAccess(std::string_view password);
+	static void DebugControl(DebugAccessControl control);
+	static bool HasDebugAccess();
+	static void ShowDebugWindow();
+	static bool IsDebugPortStopped();
+	static void ToggleDebugPort();
 	static NetworkRecvStatus SendRCon(std::string_view password, std::string_view command);
 	static NetworkRecvStatus SendMove(CompanyID company, std::string_view password);
 

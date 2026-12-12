@@ -13,6 +13,7 @@
 #include "../void_map.h"
 #include "../signs_base.h"
 #include "../depot_base.h"
+#include "../buried_rail_depot.h"
 #include "../external_city.h"
 #include "../tunnel_base.h"
 #include "../fios.h"
@@ -5168,6 +5169,7 @@ bool AfterLoadGame()
 	if (SlXvIsFeaturePresent(XSLFI_EXTERNAL_CONNECTIONS, 3, 3)) MigrateExternalCityBoundaries();
 	for (Depot *portal : Depot::Iterate()) portal->external_city = ExternalCityID::Invalid();
 	if (!ValidateExternalBoundaries()) SlErrorCorrupt("Invalid external city boundary regions");
+	if (!RestoreBuriedDepotIdentities()) SlErrorCorrupt("Invalid or duplicated buried railway depot");
 	/* Older builds used the company-deletion sentinel for unowned cities.
 	 * Current snapshots already have authoritative OWNER_NONE ownership. */
 	if (SlXvIsFeaturePresent(XSLFI_EXTERNAL_CONNECTIONS, 1, 18)) {

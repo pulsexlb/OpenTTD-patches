@@ -1044,17 +1044,15 @@ struct PassengerPlanStops {
 };
 static PassengerPlanStops _plan_stops;
 
-/** Only order plans and the fleet shape feed this index, so it survives ticks and
- * is rebuilt on plan edits, on fleet changes and at a slow safety refresh. */
-static constexpr uint64_t PASSENGER_PLAN_REFRESH_TICKS = 64;
-
 static const PassengerPlanStops &PlanStops()
 {
 	const uint64_t tick = _state_ticks.base();
 	const uint64_t version = PassengerStructureVersion();
 	const size_t order_pools = OrderList::GetPoolSize();
-	if (_plan_stops.tick != UINT64_MAX && _plan_stops.version == version && _plan_stops.order_pools == order_pools &&
-			(tick / PASSENGER_PLAN_REFRESH_TICKS) == (_plan_stops.tick / PASSENGER_PLAN_REFRESH_TICKS)) {
+	/* Coupling and detaching can change both the active plans and passenger capacity
+	 * without changing the pool size or structure version. A joining client rebuilds
+	 * this index from the current fleet, so never carry it across simulation ticks. */
+	if (_plan_stops.tick == tick && _plan_stops.version == version && _plan_stops.order_pools == order_pools) {
 		return _plan_stops;
 	}
 	_plan_stops.tick = tick;

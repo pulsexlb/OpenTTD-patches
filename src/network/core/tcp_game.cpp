@@ -78,6 +78,9 @@ static const char *_packet_game_type_names[] {
 	"ServerDesyncLog",
 	"ClientDesyncMessage",
 	"ClientDesyncSyncData",
+	"ClientDebugAccess",
+	"ClientDebugControl",
+	"ServerDebugAccess",
 };
 static_assert(lengthof(_packet_game_type_names) == to_underlying(PacketGameType::End));
 
@@ -175,6 +178,9 @@ NetworkRecvStatus NetworkGameSocketHandler::HandlePacket(Packet &p)
 		case PacketGameType::ClientError: return this->ReceiveClientError(p);
 		case PacketGameType::ServerQuit: return this->ReceiveServerQuit(p);
 		case PacketGameType::ServerErrorQuit: return this->ReceiveServerErrorQuit(p);
+		case PacketGameType::ClientDebugAccess: return this->ReceiveClientDebugAccess(p);
+		case PacketGameType::ClientDebugControl: return this->ReceiveClientDebugControl(p);
+		case PacketGameType::ServerDebugAccess: return this->ReceiveServerDebugAccess(p);
 		case PacketGameType::ClientDesyncLog: return this->ReceiveClientDesyncLog(p);
 		case PacketGameType::ServerDesyncLog: return this->ReceiveServerDesyncLog(p);
 		case PacketGameType::ClientDesyncMessage: return this->ReceiveClientDesyncMessage(p);
@@ -263,6 +269,9 @@ NetworkRecvStatus NetworkGameSocketHandler::ReceiveClientSetPassword(Packet &) {
 NetworkRecvStatus NetworkGameSocketHandler::ReceiveClientSetName(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ClientSetName); }
 NetworkRecvStatus NetworkGameSocketHandler::ReceiveClientQuit(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ClientQuit); }
 NetworkRecvStatus NetworkGameSocketHandler::ReceiveClientError(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ClientError); }
+NetworkRecvStatus NetworkGameSocketHandler::ReceiveClientDebugAccess(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ClientDebugAccess); }
+NetworkRecvStatus NetworkGameSocketHandler::ReceiveClientDebugControl(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ClientDebugControl); }
+NetworkRecvStatus NetworkGameSocketHandler::ReceiveServerDebugAccess(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ServerDebugAccess); }
 NetworkRecvStatus NetworkGameSocketHandler::ReceiveClientDesyncLog(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ClientDesyncLog); }
 NetworkRecvStatus NetworkGameSocketHandler::ReceiveServerDesyncLog(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ServerDesyncLog); }
 NetworkRecvStatus NetworkGameSocketHandler::ReceiveClientDesyncMessage(Packet &) { return this->ReceiveInvalidPacket(PacketGameType::ClientDesyncMessage); }

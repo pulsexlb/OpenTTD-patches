@@ -52,6 +52,7 @@ enum class NetworkWindowNumber : uint8_t {
 	Game, ///< Network game window.
 	ContentList, ///< Network content list.
 	StartServer, ///< Network start server.
+	Debug, ///< Read-only debug session for the current client.
 };
 DECLARE_CONVERTIBLE_TO_WINDOW_NUMBER(NetworkWindowNumber)
 
