@@ -2819,7 +2819,7 @@ STR_EXTERNAL_ENTRANCE_LIST_EMPTY :目前没有相关的图外车辆
 STR_EXTERNAL_LIST_IDENTITY :{STRING}　｜　{STRING}
 STR_EXTERNAL_LIST_TIME :剩余 {NUM}分{NUM}秒
 STR_EXTERNAL_LIST_QUEUED :已到达，等待入图
-STR_EXTERNAL_LIST_ROUTE :驶出：{STRING} → 返回：{STRING}
+STR_EXTERNAL_LIST_ROUTE :驶出：{STRING} -> 返回：{STRING}
 STR_EXTERNAL_LIST_PORTAL :{STRING}（{NUM}，{NUM}）
 STR_EXTERNAL_LIST_CHANGED :返回口失效，本次从原入口返回
 STR_EXTERNAL_LIST_ORDER_HELP :车次可在调度计划中选中图外命令后设置；点击车辆行查看详情。
@@ -2839,7 +2839,7 @@ STR_EXTERNAL_BOUNDARY_EDIT :编辑城市边界…
 STR_EXTERNAL_BOUNDARY_COLLAPSE :收起边界设置
 STR_EXTERNAL_ENTRANCE_JOURNEY :单程：{NUM}格　｜　停站：{NUM}分钟
 STR_EXTERNAL_LIST_SAME_PORT :从原入口返回（{NUM}，{NUM}）
-STR_EXTERNAL_LIST_PORT_PAIR :出发口（{NUM}，{NUM}）→ 返回口（{NUM}，{NUM}）
+STR_EXTERNAL_LIST_PORT_PAIR :出发口（{NUM}，{NUM}）-> 返回口（{NUM}，{NUM}）
 STR_EXTERNAL_ECONOMY_DETAILS :详细信息
 STR_EXTERNAL_ECONOMY_SELECT :产业：{STRING}
 STR_EXTERNAL_ECONOMY_REQUIRES :需要：
@@ -2995,7 +2995,7 @@ STR_PASSENGER_SERVICE_ALIGHT_PENDING                            :{YELLOW}{CARGO_
 STR_PASSENGER_SERVICE_ALIGHT                                    :{YELLOW}{CARGO_SHORT}在{STATION}下车
 STR_PASSENGER_SERVICE_DESTINATION                               :{WHITE}{CARGO_SHORT} · 最终目的地：{STATION}
 STR_PASSENGER_JOURNEY_HINT                                      :　（乘车方案）
-STR_PASSENGER_JOURNEY_UNKNOWN                                   :铁路到达时间待估
+STR_PASSENGER_JOURNEY_UNKNOWN                                   :到达时间待估
 STR_PASSENGER_JOURNEY_DIRECT                                    :乘坐{VEHICLE}直达{STATION}，预计 {NUM} 分钟后到达。{STRING}
 STR_PASSENGER_JOURNEY_CHANGE                                    :乘坐{VEHICLE}，在{STATION}换乘，预计 {NUM} 分钟后到达目的站。{STRING}
 STR_PASSENGER_JOURNEY_ONLY                                      :当前只有这一种可估时方案
@@ -3005,9 +3005,9 @@ STR_PASSENGER_JOURNEY_TIE                                       :预计到达时
 
 STR_BURIED_MAINTENANCE_DEPOT                                    :地下检修车库 #{NUM}
 
-STR_PASSENGER_LEG_FARE_TOOLTIP                                  :{BLACK}{STATION} 至 {STATION}{}{BLACK}每人参考票价：{CURRENCY_LONG}{}{BLACK}按两站距离和统一参考速度估算，实际收入在送达时结算。中途留在原车厢，换车头或换车次均不加收票价。
+STR_PASSENGER_LEG_FARE_TOOLTIP                                  :{BLACK}{STATION} 至 {STATION}{}{BLACK}每人参考票价：{CURRENCY_LONG}{}{BLACK}按两站距离和统一参考速度估算，实际收入在送达时结算。中途留在原载具上，换车头或换车次均不加收票价。
 STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES :按所选行程计价：{STRING}
-STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES_HELP :开启旅客全程票价锁定后，新票按所选班次途经的站点和路点累计里程。铁路区间优先采用已观测里程。换乘沿用原票，临时改道不补价。
+STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES_HELP :开启旅客全程票价锁定后，新票按所选班次途经的站点和路点累计里程。已有观测里程的区间优先采用。换乘沿用原票，临时改道不补价。
 STR_PASSENGER_ROUTE_FARE_TOOLTIP :{BLACK}{STATION} 至 {STATION}{}{BLACK}本段参考票价：{CURRENCY_LONG}（未计速度加成）。展开最终目的地可见已锁定的全程票价和里程。
 STR_PASSENGER_TICKET_DISTANCE : · 计费里程：{COMMA} 格
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :旅客全程票价锁定：{STRING}
@@ -3091,7 +3091,7 @@ STR_TQ_FROM :出发站 · {STRING}
 STR_TQ_TO :到达站 · {STRING}
 STR_TQ_CHOOSE :选择车站
 STR_TQ_PICK :点选地图
-STR_TQ_SWAP :⇄
+STR_TQ_SWAP :<->
 STR_TQ_RUN :查询
 STR_TQ_NOW :现在出发
 STR_TQ_LATER :{NUM} 分钟后出发
@@ -3136,7 +3136,7 @@ STR_TQ_STATIONS :出发站／到达站
 STR_TQ_ELAPSED :历时
 STR_TQ_RESULTS :共 {COMMA} 个方案 · 更新于 {STRING}
 STR_TQ_ELAPSED_HOURS_MINUTES :{NUM}小时{NUM}分钟
-STR_CONFIG_SETTING_PASSENGER_TICKETING :启用铁路客票系统：{STRING}
+STR_CONFIG_SETTING_PASSENGER_TICKETING :启用客票系统：{STRING}
 STR_CONFIG_SETTING_PASSENGER_TICKETING_HELP :旅客按班次购买到下车站的区间座位。适用于自动旅客分配。关闭后释放已订座位，已经锁定的全程票价继续有效。
 STR_PASSENGER_LIST_WALKUP :自由乘车
 STR_PASSENGER_DESTINATION_KNOWN :{YELLOW}{CARGO_SHORT} · 已确定目的站
@@ -3158,7 +3158,7 @@ STR_UNDERGROUND_CLEAR_MIXED :请分别框选露出的地面和地下铁路
 STR_UNDERGROUND_MIXED_ROAD :地面与地下请分段铺设道路，过渡处须设置洞口。
 STR_UNDERGROUND_MIXED_TRACK :露天与地下轨道请分段铺设，在过渡处设置洞口。
 STR_UNDERGROUND_BRIDGE_HEIGHT :请把两端桥头放在当前层或更低处露出的地面上。
-STR_UNDERGROUND_GRADE_PREVIEW :{BLACK}地下坡道：{NUM} 米 → {NUM} 米
+STR_UNDERGROUND_GRADE_PREVIEW :{BLACK}地下坡道：{NUM} 米 -> {NUM} 米
 STR_UNDERGROUND_MODE :地下模式
 STR_UNDERGROUND_TRACK_TYPE :轨道类型
 STR_UNDERGROUND_REVERSE_STRADDLING_PORTAL :请等整列车通过洞口后再换向

@@ -3051,12 +3051,12 @@ STR_BUILD_BRIDGE_ROAD_STOP_TIP                                  :{BLACK}With thi
 STR_PASSENGER_SERVICE_GROUP                                     :Ticket status / departing service
 STR_PASSENGER_SERVICE_NO_DESTINATION                            :{YELLOW}{CARGO_SHORT} · destination not assigned
 STR_PASSENGER_SERVICE_PENDING                                   :{YELLOW}{CARGO_SHORT} · awaiting first booking
-STR_PASSENGER_REBOOK_DEPARTED                                   :{YELLOW}{CARGO_SHORT} · awaiting rebooking (train departed)
+STR_PASSENGER_REBOOK_DEPARTED                                   :{YELLOW}{CARGO_SHORT} · awaiting rebooking (service departed)
 STR_PASSENGER_REBOOK_CHANGED                                    :{YELLOW}{CARGO_SHORT} · awaiting rebooking (service changed)
 STR_PASSENGER_REBOOK_CONNECTION                                 :{YELLOW}{CARGO_SHORT} · waiting for a connecting service
 STR_PASSENGER_SERVICE_FULL                                      :{YELLOW}{CARGO_SHORT} · waiting list (no seats for this section)
 STR_PASSENGER_SERVICE_BUS                                       :{YELLOW}{CARGO_SHORT} · waiting for bus to {STATION}
-STR_PASSENGER_PLANNED_TRAIN                                     :{BLACK} · planned train {RAW_STRING}
+STR_PASSENGER_PLANNED_TRAIN                                     :{BLACK} · planned service {RAW_STRING}
 STR_PASSENGER_SERVICE_TRANSFER_WAIT                             :{YELLOW}{CARGO_SHORT} · awaiting onward ticket
 STR_PASSENGER_SERVICE_COUNT                                     :{YELLOW}{CARGO_SHORT}
 STR_PASSENGER_SERVICE_SCHEDULE                                  :{LTBLUE}Schedule #{NUM}
@@ -3075,7 +3075,7 @@ STR_PASSENGER_SERVICE_ALIGHT_PENDING                            :{YELLOW}{CARGO_
 STR_PASSENGER_SERVICE_ALIGHT                                    :{YELLOW}{CARGO_SHORT} alight at {STATION}
 STR_PASSENGER_SERVICE_DESTINATION                               :{WHITE}{CARGO_SHORT} · Final destination: {STATION}
 STR_PASSENGER_JOURNEY_HINT                                      :  (journey details)
-STR_PASSENGER_JOURNEY_UNKNOWN                                   :Rail arrival time not yet known
+STR_PASSENGER_JOURNEY_UNKNOWN                                   :Arrival time not yet known
 STR_PASSENGER_JOURNEY_DIRECT                                    :Take {VEHICLE} to {STATION}. Estimated arrival in {NUM} min. {STRING1}
 STR_PASSENGER_JOURNEY_CHANGE                                    :Take {VEHICLE} and change at {STATION}. Estimated arrival at destination in {NUM} min. {STRING1}
 STR_PASSENGER_JOURNEY_ONLY                                      :Only forecast available
@@ -3089,18 +3089,18 @@ STR_BURIED_MAINTENANCE_DEPOT                                    :Underground ser
 ##end-after
 
 ##after STR_TRACE_RESTRICT_AUTO_REGISTER_TOOLTIP
-STR_PASSENGER_LEG_FARE_TOOLTIP                                  :{BLACK}{STATION} to {STATION}{}{BLACK}Estimated fare per passenger: {CURRENCY_LONG}{}{BLACK}Based on distance at a standard pace. Actual income is settled on delivery. Staying in the same carriage through a change of locomotive or service number incurs no extra fare.
-STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES :Price rail tickets by chosen itinerary: {STRING2}
-STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES_HELP :With through fares enabled, new tickets use the booked calls and waypoints. Rail sections use observed mileage when available. Changes of train preserve the fare.
+STR_PASSENGER_LEG_FARE_TOOLTIP                                  :{BLACK}{STATION} to {STATION}{}{BLACK}Estimated fare per passenger: {CURRENCY_LONG}{}{BLACK}Based on distance at a standard pace. Actual income is settled on delivery. Staying aboard the same vehicle through a change of locomotive or service number incurs no extra fare.
+STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES :Price tickets by chosen itinerary: {STRING2}
+STR_CONFIG_SETTING_PASSENGER_ROUTE_FARES_HELP :With through fares enabled, new tickets use the booked calls and waypoints. Sections with observed mileage use it when available. Changes of vehicle preserve the fare.
 STR_PASSENGER_ROUTE_FARE_TOOLTIP :{BLACK}{STATION} to {STATION}{}{BLACK}Ride estimate at reference speed: {CURRENCY_LONG}. Expand the final destination for the locked ticket price and distance.
 STR_PASSENGER_TICKET_DISTANCE : · Ticket distance: {COMMA} tiles
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :Lock fares to the final passenger destination: {STRING2}
-STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :With fixed passenger destinations and automatic distribution, the first booking locks the fare to the final destination. Among journeys with the same number of changes and similar arrival times, passengers consider price. Company and train tariffs set each operator's share. Changing trains or service numbers preserves the original ticket price until delivery.
+STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :With fixed passenger destinations and automatic distribution, the first booking locks the fare to the final destination. Among journeys with the same number of changes and similar arrival times, passengers consider price. Company and vehicle tariffs set each operator's share. Changing vehicles or service numbers preserves the original ticket price until delivery.
 STR_CONFIG_SETTING_FARE_LATE_FACTOR                              :Passenger fare late penalty factor: {STRING2}
 STR_CONFIG_SETTING_FARE_LATE_FACTOR_HELPTEXT                     :Multiplier for passenger fare lateness penalties on timetabled services. Larger values deduct more for late arrivals and may reduce net fare below zero. Set to 0 to disable lateness penalties.
 STR_FARE_BUTTON                                                  :Passenger fares
 STR_FARE_COMPANY                                                 :Company fare table
-STR_FARE_TRAIN                                                   :Individual train fare table
+STR_FARE_TRAIN                                                   :Individual vehicle fare table
 STR_FARE_EDIT                                                    :Change value
 STR_FARE_RESET                                                   :Restore inherited value
 STR_FARE_CUSTOM                                                  :Custom: {NUM}
@@ -3108,7 +3108,7 @@ STR_FARE_INHERITED                                               :Inherited: {NU
 STR_FARE_DISTANCE                                                :Test distance: {NUM} tiles
 STR_FARE_SPEED                                                   :Test travel speed: {NUM} km/h
 STR_FARE_PREVIEW                                                 :Estimated fare per person: {CURRENCY_LONG}
-STR_FARE_INVALID_BANDS                                           :Fare bands must increase, including inherited train bands
+STR_FARE_INVALID_BANDS                                           :Fare bands must increase, including inherited vehicle bands
 STR_FARE_SHORT_END                                               :Short distance ends at (tiles)
 STR_FARE_MEDIUM_END                                              :Medium distance ends at (tiles)
 STR_FARE_SHORT_PRICE                                             :Short fare per tile
@@ -3137,7 +3137,7 @@ STR_FARE_SEAT_COMFORT                                            :Premium
 STR_FARE_NATIVE                                                  :Existing game fare until customised
 STR_FARE_CHART_HELP                                              :Click a slider to adjust, or click a value to enter it.
 STR_FARE_TRAIN_CAPTION                                           :{VEHICLE} – passenger fares
-STR_FARE_OWN_TRAIN                                               :Train override
+STR_FARE_OWN_TRAIN                                               :Vehicle override
 STR_FARE_FROM_COMPANY                                            :Company setting
 STR_FARE_OWN_COMPANY                                             :Company rate
 STR_FARE_FROM_GAME                                               :Game default
@@ -3175,7 +3175,7 @@ STR_TQ_FROM :From · {RAW_STRING}
 STR_TQ_TO :To · {RAW_STRING}
 STR_TQ_CHOOSE :Select station
 STR_TQ_PICK :Map
-STR_TQ_SWAP :⇄
+STR_TQ_SWAP :<->
 STR_TQ_RUN :Search
 STR_TQ_NOW :Depart from now
 STR_TQ_LATER :Depart after {NUM} min
@@ -3208,8 +3208,8 @@ STR_TQ_SAME :Choose two different stations
 STR_TQ_EARLIER : · {NUM} min earlier than the fastest available direct service
 STR_TQ_RENUMBER :Continues as {RAW_STRING} · stay aboard
 STR_TQ_VERIFIED :Verified itinerary
-STR_TQ_CANDIDATES :Candidate trains · times pending
-STR_TQ_CANDIDATE :Candidate train
+STR_TQ_CANDIDATES :Candidate services · times pending
+STR_TQ_CANDIDATE :Candidate service
 STR_TQ_SERVICE :Service
 STR_TQ_TIMES :Departure / Arrival
 STR_TQ_STOCK :Seats available
@@ -3220,8 +3220,8 @@ STR_TQ_STATIONS :From / To
 STR_TQ_ELAPSED :Duration
 STR_TQ_RESULTS :{COMMA} itineraries · Updated {RAW_STRING}
 STR_TQ_ELAPSED_HOURS_MINUTES :{NUM} h {NUM} min
-STR_CONFIG_SETTING_PASSENGER_TICKETING :Enable rail ticket sales: {STRING2}
-STR_CONFIG_SETTING_PASSENGER_TICKETING_HELP :Sell seats for specific trains up to each group's alighting station. Requires automatic passenger distribution. Turning sales off releases reservations and preserves fares already agreed.
+STR_CONFIG_SETTING_PASSENGER_TICKETING :Enable ticket sales: {STRING2}
+STR_CONFIG_SETTING_PASSENGER_TICKETING_HELP :Sell seats for specific services up to each group's alighting station. Requires automatic passenger distribution. Turning sales off releases reservations and preserves fares already agreed.
 STR_PASSENGER_LIST_WALKUP :Travelling without reservations
 STR_PASSENGER_DESTINATION_KNOWN :{YELLOW}{CARGO_SHORT} · destination assigned
 STR_RAIL_SLICE_SURFACE                                          :Surface
@@ -3242,7 +3242,7 @@ STR_UNDERGROUND_CLEAR_MIXED :Select exposed ground and underground railway separ
 STR_UNDERGROUND_MIXED_ROAD :Lay surface and buried road separately, with a portal at the transition.
 STR_UNDERGROUND_MIXED_TRACK :Lay surface and buried track separately, with a portal at the transition.
 STR_UNDERGROUND_BRIDGE_HEIGHT :Place both ends of the bridge on exposed ground at or below the selected level.
-STR_UNDERGROUND_GRADE_PREVIEW :{BLACK}Underground slope: {NUM} m → {NUM} m
+STR_UNDERGROUND_GRADE_PREVIEW :{BLACK}Underground slope: {NUM} m -> {NUM} m
 STR_UNDERGROUND_MODE :Underground construction
 STR_UNDERGROUND_TRACK_TYPE :Track type
 STR_UNDERGROUND_REVERSE_STRADDLING_PORTAL :Wait until the whole train has cleared the portal before reversing
