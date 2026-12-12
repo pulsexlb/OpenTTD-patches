@@ -408,6 +408,7 @@ bool Vehicle::IsServiceIntervalDue() const
  */
 bool Vehicle::NeedsAutomaticServicing() const
 {
+	if (this->type == VehicleType::Train && _settings_game.vehicle.train_no_depot_temporary_stop) return false;
 	if (this->HasDepotOrder()) return false;
 	if (this->current_order.IsType(OT_LOADING)) return false;
 	if (this->current_order.IsType(OT_LOADING_ADVANCE)) return false;
