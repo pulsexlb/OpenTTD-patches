@@ -58,6 +58,28 @@
           )
         ),
         chapter(
+          "en/pass-flow-ticket",
+          content: include "content-en/pass-flow-ticket/index.typ",
+          children: (
+            chapter(
+              "en/pass-flow-ticket/principle",
+              content: include "content-en/pass-flow-ticket/ticket-principle.typ",
+            ),
+            chapter(
+              "en/pass-flow-ticket/settings",
+              content: include "content-en/pass-flow-ticket/ticket-settings.typ",
+            ),
+            chapter(
+              "en/pass-flow-ticket/query",
+              content: include "content-en/pass-flow-ticket/ticket-query.typ",
+            ),
+            chapter(
+              "en/pass-flow-ticket/fares",
+              content: include "content-en/pass-flow-ticket/ticket-fares.typ",
+            ),
+          )
+        ),
+        chapter(
           "en/orderlist",
           content: include "content-en/orderlist/index.typ",
           children: (
@@ -183,6 +205,28 @@
             chapter(
               "zh/airport/runway",
               content: include "content-zh/airport/aircraft-runway.typ",
+            ),
+          )
+        ),
+        chapter(
+          "zh/pass-flow-ticket",
+          content: include "content-zh/pass-flow-ticket/index.typ",
+          children: (
+            chapter(
+              "zh/pass-flow-ticket/principle",
+              content: include "content-zh/pass-flow-ticket/ticket-principle.typ",
+            ),
+            chapter(
+              "zh/pass-flow-ticket/settings",
+              content: include "content-zh/pass-flow-ticket/ticket-settings.typ",
+            ),
+            chapter(
+              "zh/pass-flow-ticket/query",
+              content: include "content-zh/pass-flow-ticket/ticket-query.typ",
+            ),
+            chapter(
+              "zh/pass-flow-ticket/fares",
+              content: include "content-zh/pass-flow-ticket/ticket-fares.typ",
             ),
           )
         ),
