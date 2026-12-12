@@ -3013,6 +3013,10 @@ STR_PASSENGER_TICKET_DISTANCE : · 计费里程：{COMMA} 格
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :旅客全程票价锁定：{STRING}
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :开启固定旅客目的地和自动分配后，首次购票即锁定到最终目的地的票价。换乘次数相同、到达时间接近时，旅客会比较票价。各段按公司或单车定价分账。换乘、换车头或换车次均沿用原票，送达后结算。
 STR_CONFIG_SETTING_FARE_LATE_FACTOR                              :旅客票价晚点扣费因子：{STRING}
+STR_CONFIG_SETTING_PASSENGER_LEAVE_FACTOR                        :滞留旅客离站因子：{STRING}
+STR_CONFIG_SETTING_PASSENGER_LEAVE_FACTOR_HELPTEXT               :车站等待旅客超过基准容量后，每个车站评级周期按在站拥挤程度离开一定比例的旅客，旅客越多离开越多，等待最久的先离开。开启真实客票时只有未持票的旅客离开。设为 0 关闭。
+STR_CONFIG_SETTING_PASSENGER_LEAVE_CAPACITY                      :旅客离站基准容量：{STRING}
+STR_CONFIG_SETTING_PASSENGER_LEAVE_CAPACITY_HELPTEXT             :车站可容纳的等待旅客数，已售票和未售票的旅客都计入，超过后开始有旅客离站。
 STR_CONFIG_SETTING_FARE_LATE_FACTOR_HELPTEXT                     :有时刻表车次晚点到达时，将晚点贬值周期乘以此因子后按线性衰减扣费，允许扣至负数。设为 0 关闭晚点扣费。
 STR_FARE_BUTTON                                                  :旅客票价
 STR_FARE_COMPANY                                                 :公司默认票价

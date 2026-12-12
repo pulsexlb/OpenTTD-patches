@@ -678,6 +678,7 @@ public:
 	/** Price and issue tickets for the waiting passengers. Returns true when a
 	 * sliced background pass stopped early and more groups are still unpriced. */
 	bool SellPassengerSeats(PassengerBoarding &sale);
+	uint Abandon(uint max_move, bool only_unticketed);
 	void RetryPassengerDestinations(const Station &station, CargoType cargo, uint64_t round);
 
 	/**

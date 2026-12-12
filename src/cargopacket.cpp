@@ -1654,6 +1654,81 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 	return moved;
 }
 
+uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
+{
+	/* Leaving follows waiting time, longest first. The packet id breaks ties, as
+	 * memory addresses differ between network peers. */
+	struct Candidate {
+		uint64_t tick;
+		uint32_t id;
+		CargoPacket *packet;
+		bool operator<(const Candidate &other) const
+		{
+			return this->tick != other.tick ? this->tick < other.tick : this->id < other.id;
+		}
+	};
+	std::vector<Candidate> candidates;
+	for (auto &[via, list] : this->packets) {
+		for (CargoPacket *cp : list) {
+			if (!only_unticketed || cp->ticket.train == VehicleID::Invalid()) candidates.push_back({cp->passenger_start_tick, cp->index.base(), cp});
+		}
+	}
+	uint available = 0;
+	for (const Candidate &c : candidates) available += c.packet->count;
+	if (available == 0) return 0;
+
+	uint leave = std::min(max_move, available);
+	const uint planned = leave;
+
+	/* Ticket sales append the unsold remainder of a split packet to the end of
+	 * its bucket, so the list order is not the waiting order. Pick the packets
+	 * by waiting time first, then look them up wherever they sit. The last one
+	 * picked may be left partly in place. */
+	std::sort(candidates.begin(), candidates.end());
+	std::vector<CargoPacket *> chosen;
+	CargoPacket *partial = nullptr;
+	uint partial_count = 0;
+	for (const Candidate &c : candidates) {
+		if (leave == 0) break;
+		chosen.push_back(c.packet);
+		if (c.packet->count > leave) {
+			partial = c.packet;
+			partial_count = leave;
+			leave = 0;
+		} else {
+			leave -= c.packet->count;
+		}
+	}
+	std::sort(chosen.begin(), chosen.end());
+
+	for (auto &[via, list] : this->packets) {
+		for (size_t i = 0; i < list.size();) {
+			CargoPacket *cp = list[i];
+			if (!std::binary_search(chosen.begin(), chosen.end(), cp)) {
+				++i;
+				continue;
+			}
+			const uint diff = cp == partial ? partial_count : cp->count;
+			this->RemoveFromCache(cp, diff);
+			if (diff == cp->count) {
+				list.erase(list.begin() + i);
+				/* Only reachable without ticketing; keeps the derived ticket index valid. */
+				cp->SetPassengerTicket({});
+				delete cp;
+				continue;
+			}
+			cp->Reduce(diff);
+			++i;
+		}
+	}
+	/* An emptied bucket must not stay behind; iterating one trips MultiMap. */
+	for (auto it = this->packets.Map::begin(); it != this->packets.Map::end();) {
+		if (it->second.empty()) it = this->packets.Map::erase(it);
+		else ++it;
+	}
+	return planned - leave;
+}
+
 /** Splitting only changes packet boundaries. The station's cached count and age
  * already include every traveller, so append directly to the same via bucket. */
 bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)

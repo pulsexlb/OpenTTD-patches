@@ -3097,6 +3097,10 @@ STR_PASSENGER_TICKET_DISTANCE : · Ticket distance: {COMMA} tiles
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES                       :Lock fares to the final passenger destination: {STRING2}
 STR_CONFIG_SETTING_PASSENGER_THROUGH_FARES_HELP                  :With fixed passenger destinations and automatic distribution, the first booking locks the fare to the final destination. Among journeys with the same number of changes and similar arrival times, passengers consider price. Company and vehicle tariffs set each operator's share. Changing vehicles or service numbers preserves the original ticket price until delivery.
 STR_CONFIG_SETTING_FARE_LATE_FACTOR                              :Passenger fare late penalty factor: {STRING2}
+STR_CONFIG_SETTING_PASSENGER_LEAVE_FACTOR                        :Passengers leaving crowded stations: {STRING2}
+STR_CONFIG_SETTING_PASSENGER_LEAVE_FACTOR_HELPTEXT               :Percentage of passengers giving up and leaving a station every rating cycle once more passengers are waiting than the base capacity. The busier the station, the more leave. The longest-waiting passengers leave first. With real tickets only passengers without a ticket leave. Set to 0 to disable.
+STR_CONFIG_SETTING_PASSENGER_LEAVE_CAPACITY                      :Passenger base capacity per station: {STRING2}
+STR_CONFIG_SETTING_PASSENGER_LEAVE_CAPACITY_HELPTEXT              :Number of waiting passengers a station holds before they start to leave, all ticketed and unticketed passengers counted.
 STR_CONFIG_SETTING_FARE_LATE_FACTOR_HELPTEXT                     :Multiplier for passenger fare lateness penalties on timetabled services. Larger values deduct more for late arrivals and may reduce net fare below zero. Set to 0 to disable lateness penalties.
 STR_FARE_BUTTON                                                  :Passenger fares
 STR_FARE_COMPANY                                                 :Company fare table

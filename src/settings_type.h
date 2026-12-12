@@ -1007,6 +1007,8 @@ struct LinkGraphSettings {
 	uint8_t short_path_saturation;                      ///< percentage up to which short paths are saturated before saturating most capacious paths
 		uint16_t aircraft_link_scale;                       ///< scale effective distance of aircraft links
 		uint8_t fare_late_factor;                           ///< factor applied to passenger fare lateness penalty
+	uint8_t passenger_leave_factor;                     ///< percent of passengers leaving a crowded station per rating cycle; 0 disables
+	uint32_t passenger_leave_capacity;                  ///< passengers a station holds before they start leaving
 
 
 	inline DistributionType GetDistributionType(CargoType cargo) const

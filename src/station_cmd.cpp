@@ -6285,6 +6285,27 @@ int GetTargetRating(const Station *st, const CargoSpec *cs, const GoodsEntry *ge
 	return ClampTo<uint8_t>(rating);
 }
 
+static void UpdateStationRating(Station *st);
+
+/** Crowded platforms lose their longest-waiting passengers, whichever company
+ * would have carried them. Runs once per rating cycle, ahead of the rating. */
+static void UpdateStationPassengerLeaving(Station *st)
+{
+	const auto &lg = _settings_game.linkgraph;
+	if (lg.passenger_leave_factor == 0) return;
+	for (const CargoSpec *cs : CargoSpec::Iterate()) {
+		if (!IsCargoInClass(cs->Index(), CargoClass::Passengers)) continue;
+		GoodsEntry &ge = st->goods[cs->Index()];
+		if (ge.data == nullptr) continue;
+		StationCargoList &cargo = ge.data->cargo;
+		const uint64_t waiting = cargo.TotalCount();
+		if (waiting <= lg.passenger_leave_capacity) continue;
+		const uint64_t over = waiting - lg.passenger_leave_capacity;
+		const uint64_t leaving = lg.passenger_leave_factor * waiting * over / lg.passenger_leave_capacity / 100;
+		cargo.Abandon(leaving > UINT_MAX ? UINT_MAX : static_cast<uint>(leaving), lg.passenger_ticketing);
+	}
+}
+
 static void UpdateStationRating(Station *st)
 {
 	bool waiting_changed = false;
@@ -6637,7 +6658,10 @@ static void StationHandleSmallTick(BaseStation *st)
 	if (b >= STATION_RATING_TICKS) b = 0;
 	st->delete_ctr = b;
 
-	if (b == 0) UpdateStationRating(Station::From(st));
+	if (b == 0) {
+		UpdateStationPassengerLeaving(Station::From(st));
+		UpdateStationRating(Station::From(st));
+	}
 }
 
 void UpdateAllStationRatings()
