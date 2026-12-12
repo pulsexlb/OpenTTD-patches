@@ -2676,9 +2676,18 @@ static PBSWaitingPositionRestrictedSignalState GetLegacyEntranceEnd(const Train 
 	return endpoint;
 }
 
+bool IsRailDepotImpassableForTrain(const Train *v, TileIndex tile)
+{
+	if (!_settings_game.vehicle.train_no_depot_temporary_stop || !IsRailDepotTile(tile) || v == nullptr) return false;
+	const Train *consist = v->Primary();
+	return !(consist->current_order.IsType(OT_GOTO_DEPOT) &&
+			(consist->dest_tile == tile ||
+			 (consist->current_order.GetDepotActionType() & ODATFB_NEAREST_DEPOT) != 0));
+}
+
 bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bool include_line_end, bool forbid_90deg)
 {
-	if (IsRailDepotTile(tile)) return true;
+	if (IsRailDepotTile(tile)) return !IsRailDepotImpassableForTrain(v, tile);
 
 	/* A train going to couple may stop on its partner's platform: the tile
 	 * holding the partner, a tile of the same continuous platform strip, or
@@ -2737,6 +2746,10 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 		/* Last tile of a terminus station is a safe position. */
 		if (include_line_end) return true;
 	}
+
+	/* Treat an impassable depot ahead as end of line so PBS reservations stop
+	 * before entering the depot tile. */
+	if (IsRailDepotImpassableForTrain(v, ft.new_tile)) return include_line_end;
 
 	/* Check for reachable tracks. */
 	if (ft.tiles_skipped == 0 && Rail90DegTurnDisallowedTilesFromTrackdir(ft.old_tile, ft.new_tile, ft.old_td, forbid_90deg)) ft.new_td_bits &= ~TrackdirCrossesTrackdirs(trackdir);

@@ -13863,6 +13863,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				/* Check if the new tile constrains tracks that are compatible
 				 * with the current train, if not, bail out. */
 				if (!CheckCompatibleRail(consist, gp.new_tile, enterdir, prev == nullptr)) goto invalid_rail;
+				if (prev == nullptr && IsRailDepotImpassableForTrain(consist, gp.new_tile)) goto invalid_rail;
 
 				TrackBits chosen_track;
 				bool reverse_at_signal = false;
@@ -14999,8 +15000,8 @@ static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse)
 		bits &= ~TrackCrossesTracks(FindFirstTrack(moving_front->track));
 	}
 
-	/* no suitable trackbits at all || unusable rail (wrong type or owner) */
-	if (bits == TRACK_BIT_NONE || !CheckCompatibleRail(consist, tile, dir, true)) {
+	/* no suitable trackbits at all || unusable rail (wrong type or owner) || impassable depot */
+	if (bits == TRACK_BIT_NONE || !CheckCompatibleRail(consist, tile, dir, true) || IsRailDepotImpassableForTrain(consist, tile)) {
 		return TrainApproachingLineEnd(moving_front, false, reverse);
 	}
 

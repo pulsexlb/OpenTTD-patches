@@ -244,6 +244,7 @@ private:
 	void TraceRestrictExecuteResEndSlotIntl(const Train *v);
 };
 
+bool IsRailDepotImpassableForTrain(const Train *v, TileIndex tile);
 bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bool forbid_90deg = false, PBSWaitingPositionRestrictedSignalState *restricted_signal_state = nullptr, bool extend_from_own_track = false);
 bool IsWaitingPositionFreeTraceRestrictExecute(const TraceRestrictProgram *prog, const Train *v, TileIndex tile, Trackdir trackdir);
 
