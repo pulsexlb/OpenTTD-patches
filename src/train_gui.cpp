@@ -461,12 +461,20 @@ static void GetCargoSummaryOfArticulatedVehicle(const Train *v, CargoSummary &su
 	const Train *unit_last;
 	GetDetailsUnitRun(v, unit_first, unit_last);
 	for (const Train *u = unit_first; u != nullptr; u = u->Next()) {
-		if (!u->GetEngine()->CanCarryCargo()) continue;
+		if (!u->GetEngine()->CanCarryCargo()) {
+			/* Stop at the end of the unit before skipping on: a continue below
+			 * the end check used to run past it and add the following units. */
+			if (u == unit_last) break;
+			continue;
+		}
 
 		CargoSummaryItem new_item;
 		new_item.cargo = u->cargo_cap > 0 ? u->cargo_type : INVALID_CARGO;
 		new_item.subtype = GetCargoSubtypeText(u);
-		if (new_item.cargo == INVALID_CARGO && new_item.subtype == STR_EMPTY) continue;
+		if (new_item.cargo == INVALID_CARGO && new_item.subtype == STR_EMPTY) {
+			if (u == unit_last) break;
+			continue;
+		}
 
 		auto item = std::ranges::find(summary, new_item);
 		if (item == std::end(summary)) {
@@ -683,7 +691,6 @@ void DrawTrainDetails(const Train *v, const Rect &r, int vscroll_pos, uint16_t v
 		const Train *front = v->First();
 		for (v = front; v != nullptr && vscroll_pos > -vscroll_cap; v = GetTrainDetailsNext(v)) {
 			GetCargoSummaryOfArticulatedVehicle(v, _cargo_summary);
-
 			/* Draw company colour bar on the left edge of this unit's row */
 			{
 				PixelColour col = GetColourGradient(_company_colours[v->owner], Shade::Normal);
