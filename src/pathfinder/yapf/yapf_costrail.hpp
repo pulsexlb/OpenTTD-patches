@@ -1013,13 +1013,19 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			n.SetLastTileTrackdir(cur.tile, cur.td);
 		}
 
-		/* Do we have an excuse why not to continue pathfinding in this direction? */
-		if (!target_seen && end_segment_reason.Any(ESRF_ABORT_PF_MASK)) {
-			if (likely(!n.flags_u.flags_s.reverse_pending || end_segment_reason.Any(ESRF_ABORT_PF_MASK_PENDING_REVERSE))) {
-				/* Reason to not continue. Stop this PF branch. */
+			/* Do we have an excuse why not to continue pathfinding in this direction? */
+			if (!target_seen && end_segment_reason.Any(ESRF_ABORT_PF_MASK)) {
+				if (likely(!n.flags_u.flags_s.reverse_pending || end_segment_reason.Any(ESRF_ABORT_PF_MASK_PENDING_REVERSE))) {
+					/* Reason to not continue. Stop this PF branch. */
+					return false;
+				}
+			}
+			/* When trains are not allowed to temporarily stop in depots, prune any
+			 * non-target depot branch here after updating the segment cache so the
+			 * shared global cache still records static track topology. */
+			if (!target_seen && _settings_game.vehicle.train_no_depot_temporary_stop && end_segment_reason.Test(EndSegmentReason::Depot)) {
 				return false;
 			}
-		}
 
 		/* Special costs for the case we have reached our target. */
 		if (target_seen) {

@@ -255,13 +255,9 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	 * can reserve up to the contact point with the regular reservation
 	 * machinery. Kept on the consist Primary. */
 	bool couple_body_hold = false;
-	TraceRestrictSlotID wait_couple_acquired_slot = TraceRestrictSlotID::Invalid(); ///< Only a membership newly acquired by this waiting order; saved in CPLM.
-	/* Transient state (not saved): the player manually ordered this train to
-	 * a depot and we are pathfinding for the nearest depot before the order
-	 * is set, so the depot-impassability rule must not block depot tiles. */
-	bool finding_manual_depot = false;
+		TraceRestrictSlotID wait_couple_acquired_slot = TraceRestrictSlotID::Invalid(); ///< Only a membership newly acquired by this waiting order; saved in CPLM.
 
-	RailTypes railtypes{}; ///< On which rail types the train can run.
+		RailTypes railtypes{}; ///< On which rail types the train can run.
 	RailTypes compatible_railtypes{}; ///< With which rail types the train is compatible.
 
 	TrainForceProceeding force_proceed{}; ///< How the train should behave when it encounters next obstacle.

@@ -102,11 +102,18 @@ public:
 	}
 
 	/** @copydoc CYapfBaseT::PfDetectDestinationTileFunc */
-	inline bool PfDetectDestination(TileIndex tile, Trackdir td)
-	{
-		return IsSafeWaitingPosition(Yapf().GetVehicle(), tile, td, true, !TrackFollower::Allow90degTurns()) &&
-				IsWaitingPositionFree(Yapf().GetVehicle(), tile, td, !TrackFollower::Allow90degTurns());
-	}
+		inline bool PfDetectDestination(TileIndex tile, Trackdir td)
+		{
+			if (_settings_game.vehicle.train_no_depot_temporary_stop && IsRailDepotTile(tile)) {
+				const Train *v = Yapf().GetVehicle();
+				if (!(v->current_order.IsType(OT_GOTO_DEPOT) &&
+						(v->dest_tile == tile || (v->current_order.GetDepotActionType() & ODATFB_NEAREST_DEPOT) != 0))) {
+					return false;
+				}
+			}
+			return IsSafeWaitingPosition(Yapf().GetVehicle(), tile, td, true, !TrackFollower::Allow90degTurns()) &&
+					IsWaitingPositionFree(Yapf().GetVehicle(), tile, td, !TrackFollower::Allow90degTurns());
+		}
 
 	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
 	inline bool PfCalcEstimate(Node &n)
