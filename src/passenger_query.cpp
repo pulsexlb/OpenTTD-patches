@@ -127,7 +127,7 @@ std::vector<PassengerQueryFareSegment> CaptureRouteFare(const Snapshot &snapshot
 		}
 		const bool measured = to.unmeasured_travel_steps == from.unmeasured_travel_steps && to.travel_time_cum > from.travel_time_cum;
 		const uint64_t travel_time = measured ? static_cast<uint64_t>(to.travel_time_cum - from.travel_time_cum) :
-				uint64_t(length) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+				uint64_t(length) * snapshot.reference_ticks;
 		segments.push_back({leg.start.carrier, length, travel_time});
 	}
 	return segments;

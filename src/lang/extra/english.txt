@@ -3102,6 +3102,16 @@ STR_CONFIG_SETTING_PASSENGER_LEAVE_FACTOR_HELPTEXT               :Percentage of 
 STR_CONFIG_SETTING_PASSENGER_LEAVE_CAPACITY                      :Passenger base capacity per station: {STRING2}
 STR_CONFIG_SETTING_PASSENGER_LEAVE_CAPACITY_HELPTEXT              :Number of waiting passengers a station holds before they start to leave, all ticketed and unticketed passengers counted.
 STR_CONFIG_SETTING_FARE_LATE_FACTOR_HELPTEXT                     :Multiplier for passenger fare lateness penalties on timetabled services. Larger values deduct more for late arrivals and may reduce net fare below zero. Set to 0 to disable lateness penalties.
+STR_CONFIG_SETTING_FARE_REFERENCE_TICKS                          :Passenger fare reference pace (ticks/tile): {STRING2}
+STR_CONFIG_SETTING_FARE_REFERENCE_TICKS_HELPTEXT                 :Reference travel time per tile where speed multiplier equals 1x. Also used to estimate untimed legs without recorded travel time.
+STR_CONFIG_SETTING_FARE_SPEED_MODE                               :Passenger fare speed scaling: {STRING2}
+STR_CONFIG_SETTING_FARE_SPEED_MODE_HELPTEXT                      :How average travel speed affects passenger fares relative to the reference pace. Square root moderates high-speed long-distance fares; linear scales directly with speed.
+STR_CONFIG_SETTING_FARE_SPEED_MODE_SQRT                          :Square root
+STR_CONFIG_SETTING_FARE_SPEED_MODE_LINEAR                        :Linear
+STR_CONFIG_SETTING_FARE_DECAY_DISTANCE                           :Passenger fare distance decay threshold (tiles): {STRING2}
+STR_CONFIG_SETTING_FARE_DECAY_DISTANCE_HELPTEXT                  :Distance beyond which marginal passenger fares are reduced by the decay rate. Total fare always increases with distance. Set to 0 to disable distance decay.
+STR_CONFIG_SETTING_FARE_DECAY_RATE                               :Passenger fare distance decay rate: {STRING2}
+STR_CONFIG_SETTING_FARE_DECAY_RATE_HELPTEXT                      :Percentage reduction applied to the portion of distance exceeding the decay threshold. Set to 0% to disable distance decay.
 STR_FARE_BUTTON                                                  :Passenger fares
 STR_FARE_COMPANY                                                 :Company fare table
 STR_FARE_TRAIN                                                   :Individual vehicle fare table

@@ -415,7 +415,7 @@ void CargoPacket::LockThroughFare(const Station &from, const Vehicle *carrier, S
 		const uint rest = change && change != to ? PassengerFareDistance(*change, *to) : 0;
 		if (!known && rest == 0) first = distance;
 		const bool first_timetabled = known && known->timetabled;
-		const uint64_t first_time = (known && known->measured) ? known->travel_time : uint64_t(first) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+			const uint64_t first_time = (known && known->measured) ? known->travel_time : uint64_t(first) * PassengerFareReferenceTicks();
 		this->through_distance = ClampTo<uint32_t>(uint64_t(first) + rest);
 		const uint64_t initial_cents = Company::Get(carrier->owner)->QuotePassengerFare(first, first_time, aging, carrier->passenger_tariff, carrier->orders ? &carrier->orders->passenger_tariff : nullptr);
 		const uint32_t initial = ClampTo<uint32_t>((initial_cents + 50) / 100);

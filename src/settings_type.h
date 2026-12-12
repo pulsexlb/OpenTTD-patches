@@ -988,6 +988,11 @@ struct OldEconomySettings {
 	int16_t  industry_cargo_scale_factor;    ///< scaled power-of-two multiplier for primary industry generation. May be negative.
 };
 
+enum class PassengerFareSpeedMode : uint8_t {
+	Sqrt = 0,   ///< Scale fare by the square root of speed ratio.
+	Linear = 1, ///< Scale fare linearly with speed ratio.
+};
+
 struct LinkGraphSettings {
 	uint16_t recalc_time;                               ///< time (in days) for recalculating each link graph component.
 	uint16_t recalc_interval;                           ///< time (in days) between subsequent checks for link graphs to be calculated.
@@ -1006,8 +1011,12 @@ struct LinkGraphSettings {
 	uint8_t demand_distance;                            ///< influence of distance between stations on the demand function
 	uint8_t short_path_saturation;                      ///< percentage up to which short paths are saturated before saturating most capacious paths
 		uint16_t aircraft_link_scale;                       ///< scale effective distance of aircraft links
-		uint8_t fare_late_factor;                           ///< factor applied to passenger fare lateness penalty
-	uint8_t passenger_leave_factor;                     ///< percent of passengers leaving a crowded station per rating cycle; 0 disables
+			uint8_t fare_late_factor;                           ///< factor applied to passenger fare lateness penalty
+		uint16_t fare_reference_ticks;                      ///< reference travel ticks per tile for passenger fares
+		PassengerFareSpeedMode fare_speed_mode;             ///< speed scaling mode for passenger fares
+		uint16_t fare_decay_distance;                       ///< distance threshold after which marginal fare decays; 0 disables
+		uint8_t fare_decay_rate;                            ///< percentage reduction applied to distance beyond fare_decay_distance; 0 disables
+		uint8_t passenger_leave_factor;                     ///< percent of passengers leaving a crowded station per rating cycle; 0 disables
 	uint32_t passenger_leave_capacity;                  ///< passengers a station holds before they start leaving
 
 

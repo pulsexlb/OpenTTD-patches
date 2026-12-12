@@ -121,7 +121,7 @@ struct CompanyProperties {
 		}
 		uint64_t QuotePassengerFare(uint distance, uint aging_period, const PassengerTariff &train, const PassengerTariff *plan) const
 		{
-			return this->QuotePassengerFare(distance, uint64_t(distance) * PassengerTariff::REFERENCE_TICKS_PER_TILE, aging_period, train, plan);
+			return this->QuotePassengerFare(distance, uint64_t(distance) * PassengerFareReferenceTicks(), aging_period, train, plan);
 		}
 	uint32_t name_2 = 0;                     ///< Parameter of #name_1.
 	StringID name_1 = INVALID_STRING_ID;     ///< Name of the company if the user did not change it.

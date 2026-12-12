@@ -32,6 +32,7 @@ struct PassengerQuerySnapshot {
 	StateTicks clock;
 	StationID from, to;
 	uint ticks_per_minute = 1;
+	uint reference_ticks = PassengerTariff::REFERENCE_TICKS_PER_TILE;
 	int64_t earliest = 0;
 	int32_t reference_fare = -1;
 	bool price_routes = false, limited = false, selling = false;

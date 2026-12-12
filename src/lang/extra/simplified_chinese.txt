@@ -3018,6 +3018,16 @@ STR_CONFIG_SETTING_PASSENGER_LEAVE_FACTOR_HELPTEXT               :车站等待�
 STR_CONFIG_SETTING_PASSENGER_LEAVE_CAPACITY                      :旅客离站基准容量：{STRING}
 STR_CONFIG_SETTING_PASSENGER_LEAVE_CAPACITY_HELPTEXT             :车站可容纳的等待旅客数，已售票和未售票的旅客都计入，超过后开始有旅客离站。
 STR_CONFIG_SETTING_FARE_LATE_FACTOR_HELPTEXT                     :有时刻表车次晚点到达时，将晚点贬值周期乘以此因子后按线性衰减扣费，允许扣至负数。设为 0 关闭晚点扣费。
+STR_CONFIG_SETTING_FARE_REFERENCE_TICKS                          :旅客票价参考耗时（tick/格）：{STRING}
+STR_CONFIG_SETTING_FARE_REFERENCE_TICKS_HELPTEXT                 :速度倍率为 1 倍时的基准每格耗时，数值越大参考速度越慢；同时用于无实测时间待定票的预估耗时。
+STR_CONFIG_SETTING_FARE_SPEED_MODE                               :旅客票价速度计算方式：{STRING}
+STR_CONFIG_SETTING_FARE_SPEED_MODE_HELPTEXT                      :平均速度相对参考速度对票价的影响方式。平方根模式可平缓高速长途收入；线性模式按速度比直接线性放大。
+STR_CONFIG_SETTING_FARE_SPEED_MODE_SQRT                          :平方根
+STR_CONFIG_SETTING_FARE_SPEED_MODE_LINEAR                        :线性
+STR_CONFIG_SETTING_FARE_DECAY_DISTANCE                           :旅客票价距离衰减参考距离（格）：{STRING}
+STR_CONFIG_SETTING_FARE_DECAY_DISTANCE_HELPTEXT                  :超过此距离的边际里程将按衰减比率折减计费，总票价仍随距离单调递增。设为 0 关闭距离衰减。
+STR_CONFIG_SETTING_FARE_DECAY_RATE                               :旅客票价距离衰减比率：{STRING}
+STR_CONFIG_SETTING_FARE_DECAY_RATE_HELPTEXT                      :超出参考距离的里程部分所适用的衰减百分比。设为 0% 关闭距离衰减。
 STR_FARE_BUTTON                                                  :旅客票价
 STR_FARE_COMPANY                                                 :公司默认票价
 STR_FARE_TRAIN                                                   :本车票价

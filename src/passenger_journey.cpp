@@ -133,14 +133,52 @@ uint PassengerFareAgingPeriod(const Vehicle *v)
  * over a long journey. Operators that want a premium service set a higher rate
  * on that schedule instead of relying on a speed multiplier.
  */
+static uint64_t FareWideIsqrt(const FareWide &value)
+{
+	uint64_t lo = 0, hi = UINT64_MAX;
+	while (lo < hi) {
+		const uint64_t mid = lo + ((hi - lo) >> 1) + 1;
+		if (FareWide(mid) * FareWide(mid) > value) hi = mid - 1;
+		else lo = mid;
+	}
+	return lo;
+}
+
+uint PassengerFareReferenceTicks()
+{
+	return std::max<uint>(1, _settings_game.linkgraph.fare_reference_ticks);
+}
+
+uint64_t PassengerTariff::Price(uint distance, uint aging_period, const PassengerTariff &company, const PassengerTariff *schedule) const
+{
+	return this->Price(distance, uint64_t(distance) * PassengerFareReferenceTicks(), aging_period, company, schedule);
+}
+
 uint64_t PassengerTariff::Price(uint distance, uint64_t travel_time, uint aging_period, const PassengerTariff &company, const PassengerTariff *schedule) const
 {
 	const uint per_tile = this->Get(PerTile, company, schedule);
 	if (per_tile == 0 || distance == 0) return 0;
 	const uint64_t time = std::max<uint64_t>(1, travel_time);
 	const uint64_t period = std::max(1U, aging_period);
-	const FareWide num = FareWide(per_tile) * _economy.inflation_payment * distance * distance * REFERENCE_TICKS_PER_TILE * period;
-	const FareWide den = FareWide(65536ULL) * time * CARGO_AGING_TICKS;
+	const uint64_t ref_ticks = PassengerFareReferenceTicks();
+
+	const uint decay_dist = _settings_game.linkgraph.fare_decay_distance;
+	const uint decay_rate = std::min<uint>(100, _settings_game.linkgraph.fare_decay_rate);
+	const uint64_t eff_distance_x100 = (decay_dist > 0 && decay_rate > 0 && distance > decay_dist) ?
+			uint64_t(decay_dist) * 100ULL + uint64_t(distance - decay_dist) * (100U - decay_rate) :
+			uint64_t(distance) * 100ULL;
+
+	FareWide num, den;
+	if (_settings_game.linkgraph.fare_speed_mode == PassengerFareSpeedMode::Linear) {
+		num = FareWide(per_tile) * _economy.inflation_payment * eff_distance_x100 * distance * ref_ticks * period;
+		den = FareWide(65536ULL) * 100ULL * time * CARGO_AGING_TICKS;
+	} else {
+		/* Q16.16 fixed-point square root of (distance * ref_ticks / time) for deterministic multiplayer. */
+		const FareWide ratio_q32 = (FareWide(distance) * ref_ticks * (1ULL << 32)) / time;
+		const uint64_t speed_q16 = FareWideIsqrt(ratio_q32);
+		num = FareWide(per_tile) * _economy.inflation_payment * eff_distance_x100 * speed_q16 * period;
+		den = FareWide(65536ULL) * 100ULL * 65536ULL * CARGO_AGING_TICKS;
+	}
 	const FareWide cents = (num + den / 2) / den;
 	constexpr FareWide MAX_CENTS = FareWide(INT32_MAX) * 100U;
 	return static_cast<uint64_t>(std::min(cents, MAX_CENTS));
@@ -251,7 +289,7 @@ int32_t PassengerServices::ComputeQuote(const RideSection &last, StationID, Stat
 		const bool measured = leg->end_call->unmeasured_travel_steps == leg->board->unmeasured_travel_steps &&
 				leg->end_call->travel_time_cum > leg->board->travel_time_cum;
 		const uint64_t travel_time = measured ? static_cast<uint64_t>(leg->end_call->travel_time_cum - leg->board->travel_time_cum) :
-				uint64_t(length) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+				uint64_t(length) * PassengerFareReferenceTicks();
 		fare.AddLeg(*Vehicle::Get(leg->train), leg->board->schedule, leg->end_call->station, length, travel_time, timetabled, shares != nullptr);
 	}
 	if (distance != nullptr) *distance = static_cast<uint32_t>(total_dist);
@@ -441,7 +479,7 @@ std::optional<Money> EstimatePassengerLegFare(const Vehicle &train, VehicleOrder
 	if (_settings_game.linkgraph.passenger_through_fares) {
 		const auto leg = PassengerBookedLegInfo(train, call, from.index, to.index);
 		if (!leg) return {};
-		const uint64_t travel_time = leg->measured ? leg->travel_time : uint64_t(leg->distance) * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+		const uint64_t travel_time = leg->measured ? leg->travel_time : uint64_t(leg->distance) * PassengerFareReferenceTicks();
 		const uint64_t cents = Company::Get(train.owner)->QuotePassengerFare(leg->distance, travel_time, PassengerFareAgingPeriod(&train), train.passenger_tariff, &train.orders->passenger_tariff);
 		return Money(ClampTo<int32_t>((cents + 50) / 100));
 	}
@@ -848,6 +886,7 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 	snapshot.from = from;
 	snapshot.to = to;
 	snapshot.ticks_per_minute = std::max<uint>(1, _settings_game.game_time.ticks_per_minute);
+	snapshot.reference_ticks = PassengerFareReferenceTicks();
 	snapshot.earliest = int64_t(after_minutes) * snapshot.ticks_per_minute;
 	const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
 	if (cargo == INVALID_CARGO || !Station::IsValidID(from) || !Station::IsValidID(to) || from == to) return snapshot;
@@ -2111,7 +2150,7 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 			const bool timetabled = end->untimed_travel_steps == board->untimed_travel_steps && end->travel_time_cum > board->travel_time_cum;
 			const bool measured = end->unmeasured_travel_steps == board->unmeasured_travel_steps && end->travel_time_cum > board->travel_time_cum;
 			const uint64_t travel_time = measured ? static_cast<uint64_t>(end->travel_time_cum - board->travel_time_cum) :
-					length * PassengerTariff::REFERENCE_TICKS_PER_TILE;
+					length * PassengerFareReferenceTicks();
 			fare.AddLeg(*v, board->schedule, end->station, static_cast<uint>(length), travel_time, timetabled, true);
 			first.quoted_distance += static_cast<uint>(length);
 		}
