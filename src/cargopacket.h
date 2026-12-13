@@ -129,6 +129,10 @@ private:
 public:
 	/** Maximum number of items in a single cargo packet. */
 	static const uint16_t MAX_COUNT = UINT16_MAX;
+	/** NOSAVE: unique for the lifetime of this packet. Held seats are recorded
+	 * against it, so a recycled pool index cannot inherit another packet's
+	 * reservation. Only uniqueness within this process matters. */
+	uint64_t retain_serial = 0;
 	PassengerTicket ticket;
 	std::vector<uint32_t> fare_shares; ///< Quoted carrier amounts retained through rebooking.
 	int32_t through_fare = -1; ///< Price per passenger, retained independently of each seat reservation.

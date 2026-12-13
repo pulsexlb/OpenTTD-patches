@@ -693,7 +693,7 @@ PassengerSeatInventory::TrainSeats &PassengerSeatInventory::Get(VehicleID id)
 	}
 	if (!seats.has_shortfall) {
 		for (size_t i = 0; i < seats.remaining.size(); ++i) seats.remaining[i] -= changes[i];
-		for (const auto &booking : bookings) seats.retained.emplace(booking.packet->index.base(), booking.packet->Count());
+		for (const auto &booking : bookings) seats.retained.emplace(booking.packet->retain_serial, booking.packet->Count());
 		return seats;
 	}
 	std::sort(bookings.begin(), bookings.end(), [](const Booking &a, const Booking &b) {
@@ -702,7 +702,7 @@ PassengerSeatInventory::TrainSeats &PassengerSeatInventory::Get(VehicleID id)
 	});
 	for (const auto &[packet, range] : bookings) {
 		const uint room = AllocateSeats(seats.remaining, range, packet->Count());
-		seats.retained.emplace(packet->index.base(), std::min<uint>(packet->Count(), room));
+		seats.retained.emplace(packet->retain_serial, std::min<uint>(packet->Count(), room));
 	}
 	return seats;
 }
@@ -724,7 +724,7 @@ bool PassengerSeatInventory::Cancel(const CargoPacket &packet, bool station_sale
 		++this->revision;
 		return false;
 	}
-	auto booked = seats.retained.find(packet.index.base());
+	auto booked = seats.retained.find(packet.retain_serial);
 	/* Choices only depend on whether a section has any room. Removing a
 	 * stale booking from a section that already had seats cannot reopen a route. */
 	bool reopened = false;
@@ -753,8 +753,40 @@ bool PassengerSeatInventory::Cancel(const CargoPacket &packet, bool station_sale
 uint PassengerSeatInventory::Retained(const CargoPacket &packet)
 {
 	auto &retained = this->Get(packet.ticket.train).retained;
-	auto it = retained.find(packet.index.base());
-	return it == retained.end() ? 0 : it->second;
+	auto it = retained.find(packet.retain_serial);
+	if (it == retained.end()) return 0;
+	/* Bookkeeping can outlive a reduction of the packet. Never report more seats
+	 * than the packet still holds: the caller would split off a negative amount. */
+	return std::min<uint>(it->second, packet.Count());
+}
+
+/** The packet lost cargo, so it can no longer cover the seats held for it. Give
+ * the surplus back to the sections of its booked leg, mirroring Cancel(). */
+void PassengerSeatInventory::ReleaseRetained(CargoPacket &packet)
+{
+	if (!_tick_seat_inventory_active) return;
+	const VehicleID train_id = packet.ticket.train;
+	if (train_id == VehicleID::Invalid()) return;
+	auto it = _tick_seat_inventory.trains.find(train_id);
+	if (it == _tick_seat_inventory.trains.end()) return;
+	auto &seats = it->second;
+	auto booked = seats.retained.find(packet.retain_serial);
+	if (booked == seats.retained.end()) return;
+	const uint keep = std::min<uint>(booked->second, packet.Count());
+	if (keep == booked->second) return;
+	const uint released = booked->second - keep;
+	booked->second = keep;
+	/* When the booking was short, the sections were not charged for it either;
+	 * adding the seats back would overfill them. */
+	const Vehicle *train = Vehicle::GetIfValid(train_id);
+	if (!seats.has_shortfall && train != nullptr && train->orders != nullptr &&
+			seats.schedule == train->orders->index && packet.ticket.call < train->GetNumOrders() && packet.ticket.visit <= 1) {
+		const auto [start, end] = SeatSections(*train, BoardSection(*train, packet.ticket.call, packet.ticket.visit), packet.ticket.alight, false);
+		if (end <= seats.remaining.size()) {
+			for (uint i = start; i < end; ++i) seats.remaining[i] += released;
+		}
+	}
+	++_tick_seat_inventory.revision;
 }
 
 /** Keep the original reservation on the shared prefix, taking seats only on
@@ -768,8 +800,8 @@ CargoPacket *PassengerSeatInventory::ExtendReservation(CargoPacket &packet, Stat
 	if (packet.Count() > room) {
 		rest = packet.Split(packet.Count() - room);
 		if (rest == nullptr) return nullptr;
-		seats.retained[rest->index.base()] = rest->Count();
-		seats.retained[packet.index.base()] = packet.Count();
+		seats.retained[rest->retain_serial] = rest->Count();
+		seats.retained[packet.retain_serial] = packet.Count();
 	}
 	AllocateSeats(seats.remaining, {start, end}, packet.Count());
 	packet.ticket.alight = stop;
@@ -806,12 +838,12 @@ uint PassengerSeatInventory::FirstKnownFullSection(VehicleID train, uint start) 
 	return it == this->trains.end() ? UINT_MAX : FindFirstFullSection(it->second.remaining, start);
 }
 
-void PassengerSeatInventory::Use(VehicleID id, VehicleOrderID call, uint8_t visit, StationID alight, uint count, CargoPacketID packet)
+void PassengerSeatInventory::Use(VehicleID id, VehicleOrderID call, uint8_t visit, StationID alight, uint count, const CargoPacket *packet)
 {
 	const Vehicle &train = *Vehicle::Get(id);
 	TrainSeats &seats = this->Get(id);
 	AllocateSeats(seats.remaining, SeatSections(train, BoardSection(train, call, visit), alight, false), count);
-	if (packet != CargoPacketID::Invalid()) seats.retained[packet.base()] = count;
+	if (packet != nullptr) seats.retained[packet->retain_serial] = count;
 	++this->revision;
 }
 
@@ -2859,7 +2891,9 @@ CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_onl
 				}
 				return nullptr;
 			}
-			if (retained > 0) {
+			/* The retained count is bookkeeping and can outlive a reduction of the
+			 * packet; splitting off a negative amount would wrap the count. */
+			if (retained > 0 && retained < packet.Count()) {
 				CargoPacket *rest = packet.Split(packet.Count() - retained);
 				if (rest != nullptr) {
 					rest->SetPassengerTicket({});
@@ -2914,7 +2948,7 @@ CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_onl
 		}
 		rest->ticket.rebooking = PassengerRebooking::Full;
 	}
-	this->inventory.Use(t.train, t.call, t.visit, t.alight, packet.Count(), packet.index);
+	this->inventory.Use(t.train, t.call, t.visit, t.alight, packet.Count(), &packet);
 	this->inventory.SetSuppressInvalidation(true);
 	packet.SetPassengerTicket(t);
 	this->inventory.SetSuppressInvalidation(false);

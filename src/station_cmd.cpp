@@ -6903,6 +6903,14 @@ static uint UpdateStationWaiting(Station *st, CargoType cargo, uint amount, Sour
 	/* No new "real" cargo item yet. */
 	if (amount == 0) return 0;
 
+	/* A packet holds at most MAX_COUNT units. A larger amount would wrap silently
+	 * when the packet is created, and a multiple of 65536 would create an empty
+	 * packet that later splits into phantom cargo. */
+	if (amount > CargoPacket::MAX_COUNT) {
+		Debug(misc, 0, "station {} cargo {}: clamping {} units to the packet limit", st->index.base(), cargo, amount);
+		amount = CargoPacket::MAX_COUNT;
+	}
+
 	StationID next = ge.GetVia(st->index);
 	CargoPacket *packet = CargoPacket::Create(st->index, amount, source);
 	if (_settings_game.linkgraph.AssignPassengerDestinations() && cargo == GetCargoTypeByLabel(CT_PASSENGERS) &&

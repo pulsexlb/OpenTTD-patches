@@ -193,6 +193,11 @@ void UpdateExternalMarketAcceptance(Station *station)
 static uint AddExternalSupply(ExternalCity *city, Station *station, CargoType cargo, uint amount)
 {
  if (amount == 0 || !CargoPacket::CanAllocateItem()) return 0;
+ /* A packet holds at most MAX_COUNT units; a larger amount would wrap on creation. */
+ if (amount > CargoPacket::MAX_COUNT) {
+  Debug(misc, 0, "external city {} station {} cargo {}: clamping {} units to the packet limit", city->index.base(), station->index.base(), cargo, amount);
+  amount = CargoPacket::MAX_COUNT;
+ }
  auto &ge = station->goods[cargo];
  auto *packet = CargoPacket::Create(amount, uint16_t(0), station->index, INVALID_TILE, Money(0));
  packet->external_source_city = city->index.base(); packet->external_distance = city->distance_tiles;

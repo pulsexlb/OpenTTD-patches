@@ -64,8 +64,10 @@ class PassengerSeatInventory {
 		uint FirstFullSection(VehicleID train, uint start);
 		uint SectionRoom(VehicleID train, uint start, uint end);
 		uint FirstKnownFullSection(VehicleID train, uint start) const;
-		void Use(VehicleID train, VehicleOrderID call, uint8_t visit, StationID alight, uint count, CargoPacketID packet = CargoPacketID::Invalid());
+		void Use(VehicleID train, VehicleOrderID call, uint8_t visit, StationID alight, uint count, const CargoPacket *packet = nullptr);
 		uint Retained(const CargoPacket &packet);
+		/** Drop held seats the packet no longer covers after it lost cargo. */
+		static void ReleaseRetained(CargoPacket &packet);
 	bool Cancel(const CargoPacket &packet, bool station_sale);
 	CargoPacket *ExtendReservation(CargoPacket &packet, StationID stop, uint start, uint end);
 };

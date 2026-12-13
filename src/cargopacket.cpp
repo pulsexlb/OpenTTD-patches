@@ -48,6 +48,10 @@ INSTANTIATE_POOL_METHODS(CargoPacket)
 
 btree::btree_map<uint64_t, Money> _cargo_packet_deferred_payments;
 
+/** Source of CargoPacket::retain_serial. Only uniqueness within this process is
+ * needed: the value is never saved and never decides anything by itself. */
+static uint64_t _cargo_packet_serial = 0;
+
 /** Groups priced per background sale pass. A platform with a large waiting list
  * is finished over several passes instead of one long stall; the scheduler puts
  * the station back in the queue while anything is left. */
@@ -219,6 +223,7 @@ std::string DumpCargoPacketDeferredPaymentStats()
  */
 CargoPacket::CargoPacket(CargoPacketID index) : PoolItemBase(index)
 {
+	this->retain_serial = ++_cargo_packet_serial;
 }
 
 /**
@@ -237,6 +242,7 @@ CargoPacket::CargoPacket(CargoPacketID index, StationID first_station,uint16_t c
 		first_station(first_station)
 {
 	dbg_assert(count != 0);
+	this->retain_serial = ++_cargo_packet_serial;
 }
 
 /**
@@ -258,6 +264,7 @@ CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, uint16_t periods_i
 		first_station(first_station)
 {
 	assert(count != 0);
+	this->retain_serial = ++_cargo_packet_serial;
 }
 
 /**
@@ -298,6 +305,7 @@ CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, Money feeder_share
 	this->external_source_city = original.external_source_city;
 	this->external_distance = original.external_distance;
 	dbg_assert(count != 0);
+	this->retain_serial = ++_cargo_packet_serial;
 #ifdef WITH_FULL_ASSERTS
 	this->flags |= (original.flags & CPF_IN_VEHICLE);
 #endif /* WITH_FULL_ASSERTS */
@@ -322,6 +330,9 @@ CargoPacket::~CargoPacket()
 CargoPacket *CargoPacket::Split(uint new_size)
 {
 	if (!CargoPacket::CanAllocateItem()) return nullptr;
+	/* The count is 16 bit: a larger or negative (wrapped) size would create a huge
+	 * packet and leave this one wrapped around zero, inventing cargo. */
+	if (new_size == 0 || new_size >= this->count) return nullptr;
 
 	Money fs = this->GetFeederShare(new_size);
 	CargoPacket *cp_new = CargoPacket::Create(new_size, fs, *this);
@@ -341,6 +352,7 @@ CargoPacket *CargoPacket::Split(uint new_size)
 	}
 
 	this->count -= new_size;
+	PassengerSeatInventory::ReleaseRetained(*this);
 	return cp_new;
 }
 
@@ -385,6 +397,7 @@ void CargoPacket::Reduce(uint count)
 		});
 	}
 	this->count -= count;
+	PassengerSeatInventory::ReleaseRetained(*this);
 }
 
 void CargoPacket::RegisterDeferredCargoPayment(CompanyID cid, VehicleType type, Money payment)
