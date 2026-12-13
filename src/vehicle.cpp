@@ -18,6 +18,7 @@
 #include "command_func.h"
 #include "company_func.h"
 #include "train.h"
+#include "train_prefetch.h"
 #include "aircraft.h"
 #include "air.h"
 #include "pbs_air.h"
@@ -1543,6 +1544,8 @@ bool _tick_caches_valid = false;
 bool _tick_effect_veh_cache_valid = false;
 
 std::vector<Train *> _tick_train_front_cache;
+/** Previous walk in physical chain order, null-terminated per front. Hints only, never used to drive a train. */
+static std::vector<const Train *> _tick_train_prefetch;
 static std::vector<Train *> _couple_search_trains;
 std::vector<RoadVehicle *> _tick_road_veh_front_cache;
 std::vector<Aircraft *> _tick_aircraft_front_cache;
@@ -1555,6 +1558,7 @@ btree::btree_set<VehicleID> _tick_effect_veh_cache;
 void ClearVehicleTickCaches()
 {
 	_tick_train_front_cache.clear();
+	_tick_train_prefetch.clear();
 	_couple_search_trains.clear();
 	_tick_road_veh_front_cache.clear();
 	_tick_aircraft_front_cache.clear();
@@ -1640,11 +1644,6 @@ void RebuildVehicleTickCaches()
 	}
 	_tick_caches_valid = true;
 	_tick_effect_veh_cache_valid = true;
-
-	{
-		for (Train *t : _tick_train_front_cache) {
-		}
-	}
 }
 
 /**
@@ -1843,14 +1842,30 @@ void CallVehicleTicks()
 	if (!_tick_effect_veh_cache.empty()) RecordSyncEvent(NSRE_VEH_EFFECT);
 	{
 		PerformanceMeasurer framerate(PerformanceElement::GameLoopTrains);
+		/* Record the first walk after a cache rebuild instead of walking every chain twice.
+		 * A tick can split, join or delete vehicles. Stop using hints as soon as that
+		 * invalidates the front cache, and always update the live chain below. */
+		const bool record_parts = _tick_train_prefetch.empty();
+		auto hint = _tick_train_prefetch.cbegin();
 		for (Train *front : _tick_train_front_cache) {
 			v = front;
-			if (!front->Train::Tick()) continue;
-			for (Train *u = front; u != nullptr; u = u->Next()) {
-				u->tick_counter++;
-				VehicleTickCargoAging(u);
-				if (u->IsEngine() && !(front->vehstatus.Test(VehState::Stopped) && front->cur_speed == 0)) VehicleTickMotion(u, front);
+			if (!record_parts && _tick_caches_valid) {
+				while (const Train *part = *hint++) {
+					PrefetchTrainField(&part->tile);
+					PrefetchTrainField(&part->tick_counter);
+					PrefetchTrainField(&part->vcache.cached_cargo_age_period);
+				}
 			}
+
+			if (front->Train::Tick()) {
+				for (Train *u = front; u != nullptr; u = u->Next()) {
+					if (record_parts) _tick_train_prefetch.push_back(u);
+					u->tick_counter++;
+					VehicleTickCargoAging(u);
+					if (u->IsEngine() && !(front->vehstatus.Test(VehState::Stopped) && front->cur_speed == 0)) VehicleTickMotion(u, front);
+				}
+			}
+			if (record_parts) _tick_train_prefetch.push_back(nullptr);
 		}
 	}
 	RecordSyncEvent(NSRE_VEH_TRAIN);

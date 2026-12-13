@@ -1157,24 +1157,34 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Train movement - a middle vehicle moves 
 	front->SetNext(part);
 	part->SetNext(rear);
 	const bool backwards = GENERATE(false, true);
+	const Trackdir td = GENERATE(TRACKDIR_X_NE, TRACKDIR_X_SW, TRACKDIR_Y_SE, TRACKDIR_Y_NW,
+			TRACKDIR_UPPER_E, TRACKDIR_LOWER_W, TRACKDIR_LEFT_N, TRACKDIR_RIGHT_S);
 	for (Train *u : {front, part, rear}) {
 		u->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
-		u->direction = Direction::NE;
+		u->direction = TrackdirToDirection(td);
+		u->track = TrackToTrackBits(TrackdirToTrack(td));
 	}
-	part->x_pos = part->y_pos = 10 * TILE_SIZE + 8;
+	/* Start four pixels into the track, away from both ends even on a curve. */
+	GetNewVehiclePosResult entry{};
+	VehicleEnterTileCoordinates(entry, ReverseDiagDir(TrackdirToExitdir(ReverseTrackdir(td))), TrackdirToTrack(td));
+	const TileIndexDiffC step = TileIndexDiffCByDir(part->direction);
+	part->x_pos = 10 * TILE_SIZE + entry.x + 4 * step.x;
+	part->y_pos = 10 * TILE_SIZE + entry.y + 4 * step.y;
 	part->tile = TileVirtXY(part->x_pos, part->y_pos);
-	MakeRailNormal(part->tile, OWNER_NONE, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(part->tile, OWNER_NONE, part->track, RAILTYPE_RAIL);
 	part->reverse_distance = 4;
 	/* During savegame spacing the vehicle may not have been indexed yet. */
 	if (GENERATE(false, true)) part->UpdatePosition();
 
-	const int start = part->x_pos;
+	const GetNewVehiclePosResult expected = GetNewVehiclePos(part);
+	REQUIRE(expected.new_tile == expected.old_tile);
 	REQUIRE(TrainController(part, part->GetMovingNext(), false));
-	CHECK(part->x_pos == start + (backwards ? 1 : -1));
-	CHECK(part->y_pos == start);
-	CHECK(part->tile == TileVirtXY(part->x_pos, part->y_pos));
+	CHECK(part->x_pos == expected.x);
+	CHECK(part->y_pos == expected.y);
+	CHECK(part->tile == expected.new_tile);
 	CHECK(part->reverse_distance == 3);
-	CHECK(part->bounds.extent.x == VEHICLE_LENGTH);
+	CHECK(part->bounds.extent.x == (part->track == TRACK_BIT_X ? VEHICLE_LENGTH : 3));
+	CHECK(part->bounds.extent.y == (part->track == TRACK_BIT_Y ? VEHICLE_LENGTH : 3));
 	CHECK(ValidateVehicleTileHash(part));
 }
 
@@ -6984,6 +6994,58 @@ protected:
 		UpdateVehicleTileHash(train, false);
 	}
 };
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - waiting maintains existing reservations and restores missing ones")
+{
+	waiting->orders = OrderList::Create(Order(waiting->current_order), waiting);
+	waiting->primary_order = waiting->orders->index;
+	waiting->couple_body_hold = true;
+	if (GENERATE(false, true)) UnreserveRailTrack(waiting->tile, TRACK_X);
+	REQUIRE(waiting->Tick());
+	CHECK(waiting->current_order.IsType(OT_WAIT_COUPLE));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Train spacing - a stopped consist only corrects a displaced middle wagon")
+{
+	Train *middle = MakeTrain(), *tail = MakeTrain();
+	for (Train *v : {middle, tail}) {
+		v->ClearEngine();
+		v->SetWagon();
+		v->owner = moving->owner;
+		v->direction = moving->direction;
+		v->railtypes = moving->railtypes;
+	}
+	Place(middle, 10);
+	Place(tail, 9);
+	moving->SetNext(middle);
+	middle->SetNext(tail);
+	BindTrainPrimary(moving, moving);
+	moving->gcache.cached_total_length = 3 * VEHICLE_LENGTH;
+	moving->current_order.MakeWaiting();
+	moving->current_order.SetWaitTime(64);
+	moving->current_order.SetWaitTimetabled(true);
+
+	const bool backwards = GENERATE(false, true);
+	for (Train *v : {moving, middle, tail}) v->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+	const int start = moving->x_pos;
+	const int expected = start - int(VEHICLE_LENGTH);
+	const int offset = GENERATE(-1, 0, 1);
+	/* With offset -1 the correction crosses a tile boundary. */
+	middle->x_pos = expected + offset;
+	middle->tile = TileVirtXY(middle->x_pos, middle->y_pos);
+	middle->UpdatePosition();
+	const bool bent = GENERATE(false, true);
+	if (bent) tail->direction = Direction::S;
+	REQUIRE(moving->Tick());
+	CHECK(moving->x_pos == start);
+	CHECK(middle->x_pos == expected + (bent ? offset : 0));
+	CHECK(middle->tile == TileVirtXY(middle->x_pos, middle->y_pos));
+	CHECK(tail->x_pos == start - 2 * int(VEHICLE_LENGTH));
+	for (const Train *v : {moving, middle, tail}) CHECK(ValidateVehicleTileHash(v));
+}
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - goto couple claims a waiting partner blocking the line")
 {

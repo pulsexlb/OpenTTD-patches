@@ -71,6 +71,7 @@ static void TrialReverseChainOrder(Train *head);
 #include "misc_cmd.h"
 #include "tile_cmd.h"
 #include "train_cmd.h"
+#include "train_prefetch.h"
 #include "waypoint_func.h"
 #include "vehicle_cmd.h"
 #include "tbtr_template_vehicle_cmd.h"
@@ -6796,8 +6797,12 @@ static void HoldWaitingTrainBody(Train *consist, const TrainHoldReservation *bef
 	for (Train *u = consist->First(); u != nullptr; u = u->Next()) {
 		if (u->IsVirtualOrCarried() || !IsValidTile(u->tile) || (u->track & (TRACK_BIT_WORMHOLE | TRACK_BIT_DEPOT)) != TRACK_BIT_NONE) continue;
 		const Trackdir td = u->GetVehicleTrackdir();
-		if (IsValidTrackdir(td) && HasTrackdir(GetTileTrackdirBits(u->tile, TransportType::Rail, 0), td) &&
-				!HasReservedTracks(u->tile, TrackToTrackBits(TrackdirToTrack(td)))) TryReserveRailTrack(u->tile, TrackdirToTrack(td), false);
+		if (!IsValidTrackdir(td)) continue;
+		const Track track = TrackdirToTrack(td);
+		/* Most body tracks are already held. Query available directions only for a missing reservation. */
+		if (!HasReservedTracks(u->tile, TrackToTrackBits(track)) && HasTrackdir(GetTileTrackdirBits(u->tile, TransportType::Rail, 0), td)) {
+			TryReserveRailTrack(u->tile, track, false);
+		}
 	}
 }
 
@@ -11446,7 +11451,6 @@ static bool RepairStoppedTrainSpacing(Train *consist)
 	const int max_y = std::max(front->y_pos, back->y_pos);
 	std::vector<std::pair<Train *, Point>> positions;
 	Point position{front->x_pos, front->y_pos};
-	bool changed = false;
 	for (Train *v = front; v != nullptr; v = v->GetMovingNext()) {
 		/* Do not straighten curves, slopes, depots, or tunnel/bridge spans. */
 		if (v->direction != front->direction || v->IsDrivingBackwards() != front->IsDrivingBackwards() ||
@@ -11466,15 +11470,16 @@ static bool RepairStoppedTrainSpacing(Train *consist)
 					GetTileOwner(target_tile) == v->owner && (GetTrackBits(target_tile) & v->track) == v->track;
 			if ((!same_platform && !same_rail) || GetSlopePixelZ(position.x, position.y, true) != v->z_pos) return false;
 		}
-		changed |= position.x != v->x_pos || position.y != v->y_pos;
-		positions.emplace_back(v, position);
+		/* Validate the entire consist before applying any corrections. Aligned
+		 * vehicles would return immediately from MoveTrainToPosition. */
+		if (position.x != v->x_pos || position.y != v->y_pos) positions.emplace_back(v, position);
 		if (v->GetMovingNext() != nullptr) {
 			const int offset = v->CalcNextVehicleOffset();
 			position.x -= delta.x * offset;
 			position.y -= delta.y * offset;
 		}
 	}
-	if (!changed) return false;
+	if (positions.empty()) return false;
 	FreeTrainTrackReservation(consist);
 	for (const auto &[v, target] : positions) MoveTrainToPosition(v, target.x, target.y);
 	consist->lookahead.reset();
@@ -13550,14 +13555,26 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 
 	/* For every vehicle after and including the given vehicle */
 	for (prev = v->GetMovingPrev(); v != nomove; prev = v, v = v->GetMovingNext()) {
-		old_direction = v->direction;
-		old_trackbits = v->track;
-		old_gv_flags = v->gv_flags;
-		DiagDirection enterdir = DiagDirection::Begin;
-		bool update_signals_crossing = false; // will we update signals or crossing state?
+		/* Fetch movement data one part ahead, only when the train actually moves.
+		 * Re-read the live link after processing v, as a callback may change it. */
+		if (const Train *next = v->GetMovingNext()) {
+			PrefetchTrainField(&next->x_pos);
+			PrefetchTrainField(&next->coord);
+			PrefetchTrainField(&next->bounds);
+			PrefetchTrainField(&next->track);
+			PrefetchTrainField(&next->hash_tile_current);
+			PrefetchTrainField(&next->reverse_distance);
+			PrefetchTrainField(&next->lookahead);
+			if (next->tile < Map::Size()) PrefetchTrainField(&_m[next->tile]);
+		}
 
+		/* The direction offsets are unit steps, so they also give the one-pixel
+		 * movement of GetNewVehiclePos without a call for every part. */
+		const TileIndexDiffC pixel_step = TileIndexDiffCByDir(v->GetMovingDirection());
+		const int next_x = v->x_pos + pixel_step.x;
+		const int next_y = v->y_pos + pixel_step.y;
+		GetNewVehiclePosResult gp{next_x, next_y, v->tile, TileVirtXY(next_x, next_y)};
 
-		GetNewVehiclePosResult gp = GetNewVehiclePos(v);
 		/* A middle vehicle moving within a plain rail tile cannot trigger a depot
 		 * callback, enter a portal or release a rear reservation. Keep the full
 		 * path when the tile index still needs to be populated (e.g. on load). */
@@ -13567,6 +13584,12 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 			UpdateTrainPartPosition(v, gp, false);
 			continue;
 		}
+
+		old_direction = v->direction;
+		old_trackbits = v->track;
+		old_gv_flags = v->gv_flags;
+		DiagDirection enterdir = DiagDirection::Begin;
+		bool update_signals_crossing = false; // will we update signals or crossing state?
 
 		if (prev == nullptr && IsBlockedWhileClearingBuriedExit(v, gp)) {
 			consist->cur_speed = 0;
