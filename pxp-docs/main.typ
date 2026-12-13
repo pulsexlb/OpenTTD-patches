@@ -58,6 +58,20 @@
           )
         ),
         chapter(
+          "en/underground",
+          content: include "content-en/underground/index.typ",
+          children: (
+            chapter(
+              "en/underground/view",
+              content: include "content-en/underground/view.typ",
+            ),
+            chapter(
+              "en/underground/build",
+              content: include "content-en/underground/build.typ",
+            ),
+          )
+        ),
+        chapter(
           "en/pass-flow-ticket",
           content: include "content-en/pass-flow-ticket/index.typ",
           children: (
@@ -205,6 +219,20 @@
             chapter(
               "zh/airport/runway",
               content: include "content-zh/airport/aircraft-runway.typ",
+            ),
+          )
+        ),
+        chapter(
+          "zh/underground",
+          content: include "content-zh/underground/index.typ",
+          children: (
+            chapter(
+              "zh/underground/view",
+              content: include "content-zh/underground/view.typ",
+            ),
+            chapter(
+              "zh/underground/build",
+              content: include "content-zh/underground/build.typ",
             ),
           )
         ),

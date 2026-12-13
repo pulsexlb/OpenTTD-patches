@@ -3,6 +3,7 @@
 px-patch is a new patch for OpenTTD, developed on top of OpenTTD JGRPP, which implements:
 + Train decoupling and coupling
 + Modular airports
++ Underground rail and road (underground construction)
 + Player-defined, nameable custom order lists, allowing vehicles to execute an order list within their order
 + Options to ban trains from waiting in depots and to ban trains from being serviced at stations
 
