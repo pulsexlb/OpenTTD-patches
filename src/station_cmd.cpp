@@ -58,6 +58,7 @@ extern CommandCost RemoveAirport(TileIndex tile, DoCommandFlags flags);
 #include "newgrf_railtype.h"
 #include "newgrf_roadtype.h"
 #include "waypoint_base.h"
+#include "buried_rail_depot.h"
 #include "waypoint_cmd.h"
 #include "waypoint_func.h"
 #include "underground_rail.h"
@@ -1600,8 +1601,11 @@ void FreeTrainStationPlatformReservation(const Train *v)
 {
 	Train *moving_front = v->GetMovingFront();
 	Train *moving_back = v->GetMovingBack();
-	if (IsRailStationTile(moving_front->tile)) SetRailStationPlatformReservation(moving_front->tile, moving_front->GetVehicleTrackdir(), false);
-	if (IsRailStationTile(moving_back->tile)) SetRailStationPlatformReservation(moving_back->tile, ReverseTrackdir(moving_back->GetVehicleTrackdir()), false);
+	auto on_surface_platform = [](const Train *part) {
+		return IsRailStationTile(part->tile) && !part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && !IsTrainOnBuriedRail(part);
+	};
+	if (on_surface_platform(moving_front)) SetRailStationPlatformReservation(moving_front->tile, moving_front->GetVehicleTrackdir(), false);
+	if (on_surface_platform(moving_back)) SetRailStationPlatformReservation(moving_back->tile, ReverseTrackdir(moving_back->GetVehicleTrackdir()), false);
 }
 
 /**
@@ -1973,9 +1977,27 @@ static void DirtyBuriedPlatformPiece(TileIndex tile, Track track)
 	}
 }
 
+/** Release the DepotID and its order references before the marker loses its level. */
+static void RemoveBuriedDepotIdentity(Waypoint &wp)
+{
+	CloseBuriedDepotVehicleList(wp);
+	CloseAllWindowsById(WindowClass::DepartureBoard, BuriedDepotBoardNumber(wp.workshop_id));
+	delete GetBuriedDepot(wp);
+	wp.workshop_id = DepotID::Invalid();
+	CloseWindowById(WindowClass::VehicleDepot, BuriedDepotWindowNumber(wp.index));
+	CloseWindowById(WindowClass::BuildVehicle, BuriedDepotWindowNumber(wp.index));
+}
+
 static CommandCost RemoveBuriedFacility(DoCommandFlags flags, BaseStation *st, int16_t level, const BuriedPlatformSelection &removed, bool keep_rail)
 {
 	if (st == nullptr || !st->buried_levels.contains(level)) return CMD_ERROR;
+	auto *wp = Waypoint::GetIfValid(st->index);
+	const bool workshop = wp != nullptr && removed.contains(st->xy) && FindLegacyBuriedRailDepot(st->xy, level) == wp;
+	if (workshop) {
+		for (const Train *part : VehiclesOnTile<VehicleType::Train>(st->xy)) {
+			if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && part->z_pos == level * int(TILE_HEIGHT)) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+		}
+	}
 	if (auto ret = CheckOwnership(st->owner); ret.Failed()) return ret;
 	for (const auto &[id, claim] : _underground_reservations.Claims()) {
 		if (std::any_of(claim.route.begin() + claim.first, claim.route.end(), [&](const UndergroundRouteStep &step) {
@@ -1998,7 +2020,7 @@ static CommandCost RemoveBuriedFacility(DoCommandFlags flags, BaseStation *st, i
 		auto it = _buried_tracks.find({level, tile});
 		auto &rail = it->second;
 		const TrackBits platforms_left = GetBuriedPlatformTrackBits(rail) & ~tracks;
-		cost.AddCost(_price[Price::ClearStationRail] * CountBits(tracks));
+		cost.AddCost(workshop ? _price[Price::ClearDepotTrain] : _price[Price::ClearStationRail] * CountBits(tracks));
 		if (!keep_rail) {
 			cost.AddCost(_price[Price::ClearRail] * CountBits(tracks));
 			cost.AddCost(_price[Price::ClearSignals] * CountBits(static_cast<TrackdirBits>(rail.signals & TrackBitsToTrackdirBits(tracks))));
@@ -2006,6 +2028,9 @@ static CommandCost RemoveBuriedFacility(DoCommandFlags flags, BaseStation *st, i
 		if (!execute) continue;
 
 		if (platforms_left == TRACK_BIT_NONE) {
+			if (workshop) {
+				RemoveBuriedDepotIdentity(*wp);
+			}
 			specs.insert(rail.style >> 8);
 			rail.facility = UINT16_MAX;
 			rail.style = 0;
@@ -2096,6 +2121,9 @@ void ChangeOwnerOfBuriedRail(Owner old_owner, Owner new_owner)
 		if (st == nullptr) continue;
 		Station *station = Station::IsExpected(st) ? Station::From(st) : nullptr;
 		if (station != nullptr) ZoningMarkDirtyStationCoverageArea(station);
+		if (auto *wp = Waypoint::GetIfValid(id); wp != nullptr && info.levels.contains(wp->buried_level) && GetBuriedDepot(*wp) != nullptr) {
+			RemoveBuriedDepotIdentity(*wp);
+		}
 		for (int16_t level : info.levels) {
 			const bool keep_road_level = station != nullptr && HasBuriedRoadStopOnLevel(station, level);
 			if (keep_road_level) st->buried_road_levels.insert(level);
@@ -2272,6 +2300,7 @@ std::vector<StationID> GetAdjacentBuriedFacilities(TileArea area, int level, Com
 		const auto *st = BaseStation::GetIfValid(id);
 		if (st == nullptr || st->owner != company || Waypoint::IsExpected(st) != waypoint) return;
 		if (waypoint && (HasBit(Waypoint::From(st)->waypoint_flags, WPF_ROAD) || Waypoint::From(st)->bridge_ramp != INVALID_TILE)) return;
+		if (waypoint && FindLegacyBuriedRailDepot(st->xy, st->buried_level) == Waypoint::From(st)) return;
 		nearby.insert(id);
 	};
 	auto scan = [&](TileArea near) {
@@ -2333,6 +2362,84 @@ static CommandCost FindJoiningBuriedStation(StationID existing, StationID join, 
 		}
 	}
 	return CommandCost();
+}
+
+const Waypoint *FindLegacyBuriedRailDepot(TileIndex tile, int16_t level)
+{
+	if (level == INT16_MIN || !IsValidTile(tile)) return nullptr;
+
+	const auto rail = _buried_tracks.find({level, tile});
+	if (rail == _buried_tracks.end() || rail->second.facility == UINT16_MAX || !HasBit(rail->second.style, 0)) return nullptr;
+
+	const auto *wp = Waypoint::GetIfValid(StationID{rail->second.facility});
+	if (wp == nullptr || wp->xy != tile || wp->buried_level != level ||
+			!wp->facilities.Test(StationFacility::Train) || HasBit(wp->waypoint_flags, WPF_ROAD)) return nullptr;
+	return wp;
+}
+
+Depot *GetBuriedDepot(const Waypoint &wp)
+{
+	auto *d = Depot::GetIfValid(wp.workshop_id);
+	return d != nullptr && d->IsBuried() && d->buried_level == wp.buried_level && d->xy == wp.xy ? d : nullptr;
+}
+
+/** Resolve the rail marker for routing only. Scheduled orders retain their DepotID. */
+const Waypoint *GetOrderedBuriedRailDepot(const Order &order)
+{
+	if (!order.IsType(OT_GOTO_DEPOT) || order.IsExternalTripOrder() || (order.GetDepotActionType() & ODATFB_NEAREST_DEPOT)) return nullptr;
+	const auto *d = Depot::GetIfValid(order.GetDestination().ToDepotID());
+	if (d == nullptr || !d->IsBuried()) return nullptr;
+	const auto *wp = FindLegacyBuriedRailDepot(d->xy, d->buried_level);
+	return wp != nullptr && GetBuriedDepot(*wp) == d ? wp : nullptr;
+}
+
+static void AttachBuriedDepot(Waypoint &wp)
+{
+	auto *d = Depot::Create(wp.xy);
+	d->buried_level = wp.buried_level;
+	d->build_date = wp.build_date;
+	d->town = wp.town;
+	d->town_cn = wp.town_cn;
+	d->name = wp.name;
+	wp.workshop_id = d->index;
+}
+
+/** Bind persisted depots first, then allocate missing legacy identities in stable waypoint order. */
+bool RestoreBuriedDepotIdentities()
+{
+	for (Depot *d : Depot::Iterate()) {
+		if (!d->IsBuried()) continue;
+		const auto *wp = FindLegacyBuriedRailDepot(d->xy, d->buried_level);
+		if (wp == nullptr || d->is_external_connection || (wp->workshop_id != DepotID::Invalid() && wp->workshop_id != d->index)) return false;
+		Waypoint::Get(wp->index)->workshop_id = d->index;
+	}
+	for (Waypoint *wp : Waypoint::Iterate()) {
+		if (wp->buried_level == INT16_MIN || GetBuriedDepot(*wp) != nullptr || FindLegacyBuriedRailDepot(wp->xy, wp->buried_level) != wp) continue;
+		/* An old map can have all native slots in use. Preserve its existing workshop in that case. */
+		if (!Depot::CanAllocateItem()) break;
+		AttachBuriedDepot(*wp);
+	}
+	return true;
+}
+
+std::optional<RailDepotIdentity> ResolveRailDepotIdentity(TileIndex tile, std::optional<int16_t> level)
+{
+	if (level.has_value()) {
+		const auto *wp = FindLegacyBuriedRailDepot(tile, *level);
+		if (wp == nullptr) return std::nullopt;
+		if (const auto *d = GetBuriedDepot(*wp)) return RailDepotIdentity{tile, level, d->index};
+		return RailDepotIdentity{tile, level, wp->index};
+	}
+	if (!IsValidTile(tile) || !IsRailDepotTile(tile)) return std::nullopt;
+	const auto *depot = Depot::GetIfValid(GetDepotIndex(tile));
+	if (depot == nullptr || depot->xy != tile || depot->is_external_connection) return std::nullopt;
+	return RailDepotIdentity{tile, std::nullopt, depot->index};
+}
+
+/** The old rail-depot format bound an underground train waypoint to an odd rail style. */
+static bool IsLegacyBuriedRailDepot(const Waypoint &wp)
+{
+	return FindLegacyBuriedRailDepot(wp.xy, wp.buried_level) == &wp;
 }
 
 /** Build a layered facility. Ownership and rail geometry refer to the buried railway. */
@@ -2397,7 +2504,10 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		if (rail.uphill != DiagDirection::Invalid || rail.bits != TrackToTrackBits(AxisToTrack(axis)) || rail.signals != 0) return CMD_ERROR;
 		if (rail.facility != UINT16_MAX) {
 			const StationID id{rail.facility};
-			const bool same_kind = waypoint ? Waypoint::IsValidID(id) && !depot : Station::IsValidID(id);
+			/* Never replace the old depot marker with a normal waypoint layout. Its orders
+			 * still reference this ID and would otherwise silently change meaning. */
+			const auto *old_waypoint = Waypoint::GetIfValid(id);
+			const bool same_kind = waypoint ? old_waypoint != nullptr && !depot && !IsLegacyBuriedRailDepot(*old_waypoint) : Station::IsValidID(id);
 			if (!same_kind || (existing != StationID::Invalid() && existing != id)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
 			existing = id;
 			replaced_specs.insert(rail.style >> 8);
@@ -2442,7 +2552,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		}
 		if (wp == nullptr && !depot && join != NEW_STATION) wp = FindDeletedWaypointCloseTo(area.tile, STR_SV_STNAME_WAYPOINT, _current_company, false);
 		if (wp != nullptr) {
-			if (wp->bridge_ramp != INVALID_TILE || wp->owner != _current_company || HasBit(wp->waypoint_flags, WPF_ROAD) || (wp->IsInUse() && !wp->facilities.Test(StationFacility::Train))) return CMD_ERROR;
+			if (wp->bridge_ramp != INVALID_TILE || wp->owner != _current_company || HasBit(wp->waypoint_flags, WPF_ROAD) || (wp->IsInUse() && !wp->facilities.Test(StationFacility::Train)) || IsLegacyBuriedRailDepot(*wp)) return CMD_ERROR;
 			auto ret = wp->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_TEST);
 			if (ret.Failed()) return ret;
 		} else if (!Waypoint::CanAllocateItem()) {
@@ -2510,7 +2620,24 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		MarkAllViewportMapLandscapesDirty();
 		if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
 	}
-	cost.AddCost((_price[Price::BuildStationRail] + _price[Price::BuildStationRailLength]) * area.w * area.h);
+	cost.AddCost(depot ? _price[Price::BuildDepotTrain] : (_price[Price::BuildStationRail] + _price[Price::BuildStationRailLength]) * area.w * area.h);
+	return cost;
+}
+
+CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_t level, RailType type, DiagDirection dir)
+{
+	if (!IsValidTile(tile) || !IsValidDiagDirection(dir) || level == INT16_MIN || level >= GetTileMaxZ(tile) ||
+			!ValParamRailType(type) || !Depot::CanAllocateItem()) return CMD_ERROR;
+	const auto it = _buried_tracks.find({level, tile});
+	if (it != _buried_tracks.end() && (it->second.portal_mouth || it->second.label != FlattenNewGRFLabel(GetRailTypeInfo(type)->label))) return CMD_ERROR;
+	const Axis axis = DiagDirToAxis(dir);
+	auto cost = BuildBuriedFacility(flags, tile, tile, level, axis, STAT_CLASS_WAYP, 0, type, NEW_STATION, false, true);
+	if (cost.Succeeded() && flags.Test(DoCommandFlag::Execute)) {
+		auto &rail = _buried_tracks.at({level, tile});
+		rail.style = (to_underlying(dir) << 1) | 1;
+		auto *wp = Waypoint::Get(StationID{rail.facility});
+		AttachBuriedDepot(*wp);
+	}
 	return cost;
 }
 

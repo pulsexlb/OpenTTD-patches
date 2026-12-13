@@ -13,6 +13,7 @@
 #include "core/network_game_info.h"
 #include "network_admin.h"
 #include "network_server.h"
+#include "network_debug_access.h"
 #include "network_udp.h"
 #include "network_base.h"
 #include "../console_func.h"
@@ -50,6 +51,96 @@
 /* This file handles all the server-commands */
 
 DECLARE_INCREMENT_DECREMENT_OPERATORS(ClientID)
+
+static NetworkDebugAccess _debug_access;
+
+void NetworkDebugReset()
+{
+	_debug_access.Configure({});
+}
+
+void NetworkDebugConfigure(std::string_view password)
+{
+	for (auto *cs : NetworkClientSocket::Iterate()) {
+		if (_debug_access.Authorized(cs->client_id) && cs->status == NetworkClientSocket::ClientStatus::Active) {
+			cs->SendDebugAccess(password.empty() ? DebugAccessReply::Disabled : DebugAccessReply::Revoked);
+		}
+	}
+	_debug_access.Configure(password);
+	IConsolePrint(CC_INFO, password.empty() ? "Debug access disabled." : "Debug access enabled. Previous grants cleared.");
+}
+
+void NetworkDebugServerStatus(bool list)
+{
+	uint count = 0;
+	for (auto *cs : NetworkClientSocket::Iterate()) {
+		if (!_debug_access.Authorized(cs->client_id)) continue;
+		++count;
+		if (list) IConsolePrint(CC_INFO, "Debug client #{} (read-only)", cs->client_id);
+	}
+	IConsolePrint(CC_INFO, "Debug access {}. Authorized clients: {}", _debug_access.Enabled() ? "on" : "off", count);
+}
+
+bool NetworkDebugRevoke(ClientID id)
+{
+	auto *cs = NetworkClientSocket::GetByClientID(id);
+	if (cs == nullptr || cs->status != NetworkClientSocket::ClientStatus::Active) return false;
+	if (!_debug_access.Revoke(id)) return false;
+	cs->SendDebugAccess(DebugAccessReply::Revoked);
+	return true;
+}
+
+NetworkRecvStatus ServerNetworkGameSocketHandler::SendDebugAccess(DebugAccessReply result)
+{
+	auto packet = std::make_unique<Packet>(this, PacketGameType::ServerDebugAccess, TCP_MTU);
+	packet->Send_uint8(to_underlying(result));
+	if (result == DebugAccessReply::Granted || result == DebugAccessReply::Status) {
+		packet->Send_uint32(_frame_counter);
+		packet->Send_uint64(_state_ticks.base());
+	}
+	this->SendPacket(std::move(packet));
+	return NetworkRecvStatus::Okay;
+}
+
+NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDebugAccess(Packet &p)
+{
+	/* Public key, nonce, authentication tag and encrypted sequence counter. No command payload. */
+	if (!this->receive_encryption_handler || !this->send_encryption_handler || p.RemainingBytesToTransfer() != 32 + 24 + 16 + 8) {
+		return this->SendError(NetworkErrorCode::NotExpected);
+	}
+	/* The first client sync can precede an ACK close enough for ReceiveClientAck.
+	 * Refuse early requests without processing a password or dropping the game. */
+	if (this->status == ClientStatus::PreActive) {
+		Debug(net, 3, "Debug access deferred while client #{} is catching up", this->client_id);
+		return this->SendDebugAccess(DebugAccessReply::Denied);
+	}
+	if (this->status != ClientStatus::Active) return this->SendError(NetworkErrorCode::NotExpected);
+	const auto reply = _debug_access.Authenticate(this->client_id, [&](const std::string &key) {
+		NetworkSharedSecrets secrets;
+		return this->ParseKeyPasswordPacket(p, secrets, key, nullptr, 0);
+	});
+	return this->SendDebugAccess(reply);
+}
+
+NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDebugControl(Packet &p)
+{
+	if ((this->status != ClientStatus::Active && this->status != ClientStatus::PreActive) ||
+			!this->receive_encryption_handler || !this->send_encryption_handler || p.RemainingBytesToTransfer() != 1) {
+		return this->SendError(NetworkErrorCode::NotExpected);
+	}
+	switch (static_cast<DebugAccessControl>(p.Recv_uint8())) {
+		case DebugAccessControl::Logout:
+			_debug_access.Logout(this->client_id);
+			return this->SendDebugAccess(DebugAccessReply::LoggedOut);
+		case DebugAccessControl::Status:
+			if (this->status == ClientStatus::Active && _debug_access.Authorized(this->client_id)) {
+				return this->SendDebugAccess(DebugAccessReply::Status);
+			}
+			return this->SendDebugAccess(DebugAccessReply::Denied);
+		default: return this->SendError(NetworkErrorCode::NotExpected);
+	}
+}
+
 /** The identifier counter for new clients (is never decreased) */
 static ClientID _network_client_id = ClientID::First;
 
@@ -302,6 +393,7 @@ std::unique_ptr<Packet> ServerNetworkGameSocketHandler::ReceivePacket()
 
 NetworkRecvStatus ServerNetworkGameSocketHandler::CloseConnection(NetworkRecvStatus status)
 {
+	_debug_access.Disconnect(this->client_id);
 	assert(status != NetworkRecvStatus::Okay);
 	/*
 	 * Sending a message just before leaving the game calls cs->SendPackets.

@@ -27,6 +27,9 @@
 #include "strings_func.h"
 #include "scope.h"
 #include "underground_rail.h"
+#include "underground_reservation.h"
+#include "buried_rail_depot.h"
+#include "waypoint_base.h"
 
 #include "table/strings.h"
 
@@ -64,6 +67,12 @@ void PayStationSharingFee(Vehicle *v, const Station *st)
 /** Underground vehicles can have a storage tile unrelated to the physical rail. */
 static Owner GetTrainInfrastructureOwner(const Train *train)
 {
+	/* The sharing-off preflight temporarily disables permissions. Resolve
+	 * the physical owner without relying on the access-checked depot lookup. */
+	if (train->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
+		const auto rail = _buried_tracks.find({static_cast<int16_t>(train->z_pos / int(TILE_HEIGHT)), train->tile});
+		if (rail != _buried_tracks.end()) return Owner{rail->second.owner};
+	}
 	if (IsTrainOnBuriedRail(train)) {
 		const auto rail = FindBuriedTile(GetUndergroundDisplayLevel(train->z_pos), TileVirtXY(train->x_pos, train->y_pos));
 		if (rail != _buried_tracks.end()) return Owner{rail->second.owner};
@@ -101,7 +110,7 @@ static bool VehiclePositionIsAllowed(const Vehicle *v, Owner owner = INVALID_OWN
 			for (const Vehicle *u = v; u != nullptr; u = u->Next()) {
 				if (!IsValidTile(u->tile)) continue;
 				const auto *part = Train::From(u);
-				if (IsTrainOnBuriedRail(part)) {
+				if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) || IsTrainOnBuriedRail(part)) {
 					const Owner rail_owner = GetTrainInfrastructureOwner(part);
 					if (rail_owner == owner || !IsInfraUsageAllowed(VehicleType::Train, v->owner, rail_owner)) return false;
 				} else if (!IsInfraTileUsageAllowed(VehicleType::Train, v->owner, u->tile) || GetTileOwner(u->tile) == owner) {
@@ -165,7 +174,13 @@ static bool OrderDestinationIsAllowed(const Order *order, const Vehicle *v, Owne
 			} else {
 				const Depot *depot = Depot::GetIfValid(order->GetDestination().ToDepotID());
 				if (depot == nullptr) return true;
-				dest_owner = GetTileOwner(depot->xy);
+				if (depot->IsBuried()) {
+					const auto *wp = GetOrderedBuriedRailDepot(*order);
+					if (wp == nullptr) return true;
+					dest_owner = wp->owner;
+				} else {
+					dest_owner = GetTileOwner(depot->xy);
+				}
 			}
 			break;
 		case OT_LOADING_ADVANCE:
@@ -289,6 +304,26 @@ bool CheckSharingChangePossible(VehicleType type, bool new_value)
 		}
 	}
 
+	/* An active underground path can enter a shared workshop before
+	 * the first vehicle reaches foreign infrastructure. */
+	if (type == VehicleType::Train && error_message == STR_NULL) {
+		for (const auto &[id, claim] : _underground_reservations.Claims()) {
+			const Train *train = Train::GetIfValid(id);
+			if (train == nullptr) continue;
+			for (size_t i = claim.first; i < claim.route.size(); ++i) {
+				const auto &step = claim.route[i];
+				const auto rail = FindBuriedTile(std::min(step.entry_level, step.exit_level), step.tile);
+				if (!IsBuriedPortal(step) && rail == _buried_tracks.end()) continue;
+				const Owner owner = IsBuriedPortal(step) ? GetTileOwner(step.tile) : Owner{rail->second.owner};
+				if (!IsInfraUsageAllowed(type, train->owner, owner)) {
+					error_message = STR_CONFIG_SETTING_SHARING_USED_BY_VEHICLES;
+					break;
+				}
+			}
+			if (error_message != STR_NULL) break;
+		}
+	}
+
 	if (type == VehicleType::Train && _settings_game.vehicle.train_braking_model == TBM_REALISTIC) {
 		for (Train *v : Train::IterateFrontOnly()) {
 			if (!v->IsPrimaryVehicle() || v->vehstatus.Test(VehState::Crashed) || v->IsVirtualOrCarried()) continue;
@@ -327,6 +362,37 @@ bool CheckSharingChangePossible(VehicleType type, bool new_value)
 	return true;
 }
 
+/** Resolve a booked approach while the disappearing workshop still exists.
+ * Return true only when native sharing rules require a compensated sale. */
+static bool HandleRemovedWorkshopApproach(Vehicle &v, Owner owner)
+{
+	if (v.type != VehicleType::Train || !IsInfrastructureSharingEnabled(VehicleType::Train)) return false;
+	const auto it = _underground_reservations.Claims().find(v.index);
+	if (it == _underground_reservations.Claims().end()) return false;
+	const auto &claim = it->second;
+	for (size_t i = claim.first; i < claim.route.size(); ++i) {
+		const auto &step = claim.route[i];
+		if (step.entry_level != step.exit_level) continue;
+		const auto *wp = FindLegacyBuriedRailDepot(step.tile, step.entry_level);
+		if (wp == nullptr || wp->owner != owner) continue;
+		/* Like surface PBS, realistic braking cannot shorten a committed
+		 * reservation. Never sell for a merely planned, unreserved step. */
+		if (i < claim.end && _settings_game.vehicle.train_braking_model == TBM_REALISTIC) return true;
+
+		/* Physical occupants were handled by VehiclePositionIsAllowed.
+		 * At the trailing edge, release only the vanished piece. Ahead,
+		 * keep the intact reserved prefix but discard any stale plan. */
+		if (i == claim.first) {
+			_underground_reservations.ReleaseThrough(v.index, i + 1 < claim.end ? i + 1 : claim.route.size());
+		} else {
+			_underground_reservations.TrimTo(v.index, std::min(i, claim.end) - 1);
+		}
+		Train::From(&v)->lookahead.reset();
+		break;
+	}
+	return false;
+}
+
 /**
  * Handle the removal (through reset_company or bankruptcy) of a company.
  * i.e. remove all vehicles owned by that company or on its infrastructure,
@@ -343,7 +409,7 @@ void HandleSharingCompanyDeletion(Owner owner)
 		si_v = v;
 		if (!IsCompanyBuildableVehicleType(v)) continue;
 		/* vehicle position */
-		if (v->owner == owner || !VehiclePositionIsAllowed(v, owner)) {
+		if (v->owner == owner || !VehiclePositionIsAllowed(v, owner) || HandleRemovedWorkshopApproach(*v, owner)) {
 			RemoveAndSellVehicle(v, v->owner != owner);
 			continue;
 		}

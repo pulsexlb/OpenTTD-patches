@@ -165,6 +165,12 @@ add_files(
     date_gui.h
     date_type.h
     debug.cpp
+    debug_port/debug_port.cpp
+    debug_port/debug_port.h
+    debug_port/native_capture.cpp
+    debug_port/native_capture.h
+    debug_port/train_data.cpp
+    debug_port/train_data.h
     debug.h
     debug_dbg_assert.h
     debug_desync.h

@@ -9,6 +9,7 @@
 
 #include "../stdafx.h"
 #include "network_gui.h"
+#include "network_debug_access.h"
 #include "../sl/saveload_filter.h"
 #include "../sl/saveload_func.h"
 #include "../command_func.h"
@@ -46,6 +47,7 @@
 
 #include "table/strings.h"
 
+#include "../debug_port/debug_port.h"
 #include "../safeguards.h"
 
 /* This file handles all the client-commands */
@@ -142,6 +144,20 @@ void ClientNetworkEmergencySave()
 }
 
 
+namespace {
+
+using DebugLogin = NetworkDebugSession::State;
+NetworkDebugSession debug_session;
+
+void ClearDebugLogin()
+{
+	debug_session = {};
+	CloseWindowById(WindowClass::Network, NetworkWindowNumber::Debug);
+	DebugPort::Stop();
+}
+
+} // namespace
+
 /**
  * Create a new socket for the client side of the game connection.
  * @param s The socket to connect with.
@@ -152,6 +168,7 @@ ClientNetworkGameSocketHandler::ClientNetworkGameSocketHandler(SOCKET s, std::st
 {
 	assert(ClientNetworkGameSocketHandler::my_client == nullptr);
 	ClientNetworkGameSocketHandler::my_client = this;
+	ClearDebugLogin();
 }
 
 /** Clear whatever we assigned. */
@@ -177,6 +194,7 @@ ClientNetworkGameSocketHandler::~ClientNetworkGameSocketHandler()
 
 NetworkRecvStatus ClientNetworkGameSocketHandler::CloseConnection(NetworkRecvStatus status)
 {
+	ClearDebugLogin();
 	assert(status != NetworkRecvStatus::Okay);
 	if (this->IsPendingDeletion()) return status;
 
@@ -1410,6 +1428,110 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::ReceiveServerNewGame(Packet &)
 	if (this->status == ServerStatus::Active) ClientNetworkEmergencySave();
 
 	return NetworkRecvStatus::ServerError;
+}
+
+bool ClientNetworkGameSocketHandler::HasDebugAccess()
+{
+	return IsConnected() && debug_session.state == DebugLogin::Granted;
+}
+
+bool ClientNetworkGameSocketHandler::IsDebugPortStopped()
+{
+	return debug_session.stopped;
+}
+
+void ClientNetworkGameSocketHandler::ToggleDebugPort()
+{
+	if (!HasDebugAccess()) return;
+	debug_session.stopped = DebugPort::Enabled();
+	if (debug_session.stopped) {
+		DebugPort::Stop();
+	} else {
+		DebugPort::StartAuthorizedClient();
+	}
+}
+
+void ClientNetworkGameSocketHandler::ShowDebugWindow()
+{
+	if (!HasDebugAccess()) {
+		IConsolePrint(CC_WARNING, "Use debug_access first.");
+		return;
+	}
+	UpdateNetworkDebugWindow(debug_session.frame, debug_session.tick, true);
+}
+
+void ClientNetworkGameSocketHandler::RequestDebugAccess(std::string_view password)
+{
+	if (!IsConnected() || _network_first_time || !my_client->send_encryption_handler || !my_client->receive_encryption_handler) {
+		IConsolePrint(CC_ERROR, "Debug access requires a fully joined, encrypted connection.");
+		return;
+	}
+	if (debug_session.state != DebugLogin::Idle) {
+		IConsolePrint(CC_WARNING, "Debug access already active or pending. Use debug_status or debug_logout.");
+		return;
+	}
+	NetworkSharedSecrets secrets;
+	auto key = NetworkDebugPasswordKey(password);
+	auto result = my_client->SendKeyPasswordPacket(PacketGameType::ClientDebugAccess, secrets, key, std::nullopt);
+	crypto_wipe(key.data(), key.size());
+	if (result != NetworkRecvStatus::Okay) {
+		IConsolePrint(CC_ERROR, "Unable to submit debug access request.");
+		return;
+	}
+	debug_session.state = DebugLogin::Pending;
+	IConsolePrint(CC_INFO, "Debug access requested.");
+}
+
+void ClientNetworkGameSocketHandler::DebugControl(DebugAccessControl control)
+{
+	if (!IsConnected() || _network_first_time) {
+		IConsolePrint(CC_ERROR, "Join a server first.");
+		return;
+	}
+	if (control == DebugAccessControl::Logout) {
+		if (debug_session.state == DebugLogin::LoggingOut) return;
+		ClearDebugLogin();
+		debug_session.state = DebugLogin::LoggingOut;
+	} else if (!HasDebugAccess()) {
+		IConsolePrint(CC_INFO, debug_session.state == DebugLogin::Idle ? "Debug access inactive." : "Debug access pending.");
+		return;
+	}
+	auto packet = std::make_unique<Packet>(my_client, PacketGameType::ClientDebugControl, TCP_MTU);
+	packet->Send_uint8(to_underlying(control));
+	my_client->SendPacket(std::move(packet));
+}
+
+NetworkRecvStatus ClientNetworkGameSocketHandler::ReceiveServerDebugAccess(Packet &p)
+{
+	if (this->status != ServerStatus::Active || !this->receive_encryption_handler ||
+			!this->send_encryption_handler || p.RemainingBytesToTransfer() < 1) return NetworkRecvStatus::MalformedPacket;
+	const auto result = static_cast<DebugAccessReply>(p.Recv_uint8());
+	const bool stamp = result == DebugAccessReply::Granted || result == DebugAccessReply::Status;
+	if (p.RemainingBytesToTransfer() != (stamp ? 12U : 0U)) return NetworkRecvStatus::MalformedPacket;
+	const auto frame = stamp ? p.Recv_uint32() : 0;
+	const auto tick = stamp ? p.Recv_uint64() : 0;
+	using Action = NetworkDebugSession::Action;
+	const auto action = debug_session.Receive(result, frame, tick);
+	if (action == Action::Ignore) return NetworkRecvStatus::Okay;
+	if (action == Action::Open || action == Action::Refresh) {
+		if (action == Action::Open) {
+			DebugPort::StartAuthorizedClient();
+			IConsolePrint(CC_INFO, "Debug access granted (read-only).");
+		}
+		UpdateNetworkDebugWindow(frame, tick, action == Action::Open);
+		IConsolePrint(CC_INFO, "Debug server frame={} tick={} local API={}", frame, tick, DebugPort::Enabled() ? "on" : "off");
+		return NetworkRecvStatus::Okay;
+	}
+	ClearDebugLogin();
+	switch (result) {
+		case DebugAccessReply::Denied: IConsolePrint(CC_ERROR, "Debug access denied. If still joining, retry after catching up."); break;
+		case DebugAccessReply::Disabled: IConsolePrint(CC_WARNING, "Debug access disabled on server."); break;
+		case DebugAccessReply::Revoked: IConsolePrint(CC_WARNING, "Debug access revoked."); break;
+		case DebugAccessReply::LoggedOut: IConsolePrint(CC_INFO, "Debug access logged out."); break;
+		case DebugAccessReply::Cooldown: IConsolePrint(CC_WARNING, "Debug access temporarily limited. Retry in 30 seconds."); break;
+		default: return NetworkRecvStatus::MalformedPacket;
+	}
+	return NetworkRecvStatus::Okay;
 }
 
 NetworkRecvStatus ClientNetworkGameSocketHandler::ReceiveServerRemoteConsoleCommand(Packet &p)

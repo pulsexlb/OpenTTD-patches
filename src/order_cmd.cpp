@@ -34,6 +34,7 @@
 #include "vehicle_func.h"
 #include "vehicle_type.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
 #include "core/bitmath_func.hpp"
 #include "core/container_func.hpp"
 #include "core/pool_func.hpp"
@@ -91,7 +92,7 @@ const Depot *GetOrderHangar(const Order &o)
 	/* Compatibility with an order that stored the hangar depot index instead, e.g. an
 	 * aircraft saved in the middle of an automatic servicing order. */
 	const Depot *depot = Depot::GetIfValid(o.GetDestination().ToDepotID());
-	if (depot != nullptr && IsAirportTile(depot->xy)) return depot;
+	if (depot != nullptr && !depot->IsBuried() && IsAirportTile(depot->xy)) return depot;
 
 	return nullptr;
 }
@@ -151,7 +152,10 @@ void IntialiseOrderDestinationRefcountMap()
 {
 	ClearOrderDestinationRefcountMap();
 	std::set<std::tuple<OrderListID, Owner, VehicleType>> counted;
-	for (const Vehicle *v : Vehicle::IterateFrontOnly()) {
+	for (const Vehicle *head : Vehicle::IterateFrontOnly()) {
+		/* A train's physical head can be a wagon ahead of its order owner.
+		 * Count the same list that FreeChain will later unregister. */
+		const Vehicle *v = head->type == VehicleType::Train ? head->Primary() : head;
 		if (v->orders == nullptr || !counted.emplace(v->orders->index, v->owner, v->type).second) continue;
 		for (const Order *order : v->Orders()) {
 			if (order->IsType(OT_GOTO_STATION) || order->IsType(OT_GOTO_WAYPOINT) || order->IsType(OT_IMPLICIT)) {
@@ -2159,25 +2163,29 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 					const Depot *dp = Depot::GetIfValid(new_order.GetDestination().ToDepotID());
 
 					if (dp == nullptr) return CMD_ERROR;
+					if (dp->IsBuried()) {
+						const auto *wp = GetOrderedBuriedRailDepot(new_order);
+						if (v->type != VehicleType::Train || wp == nullptr || !IsInfraUsageAllowed(v->type, v->owner, wp->owner)) return CMD_ERROR;
+					} else {
+						CommandCost ret = CheckInfraUsageAllowed(v->type, GetTileOwner(dp->xy), dp->xy);
+						if (ret.Failed()) return ret;
 
-					CommandCost ret = CheckInfraUsageAllowed(v->type, GetTileOwner(dp->xy), dp->xy);
-					if (ret.Failed()) return ret;
+						switch (v->type) {
+							case VehicleType::Train:
+								if (!IsRailDepotTile(dp->xy)) return CMD_ERROR;
+								break;
 
-					switch (v->type) {
-						case VehicleType::Train:
-							if (!IsRailDepotTile(dp->xy)) return CMD_ERROR;
-							break;
+							case VehicleType::Road:
+								if (!IsRoadDepotTile(dp->xy)) return CMD_ERROR;
+								if ((GetPresentRoadTypes(dp->xy) & RoadVehicle::From(v)->compatible_roadtypes).None()) return CMD_ERROR;
+								break;
 
-						case VehicleType::Road:
-							if (!IsRoadDepotTile(dp->xy)) return CMD_ERROR;
-							if ((GetPresentRoadTypes(dp->xy) & RoadVehicle::From(v)->compatible_roadtypes).None()) return CMD_ERROR;
-							break;
+							case VehicleType::Ship:
+								if (!IsShipDepotTile(dp->xy)) return CMD_ERROR;
+								break;
 
-						case VehicleType::Ship:
-							if (!IsShipDepotTile(dp->xy)) return CMD_ERROR;
-							break;
-
-						default: return CMD_ERROR;
+							default: return CMD_ERROR;
+						}
 					}
 				}
 			}
@@ -6677,6 +6685,10 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
 
 					/* Set the order's destination first: SetDestTile derives the target airport from it. */
 					v->current_order.SetDestination(closest_depot.destination);
+					/* Pin only the active leg. The timetable keeps its nearest-depot order. */
+					if (v->type == VehicleType::Train && Depot::Get(closest_depot.destination.ToDepotID())->IsBuried()) {
+						v->current_order.SetDepotActionType(v->current_order.GetDepotActionType() & ~ODATFB_NEAREST_DEPOT);
+					}
 					v->SetDestTile(closest_depot.location);
 
 					/* If there is no depot in front, reverse automatically (trains only) */

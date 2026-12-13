@@ -39,6 +39,7 @@
 #include "ai/ai.hpp"
 #include "depot_func.h"
 #include "depot_base.h"
+#include "buried_rail_depot.h"
 #include "external_city.h"
 #include "network/network.h"
 #include "core/pool_func.hpp"
@@ -3074,17 +3075,17 @@ void VehicleEnterDepot(Vehicle *v)
 {
 	/* Always work with the primary (consist info carrier) of the vehicle */
 	dbg_assert(v == v->Primary());
-	if (v->type == VehicleType::Train) {
-		const Train *t = Train::From(v);
-	}
+	const bool buried = v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
 
 	switch (v->type) {
 		case VehicleType::Train: {
 			Train *t = Train::From(v);
-			/* Clear path reservation */
-			SetDepotReservation(t->tile, false);
-			if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(t->tile, VMDF_NOT_MAP_MODE);
-			UpdateSignalsOnSegment(t->tile, DiagDirection::Invalid, t->owner);
+			/* A buried arrival already released its own claim. The surface tile may be unrelated. */
+			if (!buried) {
+				SetDepotReservation(t->tile, false);
+				if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(t->tile, VMDF_NOT_MAP_MODE);
+				UpdateSignalsOnSegment(t->tile, DiagDirection::Invalid, t->owner);
+			}
 			t->wait_counter = 0;
 			t->force_proceed = TFP_NONE;
 			t->First()->ConsistChanged(CCF_ARRANGE);
@@ -3120,12 +3121,15 @@ void VehicleEnterDepot(Vehicle *v)
 		 * We only increase the number of vehicles when the first one enters, so we will not need to search for more vehicles in the depot */
 		InvalidateWindowData(WindowClass::VehicleDepot, v->tile.base());
 	}
-	SetWindowDirty(WindowClass::VehicleDepot, v->tile.base());
-
-	v->vehstatus.Set(VehState::Hidden);
+	if (buried) {
+		InvalidateVehicleDepotWindow(v);
+	} else {
+		SetWindowDirty(WindowClass::VehicleDepot, v->tile.base());
+		v->vehstatus.Set(VehState::Hidden);
+	}
 	/* Retain native whole-consist entry/exit without servicing or replacing
 	 * a train which is still making its external journey. */
-	if (v->BeginExternalTrip()) return;
+	if (!buried && v->BeginExternalTrip()) return;
     if (v->type == VehicleType::Road && Depot::IsExternalConnection(v->tile) &&
             v->current_order.IsType(OT_GOTO_DEPOT) && v->dest_tile != v->tile) {
         v->cur_speed = 0;
@@ -3158,11 +3162,14 @@ void VehicleEnterDepot(Vehicle *v)
 	if (v->current_order.IsType(OT_GOTO_DEPOT)) {
 		const Order *real_order = v->GetOrder(v->cur_real_order_index);
 
+		const bool wrong_depot = v->type == VehicleType::Aircraft ? v->current_order.GetDestination() != GetStationIndex(v->tile) :
+				v->dest_tile != v->tile || (v->type == VehicleType::Train && buried != (GetOrderedBuriedRailDepot(v->current_order) != nullptr));
+
 		/* Test whether we are heading for this depot. If not, do nothing.
 		 * Note: The target depot for nearest-/manual-depot-orders is only updated on junctions, but we want to accept every depot. */
 		if (v->current_order.GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders) &&
 				real_order != nullptr && !(real_order->GetDepotActionType() & ODATFB_NEAREST_DEPOT) &&
-				(v->type == VehicleType::Aircraft ? v->current_order.GetDestination() != GetStationIndex(v->tile) : v->dest_tile != v->tile)) {
+				wrong_depot) {
 			/* We are heading for another depot, keep driving. Do not leave the train stopped here. */
 			if (v->type == VehicleType::Train) v->vehstatus.Reset(VehState::Stopped);
 			return;
@@ -3170,7 +3177,7 @@ void VehicleEnterDepot(Vehicle *v)
 
 		/* Test whether we are heading for this depot. If not, do nothing. */
 		if (v->current_order.GetDepotExtraFlags().Test(OrderDepotExtraFlag::Specific) &&
-				(v->type == VehicleType::Aircraft ? v->current_order.GetDestination() != GetStationIndex(v->tile) : v->dest_tile != v->tile)) {
+				wrong_depot) {
 			/* We are heading for another depot, keep driving. Do not leave the train stopped here. */
 			if (v->type == VehicleType::Train) v->vehstatus.Reset(VehState::Stopped);
 			return;
@@ -4604,10 +4611,11 @@ bool Vehicle::IsWaitingForUnbunching() const
  * Send this vehicle to the depot using the given command(s).
  * @param flags   the command flags (like execute and such).
  * @param command the command to execute.
- * @param specific_depot specific depot to use, if DepotCommandFlags::Specific is set.
+ * @param specific_depot Tile of a specific depot.
+ * @param workshop Validated underground destination, distinct from a depot at the same surface tile.
  * @return the cost of the depot action.
  */
-CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command, TileIndex specific_depot)
+CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command, TileIndex specific_depot, DepotID workshop)
 {
 	if (this->IsInExternalTrip()) return CommandCost(STR_EXTERNAL_TRIP_LOCKED);
 	CommandCost ret = CheckOwnership(this->owner);
@@ -4709,22 +4717,24 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 
 	ClosestDepot closest_depot;
 	static const VehicleTypeIndexArray<const StringID> no_depot = {STR_ERROR_UNABLE_TO_FIND_ROUTE_TO, STR_ERROR_UNABLE_TO_FIND_LOCAL_DEPOT, STR_ERROR_UNABLE_TO_FIND_LOCAL_DEPOT, STR_ERROR_UNABLE_TO_FIND_LOCAL_HANGAR};
-	if (command.Test(DepotCommandFlag::Specific)) {
-		if (!(IsDepotTile(specific_depot) && GetDepotVehicleType(specific_depot) == this->type &&
+	if (workshop != DepotID::Invalid()) {
+		closest_depot = ClosestDepot(specific_depot, DestinationID(workshop), false);
+	} else if (command.Test(DepotCommandFlag::Specific)) {
+		if (!(IsValidTile(specific_depot) && IsDepotTile(specific_depot) && GetDepotVehicleType(specific_depot) == this->type &&
 				IsInfraTileUsageAllowed(this->type, this->owner, specific_depot))) {
 			return CommandCost(no_depot[this->type]);
 		}
 		if ((this->type == VehicleType::Road && (GetPresentRoadTypes(tile) & RoadVehicle::From(this)->compatible_roadtypes).None()) ||
-				(this->type == VehicleType::Train && !Train::From(this)->compatible_railtypes.Test(GetRailType(tile)))) {
+				(this->type == VehicleType::Train && !Train::From(this)->compatible_railtypes.Test(GetRailType(specific_depot)))) {
 			return CommandCost(no_depot[this->type]);
 		}
 		closest_depot.location = specific_depot;
 		closest_depot.destination = (this->type == VehicleType::Aircraft) ? DestinationID(GetStationIndex(specific_depot)) : DestinationID(GetDepotIndex(specific_depot));
 		closest_depot.reverse = false;
-		} else {
-			closest_depot = this->FindClosestDepot();
-			if (!closest_depot.found) return CommandCost(no_depot[this->type]);
-		}
+	} else {
+		closest_depot = this->FindClosestDepot();
+		if (!closest_depot.found) return CommandCost(no_depot[this->type]);
+	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (this->type == VehicleType::Train) CancelTrainCoupleCheckpoint(Train::From(this));

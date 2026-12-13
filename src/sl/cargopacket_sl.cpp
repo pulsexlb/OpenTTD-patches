@@ -13,9 +13,13 @@
 #include "../vehicle_base.h"
 #include "../station_base.h"
 #include "../scope_info.h"
+#include "../scope.h"
+#include "../worker_thread.h"
+#include <latch>
 #include "../3rdparty/cpp-btree/btree_map.h"
 
 #include "saveload.h"
+#include "saveload_buffer.h"
 
 #include "../safeguards.h"
 
@@ -211,17 +215,160 @@ NamedSaveLoadTable GetCargoPacketDesc()
 	return _cargopacket_desc;
 }
 
-/**
- * Save the cargo packets.
- */
+/** Compile the filtered CAPA layout once. Unknown fields use the normal table writer. */
+struct CargoPacketSaveField {
+	size_t offset;
+	enum class Kind : uint8_t { Boolean, U8, U16, U32, U64, Widen16, String, UnsignedList, SignedList, Other } kind = Kind::Other;
+
+	explicit CargoPacketSaveField(const SaveLoad &field) : offset(field.global ? 0 : field.offset)
+	{
+		if (field.global) return;
+		const auto type = field.conv;
+		if (field.cmd == SL_STDSTR && type == SLE_STR) this->kind = Kind::String;
+		else if (field.cmd == SL_VARVEC && type == SLE_UINT32) this->kind = Kind::UnsignedList;
+		else if (field.cmd == SL_VARVEC && type == SLE_INT32) this->kind = Kind::SignedList;
+		else if (field.cmd != SL_VAR) return;
+		else if (type == (SLE_FILE_U32 | SLE_VAR_U16)) this->kind = Kind::Widen16;
+		else if (type == SLE_BOOL) this->kind = Kind::Boolean;
+		else if (type == SLE_UINT8 || type == SLE_INT8) this->kind = Kind::U8;
+		else if (type == SLE_UINT16 || type == SLE_INT16) this->kind = Kind::U16;
+		else if (type == SLE_UINT32 || type == SLE_INT32) this->kind = Kind::U32;
+		else if (type == SLE_UINT64 || type == SLE_INT64) this->kind = Kind::U64;
+	}
+
+	template <typename T>
+	T Read(const CargoPacket *packet) const
+	{
+		T value;
+		memcpy(&value, reinterpret_cast<const uint8_t *>(packet) + this->offset, sizeof(value));
+		return value;
+	}
+};
+
+/** Workers only read the frozen packet and write a private row. A zero length
+ * requests the standard serializer on the simulation thread, including for
+ * unusually long tickets or fare lists. */
+struct CargoPacketSaveRow {
+	CargoPacket *packet;
+	size_t length;
+	uint8_t data[512];
+
+	template <typename T>
+	bool WriteList(RawMemoryDumper &out, const T &list) const
+	{
+		const size_t left = std::end(this->data) - out.buf;
+		if (left < 5 || list.size() > (left - 5) / sizeof(typename T::value_type)) return false;
+		out.RawWriteSimpleGamma(list.size());
+		if constexpr (std::is_same_v<T, std::string>) {
+			memcpy(out.buf, list.data(), list.size());
+			out.buf += list.size();
+		} else {
+			for (auto value : list) out.RawWriteUint32(static_cast<uint32_t>(value));
+		}
+		return true;
+	}
+
+	void Encode(const std::vector<CargoPacketSaveField> &fields)
+	{
+		this->length = 0;
+		RawMemoryDumper out(this->data);
+		const CargoPacket *cp = this->packet;
+		for (const auto &field : fields) {
+			if (std::end(this->data) - out.buf < 8) return;
+			const auto *ptr = reinterpret_cast<const uint8_t *>(cp) + field.offset;
+			using Kind = CargoPacketSaveField::Kind;
+			switch (field.kind) {
+				case Kind::Boolean: out.RawWriteByte(field.Read<bool>(cp) ? 1 : 0); break;
+				case Kind::U8: out.RawWriteByte(field.Read<uint8_t>(cp)); break;
+				case Kind::U16: out.RawWriteUint16(field.Read<uint16_t>(cp)); break;
+				case Kind::U32: out.RawWriteUint32(field.Read<uint32_t>(cp)); break;
+				case Kind::U64: out.RawWriteUint64(field.Read<uint64_t>(cp)); break;
+				case Kind::Widen16: out.RawWriteUint32(field.Read<uint16_t>(cp)); break;
+				case Kind::String:
+					if (!this->WriteList(out, *reinterpret_cast<const std::string *>(ptr))) return;
+					break;
+				case Kind::UnsignedList:
+					if (!this->WriteList(out, *reinterpret_cast<const std::vector<uint32_t> *>(ptr))) return;
+					break;
+				case Kind::SignedList:
+					if (!this->WriteList(out, *reinterpret_cast<const std::vector<int32_t> *>(ptr))) return;
+					break;
+				case Kind::Other: return;
+			}
+		}
+		this->length = out.buf - this->data;
+	}
+};
+
 static void Save_CAPA()
 {
-	SaveLoadTableData slt = SlTableHeader(GetCargoPacketDesc());
-
-	for (CargoPacket *cp : CargoPacket::Iterate()) {
-		SlSetArrayIndex(cp->index);
-		SlObjectSaveFiltered(cp, slt);
+	const SaveLoadTableData slt = SlTableHeader(GetCargoPacketDesc());
+	/* Cap scratch space at about 2 MiB regardless of the packet count. */
+	constexpr size_t batch = 4096;
+	if (CargoPacket::GetNumItems() < batch) {
+		for (CargoPacket *cp : CargoPacket::Iterate()) {
+			SlSetArrayIndex(cp->index);
+			SlObjectSaveFiltered(cp, slt);
+		}
+		return;
 	}
+
+	std::vector<CargoPacketSaveField> fields;
+	for (const auto &field : slt) fields.emplace_back(field);
+	auto rows = std::make_unique_for_overwrite<CargoPacketSaveRow[]>(batch);
+	MemoryDumper *dumper = MemoryDumper::GetCurrent();
+	auto flush = [&](size_t count) {
+		auto encode = [&](CargoPacketSaveRow *first, size_t n) {
+			for (size_t i = 0; i < n; ++i) first[i].Encode(fields);
+		};
+		constexpr size_t parts = 4;
+		const size_t step = count / parts;
+		if (count < 1024) {
+			encode(rows.get(), count);
+		} else {
+			std::latch done(parts - 1);
+			std::ptrdiff_t remaining = parts - 1;
+			struct Job {
+				decltype(encode) *run;
+				std::latch *done;
+				size_t step;
+			};
+			Job job{&encode, &done, step};
+			auto join = scope_guard([&]() {
+				if (remaining != 0) done.count_down(remaining);
+				done.wait();
+			});
+			auto work = [](Job *job, CargoPacketSaveRow *first) {
+				(*job->run)(first, job->step);
+				job->done->count_down();
+			};
+			for (size_t i = 0; i < parts - 1; ++i) {
+				_general_worker_pool.EnqueueJob<work>(&job, rows.get() + i * step);
+				--remaining;
+			}
+			encode(rows.get() + (parts - 1) * step, count - (parts - 1) * step);
+		}
+		/* Keep array indices, holes and all shared save state on this thread. */
+		for (size_t i = 0; i < count; ++i) {
+			auto &row = rows[i];
+			SlSetArrayIndex(row.packet->index);
+			if (row.length == 0) {
+				SlObjectSaveFiltered(row.packet, slt);
+			} else {
+				SlSetLength(row.length);
+				dumper->CopyBytes(row.data, row.length);
+			}
+		}
+	};
+	size_t count = 0;
+	for (CargoPacket *cp : CargoPacket::Iterate()) {
+		rows[count++].packet = cp;
+		if (count == batch) {
+			flush(count);
+			count = 0;
+		}
+	}
+	if (count != 0) flush(count);
 }
 
 /**

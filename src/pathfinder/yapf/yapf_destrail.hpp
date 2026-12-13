@@ -12,6 +12,7 @@
 
 #include "../../train.h"
 #include "../../depot_base.h"
+#include "../../buried_rail_depot.h"
 #include "../../depot_map.h"
 #include "../../pbs.h"
 #include "../../tracerestrict.h"
@@ -104,6 +105,13 @@ public:
 	/** @copydoc CYapfBaseT::PfDetectDestinationTileFunc */
 		inline bool PfDetectDestination(TileIndex tile, Trackdir td)
 		{
+			if (_settings_game.vehicle.train_no_depot_temporary_stop && IsRailDepotTile(tile)) {
+				const Train *v = Yapf().GetVehicle();
+				if (!(v->current_order.IsType(OT_GOTO_DEPOT) &&
+						((v->dest_tile == tile && GetOrderedBuriedRailDepot(v->current_order) == nullptr) || (v->current_order.GetDepotActionType() & ODATFB_NEAREST_DEPOT) != 0))) {
+					return false;
+				}
+			}
 			return IsSafeWaitingPosition(Yapf().GetVehicle(), tile, td, true, !TrackFollower::Allow90degTurns()) &&
 					IsWaitingPositionFree(Yapf().GetVehicle(), tile, td, !TrackFollower::Allow90degTurns());
 		}
@@ -162,8 +170,15 @@ public:
 	{
 		if (n.underground_entrance == INVALID_TILE) {
 			const Train *train = Yapf().GetVehicle();
-			return train->current_order.IsBaseStationOrder() && train->current_order.GetDestination().ToStationID() == this->dest_station_id &&
-					!UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty();
+			if (this->dest_station_id == StationID::Invalid()) return false;
+			const Order &order = train->current_order;
+			if (order.IsBaseStationOrder()) {
+				if (order.GetDestination().ToStationID() != this->dest_station_id) return false;
+			} else {
+				const auto *wp = GetOrderedBuriedRailDepot(order);
+				if (wp == nullptr || wp->index != this->dest_station_id) return false;
+			}
+			return !UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty();
 		}
 		const auto *st = BaseStation::GetIfValid(this->dest_station_id);
 		return st != nullptr && st->buried_level != INT16_MIN && UndergroundRouteVisits(n.underground_entrance, n.underground_exit, st->index.base(), Yapf().GetVehicle());
@@ -219,6 +234,12 @@ public:
 			}
 
 			case OT_GOTO_DEPOT: {
+				/* The surface at the same XY is never the endpoint of a buried depot order.
+				 * Match the exact facility through an accessible portal, including dead ends. */
+				if (const auto *wp = GetOrderedBuriedRailDepot(v->current_order)) {
+					this->SetDestinationStation(v, wp->index, v->GetMovingFront()->tile, StationType::RailWaypoint);
+					break;
+				}
 				const bool any_depot = (v->current_order.GetDepotActionType() & ODATFB_NEAREST_DEPOT) != 0;
 				const TileIndex tile = v->dest_tile;
 				this->SetDestinationTile(v, IsValidTile(tile) && IsRailDepotTile(tile) &&

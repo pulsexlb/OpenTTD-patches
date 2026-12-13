@@ -118,6 +118,20 @@ void IConsolePrint(ExtendedTextColour colour_code, std::string string)
 	IConsoleGUIPrint(colour_code, std::move(string));
 }
 
+bool IConsoleContainsDebugPassword(std::string_view text)
+{
+	/* Command lookup ignores underscores. Also cover quoted, mixed case and
+	 * nested forms before tokenisation, including malformed input. */
+	if (text.size() < 11) return false;
+	std::string normalized;
+	normalized.reserve(text.size());
+	for (char c : text) {
+		if (c == '_' || c == '"' || c == '\\') continue;
+		normalized.push_back(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+	}
+	return normalized.find("settingsdebug") != std::string::npos || normalized.find("debugaccess") != std::string::npos;
+}
+
 /**
  * Creates a copy of a string with underscores removed from it
  * @param name String to remove the underscores from.
@@ -273,15 +287,16 @@ static void IConsoleAliasExec(const IConsoleAlias *alias, std::span<std::string_
 void IConsoleCmdExec(std::string_view command_string, const uint recurse_count)
 {
 	if (command_string.empty() || command_string[0] == '#') return; // comments
+	const bool sensitive = IConsoleContainsDebugPassword(command_string);
 
 	for (char c : command_string) {
 		if (!IsValidChar(c, CS_ALPHANUMERAL)) {
-			IConsolePrint(CC_ERROR, "Command '{}' contains malformed characters.", command_string);
+			IConsolePrint(CC_ERROR, "Command '{}' contains malformed characters.", sensitive ? std::string_view{"[hidden]"} : command_string);
 			return;
 		}
 	}
 
-	Debug(console, 4, "Executing cmdline: '{}'", command_string);
+	if (!sensitive) Debug(console, 4, "Executing cmdline: '{}'", command_string);
 
 	format_buffer buffer;
 	StringBuilder builder{buffer};
@@ -297,7 +312,7 @@ void IConsoleCmdExec(std::string_view command_string, const uint recurse_count)
 	while (consumer.AnyBytesLeft()) {
 		auto c = consumer.TryReadUtf8();
 		if (!c.has_value()) {
-			IConsolePrint(CC_ERROR, "Command '{}' contains malformed characters.", command_string);
+			IConsolePrint(CC_ERROR, "Command '{}' contains malformed characters.", sensitive ? std::string_view{"[hidden]"} : command_string);
 			return;
 		}
 
@@ -339,7 +354,7 @@ void IConsoleCmdExec(std::string_view command_string, const uint recurse_count)
 		buffer.clear();
 	}
 
-	for (size_t i = 0; i < tokens.size(); i++) {
+	for (size_t i = 0; !sensitive && i < tokens.size(); i++) {
 		Debug(console, 8, "Token {} is: '{}'", i, tokens[i]);
 	}
 

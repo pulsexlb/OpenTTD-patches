@@ -134,7 +134,7 @@ struct Train;
 struct FindDepotData;
 /** Resolve the actual directed underground piece occupied by an individual train part. */
 std::optional<UndergroundRouteStep> GetTrainBuriedPosition(const Train *part);
-/** Find a reachable surface depot from the consist's physical underground ends. */
+/** Find a reachable surface or underground depot from the consist's physical underground ends. */
 FindDepotData FindClosestDepotFromBuried(const Train *train, int max_distance);
 /** Eligible physical contact ends for the current couple order; honor existing claims. */
 std::vector<const Train *> GetBuriedCoupleContactEnds(const Train *moving);
@@ -145,7 +145,7 @@ using UndergroundPathSignal = std::tuple<TileIndex, Trackdir, int16_t>;
 FindDepotData YapfTrainFindDepotFromBuriedExit(const Train *train, TileIndex exit, int max_cost, UndergroundPathSignal previous);
 UndergroundConnections FindUndergroundConnectionsWithSignals(TileIndex entrance, TileIndex destination,
 		std::vector<UndergroundRouteStep> *route, const Train *train, UndergroundPathSignal previous,
-		std::map<TileIndex, UndergroundPathSignal> *exit_signals = nullptr);
+		std::map<TileIndex, UndergroundPathSignal> *exit_signals = nullptr, FindDepotData *workshop = nullptr);
 /** Add the two mouth pieces to a successfully resolved through route. */
 void AddUndergroundPortalSteps(std::vector<UndergroundRouteStep> &route, TileIndex entrance, TileIndex exit);
 /** Visit directed rail pieces reachable from this piece. A false visitor result stops the search. */

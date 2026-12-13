@@ -113,6 +113,7 @@ struct PassengerForecastContext {
 /** The single fare-distance formula used by ticket sales and the query. */
 uint PassengerFareDistanceXY(uint x1, uint y1, uint x2, uint y2, uint external1 = 0, uint external2 = 0);
 
+bool IsPassengerThroughDepot(const Order &order, bool depot_stops_train);
 PassengerForecastStep CapturePassengerForecastStep(const Order &order, CargoType cargo, uint ticks_per_minute, bool depot_stops_train);
 
 PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, const PassengerForecastCarrier &carrier, uint work,

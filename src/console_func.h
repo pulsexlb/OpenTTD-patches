@@ -17,6 +17,7 @@
 extern IConsoleMode _iconsole_mode;
 
 /* console functions */
+bool IConsoleContainsDebugPassword(std::string_view text);
 void IConsoleInit();
 void IConsoleFree();
 void IConsoleClose();

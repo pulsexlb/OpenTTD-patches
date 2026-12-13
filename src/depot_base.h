@@ -25,6 +25,8 @@ struct Depot : DepotPool::PoolItem<&_depot_pool> {
 	Town *town = nullptr;
 	TinyString name{};
 	CalTime::Date build_date{}; ///< Date of construction
+	int16_t buried_level = INT16_MIN; ///< Surface unless explicitly attached to a buried workshop.
+	bool IsBuried() const { return this->buried_level != INT16_MIN; }
 	bool is_external_connection = false; ///< External portal: draw its rail, without a depot building.
 	ExternalCityID external_city = ExternalCityID::Invalid(); ///< Legacy v3 load input; runtime destinations are resolved from boundary regions.
 
@@ -65,6 +67,7 @@ struct Depot : DepotPool::PoolItem<&_depot_pool> {
 	 */
 	inline bool IsOfType(const Depot *d) const
 	{
+		if (this->IsBuried() || d->IsBuried()) return (this->IsBuried() || IsRailDepotTile(this->xy)) && (d->IsBuried() || IsRailDepotTile(d->xy));
 		return GetTileType(d->xy) == GetTileType(this->xy);
 	}
 };

@@ -678,6 +678,7 @@ void Station::UpdateAirportDataStructure()
 	if (first_hangar != INVALID_TILE) {
 		Depot *canonical = this->airport.hangar;
 		for (Depot *depot : Depot::Iterate()) {
+			if (depot->IsBuried()) continue;
 			if (!IsValidTile(depot->xy) || !this->TileBelongsToAirport(depot->xy) || !IsHangar(depot->xy)) continue;
 			/* Legacy saves may contain duplicates. Both a running server and a
 			 * joining client must choose the same identity, regardless of an old pointer. */

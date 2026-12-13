@@ -12,6 +12,7 @@
 
 #include "core/pool_type.hpp"
 #include "group_type.h"
+#include "depot_type.h"
 #include "tile_type.h"
 #include "vehicle_type.h"
 #include "base_consist.h"
@@ -54,6 +55,7 @@ private:
 	friend upstream_sl::BKORChunkHandler;
 	ClientID user{};                      ///< The user that requested the backup.
 	TileIndex tile = INVALID_TILE;        ///< Tile of the depot where the order was changed.
+	DepotID workshop = DepotID::Invalid(); ///< Only buried depots need a second key at the same XY.
 	GroupID group = GroupID::Invalid();   ///< The group the vehicle was part of.
 
 	const Vehicle *clone = nullptr;       ///< Vehicle this vehicle was a clone of.
@@ -80,6 +82,7 @@ public:
 
 	static void ResetOfUser(TileIndex tile, ClientID user);
 	static void ResetUser(ClientID user);
+	static void ResetWorkshop(DepotID workshop);
 	static void Reset(TileIndex tile = INVALID_TILE, bool from_gui = true);
 
 	static void ClearGroup(GroupID group);

@@ -136,6 +136,9 @@ enum class PacketGameType : uint8_t {
 	ServerDesyncLog, ///< A server reports a desync log
 	ClientDesyncMessage, ///< A client reports a desync message
 	ClientDesyncSyncData, ///< A client reports desync sync data
+	ClientDebugAccess, ///< Client sends an encrypted debug password proof.
+	ClientDebugControl, ///< Client requests status or logs out.
+	ServerDebugAccess, ///< Server reports debug access or a read-only frame stamp.
 
 	End,
 };
@@ -143,6 +146,11 @@ enum class PacketGameType : uint8_t {
 template <> struct IsEnumPacketType<PacketGameType> {
 	static constexpr bool value = true; ///< This is an enumeration of a PacketType.
 };
+
+/** Read-only debug access is independent of RCON and settings privileges. */
+enum class DebugAccessReply : uint8_t { Granted, Denied, Disabled, Revoked, LoggedOut, Cooldown, Status };
+enum class DebugAccessControl : uint8_t { Logout, Status };
+std::string NetworkDebugPasswordKey(std::string_view password);
 
 const char *GetPacketGameTypeName(PacketGameType type);
 
@@ -651,6 +659,10 @@ public:
 	 * @return \c true iff this is being deleted.
 	 */
 	bool IsPendingDeletion() const { return this->is_pending_deletion; }
+
+	virtual NetworkRecvStatus ReceiveClientDebugAccess(Packet &p);
+	virtual NetworkRecvStatus ReceiveClientDebugControl(Packet &p);
+	virtual NetworkRecvStatus ReceiveServerDebugAccess(Packet &p);
 
 	void DeferDeletion();
 	static void ProcessDeferredDeletions();

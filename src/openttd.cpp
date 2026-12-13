@@ -42,6 +42,9 @@
 #include "console_func.h"
 #include "screenshot.h"
 #include "network/network.h"
+#include "network/network_internal.h"
+#include "debug_port/debug_port.h"
+#include "debug_port/train_data.h"
 #include "network/network_func.h"
 #include "ai/ai.hpp"
 #include "ai/ai_config.hpp"
@@ -1044,7 +1047,9 @@ int openttd_main(std::span<char * const> arguments)
 
 	_general_worker_pool.Start("ottd:worker", 8);
 
+	if (_network_available) DebugPort::Start();
 	VideoDriver::GetInstance()->MainLoop();
+	DebugPort::Stop();
 
 	_general_worker_pool.Stop();
 
@@ -1841,6 +1846,7 @@ void GameLoop()
 	if (_network_available) NetworkBackgroundLoop();
 
 	DebugSendRemoteMessages();
+	if (DebugPort::Enabled()) DebugPort::BeginTrainSample(_state_ticks.base(), _frame_counter);
 
 	if (_networking && !HasModalProgress()) {
 		/* Multiplayer */
@@ -1855,6 +1861,12 @@ void GameLoop()
 		StateGameLoop();
 	}
 	ExecuteCommandQueue();
+
+	if (DebugPort::Enabled() && !HasModalProgress()) {
+		const char *mode = _game_mode == GameMode::Normal ? "game" : _game_mode == GameMode::Editor ? "editor" : "menu";
+		const char *role = !_networking ? "offline" : _network_server ? "server" : "client";
+		DebugPort::Publish({role, mode, _networking, _pause_mode.Any(), _state_ticks.base(), _frame_counter});
+	}
 
 	if (_pause_mode.None() && _display_opt.Test(DisplayOption::FullAnimation)) {
 		extern std::mutex _cur_palette_mutex;

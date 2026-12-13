@@ -23,6 +23,7 @@ void ShowNetworkChatQueryWindow(NetworkChatDestinationType type, int dest);
 void ShowJoinStatusWindow();
 void ShowNetworkGameWindow();
 void ShowClientList();
+void UpdateNetworkDebugWindow(uint32_t frame, uint64_t tick, bool open);
 void ShowNetworkCompanyPasswordWindow(Window *parent);
 void ShowNetworkAskRelay(std::string_view server_connection_string, std::string &&relay_connection_string, std::string &&token);
 void ShowNetworkAskSurvey();

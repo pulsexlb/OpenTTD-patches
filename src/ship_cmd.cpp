@@ -204,6 +204,7 @@ static const Depot *FindClosestShipDepot(const Vehicle *v, uint max_distance)
 	const Depot *best_depot = nullptr;
 	uint best_dist_sq = std::numeric_limits<uint>::max();
 	for (const Depot *depot : Depot::Iterate()) {
+		if (depot->IsBuried()) continue;
 		const TileIndex tile = depot->xy;
 		if (IsShipDepotTile(tile) && !depot->is_external_connection && IsInfraTileUsageAllowed(VehicleType::Ship, v->owner, tile)) {
 			const uint dist_sq = DistanceSquare(tile, v->tile);

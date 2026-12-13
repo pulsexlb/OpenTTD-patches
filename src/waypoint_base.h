@@ -11,6 +11,7 @@
 #define WAYPOINT_BASE_H
 
 #include "base_station_base.h"
+#include "depot_type.h"
 
 /**
  * Enum to handle waypoint flags.
@@ -22,6 +23,7 @@ enum WaypointFlags : uint8_t {
 
 /** Representation of a waypoint. */
 struct Waypoint final : SpecializedStation<Waypoint, true> {
+	DepotID workshop_id = DepotID::Invalid(); ///< Derived from DEPT at load. Old route and order references retain the waypoint ID.
 	TileIndex bridge_ramp = INVALID_TILE; ///< Northern ramp of this independent deck waypoint.
 	std::vector<TileIndex> bridge_waypoint_tiles; ///< Actual deck tiles, sorted along the bridge.
 	std::vector<uint16_t> bridge_waypoint_styles; ///< Layout and NewGRF spec index for each deck tile.

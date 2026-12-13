@@ -3022,6 +3022,26 @@ STR_CONFIG_EXTERNAL_ECONOMY_INDUSTRY :Industry supply and demand
 STR_CONFIG_EXTERNAL_ECONOMY_TRADE :Reciprocal trade
 STR_EXTERNAL_TRADE_COVERAGE :Last period: {NUM}/{NUM} types supplied; this period earns {NUM}/{NUM} credit per unit
 
+STR_PXP_DEBUG_CAPTION :PXP Debug control
+STR_PXP_DEBUG_SESSION :{BLACK}Client #{NUM}   ·   {DKGREEN}Read-only access granted
+STR_PXP_DEBUG_SERVER :{BLACK}Last server reply   {BLUE}Frame {NUM}   /   Tick {NUM}
+STR_PXP_DEBUG_LOCAL :{BLACK}Local simulation   {BLUE}Frame {NUM}   /   Tick {NUM}
+STR_PXP_DEBUG_ONLINE :{BLACK}Local API   {DKGREEN}127.0.0.1:{NUM}
+STR_PXP_DEBUG_OFFLINE :{BLACK}Local API stopped
+STR_PXP_DEBUG_UNAVAILABLE :{BLACK}Local API unavailable. Check port and local key.
+STR_PXP_DEBUG_REFRESH :Refresh server data
+STR_PXP_DEBUG_START :Start local API
+STR_PXP_DEBUG_STOP :Stop local API
+STR_PXP_DEBUG_LOGOUT :Log out of Debug
+STR_PXP_DEBUG_NOTE :{BLACK}Close to hide. Type debug_window to reopen.
+STR_PXP_DEBUG_SCANNING :{BLACK}Full fleet scan   {DKGREEN}Active
+STR_PXP_DEBUG_IDLE :{BLACK}Full fleet scan   Idle
+STR_PXP_DEBUG_FAILED :{BLACK}Recording failed. Check folder permissions and disk space.
+STR_PXP_DEBUG_COUNTS :{BLACK}Trains   {BLUE}{NUM}   {BLACK}Events   {BLUE}{NUM}
+STR_PXP_DEBUG_TOOL_ACTIVE :{BLACK}Local tool   {DKGREEN}Connected in the last 5 seconds
+STR_PXP_DEBUG_TOOL_IDLE :{BLACK}Local tool   No recent connection
+STR_PXP_DEBUG_FOLDER :Open recording folder
+
 ##after STR_CONFIG_SETTING_LINKGRAPH_RECALC_TIME_HELPTEXT
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :Fixed final destination
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_TITLE           :Fixed final destination: {STRING2}

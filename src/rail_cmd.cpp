@@ -53,6 +53,7 @@
 #include "underground_road.h"
 #include "rail_cmd.h"
 #include "rail_platform_geometry.h"
+#include "buried_rail_depot.h"
 #include "rail_settings.h"
 #include "object_base.h"
 #include "tile_cmd.h"
@@ -5769,16 +5770,30 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 	if (rt == INVALID_RAILTYPE) return;
 	const RailTypeInfo *rti = GetRailTypeInfo(rt);
 	const auto &base = rti->base_sprites;
+	bool depot = false;
 	if (track.facility != UINT16_MAX) {
 		if (auto *st = BaseStation::GetIfValid(StationID{track.facility})) {
-			if (track.platform_bits != 0) {
+			if (HasBit(track.style, 0) && FindLegacyBuriedRailDepot(track.tile, track.level) != nullptr) {
+				/* The backing waypoint is not a platform. Use the physical door and owner,
+				 * never the tile type or company of the surface above the workshop. */
+				if ((track.style >> 1) >= to_underlying(DiagDirection::End)) return;
+				const auto dir = static_cast<DiagDirection>(track.style >> 1);
+				const bool invisible = IsInvisibilitySet(TransparencyOption::Buildings);
+				const auto &layout = invisible ? _depot_invisible_gfx_table[dir] : _depot_gfx_table[dir];
+				const int sprite = GetCustomRailSprite(rti, INVALID_TILE, RailSpriteType::Depot);
+				const int relocation = sprite != 0 ? sprite - SPR_RAIL_DEPOT_SE_1 : rti->GetRailtypeSpriteOffset();
+				DrawRailTileSeq(ti, &layout, TransparencyOption::Buildings, relocation, 0, GetCompanyPalette(st->owner));
+				/* On the open side use the regular underground track and PBS overlay. */
+				if (layout.ground.sprite == SPR_FLAT_GRASS_TILE) return;
+				depot = true;
+			} else if (track.platform_bits != 0) {
 				for (Track t : SetTrackBitIterator(static_cast<TrackBits>(track.platform_bits))) DrawBuriedDiagonalPlatform(*ti, t, track.level, *st);
 			} else {
 				DrawBuriedPlatform(*ti, rt, pieces == TRACK_BIT_X ? Axis::X : Axis::Y, *st, track.style);
 			}
 		}
 	}
-	if (track.signals != 0) {
+	if (!depot && track.signals != 0) {
 		static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,
 				SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,SIGNAL_TO_NORTHEAST,SIGNAL_TO_NORTHWEST,SIGNAL_TO_EAST,SIGNAL_TO_EAST,SIGNAL_TO_SOUTH,SIGNAL_TO_SOUTH};
 		for (Trackdir td : SetTrackdirBitIterator(static_cast<TrackdirBits>(track.signals))) {
@@ -5795,7 +5810,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 			AddSortableSpriteToDraw(sprite, custom.sprite != 0 ? custom.pal : PAL_NONE, x, y, ti->z + GetPartialPixelZ(x & 15,y & 15,ti->tileh), {{},{1,1,10},{}});
 		}
 	}
-	DrawBuriedRailCatenary(ti, track, pieces, rt);
+	if (!depot) DrawBuriedRailCatenary(ti, track, pieces, rt);
 	if (rti->UsesOverlay()) {
 		DrawTrackBitsOverlay(ti, pieces, rti, RailGroundType::Barren, false, Corner::Invalid, Corner::Invalid, true);
 		return;

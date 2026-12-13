@@ -45,6 +45,7 @@
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
 #include "../underground_road.h"
+#include "../train.h"
 #include "../tracerestrict.h"
 #include "../rev.h"
 #include "../strings_func.h"
@@ -299,6 +300,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_AIRPORT_GRF_TILES, XSCF_NULL, 3, 3, "airport_grf_tiles", nullptr, nullptr, nullptr },
 	{ XSLFI_UNDERGROUND_ROAD, XSCF_NULL, 2, 3, "underground_road", nullptr, nullptr, "BRSR,BRPT" },
 	{ XSLFI_BRIDGE_ROAD_STOP, XSCF_NULL, 2, 2, "bridge_road_stop", nullptr, nullptr, nullptr },
+	{ XSLFI_BURIED_DEPOT_SHELTER, XSCF_NULL, 1, 1, "pxp_buried_depot_shelter", nullptr, nullptr, nullptr },
 };
 
 /**
@@ -430,6 +432,14 @@ void SlXvSetCurrentState()
 	for (const auto *slot : TraceRestrictSlot::Iterate()) {
 		if (slot->automatic_yield_level == INT16_MIN) continue;
 		_sl_xv_feature_versions[XSLFI_AUTOMATIC_YIELD] = 12;
+		break;
+	}
+	/* The 32-bit vehicle flags already carry the marker. Advertise it only
+	 * for saves that need a reader able to distinguish the depot layers. */
+	_sl_xv_feature_versions[XSLFI_BURIED_DEPOT_SHELTER] = 0;
+	for (const Train *part : Train::Iterate()) {
+		if (!part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) continue;
+		_sl_xv_feature_versions[XSLFI_BURIED_DEPOT_SHELTER] = 1;
 		break;
 	}
 	if (Map::SizeX() > 8192 || Map::SizeY() > 8192) {

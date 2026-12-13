@@ -31,6 +31,7 @@ static const SaveLoad _depot_desc[] = {
 	 SLE_CONDVAR(Depot, town_cn, VarTypes::U16, SaveLoadVersion::UniqueDepotNames, SaveLoadVersion::MaxVersion),
 	SLE_CONDSTR(Depot, name, VarTypes::STR, 0, SaveLoadVersion::UniqueDepotNames, SaveLoadVersion::MaxVersion),
 	 SLE_CONDVAR(Depot, build_date, VarTypes::I32, SaveLoadVersion::NewGRFDepotBuildDate, SaveLoadVersion::MaxVersion),
+	 SLE_VAR(Depot, buried_level, VarTypes::I16),
 	 SLE_VAR(Depot, is_external_connection, VarTypes::BOOL),
 	 SLE_VAR(Depot, external_city, VarTypes::U16),
 };

@@ -11,6 +11,10 @@
 #include "../3rdparty/catch2/catch.hpp"
 #include "../aircraft.h"
 #include "../company_base.h"
+#include "../cargotype.h"
+#include "../passenger_forecast.h"
+#include "../passenger_journey.h"
+#include "../settings_type.h"
 #include "../company_func.h"
 #include "../network/network_type.h"
 #include "../order_backup.h"
@@ -68,6 +72,58 @@ protected:
 		return OrderList::Get(*result.GetResultData<OrderListID>());
 	}
 };
+
+TEST_CASE("Passenger tickets - an external trip is a destination even when encoded as a depot order")
+{
+	Order trip;
+	trip.MakeGoToDepot(DepotID{17}, OrderDepotTypeFlag::PartOfOrders);
+	trip.SetDepotExtraFlags(OrderDepotExtraFlag::ExternalTrip);
+	REQUIRE(trip.IsExternalTripOrder());
+	CHECK_FALSE(IsPassengerThroughDepot(trip, false));
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - a through depot must agree with the forecast")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup stop_setting(_settings_game.vehicle.train_no_depot_temporary_stop, false);
+	OrderList *plan = Create("Depot between stations", OrderListID::Invalid(), false);
+	const StationID from{1}, to{2};
+	Order board, depot, alight;
+	board.MakeGoToStation(from);
+	depot.MakeGoToDepot(DepotID{17}, OrderDepotTypeFlag::PartOfOrders);
+	alight.MakeGoToStation(to);
+	bool through = false;
+	SECTION("Ordinary visit") { through = true; }
+	SECTION("Forced stop") { _settings_game.vehicle.train_no_depot_temporary_stop = true; }
+	SECTION("Refit") { depot.SetRefit(pax); }
+	SECTION("Service condition") { depot.SetDepotOrderType(OrderDepotTypeFlag::Service); }
+	SECTION("Halt") { depot.SetDepotActionType(ODATFB_HALT); }
+	SECTION("Sell") { depot.SetDepotActionType(ODATFB_SELL); }
+	SECTION("Unbunch") { depot.SetDepotActionType(ODATFB_UNBUNCH); }
+	plan->GetOrderVector().push_back(board);
+	plan->GetOrderVector().push_back(depot);
+	plan->GetOrderVector().push_back(alight);
+	plan->RecalculateDerivedCounters();
+	Train *train = AttachTrain(plan);
+	train->cargo_type = pax;
+	train->cargo_cap = 40;
+	train->cur_real_order_index = 0;
+	train->vehstatus.Reset(VehState::Stopped);
+	PassengerTicket ticket;
+	ticket.train = train->index;
+	ticket.schedule = plan->index;
+	ticket.call = 0;
+	ticket.visit = 1;
+	ticket.alight = to;
+	PassengerBoarding boarding(from);
+	const auto step = CapturePassengerForecastStep(depot, pax, 1, _settings_game.vehicle.train_no_depot_temporary_stop);
+	CHECK((step.action == PassengerForecastStep::Action::Move) == through);
+	CHECK(boarding.IsTicketValid(ticket, to) == through);
+	CHECK(boarding.IsTicketValid(ticket, to) == through); // Next coach, cached ride.
+	CHECK(CanContinuePassengerLeg(*train, to, pax) == through);
+}
 
 TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule groups - hierarchy and command preflight")
 {

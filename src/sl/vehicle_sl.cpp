@@ -11,6 +11,7 @@
 #include "../debug.h"
 #include "../vehicle_func.h"
 #include "../train.h"
+#include "../buried_rail_depot.h"
 #include "../train_cmd.h"
 #include "../roadveh.h"
 #include "../underground_road.h"
@@ -33,6 +34,7 @@
 #include "../core/format.hpp"
 
 #include "saveload.h"
+#include "saveload_buffer.h"
 #include "vehicle_sl.h"
 
 #include "table/strings.h"
@@ -632,6 +634,14 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 	SCOPE_INFO_FMT([&si_v], "AfterLoadVehiclesPhase1: {}", VehicleInfoDumper(si_v));
 	for (Vehicle *v : Vehicle::Iterate()) {
 		si_v = v;
+		if (part_of_load && v->type == VehicleType::Train) {
+			auto *train = Train::From(v);
+			if (train->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
+				if (SlXvIsFeatureMissing(XSLFI_BURIED_DEPOT_SHELTER) || GetShelteredBuriedRailDepot(*train) == nullptr) {
+					SlErrorCorrupt("Invalid sheltered underground depot vehicle");
+				}
+			}
+		}
 		/* Reinstate the previous pointer */
 		if (v->Next() != nullptr) {
 			v->Next()->previous = v;
@@ -1226,7 +1236,72 @@ void IncludeBaseVehicleDescription(std::vector<SaveLoad> &slt)
 	SlFilterNamedSaveLoadTable(GetVehicleDescription(VehicleType::End), slt);
 }
 
+/** Cache the fixed-width fields of a single filtered vehicle subtable.
+ * The handler owns this plan only for the duration of the table. References,
+ * conversions, nested structures and variable fields stay with the serializer. */
+class VehicleSavePlan {
+	enum class Kind : uint8_t { Other, Boolean, U8, U16, U32, U64 };
+	struct Field {
+		size_t offset;
+		Kind kind;
+	};
+	std::vector<Field> fields;
+
+	static Kind Classify(const SaveLoad &sld)
+	{
+		if (sld.global || sld.cmd != SL_VAR) return Kind::Other;
+		const auto type = sld.conv;
+		if (type == SLE_BOOL) return Kind::Boolean;
+		if (type == SLE_UINT8 || type == SLE_INT8) return Kind::U8;
+		if (type == SLE_UINT16 || type == SLE_INT16) return Kind::U16;
+		if (type == SLE_UINT32 || type == SLE_INT32) return Kind::U32;
+		if (type == SLE_UINT64 || type == SLE_INT64) return Kind::U64;
+		return Kind::Other;
+	}
+
+	template <typename T>
+	static T Read(const uint8_t *ptr)
+	{
+		T value;
+		memcpy(&value, ptr, sizeof(value));
+		return value;
+	}
+
+public:
+	void Save(Vehicle *v, SaveLoadTable table)
+	{
+		if (this->fields.empty()) {
+			this->fields.reserve(table.size());
+			for (const auto &sld : table) {
+				const Kind kind = Classify(sld);
+				this->fields.push_back({kind == Kind::Other ? 0 : sld.offset, kind});
+			}
+		}
+
+		MemoryDumper *out = MemoryDumper::GetCurrent();
+		for (size_t i = 0; i < this->fields.size(); ++i) {
+			const Field &field = this->fields[i];
+			const auto *ptr = reinterpret_cast<const uint8_t *>(v) + field.offset;
+			switch (field.kind) {
+				case Kind::Boolean: out->WriteByte(Read<bool>(ptr) ? 1 : 0); break;
+				case Kind::U8: out->WriteByte(*ptr); break;
+				case Kind::U16: out->RawWriteBytes(2).RawWriteUint16(Read<uint16_t>(ptr)); break;
+				case Kind::U32: out->RawWriteBytes(4).RawWriteUint32(Read<uint32_t>(ptr)); break;
+				case Kind::U64: out->RawWriteBytes(8).RawWriteUint64(Read<uint64_t>(ptr)); break;
+				case Kind::Other: {
+					const size_t start = i;
+					while (i + 1 < this->fields.size() && this->fields[i + 1].kind == Kind::Other) ++i;
+					SlObjectSaveFiltered(v, table.subspan(start, i - start + 1));
+					break;
+				}
+			}
+		}
+	}
+};
+
 struct VehicleCommonStructHandler final : public TypedSaveLoadStructHandler<VehicleCommonStructHandler, Vehicle> {
+	mutable VehicleSavePlan plan;
+
 	NamedSaveLoadTable GetDescription() const override
 	{
 		return GetVehicleDescription(VehicleType::End);
@@ -1249,7 +1324,7 @@ struct VehicleCommonStructHandler final : public TypedSaveLoadStructHandler<Vehi
 			} else {
 			v->consist_unit_main = (v->GetUnitMain() == v) ? 1 : 0;
 		}
-		SlObjectSaveFiltered(v, this->GetLoadDescription());
+		this->plan.Save(v, this->GetLoadDescription());
 	}
 
 	void Load(Vehicle *v) const override
@@ -1392,6 +1467,8 @@ struct AircraftJunctionActionStructHandler final : public TypedSaveLoadStructHan
 };
 
 struct VehicleTypeStructHandler final : public TypedSaveLoadStructHandler<VehicleTypeStructHandler, Vehicle> {
+	mutable VehicleSavePlan plan;
+
 	const VehicleType type;
 
 	VehicleTypeStructHandler(VehicleType type) : type(type) {}
@@ -1403,7 +1480,7 @@ struct VehicleTypeStructHandler final : public TypedSaveLoadStructHandler<Vehicl
 
 	void Save(Vehicle *v) const override
 	{
-		if (v->type == this->type) SlObjectSaveFiltered(v, this->GetLoadDescription());
+		if (v->type == this->type) this->plan.Save(v, this->GetLoadDescription());
 	}
 
 	void Load(Vehicle *v) const override

@@ -716,6 +716,7 @@ static void InitializeNetworkPools(bool close_admins = true)
  */
 void NetworkClose(bool close_admins)
 {
+	NetworkDebugReset();
 	if (_network_server) {
 		if (close_admins) {
 			for (ServerNetworkAdminSocketHandler *as : ServerNetworkAdminSocketHandler::Iterate()) {
@@ -1565,6 +1566,16 @@ void NetworkShutDown()
 	_network_available = false;
 
 	NetworkCoreShutdown();
+}
+
+/** Domain separation prevents a debug proof being valid for another privilege. */
+std::string NetworkDebugPasswordKey(std::string_view password)
+{
+	static constexpr uint8_t domain[] = "PXP Debug Access v1";
+	std::string key(32, '\0');
+	crypto_blake2b_keyed(reinterpret_cast<uint8_t *>(key.data()), key.size(), domain, sizeof(domain) - 1,
+			reinterpret_cast<const uint8_t *>(password.data()), password.size());
+	return key;
 }
 
 void NetworkGameKeys::Initialise()

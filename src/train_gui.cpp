@@ -43,7 +43,8 @@ void CcBuildWagon(const CommandCost &result, TileIndex tile)
 	/* find a locomotive in the depot. */
 	const Vehicle *found = nullptr;
 	for (const Train *t = Train::From(GetFirstVehicleOnTile(tile, VehicleType::Train)); t != nullptr; t = t->HashTileNext()) {
-		if (t->owner == wagon->owner && t->z_pos == wagon->z_pos && t->IsPrimaryVehicle() && t->IsStoppedInDepot()) {
+		if (t->owner == wagon->owner && t->z_pos == wagon->z_pos &&
+				t->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) == wagon->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && t->IsPrimaryVehicle() && t->IsStoppedInDepot()) {
 			if (found != nullptr) return; // must be exactly one.
 			found = t;
 		}
