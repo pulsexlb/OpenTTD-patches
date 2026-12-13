@@ -76,6 +76,7 @@ static void TrialReverseChainOrder(Train *head);
 #include "tbtr_template_vehicle_cmd.h"
 #include "script/api/script_event_types.hpp"
 #include "3rdparty/cpp-btree/btree_map.h"
+#include "3rdparty/robin_hood/robin_hood.h"
 
 #include "widgets/vehicle_widget.h"
 
@@ -449,61 +450,49 @@ void Train::ConsistChanged(ConsistChangeFlags allowed_changes)
 		if (driving_backwards) normalised_direction = ReverseDir(normalised_direction);
 	}
 
-	/* Movement-unit starts are the first (or, when driving backwards, the last)
-	 * chain member of each multi-part unit. A reversed unit may start with an
-	 * articulated part, so IsArticulatedPart() alone cannot identify the start. */
-	auto is_moving_unit_start = [&](const Train *u) {
-		if (!u->HasUnitMain() || u->IsMultiheaded()) return !u->IsArticulatedPart();
-		const Vehicle *main = u->GetUnitMain();
-		const Vehicle *first = nullptr;
-		const Vehicle *last = nullptr;
-		for (const Train *w = this; w != nullptr; w = w->Next()) {
-			if (w->GetUnitMain() != main) continue;
-			if (first == nullptr) first = w;
-			last = w;
+	/* Track the first member in the direction of travel for each unit.
+	 * Include implicit main vehicles and use the head's direction throughout:
+	 * the individual driving flags are not normalised yet. */
+	robin_hood::unordered_flat_map<const Vehicle *, const Train *> unit_starts;
+	std::vector<EngineID> block_engines;
+	size_t pos = 0;
+	for (const Train *f = this; f != nullptr; f = f->Next(), ++pos) {
+		if (driving_backwards) {
+			unit_starts[f->GetUnitMain()] = f;
+		} else {
+			unit_starts.emplace(f->GetUnitMain(), f);
 		}
-		return driving_backwards ? u == last : u == first;
-	};
 
-	/* Find the front engine of the dual-headed block that contains a vehicle,
-	 * including ordinary wagons wrapped between its two halves. */
-	auto dualhead_block_engine = [&](const Train *target) -> EngineID {
-		for (Train *f = this; f != nullptr; f = f->Next()) {
-			if (!f->IsMultiheaded() || !f->IsEngine() || f->other_multiheaded_part == nullptr) continue;
-			Train *r = f->other_multiheaded_part;
-			if (r->First() != this) continue;
+		/* Resolve each dual-headed span once. Either half can come first.
+		 * Overlapping spans keep the first matching engine in chain order. */
+		if (!f->IsMultiheaded() || !f->IsEngine() || f->other_multiheaded_part == nullptr) continue;
+		const Train *r = f->other_multiheaded_part;
+		if (r->First() != this) continue;
 
-			/* The rear half may be before or after the front half. Only scan
-			 * the actual span between them; otherwise a part-first block would
-			 * incorrectly swallow all later units as well. */
-			bool rear_after_front = false;
-			for (Train *w = f; w != nullptr; w = w->Next()) {
-				if (w == r) { rear_after_front = true; break; }
-			}
-			bool found = false;
-			if (rear_after_front) {
-				for (Train *w = f; w != nullptr; w = w->Next()) {
-					if (w == target) { found = true; break; }
-					if (w == r) break;
-				}
-			} else {
-				for (Train *w = r; w != nullptr; w = w->Next()) {
-					if (w == target) { found = true; break; }
-					if (w == f) break;
-				}
-			}
-			if (found) return f->engine_type;
+		size_t rear = 0;
+		const Train *w = this;
+		while (w != nullptr && w != r) {
+			w = w->Next();
+			++rear;
 		}
-		return EngineID::Invalid();
-	};
+		if (w == nullptr) continue;
+		const auto [start, end] = std::minmax(pos, rear);
+		if (block_engines.size() <= end) block_engines.resize(end + 1, EngineID::Invalid());
+		for (size_t i = start; i <= end; ++i) {
+			if (block_engines[i] == EngineID::Invalid()) block_engines[i] = f->engine_type;
+		}
+	}
 
-	for (Train *u = this; u != nullptr; u = u->Next()) {
+	pos = 0;
+	for (Train *u = this; u != nullptr; u = u->Next(), ++pos) {
 		const RailVehicleInfo *rvi_u = RailVehInfo(u->engine_type);
 
 		u->vehicle_flags.Set(VehicleFlag::DrivingBackwards, driving_backwards);
 
 		/* Set TCF_MOVING_UNIT_START flags according to movement direction. */
-		u->tcache.cached_tflags = is_moving_unit_start(u) ? TCF_MOVING_UNIT_START : TCF_NONE;
+		const bool unit_start = (!u->HasUnitMain() || u->IsMultiheaded()) ?
+				!u->IsArticulatedPart() : unit_starts.at(u->GetUnitMain()) == u;
+		u->tcache.cached_tflags = unit_start ? TCF_MOVING_UNIT_START : TCF_NONE;
 
 		/* Normalise direction of all train parts. */
 		if (allowed_changes.Test(ConsistChangeFlag::DepotDirection)) {
@@ -516,8 +505,7 @@ void Train::ConsistChanged(ConsistChangeFlags allowed_changes)
 
 		/* update the 'first engine' */
 		EngineID veh_first_engine = first_engine;
-		const EngineID block_engine = dualhead_block_engine(u);
-		if (block_engine != EngineID::Invalid()) veh_first_engine = block_engine;
+		if (pos < block_engines.size() && block_engines[pos] != EngineID::Invalid()) veh_first_engine = block_engines[pos];
 		if (u->IsArticulatedPart()) {
 			const Train *main = Train::From(u->GetUnitMain());
 			if (main != nullptr && main != u && main->IsEngine()) veh_first_engine = main->engine_type;
@@ -13510,6 +13498,20 @@ static bool FinishLegacyWaypointStop(Train *train)
 	return true;
 }
 
+/** Apply one surface movement, including the per-part counters, slope and viewport. */
+static inline int UpdateTrainPartPosition(Train *v, const GetNewVehiclePosResult &gp, bool update_tile_hash)
+{
+	v->UpdateDeltaXY();
+	v->x_pos = gp.x;
+	v->y_pos = gp.y;
+	if (update_tile_hash) v->UpdatePosition();
+	DecreaseReverseDistance(v);
+	if (v->lookahead != nullptr) AdvanceLookAheadPosition(v);
+	if (v->flags.Test(VehicleRailFlag::PendingSpeedRestriction)) DecrementPendingSpeedRestrictions(v);
+
+	return v->UpdateInclination(gp.new_tile != gp.old_tile, false, v->track == TRACK_BIT_WORMHOLE);
+}
+
 /**
  * Move a vehicle chain one movement stop forwards.
  * @param v First vehicle to move.
@@ -13556,6 +13558,16 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 
 
 		GetNewVehiclePosResult gp = GetNewVehiclePos(v);
+		/* A middle vehicle moving within a plain rail tile cannot trigger a depot
+		 * callback, enter a portal or release a rear reservation. Keep the full
+		 * path when the tile index still needs to be populated (e.g. on load). */
+		if (gp.old_tile == gp.new_tile && v->Previous() != nullptr && v->Next() != nullptr &&
+				!(v->track & (TRACK_BIT_DEPOT | TRACK_BIT_WORMHOLE)) && !v->vehstatus.Test(VehState::Hidden) &&
+				v->hash_tile_current == v->tile && !v->IsVirtualOrCarried() && IsPlainRailTile(v->tile)) {
+			UpdateTrainPartPosition(v, gp, false);
+			continue;
+		}
+
 		if (prev == nullptr && IsBlockedWhileClearingBuriedExit(v, gp)) {
 			consist->cur_speed = 0;
 			consist->subspeed = 0;
@@ -13588,8 +13600,9 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 			return false;
 		}
 		/* Junction portals are independent objects; the committed path, shared
-		 * by every vehicle in this consist, identifies the outgoing rail. */
-		if (!_underground_reservations.Claims().empty()) {
+		 * by every vehicle in this consist, identifies the outgoing rail.
+		 * Outside a portal only a buried vehicle or the trailing end needs the claim. */
+		if ((inside_layered || crossing_portal || v->GetMovingNext() == nullptr) && !_underground_reservations.Claims().empty()) {
 			const auto it = _underground_reservations.Claims().find(consist->index);
 			if (it != _underground_reservations.Claims().end()) {
 				const auto &path = it->second.route;
@@ -14365,18 +14378,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 			}
 		}
 
-		/* update image of train, as well as delta XY */
-		v->UpdateDeltaXY();
-
-		v->x_pos = gp.x;
-		v->y_pos = gp.y;
-		v->UpdatePosition();
-		DecreaseReverseDistance(v);
-		if (v->lookahead != nullptr) AdvanceLookAheadPosition(v);
-		if (v->flags.Test(VehicleRailFlag::PendingSpeedRestriction)) DecrementPendingSpeedRestrictions(v);
-
-		/* update the Z position of the vehicle */
-		int old_z = v->UpdateInclination(gp.new_tile != gp.old_tile, false, v->track == TRACK_BIT_WORMHOLE);
+		const int old_z = UpdateTrainPartPosition(v, gp, true);
 
 		/* An order changed below ground can end its reservation at the mouth.
 		 * Rejoin ordinary PBS once the nose has actually entered the surface
@@ -15573,10 +15575,22 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		consist->SetLastSpeed();
 	}
 
-	for (Train *u = consist->First(); u != nullptr; u = u->Next()) {
-		if (!(u->IsDrawn())) continue;
+	if (!IsHeadless()) {
+		extern std::vector<Rect> _viewport_vehicle_normal_redraw_rects;
+		for (Train *u = consist->First(); u != nullptr; u = u->Next()) {
+			if (!u->IsDrawn()) continue;
 
-		u->UpdateViewport(false, false);
+			/* Outside normal viewports this non-forced pass only sets VCF_IMAGE_REFRESH.
+			 * With one view, reject distant parts without reading their sprite bounds.
+			 * Both origin and offset have signed byte X/Y components. */
+			if (_viewport_vehicle_normal_redraw_rects.size() == 1 && HasBit(u->vcache.cached_veh_flags, VCF_IMAGE_REFRESH)) {
+				constexpr int margin = 2 * (INT8_MAX - INT8_MIN) * 2 * ZOOM_BASE;
+				const Rect &r = _viewport_vehicle_normal_redraw_rects.front();
+				const int x = RemapCoords(u->x_pos, u->y_pos, u->z_pos).x;
+				if (x + margin < r.left || x - margin > r.right) continue;
+			}
+			u->UpdateViewport(false, false);
+		}
 	}
 
 	if (consist->progress == 0) consist->progress = j; // Save unused spd for next time, if TrainController didn't set progress

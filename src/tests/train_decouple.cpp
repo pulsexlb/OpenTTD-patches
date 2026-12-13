@@ -82,6 +82,7 @@ extern std::string _savegame_format;
 extern void RebuildVehicleTickCaches();
 extern bool ValidateVehicleTileHash(const Vehicle *v);
 extern void UpdateVehicleTileHash(Vehicle *v, bool remove);
+extern bool TrainController(Train *v, Vehicle *nomove, bool reverse);
 extern const Order *_choose_train_track_saved_current_order;
 
 /** Capture a real savegame to verify the network snapshot's binary representation. */
@@ -198,6 +199,54 @@ protected:
 		return v;
 	}
 };
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Train cache - a reversed articulated unit starts at the leading member")
+{
+	Train *head = MakeDepotTrain(), *part = MakeDepotTrain(), *base = MakeDepotTrain();
+	head->SetNext(part);
+	part->SetNext(base);
+	part->ClearEngine();
+	part->SetArticulatedPart();
+	part->SetUnitMain(base);
+	base->SetUnitMain(base);
+	BindTrainPrimary(head, head);
+
+	for (bool backwards : {false, true}) {
+		head->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+		head->ConsistChanged(CCF_TRACK);
+		CHECK((head->tcache.cached_tflags & TCF_MOVING_UNIT_START) != 0);
+		CHECK(((part->tcache.cached_tflags & TCF_MOVING_UNIT_START) != 0) == !backwards);
+		CHECK(((base->tcache.cached_tflags & TCF_MOVING_UNIT_START) != 0) == backwards);
+	}
+}
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Train cache - a rear-first dual head supplies the engine for enclosed wagons")
+{
+	REQUIRE(Engine::CanAllocateItem());
+	Engine *other = Engine::Create(VehicleType::Train, 1);
+	Train *head = MakeDepotTrain(), *rear = MakeDepotTrain(), *wagon = MakeDepotTrain(), *front = MakeDepotTrain();
+	head->SetNext(rear);
+	rear->SetNext(wagon);
+	wagon->SetNext(front);
+	wagon->ClearEngine();
+	wagon->SetWagon();
+	rear->ClearEngine();
+	rear->SetMultiheaded();
+	front->SetMultiheaded();
+	rear->engine_type = front->engine_type = other->index;
+	rear->other_multiheaded_part = front;
+	front->other_multiheaded_part = rear;
+	rear->SetUnitMain(front);
+	front->SetUnitMain(front);
+	BindTrainPrimary(head, head);
+
+	head->ConsistChanged(CCF_TRACK);
+	CHECK(head->gcache.first_engine == EngineID::Invalid());
+	for (const Train *v : {rear, wagon, front}) {
+		CHECK(v->gcache.first_engine == other->index);
+		CHECK((v->tcache.cached_tflags & TCF_MOVING_UNIT_START) != 0);
+	}
+}
 
 TEST_CASE_METHOD(TrainStatisticsFixture, "Train statistics - deleting a middle primary does not register the wreck's anchor")
 {
@@ -1096,6 +1145,37 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Train relocation - crossing a tile durin
 	CHECK(train->flags == flags);
 	CHECK(ValidateVehicleTileHash(train));
 	CHECK(random.Check());
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Train movement - a middle vehicle moves within a rail tile in either direction")
+{
+	AllocateMap(64, 64);
+	ResetVehicleHash();
+	auto cleanup = scope_guard([]() { _vehicle_pool.CleanPool(); ResetVehicleHash(); DeallocateMap(); });
+	Train *front = MakeTrain(), *part = MakeTrain(), *rear = MakeTrain();
+	front->SetFrontEngine();
+	front->SetNext(part);
+	part->SetNext(rear);
+	const bool backwards = GENERATE(false, true);
+	for (Train *u : {front, part, rear}) {
+		u->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+		u->direction = Direction::NE;
+	}
+	part->x_pos = part->y_pos = 10 * TILE_SIZE + 8;
+	part->tile = TileVirtXY(part->x_pos, part->y_pos);
+	MakeRailNormal(part->tile, OWNER_NONE, TRACK_BIT_X, RAILTYPE_RAIL);
+	part->reverse_distance = 4;
+	/* During savegame spacing the vehicle may not have been indexed yet. */
+	if (GENERATE(false, true)) part->UpdatePosition();
+
+	const int start = part->x_pos;
+	REQUIRE(TrainController(part, part->GetMovingNext(), false));
+	CHECK(part->x_pos == start + (backwards ? 1 : -1));
+	CHECK(part->y_pos == start);
+	CHECK(part->tile == TileVirtXY(part->x_pos, part->y_pos));
+	CHECK(part->reverse_distance == 3);
+	CHECK(part->bounds.extent.x == VEHICLE_LENGTH);
+	CHECK(ValidateVehicleTileHash(part));
 }
 
 TEST_CASE_METHOD(TrainDecoupleFixture, "Transport - batch fill preserves per-part rounding, cargo filters and live transport changes")
