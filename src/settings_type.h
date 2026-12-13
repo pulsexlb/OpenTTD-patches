@@ -414,6 +414,7 @@ struct GUISettings : public TimeSettings {
 	bool        station_dragdrop;                                ///< whether drag and drop is enabled for stations
 	bool        station_show_coverage;                           ///< whether to highlight coverage area
 	bool        persistent_buildingtools;                        ///< keep the building tools active after usage
+	bool        allow_legacy_rail_tunnels;                       ///< Client-side: a surface click builds a native rail tunnel instead of a portal
 	bool   blueprint_paste_rail;             ///< Blueprint patch: paste rail transport infrastructure
 	bool   blueprint_paste_road;             ///< Blueprint patch: paste road transport infrastructure
 	bool   blueprint_paste_water;            ///< Blueprint patch: paste water transport infrastructure
@@ -729,7 +730,6 @@ struct ConstructionSettings {
 	uint16_t maximum_signal_evaluations;     ///< maximum number of programmable pre-signals which may be evaluated in one pass
 	bool     enable_build_river;             ///< enable building rivers in-game
 	bool     enable_remove_water;            ///< enable removing sea and rivers in-game
-	bool     allow_legacy_rail_tunnels;      ///< Allow explicit use of the native railway tunnel command.
 	bool     chunnel;                        ///< allow construction of tunnels under water
 	bool     allow_grf_objects_under_bridges;///< allow all NewGRF objects under bridges
 	bool     allow_stations_under_bridges;   ///< allow NewGRF rail station/waypoint tiles that do not specify clearance under bridges

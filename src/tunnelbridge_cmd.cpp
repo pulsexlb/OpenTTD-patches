@@ -1256,11 +1256,10 @@ CommandCost CmdBuildTunnel(DoCommandFlags flags, TileIndex start_tile, Transport
 	return BuildNativeTunnel(flags, start_tile, transport_type, road_rail_type);
 }
 
-/** Native rail construction requires a distinct command and an enabled server setting. */
+/** Native rail construction uses a distinct command; whether the player's GUI uses it is a client-side setting. */
 CommandCost CmdBuildLegacyRailTunnel(DoCommandFlags flags, TileIndex tile, uint8_t rail_type)
 {
 	_build_tunnel_endtile = INVALID_TILE;
-	if (!_settings_game.construction.allow_legacy_rail_tunnels) return CommandCost(STR_ERROR_LEGACY_RAIL_TUNNEL_DISABLED);
 	if (!Company::IsValidID(_current_company)) return CMD_ERROR;
 	return BuildNativeTunnel(flags, tile, TransportType::Rail, rail_type);
 }

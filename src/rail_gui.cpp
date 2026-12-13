@@ -1474,7 +1474,7 @@ struct BuildRailToolbarWindow : Window {
 
 	bool UseLegacyTunnelPlacement() const
 	{
-		return !_underground_rail_view && _settings_game.construction.allow_legacy_rail_tunnels && !_ctrl_pressed;
+		return !_underground_rail_view && _settings_client.gui.allow_legacy_rail_tunnels && !_ctrl_pressed;
 	}
 
 	void OnPlacePresize([[maybe_unused]] Point pt, TileIndex tile) override

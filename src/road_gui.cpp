@@ -790,7 +790,7 @@ struct BuildRoadToolbarWindow : Window {
 	/** Same rule as rail: the native tunnel is opt-in, Ctrl always builds a real portal. */
 	bool UseLegacyTunnelPlacement() const
 	{
-		return !_underground_rail_view && _settings_game.construction.allow_legacy_rail_tunnels && !_ctrl_pressed;
+		return !_underground_rail_view && _settings_client.gui.allow_legacy_rail_tunnels && !_ctrl_pressed;
 	}
 
 	/** 1 exposed surface, 0 buried, -1 mixed; mirrors ClassifyUndergroundRailDrag. */
