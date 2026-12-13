@@ -733,6 +733,13 @@ template <class Tinst, class Tcont>
 void CargoList<Tinst, Tcont>::RemoveFromCache(const CargoPacket *cp, uint count)
 {
 	dbg_assert(count <= cp->count);
+	if (count > this->count) {
+		/* A negative cache would later overflow the station rating and freeze the game. */
+		Debug(misc, 0, "cargo list cache underflow: list {}, cached {}, removing {} from packet {} ({} units, first station {}, next hop {}, destination {}, ticket train {})",
+				fmt::ptr(this), this->count, count, cp->index.base(), cp->count, cp->first_station, cp->GetNextHop(), cp->passenger_destination, cp->ticket.train);
+		this->count = 0;
+		return;
+	}
 	this->count -= count;
 	this->cargo_periods_in_transit -= static_cast<uint64_t>(cp->periods_in_transit) * count;
 }
@@ -1619,7 +1626,8 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 	uint moved = 0;
 	uint loop = 0;
 	bool do_count = cargo_per_source != nullptr;
-	while (max_move > moved) {
+	/* The cache may have drifted from the list; never loop on an empty list. */
+	while (max_move > moved && !this->packets.empty()) {
 		for (Iterator it(this->packets.begin()); it != this->packets.end();) {
 			CargoPacket *cp = *it;
 			if (prev_count > max_move && RandomRange(prev_count) < prev_count - max_move) {
@@ -1654,6 +1662,9 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 			}
 		}
 		loop++;
+	}
+	if (max_move > moved && this->count != 0) {
+		Debug(misc, 0, "station cargo list is out of sync: list {}, cached {}, truncation stopped early after {}", fmt::ptr(this), this->count, moved);
 	}
 	return moved;
 }
