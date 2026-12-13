@@ -14,7 +14,7 @@ Fares have three levels; a level with no value set follows the level above, and 
 
 - *Changing a value:* click a slider to adjust the fare, or click the value on the right to enter it directly.
 - *Restoring inheritance from the level above:* clears the value at this level so it follows the level above again; at the company level this is shown as `Use game default`.
-- *Test distance / estimated fare per person:* set a distance to preview the fare per passenger for that distance.
+- *Test distance / estimated fare per person:* set a distance to preview the fare per passenger for that distance. The estimate uses the 1× speed of `Passenger fare reference pace` and includes the distance decay, so it is the base fare for that distance at these rates; the settled fare is adjusted up or down by the service's measured speed.
 - *Save as template / Apply template:* only available in the `Plan fares` window; a set of fares can be saved as a fare template and applied to other order lists, and saving under an existing name overwrites the original template.
 
 = Revenue sharing and deductions

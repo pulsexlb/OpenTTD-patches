@@ -44,4 +44,4 @@ When an option is expanded, the route is also drawn on the map, with the service
   image("../../static/images/tickets-search-window-detail.png", width: 80%),
 )
 
-Remaining seats are only a snapshot at the time of the search; seats are checked again by the station when tickets are issued and at transfers.
+Remaining seats are only a snapshot at the time of the search; seats are checked again by the station when tickets are issued and at transfers. Fares are likewise calculated from the fare settings and decay parameters at the time of the search, so changing the settings requires a new search.

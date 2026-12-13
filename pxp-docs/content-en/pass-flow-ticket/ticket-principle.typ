@@ -8,11 +8,15 @@ The more complete the orders and timetables, the more accurate the calculated de
 
 = Fare calculation
 
-Fares are calculated from the fare per tile, the distance, and the average travel speed; the cargo payment aging of the vehicle is also factored in. That is, the fare is roughly proportional to the product of the distance and the average travel speed:
+A fare is calculated from the fare per tile, the effective distance, and a speed factor; the cargo payment aging of the vehicle is also factored in:
 
-*Fare ≈ fare per tile × distance × average travel speed*
+*Fare ≈ fare per tile × effective distance × speed factor*
 
-Over the same distance, the faster the train the higher the fare, and slow trains have notably lower fares; the distance is accumulated from the distance actually travelled according to the orders, so detours are reflected in the fare. The default fare per tile is roughly equivalent to the vanilla passenger payment, so without customisation the income level is close to vanilla.
+The distance is what the service actually travels according to its orders. Beyond `Passenger fare distance decay threshold` (200 tiles by default) the excess distance is reduced by `Passenger fare distance decay rate` (50% by default) before it is counted, which gives the effective distance: the marginal income of very long routes falls, while the total fare still rises with distance. Setting either value to 0 disables the decay.
+
+The speed factor compares the average travel speed with `Passenger fare reference pace` (32 ticks/tile by default), and `Passenger fare speed scaling` decides how it is applied: with `Square root` (the default) four times the speed only yields twice the fare, flattening the income of fast long-distance services; with `Linear` the fare scales directly with speed. The reference pace is also the estimate used for services without measured travel time, whose fares are marked `Pending fare (est.)`.
+
+Through tickets are summed leg by leg: each leg computes its own effective distance and speed factor, and these are added to give the fare of the whole journey.
 
 = Seats and ticket issuing
 
