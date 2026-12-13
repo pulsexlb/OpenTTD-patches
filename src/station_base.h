@@ -811,6 +811,14 @@ struct PassengerRouteHint {
 	VehicleOrderID cursor[2], board[2], leave[2];
 };
 
+/** A sale found nothing to sell towards one destination. The answer stands while the
+ * timetable is unchanged, and never for longer than the background refresh interval. */
+struct PassengerSaleMiss {
+	uint64_t timetable = 0; ///< Timetable revision the sale ran against.
+	uint64_t tick = 0;      ///< Scaled tick of that sale.
+	PassengerTicket ticket; ///< The unsold answer, including its waiting-list state.
+};
+
 /** Station data structure */
 Station *GetBridgePlatform(TileIndex tile);
 Station *GetBridgePlatformByRamp(TileIndex ramp);
@@ -845,6 +853,9 @@ struct Station final : SpecializedStation<Station, false> {
 	void IndexBridgeRoadStop(bool add);
 
 	std::map<StationID, PassengerRouteHint> passenger_routes;
+	/** Destinations a sale found nothing for, by destination and query kind
+	 * (bit 0 interchange-only, bit 1 prepaid). Memory only; rebuilt after a load. */
+	std::map<std::pair<StationID, uint8_t>, PassengerSaleMiss> passenger_misses;
 	uint64_t next_passenger_sale = 0; ///< Due time of the next background sale, for fair service across stations.
 public:
 	RoadStop *GetPrimaryRoadStop(RoadStopType type) const

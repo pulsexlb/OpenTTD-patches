@@ -1346,6 +1346,14 @@ uint64_t PassengerServices::RouteLength(size_t route) const
 
 static constexpr uint MAX_PASSENGER_RIDES = 4;
 
+/** Ticks between the background sales of one platform. Also how long a sale may
+ * trust an earlier answer of "nothing to sell". */
+static constexpr uint PASSENGER_SALE_INTERVAL = 256;
+
+/** Bumped whenever an order or timetable edit drops the forecast, so sales no
+ * longer trust an earlier "nothing to sell" for the edited services. */
+static uint64_t _passenger_timetable_revision = 1;
+
 struct PassengerReachSlot {
 	uint64_t tick = UINT64_MAX;
 	StationID from = StationID::Invalid();
@@ -1368,6 +1376,7 @@ static std::vector<uint8_t> _reach_wanted;
 void PassengerServices::ClearTickTimetable()
 {
 	InvalidatePassengerForecastPlans();
+	++_passenger_timetable_revision;
 	_tick_timetable.reset();
 	_tick_timetable_tick = UINT64_MAX;
 	_plan_stops.tick = UINT64_MAX;
@@ -2223,12 +2232,36 @@ void PassengerBoarding::InvalidateSeatChoices(bool reopened)
 	}
 }
 
+/** The answer an earlier sale of this platform gave for the same destination. It stands
+ * while the timetable is unchanged and the refresh interval has not passed. An answer
+ * from this very tick is not reused: a sale can still free seats later in its own run. */
+static const PassengerSaleMiss *FindPassengerSaleMiss(StationID from, StationID stop, bool interchange, bool held)
+{
+	const auto &misses = Station::Get(from)->passenger_misses;
+	const auto found = misses.find({stop, static_cast<uint8_t>((interchange ? 1 : 0) | (held ? 2 : 0))});
+	if (found == misses.end()) return nullptr;
+	const PassengerSaleMiss &miss = found->second;
+	if (miss.timetable != _passenger_timetable_revision || miss.tick >= _scaled_tick_counter ||
+			_scaled_tick_counter - miss.tick >= PASSENGER_SALE_INTERVAL) {
+		return nullptr;
+	}
+	return &miss;
+}
+
 const PassengerTicket &PassengerBoarding::TicketFor(StationID stop, bool interchange, bool held)
 {
 	auto &cache = interchange ? this->interchange_tickets : held ? this->prepaid_tickets : this->tickets;
 	auto [it, inserted] = cache.try_emplace(stop);
 	if (inserted && IsPassengerTerminal(*Station::Get(stop)) && (!interchange || Station::Get(stop)->external_city == UINT16_MAX)) {
 		auto &ticket = it->second;
+		/* Waiting-list groups return to every sale of their platform. Search again
+		 * only once the services changed or the background interval has passed. */
+		if (this->station_sale) {
+			if (const PassengerSaleMiss *miss = FindPassengerSaleMiss(this->station, stop, interchange, held)) {
+				ticket = miss->ticket;
+				return it->second;
+			}
+		}
 		auto &routes = Station::Get(this->station)->passenger_routes;
 		PassengerJourney choice;
 		if (!interchange && !held) {
@@ -2272,8 +2305,28 @@ const PassengerTicket &PassengerBoarding::TicketFor(StationID stop, bool interch
 			ticket.timetable_duration = train->orders->GetTimetableDurationIncomplete();
 			ticket.untimed = choice.arrival < 0;
 		}
+		if (this->station_sale) {
+			const auto key = std::pair{stop, static_cast<uint8_t>((interchange ? 1 : 0) | (held ? 2 : 0))};
+			auto &misses = Station::Get(this->station)->passenger_misses;
+			if (ticket.train == VehicleID::Invalid() && ticket.bus_via == StationID::Invalid()) {
+				PassengerSaleMiss miss;
+				miss.timetable = _passenger_timetable_revision;
+				miss.tick = _scaled_tick_counter;
+				miss.ticket = ticket;
+				misses[key] = std::move(miss);
+			} else {
+				misses.erase(key);
+			}
+		}
 	}
 	return it->second;
+}
+
+/** Lets a sale leave out the groups an earlier sale already found nothing for, so a
+ * sliced pass spends its budget on groups nobody has priced yet. */
+bool PassengerBoarding::RecentSaleMiss(StationID stop, bool held) const
+{
+	return FindPassengerSaleMiss(this->station, stop, false, held) != nullptr;
 }
 
 /** Follow the same origin-specific links used at unloading. On a shortest path, ride as far
@@ -2585,18 +2638,31 @@ CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_onl
 	return rest;
 }
 
-static constexpr uint PASSENGER_SALE_INTERVAL = 256;
+/** Platforms whose waiting list changed since their last sale. */
+static std::vector<StationID> _passenger_sale_requests;
 
-/** Coalesce transfers and released seats into the platform's existing saved
- * due time. Older platforms keep their place even under constant turnover. */
+/** Sell to a platform as soon as its waiting list changes: a group arrives, or
+ * released tickets need rebooking. The sale runs before vehicles load, never from
+ * inside a cargo move, so a departing service always sees a fully priced platform. */
 void RequestOnwardPassengerSale(Station &station)
 {
-	const uint64_t now = _scaled_tick_counter;
-	/* Gradual unloading can produce another batch for every coach. Allow one
-	 * loading round for the previous sale to be used before bringing it forward. */
-	if (station.next_passenger_sale > now + PASSENGER_SALE_INTERVAL - 32) return;
-	const uint64_t due = now > PASSENGER_SALE_INTERVAL ? now - PASSENGER_SALE_INTERVAL : 1;
-	if (station.next_passenger_sale == 0 || station.next_passenger_sale > due) station.next_passenger_sale = due;
+	if (!_settings_game.linkgraph.passenger_ticketing) return;
+	if (std::find(_passenger_sale_requests.begin(), _passenger_sale_requests.end(), station.index) == _passenger_sale_requests.end()) {
+		_passenger_sale_requests.push_back(station.index);
+	}
+}
+
+void SellRequestedPassengerTickets()
+{
+	if (_passenger_sale_requests.empty()) return;
+	std::vector<StationID> requests;
+	std::swap(requests, _passenger_sale_requests);
+	/* Pool order, so every client sells in the same sequence. */
+	std::sort(requests.begin(), requests.end());
+	for (const StationID index : requests) {
+		Station *st = Station::GetIfValid(index);
+		if (st != nullptr) SellWaitingPassengerTickets(*st, false);
+	}
 }
 
 /** Serve the oldest due platform first. This is a simulation work budget, never
@@ -2609,7 +2675,7 @@ Station *NextPassengerSale()
 			_settings_game.linkgraph.GetDistributionType(cargo) == DistributionType::Manual) return nullptr;
 	/* A network larger than the background refresh interval can keep the
 	 * scheduler continuously backlogged. Spread background sales over more ticks
-	 * on large maps. Arrival sales still run immediately before boarding. */
+	 * on large maps. Requested sales still run before any vehicle loads. */
 	constexpr uint refresh_interval = PASSENGER_SALE_INTERVAL;
 	const uint stations = Station::GetNumItems();
 	const uint interval = stations > 4 * refresh_interval ? 4 : stations > refresh_interval ? 2 : 1;
@@ -2633,7 +2699,7 @@ void SellWaitingPassengerTickets(Station &station, bool background)
 {
 	if (!_settings_game.linkgraph.passenger_ticketing) return;
 	if (!background) {
-		station.passenger_routes.clear(); // A train is actually offering a new departure here.
+		/* The request priced the whole platform, so the background refresh starts a new interval. */
 		station.next_passenger_sale = _scaled_tick_counter + PASSENGER_SALE_INTERVAL;
 	}
 	const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
@@ -2683,6 +2749,7 @@ static void CancelPassengerCall(const Vehicle &train, StationID stop, VehicleOrd
 	const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
 	if (station == nullptr || cargo == INVALID_CARGO || station->goods[cargo].data == nullptr) return;
 	bool changed = false;
+	bool released = false;
 	uint notified = 0;
 	for (const auto &[via, packets] : *station->goods[cargo].ConstCargoList().Packets()) {
 		for (CargoPacket *packet : packets) {
@@ -2704,11 +2771,15 @@ static void CancelPassengerCall(const Vehicle &train, StationID stop, VehicleOrd
 				pending.number = packet->ticket.number;
 				pending.rebooking = reason;
 				packet->SetPassengerTicket(std::move(pending));
+				released = true;
 			}
 			changed = true;
 		}
 	}
 	if (changed) SetWindowDirty(WindowClass::StationView, stop);
+	/* The groups that missed this departure are unsold again. Price them before
+	 * the next service calls, as for any other arrival at the platform. */
+	if (released) RequestOnwardPassengerSale(*Station::Get(stop));
 }
 
 /** A ticket follows the order plan, not the consist that happened to carry its

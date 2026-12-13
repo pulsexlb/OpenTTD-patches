@@ -1752,6 +1752,10 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 			}
 			const Station *destination = Station::GetIfValid(packet->passenger_destination);
 			if (destination == nullptr || destination->index == sale.station) continue;
+			/* An earlier sale found nothing to sell here. Leave the group out until
+			 * that answer expires, so unsellable groups at the head of a long queue
+			 * never use up the budget of every sliced pass. */
+			if (!had_ticket && sale.RecentSaleMiss(destination->index, packet->through_fare >= 0)) continue;
 			(had_ticket ? rebookings : requests).push_back({packet, &bucket, packet->passenger_start_tick});
 		}
 	}
@@ -1848,23 +1852,16 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 		 * sale. Reconsider a different bus when it actually serves this destination. */
 		const bool bus_offer = front->type == VehicleType::Road && packet->ticket.train == VehicleID::Invalid() &&
 				std::ranges::find(next, packet->passenger_destination) != next.end();
-		/* A reviewed transfer can be waiting when seats reopen. Check at actual
-		 * boarding if this departure serves its next hop. The ordinary planner
-		 * must still prefer this exact train and call over all alternatives. */
-		bool onward_offer = false;
-		if (front->type != VehicleType::Road && packet->ticket.reviewed && packet->ticket.rebooking == PassengerRebooking::Connection &&
-				Station::IsValidID(packet->passenger_destination) && PassengerLoadingOpen(*front) &&
-				(std::ranges::find(next, it.GetKey()) != next.end() || std::ranges::find(next, packet->passenger_destination) != next.end())) {
-			const auto &leg = boarding->NextLeg(*packet);
-			onward_offer = leg.train == front->index && leg.visit == 0 && leg.call == front->cur_real_order_index;
-		}
+		/* An unsold group, transfers included, waits for the sale its arrival requested.
+		 * Loading never searches for a route; a bus still prices the groups it could serve. */
+		const bool arrival_offer = bus_offer || (front->type == VehicleType::Road && !packet->ticket.reviewed);
 		/* Do not plan a ticket for a vehicle that cannot even reach this
 		 * group's assigned next hop. The old order called CheckTicket first,
 		 * then threw the freshly chosen ticket away in the direction check. */
 		const bool serves_next_hop = it.GetKey() == StationID::Invalid() || std::ranges::find(next, it.GetKey()) != next.end();
 		const bool serves_destination = Station::IsValidID(packet->passenger_destination) &&
 				std::ranges::find(next, packet->passenger_destination) != next.end();
-		if (packet->ticket.train == VehicleID::Invalid() && !onward_offer && !bus_offer && !serves_next_hop && !serves_destination) {
+		if (packet->ticket.train == VehicleID::Invalid() && !bus_offer && !serves_next_hop && !serves_destination) {
 			++it;
 			continue;
 		}
@@ -1876,7 +1873,7 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 		const uint64_t noop_stamp = (uint64_t{front->index.base()} << 32) | static_cast<uint32_t>(boarding->inventory.Revision());
 		const auto noop_found = boarding->checked_noop.find(noop_key);
 		const bool noop_valid = noop_found != boarding->checked_noop.end() && noop_found->second == noop_stamp;
-		if (!noop_valid && (onward_offer || bus_offer || !packet->ticket.reviewed || packet->ticket.train != VehicleID::Invalid())) {
+		if (!noop_valid && (arrival_offer || packet->ticket.train != VehicleID::Invalid())) {
 			const PassengerTicket before = packet->ticket;
 			const uint64_t revision = boarding->inventory.Revision();
 			if (CargoPacket *rest = boarding->CheckTicket(*packet); rest != nullptr) {

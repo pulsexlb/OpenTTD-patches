@@ -86,6 +86,7 @@
 #include "bridge_signal_map.h"
 #include "zoning.h"
 #include "cargopacket.h"
+#include "passenger_journey.h"
 #include "string_func_extra.h"
 #include "industry.h"
 #include "network/network_gui.h"
@@ -1645,6 +1646,9 @@ void StateGameLoop()
 			Game::GameLoop();
 		}
 #endif
+		/* Requests made by production and scripts this tick are sold now, so no
+		 * pending sale is left behind when the map is sent to a joining client. */
+		SellRequestedPassengerTickets();
 		UpdateLandscapingLimits();
 
 		CallWindowGameTickEvent();

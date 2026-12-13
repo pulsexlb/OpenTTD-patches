@@ -1781,6 +1781,9 @@ void CallVehicleTicks()
 		PerformanceMeasurer framerate(PerformanceElement::GameLoopEconomy);
 		Station *si_st = nullptr;
 		SCOPE_INFO_FMT([&si_st], "CallVehicleTicks: LoadUnloadStation: {}", StationInfoDumper(si_st));
+		/* Platforms whose waiting list changed since the last tick sell first, so a
+		 * vehicle arriving now boards a fully priced platform. */
+		SellRequestedPassengerTickets();
 		const Station *sale = NextPassengerSale();
 		for (Station *st : Station::Iterate()) {
 			si_st = st;
@@ -4014,19 +4017,8 @@ void Vehicle::BeginLoading(bool timetable_arrival_booked)
 		VehicleIncreaseStats(this);
 
 		PrepareUnload(this);
-		/* A new passenger departure can serve groups on standby immediately,
-		 * without running the route search again for every individual coach.
-		 * Air and water services open their stop the same way; buses keep their
-		 * own arrival-offer path. */
-		if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) &&
-				_settings_game.linkgraph.passenger_ticketing) {
-			const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
-			for (const Vehicle *unit = this->First(); unit != nullptr; unit = unit->Next()) {
-				if (unit->cargo_type != pax || unit->cargo_cap == 0) continue;
-				SellWaitingPassengerTickets(*Station::Get(this->last_station_visited), false);
-				break;
-			}
-		}
+		/* Tickets for this platform are sold when its waiting list changes, not
+		 * when a vehicle arrives. Buses still price their own arrival while loading. */
 	}
 
 	DirtyVehicleListWindowForVehicle(this);

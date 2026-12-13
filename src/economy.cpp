@@ -2713,26 +2713,8 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 	 * load_unload_ticks is still not 0.
 	 */
 	if (last_loading == nullptr) return;
-	/* An overdue interchange need not wait its turn in the map-wide queue
-	 * while an actual train is opening its doors. Run one sale for the platform
-	 * before its coaches claim seats, using the usual route and issue order. */
-	if (!passenger_sale && _settings_game.linkgraph.passenger_ticketing && st->next_passenger_sale <= _scaled_tick_counter) {
-		const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
-		if (pax != INVALID_CARGO && st->goods[pax].ConstCargoList().AvailableCount() > 0) {
-			for (const Vehicle *v : st->loading_vehicles) {
-				if (v->load_unload_ticks != 0 ||
-						(v->type != VehicleType::Train && v->type != VehicleType::Aircraft && v->type != VehicleType::Ship) ||
-						!PassengerLoadingOpen(*v) ||
-						v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || !v->current_order.IsType(OT_LOADING) ||
-						v->current_order.GetCargoLoadType(pax) == OrderLoadType::NoLoad) continue;
-				const Vehicle *part = v->First();
-				while (part != nullptr && !(part->cargo_type == pax && part->cargo_cap > part->cargo.RemainingCount())) part = part->Next();
-				if (part == nullptr) continue;
-				SellWaitingPassengerTickets(*st, false);
-				break;
-			}
-		}
-	}
+	/* Tickets are sold when the platform's waiting list changes and by the background
+	 * rotation, both before this loading round. Loading itself only checks tickets. */
 	PassengerBoarding boarding(st->index);
 
 	for (Vehicle *v : st->loading_vehicles) {

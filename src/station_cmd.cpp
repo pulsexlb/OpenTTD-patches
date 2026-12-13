@@ -44,6 +44,7 @@
 #include "elrail_func.h"
 #include "station_base.h"
 #include "station_cmd.h"
+#include "passenger_journey.h"
 #include "rail_platform_geometry.h"
 #include "airport_cmd.h"
 #include "air_map.h"
@@ -6795,6 +6796,9 @@ static uint UpdateStationWaiting(Station *st, CargoType cargo, uint amount, Sour
 		}
 	}
 	ge.CreateData().cargo.Append(packet, next);
+	/* The new group asks for its first ticket now, so it is priced before the next
+	 * service calls instead of when one arrives. */
+	if (packet->passenger_destination != StationID::Invalid()) RequestOnwardPassengerSale(*st);
 	LinkGraph *lg = nullptr;
 	if (ge.link_graph == LinkGraphID::Invalid()) {
 		if (LinkGraph::CanAllocateItem()) {

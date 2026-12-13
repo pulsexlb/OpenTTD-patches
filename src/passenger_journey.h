@@ -283,14 +283,18 @@ struct PassengerBoarding {
 	StationID FindOnwardHop(StationID destination);
 	bool station_sale = false;
 	/** Background sales may stop after a fixed number of groups to bound the
-	 * per-tick cost. An arrival sale is never sliced: boarding must see a
-	 * fully priced platform. */
+	 * per-tick cost. A sale requested by arrivals is never sliced: every group it
+	 * covers has to be priced before the next service calls. */
 	bool sliced = false;
 	explicit PassengerBoarding(StationID station, bool station_sale = false) : station(station), station_sale(station_sale) {}
 	CargoPacket *CheckTicket(CargoPacket &packet, bool review_only = false);
+	/** A recent sale of this platform found nothing to sell towards the destination. */
+	bool RecentSaleMiss(StationID stop, bool held = false) const;
 };
 
 void SellWaitingPassengerTickets(Station &station, bool background = true);
+/** Sells every platform whose waiting list changed, before vehicles load. */
+void SellRequestedPassengerTickets();
 Station *NextPassengerSale();
 void RefreshEditedDepartureTickets(OrderListID schedule, VehicleOrderID call, const Order &order);
 void FollowPassengerSchedule(VehicleID previous, const Train *successor);
