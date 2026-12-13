@@ -79,8 +79,10 @@ extern void AdjustVehicleStateTicksBase(StateTicksDelta delta);
 #include "../script/api/script_rail.hpp"
 
 extern std::string _savegame_format;
+extern void RebuildVehicleTickCaches();
 extern bool ValidateVehicleTileHash(const Vehicle *v);
 extern void UpdateVehicleTileHash(Vehicle *v, bool remove);
+extern bool TrainController(Train *v, Vehicle *nomove, bool reverse);
 extern const Order *_choose_train_track_saved_current_order;
 
 /** Capture a real savegame to verify the network snapshot's binary representation. */
@@ -197,6 +199,54 @@ protected:
 		return v;
 	}
 };
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Train cache - a reversed articulated unit starts at the leading member")
+{
+	Train *head = MakeDepotTrain(), *part = MakeDepotTrain(), *base = MakeDepotTrain();
+	head->SetNext(part);
+	part->SetNext(base);
+	part->ClearEngine();
+	part->SetArticulatedPart();
+	part->SetUnitMain(base);
+	base->SetUnitMain(base);
+	BindTrainPrimary(head, head);
+
+	for (bool backwards : {false, true}) {
+		head->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+		head->ConsistChanged(CCF_TRACK);
+		CHECK((head->tcache.cached_tflags & TCF_MOVING_UNIT_START) != 0);
+		CHECK(((part->tcache.cached_tflags & TCF_MOVING_UNIT_START) != 0) == !backwards);
+		CHECK(((base->tcache.cached_tflags & TCF_MOVING_UNIT_START) != 0) == backwards);
+	}
+}
+
+TEST_CASE_METHOD(TrainStatisticsFixture, "Train cache - a rear-first dual head supplies the engine for enclosed wagons")
+{
+	REQUIRE(Engine::CanAllocateItem());
+	Engine *other = Engine::Create(VehicleType::Train, 1);
+	Train *head = MakeDepotTrain(), *rear = MakeDepotTrain(), *wagon = MakeDepotTrain(), *front = MakeDepotTrain();
+	head->SetNext(rear);
+	rear->SetNext(wagon);
+	wagon->SetNext(front);
+	wagon->ClearEngine();
+	wagon->SetWagon();
+	rear->ClearEngine();
+	rear->SetMultiheaded();
+	front->SetMultiheaded();
+	rear->engine_type = front->engine_type = other->index;
+	rear->other_multiheaded_part = front;
+	front->other_multiheaded_part = rear;
+	rear->SetUnitMain(front);
+	front->SetUnitMain(front);
+	BindTrainPrimary(head, head);
+
+	head->ConsistChanged(CCF_TRACK);
+	CHECK(head->gcache.first_engine == EngineID::Invalid());
+	for (const Train *v : {rear, wagon, front}) {
+		CHECK(v->gcache.first_engine == other->index);
+		CHECK((v->tcache.cached_tflags & TCF_MOVING_UNIT_START) != 0);
+	}
+}
 
 TEST_CASE_METHOD(TrainStatisticsFixture, "Train statistics - deleting a middle primary does not register the wreck's anchor")
 {
@@ -1095,6 +1145,47 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Train relocation - crossing a tile durin
 	CHECK(train->flags == flags);
 	CHECK(ValidateVehicleTileHash(train));
 	CHECK(random.Check());
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Train movement - a middle vehicle moves within a rail tile in either direction")
+{
+	AllocateMap(64, 64);
+	ResetVehicleHash();
+	auto cleanup = scope_guard([]() { _vehicle_pool.CleanPool(); ResetVehicleHash(); DeallocateMap(); });
+	Train *front = MakeTrain(), *part = MakeTrain(), *rear = MakeTrain();
+	front->SetFrontEngine();
+	front->SetNext(part);
+	part->SetNext(rear);
+	const bool backwards = GENERATE(false, true);
+	const Trackdir td = GENERATE(TRACKDIR_X_NE, TRACKDIR_X_SW, TRACKDIR_Y_SE, TRACKDIR_Y_NW,
+			TRACKDIR_UPPER_E, TRACKDIR_LOWER_W, TRACKDIR_LEFT_N, TRACKDIR_RIGHT_S);
+	for (Train *u : {front, part, rear}) {
+		u->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+		u->direction = TrackdirToDirection(td);
+		u->track = TrackToTrackBits(TrackdirToTrack(td));
+	}
+	/* Start four pixels into the track, away from both ends even on a curve. */
+	GetNewVehiclePosResult entry{};
+	VehicleEnterTileCoordinates(entry, ReverseDiagDir(TrackdirToExitdir(ReverseTrackdir(td))), TrackdirToTrack(td));
+	const TileIndexDiffC step = TileIndexDiffCByDir(part->direction);
+	part->x_pos = 10 * TILE_SIZE + entry.x + 4 * step.x;
+	part->y_pos = 10 * TILE_SIZE + entry.y + 4 * step.y;
+	part->tile = TileVirtXY(part->x_pos, part->y_pos);
+	MakeRailNormal(part->tile, OWNER_NONE, part->track, RAILTYPE_RAIL);
+	part->reverse_distance = 4;
+	/* During savegame spacing the vehicle may not have been indexed yet. */
+	if (GENERATE(false, true)) part->UpdatePosition();
+
+	const GetNewVehiclePosResult expected = GetNewVehiclePos(part);
+	REQUIRE(expected.new_tile == expected.old_tile);
+	REQUIRE(TrainController(part, part->GetMovingNext(), false));
+	CHECK(part->x_pos == expected.x);
+	CHECK(part->y_pos == expected.y);
+	CHECK(part->tile == expected.new_tile);
+	CHECK(part->reverse_distance == 3);
+	CHECK(part->bounds.extent.x == (part->track == TRACK_BIT_X ? VEHICLE_LENGTH : 3));
+	CHECK(part->bounds.extent.y == (part->track == TRACK_BIT_Y ? VEHICLE_LENGTH : 3));
+	CHECK(ValidateVehicleTileHash(part));
 }
 
 TEST_CASE_METHOD(TrainDecoupleFixture, "Transport - batch fill preserves per-part rounding, cargo filters and live transport changes")
@@ -6904,6 +6995,58 @@ protected:
 	}
 };
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - waiting maintains existing reservations and restores missing ones")
+{
+	waiting->orders = OrderList::Create(Order(waiting->current_order), waiting);
+	waiting->primary_order = waiting->orders->index;
+	waiting->couple_body_hold = true;
+	if (GENERATE(false, true)) UnreserveRailTrack(waiting->tile, TRACK_X);
+	REQUIRE(waiting->Tick());
+	CHECK(waiting->current_order.IsType(OT_WAIT_COUPLE));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Train spacing - a stopped consist only corrects a displaced middle wagon")
+{
+	Train *middle = MakeTrain(), *tail = MakeTrain();
+	for (Train *v : {middle, tail}) {
+		v->ClearEngine();
+		v->SetWagon();
+		v->owner = moving->owner;
+		v->direction = moving->direction;
+		v->railtypes = moving->railtypes;
+	}
+	Place(middle, 10);
+	Place(tail, 9);
+	moving->SetNext(middle);
+	middle->SetNext(tail);
+	BindTrainPrimary(moving, moving);
+	moving->gcache.cached_total_length = 3 * VEHICLE_LENGTH;
+	moving->current_order.MakeWaiting();
+	moving->current_order.SetWaitTime(64);
+	moving->current_order.SetWaitTimetabled(true);
+
+	const bool backwards = GENERATE(false, true);
+	for (Train *v : {moving, middle, tail}) v->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+	const int start = moving->x_pos;
+	const int expected = start - int(VEHICLE_LENGTH);
+	const int offset = GENERATE(-1, 0, 1);
+	/* With offset -1 the correction crosses a tile boundary. */
+	middle->x_pos = expected + offset;
+	middle->tile = TileVirtXY(middle->x_pos, middle->y_pos);
+	middle->UpdatePosition();
+	const bool bent = GENERATE(false, true);
+	if (bent) tail->direction = Direction::S;
+	REQUIRE(moving->Tick());
+	CHECK(moving->x_pos == start);
+	CHECK(middle->x_pos == expected + (bent ? offset : 0));
+	CHECK(middle->tile == TileVirtXY(middle->x_pos, middle->y_pos));
+	CHECK(tail->x_pos == start - 2 * int(VEHICLE_LENGTH));
+	for (const Train *v : {moving, middle, tail}) CHECK(ValidateVehicleTileHash(v));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - goto couple claims a waiting partner blocking the line")
 {
 	GameRandomSeedChecker random_checker;
@@ -6955,8 +7098,58 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserved approach recog
 	CHECK(random_checker.Check());
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - preflight finds a newly detached wagon controller behind its physical front")
+{
+	waiting->current_order.Free();
+	RebuildVehicleTickCaches();
+	auto cleanup = scope_guard([] { InvalidateVehicleTickCaches(); ClearVehicleTickCaches(); });
+	REQUIRE_FALSE(HasPotentialCoupleTarget(moving));
+
+	Train *controller = MakeTrain();
+	controller->owner = waiting->owner;
+	Place(controller, 12);
+	controller->ClearEngine();
+	controller->SetFrontWagon();
+	waiting->ClearEngine();
+	waiting->SetNext(controller);
+	BindTrainPrimary(waiting, controller);
+	controller->current_order.MakeWaitCouple();
+	controller->current_order.SetCoupleSlot(TraceRestrictSlotID::Invalid());
+	InvalidateVehicleTickCaches();
+	REQUIRE(waiting->Primary() == controller);
+	CHECK(HasPotentialCoupleTarget(moving));
+	RebuildVehicleTickCaches();
+	CHECK(HasPotentialCoupleTarget(moving));
+	controller->current_order.Free();
+	CHECK_FALSE(HasPotentialCoupleTarget(moving));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a clear approach wins but an obstructed sole target remains eligible")
+{
+	Train *near = MakeTrain();
+	near->SetFrontEngine();
+	near->owner = waiting->owner;
+	near->direction = waiting->direction;
+	near->vcache.cached_max_speed = waiting->vcache.cached_max_speed;
+	Place(near, 11);
+	station->train_station = TileArea(near->tile, 2, 1);
+	station->rect.BeforeAddTile(near->tile, StationRect::ADD_FORCE);
+	MakeRailStation(near->tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+
+	GameRandomSeedChecker random_checker;
+	REQUIRE_FALSE(IsCoupleApproachPathClearTo(moving, waiting));
+	CHECK(ResolveCoupleTargetStation(moving, waiting->tile, TRACKDIR_X_SW, true) == waiting);
+	near->current_order = waiting->current_order;
+	REQUIRE(IsCoupleApproachPathClearTo(moving, near));
+	CHECK(ResolveCoupleTargetStation(moving, waiting->tile, TRACKDIR_X_SW, true) == near);
+	CHECK(moving->couple_target == VehicleID::Invalid());
+	CHECK(random_checker.Check());
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - direction preflight observes live target conditions without caching")
 {
+	RebuildVehicleTickCaches();
+	auto cleanup = scope_guard([] { InvalidateVehicleTickCaches(); ClearVehicleTickCaches(); });
 	GameRandomSeedChecker random_checker;
 	REQUIRE(HasPotentialCoupleTarget(moving));
 	SECTION("manually stopped partner resumes in the same tick") {
