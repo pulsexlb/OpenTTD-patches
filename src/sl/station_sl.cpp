@@ -956,11 +956,16 @@ struct PassengerRouteHandler final : TypedSaveLoadStructHandler<PassengerRouteHa
 			NSL("destination", SLE_VAR(PassengerRouteHint, destination, SLE_UINT16)),
 			NSL("tick", SLE_VAR(PassengerRouteHint, tick, SLE_UINT64)),
 			NSL("legs", SLE_VAR(PassengerRouteHint, legs, SLE_UINT8)),
-			NSL("vehicle", SLE_ARR(PassengerRouteHint, vehicle, SLE_UINT32, 2)),
-			NSL("schedule", SLE_ARR(PassengerRouteHint, schedule, SLE_UINT16, 2)),
-			NSL("cursor", SLE_ARR(PassengerRouteHint, cursor, SLE_UINT16, 2)),
-			NSL("board", SLE_ARR(PassengerRouteHint, board, SLE_UINT16, 2)),
-			NSL("leave", SLE_ARR(PassengerRouteHint, leave, SLE_UINT16, 2)),
+			NSL("vehicle", SLE_CONDARR_X(PassengerRouteHint, vehicle, SLE_UINT32, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("vehicle", SLE_CONDARR_X(PassengerRouteHint, vehicle, SLE_UINT32, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
+			NSL("schedule", SLE_CONDARR_X(PassengerRouteHint, schedule, SLE_UINT16, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("schedule", SLE_CONDARR_X(PassengerRouteHint, schedule, SLE_UINT16, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
+			NSL("cursor", SLE_CONDARR_X(PassengerRouteHint, cursor, SLE_UINT16, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("cursor", SLE_CONDARR_X(PassengerRouteHint, cursor, SLE_UINT16, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
+			NSL("board", SLE_CONDARR_X(PassengerRouteHint, board, SLE_UINT16, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("board", SLE_CONDARR_X(PassengerRouteHint, board, SLE_UINT16, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
+			NSL("leave", SLE_CONDARR_X(PassengerRouteHint, leave, SLE_UINT16, 2, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7, 21))),
+			NSL("leave", SLE_CONDARR_X(PassengerRouteHint, leave, SLE_UINT16, 4, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 22))),
 		};
 		return desc;
 	}
@@ -971,11 +976,11 @@ struct PassengerRouteHandler final : TypedSaveLoadStructHandler<PassengerRouteHa
 	}
 	void Load(Station *st) const override
 	{
-		size_t count = SlGetStructListLength(128);
+		size_t count = SlGetStructListLength(256);
 		for (size_t i = 0; i < count; ++i) {
 			PassengerRouteHint hint{};
 			SlObject(&hint, this->GetLoadDescription());
-			if (hint.legs == 0 || hint.legs > 2) SlErrorCorrupt("Invalid passenger itinerary length");
+			if (hint.legs == 0 || hint.legs > 4) SlErrorCorrupt("Invalid passenger itinerary length");
 			st->passenger_routes.emplace(hint.destination, hint);
 		}
 	}

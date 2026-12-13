@@ -6787,11 +6787,10 @@ static uint UpdateStationWaiting(Station *st, CargoType cargo, uint amount, Sour
 			visited.push_back(via);
 			const GoodsEntry &onward = Station::Get(via)->goods[cargo];
 			StationID following = onward.GetVia(st->index);
-			if (following == via) {
-				packet->passenger_destination = via;
-				packet->passenger_start_tick = _scaled_tick_counter;
-				break;
-			}
+				if (following == via) {
+					packet->passenger_destination = via;
+					break;
+				}
 			via = following;
 		}
 	}

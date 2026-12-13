@@ -2725,7 +2725,10 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 	PassengerBoarding boarding(st->index);
 
 	for (Vehicle *v : st->loading_vehicles) {
-		if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) LoadUnloadVehicle(v, &boarding);
+		if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) {
+			LoadUnloadVehicle(v, &boarding);
+			PassengerSeatInventory::InvalidateVehicle(v->index);
+		}
 		if (v == last_loading) break;
 	}
 

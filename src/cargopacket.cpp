@@ -77,17 +77,21 @@ std::vector<const CargoPacket *> CargoPacket::TicketsForTrain(VehicleID train)
 
 void CargoPacket::SetPassengerTicket(PassengerTicket replacement)
 {
-	if (_waiting_tickets_ready && this->ticket.train != replacement.train) {
-		if (this->ticket.train != VehicleID::Invalid()) {
-			auto it = _waiting_tickets.find(this->ticket.train);
+	const VehicleID old_train = this->ticket.train;
+	const VehicleID new_train = replacement.train;
+	if (_waiting_tickets_ready && old_train != new_train) {
+		if (old_train != VehicleID::Invalid()) {
+			auto it = _waiting_tickets.find(old_train);
 			if (it != _waiting_tickets.end()) {
 				it->second.erase(this->index);
 				if (it->second.empty()) _waiting_tickets.erase(it);
 			}
 		}
-		if (replacement.train != VehicleID::Invalid()) _waiting_tickets[replacement.train].insert(this->index);
+		if (new_train != VehicleID::Invalid()) _waiting_tickets[new_train].insert(this->index);
 	}
 	this->ticket = std::move(replacement);
+	if (old_train != VehicleID::Invalid()) PassengerSeatInventory::InvalidateVehicle(old_train);
+	if (new_train != VehicleID::Invalid() && new_train != old_train) PassengerSeatInventory::InvalidateVehicle(new_train);
 }
 
 void ClearCargoPacketDeferredPayments() {
@@ -291,7 +295,6 @@ CargoPacket::CargoPacket(CargoPacketID index, uint16_t count, Money feeder_share
 	this->fare_settled = original.fare_settled;
 	this->passenger_alight = original.passenger_alight;
 	this->passenger_destination = original.passenger_destination;
-	this->passenger_start_tick = original.passenger_start_tick;
 	this->external_source_city = original.external_source_city;
 	this->external_distance = original.external_distance;
 	dbg_assert(count != 0);
@@ -349,6 +352,8 @@ void CargoPacket::Merge(CargoPacket *cp)
 {
 	this->count += cp->count;
 	this->feeder_share += cp->feeder_share;
+	this->ticket.reviewed = this->ticket.reviewed && cp->ticket.reviewed;
+	this->ticket.capacity = std::max(this->ticket.capacity, cp->ticket.capacity);
 
 	if (cp->flags & CPF_HAS_DEFERRED_PAYMENT) {
 		std::vector<std::pair<uint64_t, Money>> to_merge;
@@ -1431,7 +1436,6 @@ static StationID RetryWaitingPassenger(CargoPacket &packet, const Station &stati
 	}
 	if (dest == StationID::Invalid()) return via;
 	packet.passenger_destination = dest;
-	if (packet.passenger_start_tick == 0) packet.passenger_start_tick = _scaled_tick_counter;
 	return next;
 }
 
@@ -1656,21 +1660,21 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 
 uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 {
-	/* Leaving follows waiting time, longest first. The packet id breaks ties, as
-	 * memory addresses differ between network peers. */
+	/* Leaving follows waiting time (longest periods_in_transit first). The packet id
+	 * breaks ties, as memory addresses differ between network peers. */
 	struct Candidate {
-		uint64_t tick;
+		uint16_t age;
 		uint32_t id;
 		CargoPacket *packet;
 		bool operator<(const Candidate &other) const
 		{
-			return this->tick != other.tick ? this->tick < other.tick : this->id < other.id;
+			return this->age != other.age ? this->age > other.age : this->id < other.id;
 		}
 	};
 	std::vector<Candidate> candidates;
 	for (auto &[via, list] : this->packets) {
 		for (CargoPacket *cp : list) {
-			if (!only_unticketed || cp->ticket.train == VehicleID::Invalid()) candidates.push_back({cp->passenger_start_tick, cp->index.base(), cp});
+			if (!only_unticketed || cp->ticket.train == VehicleID::Invalid()) candidates.push_back({cp->periods_in_transit, cp->index.base(), cp});
 		}
 	}
 	uint available = 0;
@@ -1729,6 +1733,72 @@ uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 	return planned - leave;
 }
 
+void StationCargoList::CompactBucket(CargoPacketList &bucket)
+{
+	if (bucket.size() <= 1) return;
+	if (bucket.size() <= 8) {
+		size_t write = 0;
+		for (size_t read = 0; read < bucket.size(); ++read) {
+			CargoPacket *cp = bucket[read];
+			bool merged = false;
+			for (size_t k = write; k-- > 0;) {
+				if (StationCargoList::TryMerge(bucket[k], cp)) {
+					merged = true;
+					break;
+				}
+			}
+			if (!merged) bucket[write++] = cp;
+		}
+		bucket.resize(write);
+		return;
+	}
+	/* Hash-bucketed compaction: O(N) average instead of O(N^2) on large hub buckets. */
+	auto coarse_key = [](const CargoPacket *cp) -> uint64_t {
+		uint64_t h = cp->passenger_destination.base();
+		h = (h << 16) ^ cp->first_station.base();
+		h = (h << 16) ^ cp->periods_in_transit;
+		h = (h << 16) ^ (cp->ticket.train.base() & 0xFFFFu);
+		h ^= static_cast<uint64_t>(cp->ticket.train.base() >> 16) * 0x9e3779b97f4a7c15ULL;
+		h ^= static_cast<uint64_t>(cp->passenger_alight.base()) * 0xbf58476d1ce4e5b9ULL;
+		return h;
+	};
+	robin_hood::unordered_flat_map<uint64_t, size_t> head;
+	head.reserve(bucket.size());
+	std::vector<size_t> prev_in_group;
+	prev_in_group.reserve(bucket.size());
+	size_t write = 0;
+	for (size_t read = 0; read < bucket.size(); ++read) {
+		CargoPacket *cp = bucket[read];
+		const uint64_t key = coarse_key(cp);
+		auto [it, fresh] = head.try_emplace(key, write);
+		bool merged = false;
+		if (!fresh) {
+			for (size_t idx = it->second; idx != SIZE_MAX; idx = prev_in_group[idx]) {
+				if (StationCargoList::TryMerge(bucket[idx], cp)) {
+					merged = true;
+					break;
+				}
+			}
+			if (!merged) {
+				prev_in_group.push_back(it->second);
+				it->second = write;
+				bucket[write++] = cp;
+			}
+		} else {
+			prev_in_group.push_back(SIZE_MAX);
+			bucket[write++] = cp;
+		}
+	}
+	bucket.resize(write);
+}
+
+void StationCargoList::CompactPackets()
+{
+	for (auto &[via, bucket] : this->packets) {
+		StationCargoList::CompactBucket(bucket);
+	}
+}
+
 /** Splitting only changes packet boundaries. The station's cached count and age
  * already include every traveller, so append directly to the same via bucket. */
 bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
@@ -1740,6 +1810,10 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 		uint rail_distance = 0;
 	};
 	std::vector<Request> requests, rebookings;
+	std::vector<CargoPacketList *> touched_buckets;
+	auto touch_bucket = [&](CargoPacketList *bucket) {
+		if (std::ranges::find(touched_buckets, bucket) == touched_buckets.end()) touched_buckets.push_back(bucket);
+	};
 	const TileIndex from = Station::Get(sale.station)->xy;
 	{
 	for (auto &[via, bucket] : this->packets) {
@@ -1747,8 +1821,12 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 			CargoPacket *packet = bucket[i];
 			const bool had_ticket = packet->ticket.train != VehicleID::Invalid();
 			if (had_ticket) {
-				if (CargoPacket *rest = sale.CheckTicket(*packet, true); rest != nullptr) bucket.push_back(rest);
+				if (CargoPacket *rest = sale.CheckTicket(*packet, true); rest != nullptr) {
+					bucket.push_back(rest);
+					touch_bucket(&bucket);
+				}
 				if (packet->ticket.train != VehicleID::Invalid()) continue;
+				touch_bucket(&bucket);
 			}
 			const Station *destination = Station::GetIfValid(packet->passenger_destination);
 			if (destination == nullptr || destination->index == sale.station) continue;
@@ -1756,12 +1834,14 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 			 * that answer expires, so unsellable groups at the head of a long queue
 			 * never use up the budget of every sliced pass. */
 			if (!had_ticket && sale.RecentSaleMiss(destination->index, packet->through_fare >= 0)) continue;
-			(had_ticket ? rebookings : requests).push_back({packet, &bucket, packet->passenger_start_tick});
+			const uint64_t age_priority = static_cast<uint64_t>(UINT16_MAX - packet->periods_in_transit);
+			(had_ticket ? rebookings : requests).push_back({packet, &bucket, age_priority});
 		}
 	}
 	/* Release invalid tickets together before comparing itineraries. Otherwise a full
 	 * section repeatedly opens and closes while adjacent packets are rebooked. */
 	for (const Request &request : rebookings) {
+		touch_bucket(request.bucket);
 		if (CargoPacket *rest = sale.CheckTicket(*request.packet); rest != nullptr) {
 			request.bucket->push_back(rest);
 			requests.push_back({rest, request.bucket, request.priority});
@@ -1780,11 +1860,12 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 			request.rail_distance = via != nullptr ? DistanceManhattan(from, via->xy) : 0;
 			const uint near = std::min(128U, request.rail_distance);
 			const uint bonus = near + std::min(128U, (request.rail_distance - near) / 4);
-			request.priority += 256 - bonus;
+			request.priority = request.priority * 256 + (256 - bonus);
 		}
 		std::stable_sort(requests.begin(), requests.end(), [](const Request &a, const Request &b) {
 			if (a.priority != b.priority) return a.priority < b.priority;
-			return a.rail_distance > b.rail_distance;
+			if (a.rail_distance != b.rail_distance) return a.rail_distance > b.rail_distance;
+			return a.packet->index < b.packet->index;
 		});
 	}
 	/* Background sales visit every platform in rotation, so one pass may price
@@ -1797,12 +1878,14 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 	{
 	for (; i < requests.size() && i < budget; ++i) {
 		const Request request = requests[i];
+		touch_bucket(request.bucket);
 		if (CargoPacket *rest = sale.CheckTicket(*request.packet); rest != nullptr) {
 			request.bucket->push_back(rest);
 			requests.push_back({rest, request.bucket, request.priority});
 		}
 	}
 	}
+	for (CargoPacketList *bucket : touched_buckets) StationCargoList::CompactBucket(*bucket);
 	return i < requests.size();
 }
 

@@ -181,8 +181,6 @@ NamedSaveLoadTable GetCargoPacketDesc()
 		NSL("ticket_visit", SLE_CONDVAR_X(CargoPacket, ticket.visit, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
 		NSL("ticket_reviewed", SLE_CONDVAR_X(CargoPacket, ticket.reviewed, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
 		NSL("ticket_capacity", SLE_CONDVAR_X(CargoPacket, ticket.capacity, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
-		NSL("ticket_issued", SLE_CONDVAR_X(CargoPacket, ticket.issued, SLE_UINT64, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
-		NSL("passenger_start_tick", SLE_CONDVAR_X(CargoPacket, passenger_start_tick, SLE_UINT64, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS))),
 		NSL("ticket_quoted_fare", SLE_CONDVAR_X(CargoPacket, ticket.quoted_fare, SLE_INT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9))),
 		NSL("ticket_quoted_shares", SLE_CONDVARVEC_X(CargoPacket, ticket.quoted_shares, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9))),
 		NSL("fare_shares", SLE_CONDVARVEC_X(CargoPacket, fare_shares, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9))),

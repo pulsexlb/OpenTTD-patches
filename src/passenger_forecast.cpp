@@ -32,11 +32,13 @@ namespace {
 
 using Action = PassengerForecastStep::Action;
 
-/** Order plans are immutable within a tick (commands are applied between ticks).
+/** Order plans are immutable until orders/timetables/settings change.
  * Building the step list used to dominate every single forecast. */
 struct PlanCache {
-	uint64_t tick = UINT64_MAX;
+	uint64_t version = UINT64_MAX;
 	CargoType cargo = INVALID_CARGO;
+	uint ticks_per_minute = 0;
+	bool depot_stops_train = false;
 	std::vector<PassengerForecastPlan> plans;
 	std::map<OrderListID, PassengerForecastExecutedPlan> executed;
 	std::map<OrderListID, size_t> indices;
@@ -60,10 +62,14 @@ void BumpPassengerStructureVersion()
 
 void InvalidatePassengerForecastPlans()
 {
-	_plan_cache.tick = UINT64_MAX;
+	_plan_cache.version = UINT64_MAX;
+	_plan_cache.plans.clear();
+	_plan_cache.executed.clear();
 	_plan_cache.indices.clear();
 	_plan_cache.visited.clear();
-	_gui_plan_cache.tick = UINT64_MAX;
+	_gui_plan_cache.version = UINT64_MAX;
+	_gui_plan_cache.plans.clear();
+	_gui_plan_cache.executed.clear();
 	_gui_plan_cache.indices.clear();
 	_gui_plan_cache.visited.clear();
 	BumpPassengerStructureVersion();
@@ -450,7 +456,7 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 	return result;
 }
 
-std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo, bool isolated)
+std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo, bool isolated, uint max_circuits)
 {
 	if (vehicle.orders == nullptr || vehicle.cur_real_order_index >= vehicle.GetNumOrders()) return std::nullopt;
 
@@ -458,10 +464,13 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	const bool depot_stops_train = _settings_game.vehicle.train_no_depot_temporary_stop;
 
 	PlanCache &cache = isolated ? _gui_plan_cache : _plan_cache;
-	const uint64_t tick = _state_ticks.base();
-	if (cache.tick != tick || cache.cargo != cargo) {
-		cache.tick = tick;
+	const uint64_t version = PassengerStructureVersion();
+	if (cache.version != version || cache.cargo != cargo ||
+			cache.ticks_per_minute != ticks_per_minute || cache.depot_stops_train != depot_stops_train) {
+		cache.version = version;
 		cache.cargo = cargo;
+		cache.ticks_per_minute = ticks_per_minute;
+		cache.depot_stops_train = depot_stops_train;
 		cache.plans.clear();
 		cache.executed.clear();
 		cache.indices.clear();
@@ -550,6 +559,7 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	static const std::atomic<bool> not_cancelled{false};
 	/* Ticket sales only need the same two-to-three circuits as before. A huge
 	 * work budget would make dispatch carriers forecast tens of thousands of steps. */
-	const uint work = vehicle.GetNumOrders() * 3 + 32;
+	const uint circuits = std::clamp<uint>(max_circuits, 1, 3);
+	const uint work = vehicle.GetNumOrders() * circuits + 32;
 	return ForecastPassengerCalls(ctx, carrier, work, not_cancelled);
 }

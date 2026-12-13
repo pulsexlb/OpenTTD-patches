@@ -40,13 +40,29 @@ struct PassengerTicket {
 	PassengerRebooking rebooking = PassengerRebooking::None; ///< Pending only. Retain the old public number until a replacement is sold.
 	uint8_t visit = 0; ///< Number of intervening departures at this order before boarding.
 	uint32_t capacity = 0; ///< Consist capacity at the last seat allocation.
-	uint64_t issued = 0; ///< Sale order within the train, for priority after a capacity reduction.
 	int32_t quoted_fare = -1;
 	uint32_t quoted_distance = 0;
 	bool quoted_pending = false;
 	std::vector<uint32_t> quoted_shares; ///< Pairs of alighting station IDs (with FARE_LEG_PENDING if untimed) and their share of a single fare.
 	std::string number;
 	bool operator==(const PassengerTicket &) const = default;
+	bool SameForMerging(const PassengerTicket &other) const
+	{
+		return this->train == other.train &&
+				this->schedule == other.schedule &&
+				this->call == other.call &&
+				this->alight == other.alight &&
+				this->bus_via == other.bus_via &&
+				this->timetable_duration == other.timetable_duration &&
+				this->untimed == other.untimed &&
+				this->rebooking == other.rebooking &&
+				this->visit == other.visit &&
+				this->quoted_fare == other.quoted_fare &&
+				this->quoted_distance == other.quoted_distance &&
+				this->quoted_pending == other.quoted_pending &&
+				this->quoted_shares == other.quoted_shares &&
+				this->number == other.number;
+	}
 };
 
 struct CargoPayment;
@@ -152,7 +168,6 @@ public:
 	}
 	StationID passenger_alight = StationID::Invalid(); ///< Planned end of the current train ride.
 	StationID passenger_destination = StationID::Invalid();
-	uint64_t passenger_start_tick = 0; ///< Scaled simulation tick at the start of this journey.
 	uint16_t external_source_city = UINT16_MAX; ///< A real external-market origin, never a map industry ID.
 	uint16_t external_distance = 0; ///< Source city to map entrance; preserved through ordinary transfers.
 
@@ -619,13 +634,17 @@ public:
 	 */
 	static bool AreMergable(const CargoPacket *cp1, const CargoPacket *cp2)
 	{
-		return cp1->SameThroughFare(*cp2) && cp1->source_xy == cp2->source_xy &&
-				cp1->passenger_alight == cp2->passenger_alight && cp1->ticket == cp2->ticket &&
-				cp1->passenger_destination == cp2->passenger_destination && cp1->passenger_start_tick == cp2->passenger_start_tick &&
-				cp1->external_source_city == cp2->external_source_city && cp1->external_distance == cp2->external_distance &&
+		return cp1->passenger_destination == cp2->passenger_destination &&
+				cp1->first_station == cp2->first_station &&
 				cp1->periods_in_transit == cp2->periods_in_transit &&
-				cp1->first_station      == cp2->first_station &&
-				cp1->source             == cp2->source;
+				cp1->ticket.train == cp2->ticket.train &&
+				cp1->passenger_alight == cp2->passenger_alight &&
+				cp1->source_xy == cp2->source_xy &&
+				cp1->source == cp2->source &&
+				cp1->external_source_city == cp2->external_source_city &&
+				cp1->external_distance == cp2->external_distance &&
+				cp1->ticket.SameForMerging(cp2->ticket) &&
+				cp1->SameThroughFare(*cp2);
 	}
 };
 
@@ -678,6 +697,8 @@ public:
 	/** Price and issue tickets for the waiting passengers. Returns true when a
 	 * sliced background pass stopped early and more groups are still unpriced. */
 	bool SellPassengerSeats(PassengerBoarding &sale);
+	static void CompactBucket(CargoPacketList &bucket);
+	void CompactPackets();
 	uint Abandon(uint max_move, bool only_unticketed);
 	void RetryPassengerDestinations(const Station &station, CargoType cargo, uint64_t round);
 
@@ -764,13 +785,17 @@ public:
 	 */
 	static bool AreMergable(const CargoPacket *cp1, const CargoPacket *cp2)
 	{
-		return cp1->SameThroughFare(*cp2) && cp1->source_xy == cp2->source_xy &&
-				cp1->passenger_alight == cp2->passenger_alight && cp1->ticket == cp2->ticket &&
-				cp1->passenger_destination == cp2->passenger_destination && cp1->passenger_start_tick == cp2->passenger_start_tick &&
-				cp1->external_source_city == cp2->external_source_city && cp1->external_distance == cp2->external_distance &&
+		return cp1->passenger_destination == cp2->passenger_destination &&
+				cp1->first_station == cp2->first_station &&
 				cp1->periods_in_transit == cp2->periods_in_transit &&
-				cp1->first_station      == cp2->first_station &&
-				cp1->source             == cp2->source;
+				cp1->ticket.train == cp2->ticket.train &&
+				cp1->passenger_alight == cp2->passenger_alight &&
+				cp1->source_xy == cp2->source_xy &&
+				cp1->source == cp2->source &&
+				cp1->external_source_city == cp2->external_source_city &&
+				cp1->external_distance == cp2->external_distance &&
+				cp1->ticket.SameForMerging(cp2->ticket) &&
+				cp1->SameThroughFare(*cp2);
 	}
 };
 

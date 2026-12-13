@@ -5146,6 +5146,13 @@ bool AfterLoadGame()
 	AfterLoadLabelMaps();
 	AfterLoadCompanyStats();
 	AfterLoadStoryBook();
+	if (SlXvIsFeaturePresent(XSLFI_PASSENGER_DESTINATIONS, 1, 20)) {
+		for (Station *st : Station::Iterate()) {
+			for (GoodsEntry &ge : st->goods) {
+				if (ge.data != nullptr) ge.data->cargo.CompactPackets();
+			}
+		}
+	}
 	PassengerServices::ClearTickTimetable(false);
 
 	InitializeRailGUI(); // Needs to be after AfterLoadCompanyStats

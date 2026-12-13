@@ -280,7 +280,7 @@ int32_t PassengerServices::ComputeQuote(const RideSection &last, StationID, Stat
 	uint64_t total_dist = 0;
 	ItineraryFare fare{};
 	for (auto leg = &last; leg != nullptr; leg = previous(leg)) {
-		const uint64_t length_u64 = this->timetable->distances.Between(*leg->board, *leg->end_call);
+		const uint64_t length_u64 = PassengerServices::_route_distances.Between(*leg->board, *leg->end_call);
 		if (length_u64 > UINT32_MAX - total_dist) return -1;
 		total_dist += length_u64;
 		const uint length = static_cast<uint>(length_u64);
@@ -359,8 +359,15 @@ struct RouteMileage {
 
 /** Lazily build the mileage at each order once per shared plan and sale.
  * The final entry completes the trip back to order zero for rides spanning the cycle. */
+PassengerServices::RouteDistances PassengerServices::_route_distances;
+
 uint64_t PassengerServices::RouteDistances::Between(const Call &board, const Call &end)
 {
+	const uint64_t current_version = PassengerStructureVersion();
+	if (this->version != current_version) {
+		this->version = current_version;
+		this->plans.clear();
+	}
 	auto [it, fresh] = this->plans.try_emplace(board.schedule);
 	auto &prefix = it->second;
 	if (fresh) {
@@ -578,12 +585,50 @@ static uint AllocateSeats(std::vector<uint32_t> &remaining, std::pair<uint, uint
 	return room;
 }
 
+static PassengerSeatInventory _tick_seat_inventory;
+static bool _tick_seat_inventory_active = false;
+
+PassengerSeatInventory &PassengerSeatInventory::ForTick()
+{
+	_tick_seat_inventory_active = true;
+	return _tick_seat_inventory;
+}
+
+void PassengerSeatInventory::ClearTick()
+{
+	_tick_seat_inventory.trains.clear();
+	_tick_seat_inventory.capacities.clear();
+	_tick_seat_inventory.revision = 0;
+	_tick_seat_inventory.suppress_invalidation = false;
+	_tick_seat_inventory_active = false;
+}
+
+void PassengerSeatInventory::InvalidateVehicle(VehicleID train)
+{
+	if (!_tick_seat_inventory_active || _tick_seat_inventory.suppress_invalidation) return;
+	if (_tick_seat_inventory.trains.erase(train) > 0) ++_tick_seat_inventory.revision;
+	_tick_seat_inventory.capacities.erase(train);
+}
+
 PassengerSeatInventory::TrainSeats &PassengerSeatInventory::Get(VehicleID id)
 {
+	const Vehicle &train = *Vehicle::Get(id);
+	const OrderListID schedule = train.orders != nullptr ? train.orders->index : OrderListID::Invalid();
+	const bool loading = train.current_order.IsAnyLoadingType();
+	const bool approaching = !loading && train.GetExternalTripPhase() != ExternalTripPhase::Stopped;
 	auto [it, fresh] = this->trains.try_emplace(id);
 	auto &seats = it->second;
-	if (!fresh) return seats;
-	const Vehicle &train = *Vehicle::Get(id);
+	if (!fresh && seats.schedule == schedule && seats.cur_order == train.cur_real_order_index &&
+			seats.loading == loading && seats.approaching == approaching) {
+		return seats;
+	}
+	seats.remaining.clear();
+	seats.retained.clear();
+	seats.has_shortfall = false;
+	seats.schedule = schedule;
+	seats.cur_order = train.cur_real_order_index;
+	seats.loading = loading;
+	seats.approaching = approaching;
 	const uint orders = train.GetNumOrders();
 	if (orders == 0 || train.cur_real_order_index >= orders) return seats;
 	uint free_at_start = this->Capacity(train);
@@ -598,7 +643,6 @@ PassengerSeatInventory::TrainSeats &PassengerSeatInventory::Get(VehicleID id)
 		if (added) cached->second = SeatSections(train, start, stop, aboard).second;
 		return std::pair{start, cached->second};
 	};
-	const bool approaching = !train.current_order.IsAnyLoadingType() && train.GetExternalTripPhase() != ExternalTripPhase::Stopped;
 	for (const Vehicle *unit = train.First(); unit != nullptr; unit = unit->Next()) {
 		if (unit->cargo_type != cargo) continue;
 		uint unloading = train.current_order.IsAnyLoadingType() ? unit->cargo.UnloadCount() : 0;
@@ -629,7 +673,6 @@ PassengerSeatInventory::TrainSeats &PassengerSeatInventory::Get(VehicleID id)
 	std::vector<int64_t> changes(seats.remaining.size() + 1);
 	for (const CargoPacket *packet : sold) {
 		const auto &ticket = packet->ticket;
-		seats.last_issue = std::max(seats.last_issue, ticket.issued);
 		if (ticket.call >= orders || ticket.visit > 1 || !train.orders || ticket.schedule != train.orders->index) continue;
 		const auto range = sections(BoardSection(train, ticket.call, ticket.visit), ticket.alight, false);
 		bookings.push_back({packet, range});
@@ -648,7 +691,8 @@ PassengerSeatInventory::TrainSeats &PassengerSeatInventory::Get(VehicleID id)
 		return seats;
 	}
 	std::sort(bookings.begin(), bookings.end(), [](const Booking &a, const Booking &b) {
-		return std::tie(a.packet->ticket.issued, a.packet->index) < std::tie(b.packet->ticket.issued, b.packet->index);
+		if (a.packet->GetPeriodsInTransit() != b.packet->GetPeriodsInTransit()) return a.packet->GetPeriodsInTransit() > b.packet->GetPeriodsInTransit();
+		return a.packet->index < b.packet->index;
 	});
 	for (const auto &[packet, range] : bookings) {
 		const uint room = AllocateSeats(seats.remaining, range, packet->Count());
@@ -666,22 +710,31 @@ bool PassengerSeatInventory::Cancel(const CargoPacket &packet, bool station_sale
 	const auto &ticket = packet.ticket;
 	auto it = this->trains.find(ticket.train);
 	if (it == this->trains.end()) return false;
+	const Vehicle *train = Vehicle::GetIfValid(ticket.train);
 	auto &seats = it->second;
+	if (train == nullptr || train->orders == nullptr || seats.schedule != train->orders->index ||
+			seats.cur_order != train->cur_real_order_index || seats.loading != train->current_order.IsAnyLoadingType()) {
+		this->trains.erase(it);
+		++this->revision;
+		return false;
+	}
 	auto booked = seats.retained.find(packet.index.base());
 	/* Choices only depend on whether a section has any room. Removing a
 	 * stale booking from a section that already had seats cannot reopen a route. */
 	bool reopened = false;
 	if (booked != seats.retained.end() && booked->second > 0) {
-		const Vehicle &train = *Vehicle::Get(ticket.train);
-		const auto [start, end] = SeatSections(train, BoardSection(train, ticket.call, ticket.visit), ticket.alight, false);
-		reopened = std::find(seats.remaining.begin() + start, seats.remaining.begin() + end, 0U) != seats.remaining.begin() + end;
+		const auto [start, end] = SeatSections(*train, BoardSection(*train, ticket.call, ticket.visit), ticket.alight, false);
+		if (end <= seats.remaining.size()) {
+			reopened = std::find(seats.remaining.begin() + start, seats.remaining.begin() + end, 0U) != seats.remaining.begin() + end;
+		}
 	}
-	if (station_sale && ticket.issued < seats.last_issue && booked != seats.retained.end() &&
+	if (station_sale && booked != seats.retained.end() &&
 			(booked->second == 0 || !seats.has_shortfall)) {
 		if (booked->second > 0) {
-			const Vehicle &train = *Vehicle::Get(ticket.train);
-			const auto [start, end] = SeatSections(train, BoardSection(train, ticket.call, ticket.visit), ticket.alight, false);
-			for (uint i = start; i < end; ++i) seats.remaining[i] += booked->second;
+			const auto [start, end] = SeatSections(*train, BoardSection(*train, ticket.call, ticket.visit), ticket.alight, false);
+			if (end <= seats.remaining.size()) {
+				for (uint i = start; i < end; ++i) seats.remaining[i] += booked->second;
+			}
 		}
 		seats.retained.erase(booked);
 	} else {
@@ -747,17 +800,19 @@ uint PassengerSeatInventory::FirstKnownFullSection(VehicleID train, uint start) 
 	return it == this->trains.end() ? UINT_MAX : FindFirstFullSection(it->second.remaining, start);
 }
 
-void PassengerSeatInventory::Use(VehicleID id, VehicleOrderID call, uint8_t visit, StationID alight, uint count)
+void PassengerSeatInventory::Use(VehicleID id, VehicleOrderID call, uint8_t visit, StationID alight, uint count, CargoPacketID packet)
 {
 	const Vehicle &train = *Vehicle::Get(id);
-	AllocateSeats(this->Get(id).remaining, SeatSections(train, BoardSection(train, call, visit), alight, false), count);
+	TrainSeats &seats = this->Get(id);
+	AllocateSeats(seats.remaining, SeatSections(train, BoardSection(train, call, visit), alight, false), count);
+	if (packet != CargoPacketID::Invalid()) seats.retained[packet.base()] = count;
 	++this->revision;
 }
 
 /** One forecast for every consumer: the shared kernel walks the order plan,
  * never the live consist, so split and conditional orders resolve the same way
  * for ticket sales and for the journey query. */
-PassengerServices::Service PassengerServices::ForecastService(const Vehicle *vehicle, CargoType cargo, bool isolated)
+PassengerServices::Service PassengerServices::ForecastService(const Vehicle *vehicle, CargoType cargo, bool isolated, uint max_circuits)
 {
 	Service service{vehicle->index, {}};
 	if (!vehicle->IsPrimaryVehicle() || vehicle->vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
@@ -773,10 +828,11 @@ PassengerServices::Service PassengerServices::ForecastService(const Vehicle *veh
 	}
 	if (!has_capacity) return service;
 
-	const auto forecast = ForecastPassengerVehicle(*vehicle, cargo, isolated);
+	const auto forecast = ForecastPassengerVehicle(*vehicle, cargo, isolated, max_circuits);
 	if (!forecast) return service;
 
 	const uint count = std::max<uint>(1, vehicle->GetNumOrders());
+	const uint boarding_circuits = std::min<uint>(PASSENGER_BOARDING_CIRCUITS, max_circuits > 1 ? max_circuits - 1 : 1);
 	service.calls.reserve(forecast->calls.size());
 	for (const auto &call : forecast->calls) {
 		if (call.station == StationID::Invalid()) continue;
@@ -786,8 +842,8 @@ PassengerServices::Service PassengerServices::ForecastService(const Vehicle *veh
 		out.station = call.station;
 		out.arrival = call.arrival;
 		out.departure = call.departure;
-		/* Sales stop after the second circuit, as the seat inventory only tracks those. */
-		out.board = call.board && call.section < PASSENGER_BOARDING_CIRCUITS * count;
+		/* Sales stop after the allowed boarding circuits, as the seat inventory only tracks up to two. */
+		out.board = call.board && call.section < boarding_circuits * count;
 		if (out.board && !station->IsExternalMarket() && station->owner == OWNER_NONE && station->town->exclusive_counter != 0 &&
 				station->town->exclusivity != vehicle->owner) {
 			out.board = false;
@@ -1237,25 +1293,181 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 		const OrderList *list = OrderList::Get(id);
 		const Vehicle *front = list->GetFirstSharedVehicle();
 		if (front == nullptr || front->orders == nullptr || front->orders->index != id) continue;
-		this->expanded[id.base()] = true;
-		for (const Vehicle *v = front; v; v = v->NextShared()) {
-			if (!v->IsPrimaryVehicle() || (v->type == VehicleType::Road && !RoadVehicle::From(v)->IsBus())) continue;
-			Service service = ForecastService(v, cargo, this->isolated);
-			service.priced = _settings_game.linkgraph.passenger_through_fares;
-			if (service.calls.size() < 2) continue;
-			const size_t index = this->services.size();
-			for (size_t i = 0; i + 1 < service.calls.size(); ++i) {
-				const Call &call = service.calls[i];
-				if (call.board) {
-					/* A station built during this tick is not in the indexed arrays yet. */
-					const size_t bs = call.station.base();
-					if (bs >= this->boardings.size()) continue;
-					this->boardings[bs].push_back({index, i});
-					this->station_stale[bs] = true;
+				this->expanded[id.base()] = true;
+				auto expand_vehicle = [&](const Vehicle *v, uint max_circuits) {
+					Service service = ForecastService(v, cargo, this->isolated, max_circuits);
+					service.priced = _settings_game.linkgraph.passenger_through_fares;
+					if (service.calls.size() < 2) return;
+					const size_t index = this->services.size();
+					for (size_t i = 0; i + 1 < service.calls.size(); ++i) {
+						const Call &call = service.calls[i];
+						if (call.board) {
+							/* A station built during this tick is not in the indexed arrays yet. */
+							const size_t bs = call.station.base();
+							if (bs >= this->boardings.size()) continue;
+							this->boardings[bs].push_back({index, i});
+							this->station_stale[bs] = true;
+						}
+					}
+					this->service_by_vehicle[v->index.base()] = index;
+					this->services.push_back(std::move(service));
+				};
+				if (list->GetNumVehicles() > 2) {
+					auto is_simple_cyclic = [&]() -> bool {
+						if (list->IsDispatchEnabled() || list->GetTimetableDurationIncomplete() == 0) return false;
+						for (const Order *o : list->Orders()) {
+							if (o->IsType(OT_CONDITIONAL) || o->IsType(OT_DECOUPLE) || o->IsType(OT_WAIT_COUPLE) ||
+									o->IsType(OT_GOTO_COUPLE) || o->IsType(OT_EXECUTE_SCHEDULE) || o->IsExternalTripOrder()) return false;
+							if (o->IsType(OT_GOTO_STATION) && IsFullLoadOrderLoadType(o->GetCargoLoadType(cargo))) return false;
+						}
+						return true;
+					};
+					if (is_simple_cyclic()) {
+						/* Simple cyclic timetable (metro, commuter rail, ships, aircraft):
+						 * all normal looping vehicles share the exact same stop sequence, so
+						 * each stop only needs the two nearest upstream vehicles. This avoids
+						 * forecasting surplus vehicles and avoids O(vehicles * stops) boarding
+						 * list bloat and pruning. */
+						struct CyclicVeh {
+							const Vehicle *v;
+							VehicleOrderID order;
+							bool loading;
+							uint32_t order_time;
+							int32_t lateness;
+							VehicleID id;
+						};
+						std::vector<CyclicVeh> cyclic;
+						std::vector<const Vehicle *> special;
+						for (const Vehicle *v = front; v; v = v->NextShared()) {
+							if (!v->IsPrimaryVehicle() || v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
+									(v->type == VehicleType::Road && !RoadVehicle::From(v)->IsBus())) continue;
+							const OrderList *home = v->IsExecutingSchedule() ? v->GetPrimaryOrderList() : nullptr;
+							const bool returns_home = home != nullptr && home != v->orders && home->GetNumOrders() != 0;
+							if (returns_home || v->IsInExternalTrip() || v->timetable_start != 0 ||
+									!v->fixed_service_number.empty() || v->service_number_suppressed) {
+								special.push_back(v);
+								continue;
+							}
+							cyclic.push_back({v, v->cur_real_order_index, v->current_order.IsAnyLoadingType(),
+									v->current_order_time, v->lateness_counter, v->index});
+						}
+						for (const Vehicle *v : special) expand_vehicle(v, 3);
+						if (cyclic.size() <= 2) {
+							for (const CyclicVeh &c : cyclic) expand_vehicle(c.v, 3);
+						} else {
+							/* Sort in forward cyclic progression: earlier order first; within the
+							 * same order, vehicles further behind come first so walking backward
+							 * from a target stop encounters the leading vehicles first. */
+							std::sort(cyclic.begin(), cyclic.end(), [](const CyclicVeh &a, const CyclicVeh &b) {
+								if (a.order != b.order) return a.order < b.order;
+								if (a.loading != b.loading) return a.loading < b.loading;
+								if (a.order_time != b.order_time) return a.order_time < b.order_time;
+								if (a.lateness != b.lateness) return a.lateness > b.lateness;
+								return a.id > b.id;
+							});
+							const size_t n = cyclic.size();
+							std::vector<std::vector<VehicleOrderID>> wanted_orders(n);
+							const VehicleOrderID num_orders = list->GetNumOrders();
+							for (VehicleOrderID k = 0; k < num_orders; ++k) {
+								const Order *o = list->GetOrderAt(k);
+								if (o == nullptr || !o->IsType(OT_GOTO_STATION) || o->GetCargoLoadType(cargo) == OrderLoadType::NoLoad) continue;
+								auto it = std::upper_bound(cyclic.begin(), cyclic.end(), k,
+										[](VehicleOrderID target, const CyclicVeh &c) { return target < c.order; });
+								size_t pos = it == cyclic.begin() ? n - 1 : static_cast<size_t>((it - cyclic.begin()) - 1);
+								for (size_t pick = 0; pick < 2; ++pick) {
+									wanted_orders[pos].push_back(k);
+									pos = (pos == 0 ? n - 1 : pos - 1);
+								}
+							}
+							for (size_t vi = 0; vi < n; ++vi) {
+								if (wanted_orders[vi].empty()) continue;
+								const Vehicle *v = cyclic[vi].v;
+								Service service = ForecastService(v, cargo, this->isolated, 2);
+								service.priced = _settings_game.linkgraph.passenger_through_fares;
+								if (service.calls.size() < 2) continue;
+								const size_t index = this->services.size();
+								const auto &wanted = wanted_orders[vi];
+								for (size_t i = 0; i + 1 < service.calls.size(); ++i) {
+									const Call &call = service.calls[i];
+									if (!call.board || call.visit != 0) continue;
+									if (std::ranges::find(wanted, call.order) == wanted.end()) continue;
+									const size_t bs = call.station.base();
+									if (bs >= this->boardings.size()) continue;
+									this->boardings[bs].push_back({index, i});
+									this->station_stale[bs] = true;
+								}
+								this->service_by_vehicle[v->index.base()] = index;
+								this->services.push_back(std::move(service));
+							}
+						}
+						continue;
+					}
+					/* For shared plans with multiple vehicles, forecasting dozens of vehicles
+					 * queued on the same order segment produces redundant calls that are
+					 * immediately discarded by the two-per-service-number station cap. */
+					size_t distinct_dispatch_routes = 1;
+					if (list->IsDispatchEnabled()) {
+						std::set<uint32_t> route_ids;
+						for (const DispatchSchedule &ds : list->GetScheduledDispatchScheduleSet()) {
+							for (const DispatchSlot &slot : ds.GetScheduledDispatch()) route_ids.insert(slot.route_id);
+						}
+						distinct_dispatch_routes = std::max<size_t>(1, route_ids.size());
+					}
+					const size_t keep_per_order = std::max<size_t>(2, distinct_dispatch_routes * 2);
+					struct SharedCandidate {
+						const Vehicle *v;
+						bool loading;
+						bool has_timetable_start;
+						int64_t timetable_start;
+						uint32_t order_time;
+						int32_t lateness;
+						VehicleID id;
+					};
+					std::map<std::tuple<VehicleOrderID, bool, uint8_t, std::string_view, std::string>, std::vector<SharedCandidate>> by_order;
+					std::vector<const Vehicle *> external_vehicles;
+					size_t active_looping = 0;
+					for (const Vehicle *v = front; v; v = v->NextShared()) {
+						if (!v->IsPrimaryVehicle() || v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
+								(v->type == VehicleType::Road && !RoadVehicle::From(v)->IsBus())) continue;
+						if (v->IsInExternalTrip()) {
+							external_vehicles.push_back(v);
+							continue;
+						}
+						const OrderList *home = v->IsExecutingSchedule() ? v->GetPrimaryOrderList() : nullptr;
+						const bool returns_home = home != nullptr && home != v->orders && home->GetNumOrders() != 0;
+						if (!returns_home) ++active_looping;
+						const uint8_t decouple_part = v->type == VehicleType::Train ? Train::From(v)->decouple_part : 0;
+						std::string dispatch_num = v->GetActiveDispatchServiceNumber();
+						by_order[{v->cur_real_order_index, returns_home, decouple_part, std::string_view(v->fixed_service_number), std::move(dispatch_num)}].push_back(
+								{v, v->current_order.IsAnyLoadingType(), v->timetable_start != 0, v->timetable_start.base(), v->current_order_time, v->lateness_counter, v->index});
+					}
+					/* When enough looping vehicles share this plan, each vehicle only needs
+					 * two circuits (visit 0 boarding + full alighting) because later visits
+					 * are superseded by the other shared vehicles. */
+					const uint shared_circuits = active_looping >= keep_per_order + 1 ? 2 : 3;
+					for (const Vehicle *v : external_vehicles) expand_vehicle(v, 3);
+					for (auto &[key, candidates] : by_order) {
+						if (candidates.size() > keep_per_order) {
+							std::partial_sort(candidates.begin(), candidates.begin() + keep_per_order, candidates.end(),
+									[](const SharedCandidate &a, const SharedCandidate &b) {
+										if (a.loading != b.loading) return a.loading > b.loading;
+										if (a.has_timetable_start != b.has_timetable_start) return a.has_timetable_start < b.has_timetable_start;
+										if (a.has_timetable_start && a.timetable_start != b.timetable_start) return a.timetable_start < b.timetable_start;
+										if (a.order_time != b.order_time) return a.order_time > b.order_time;
+										if (a.lateness != b.lateness) return a.lateness < b.lateness;
+										return a.id < b.id;
+									});
+							candidates.resize(keep_per_order);
+						}
+						const uint circuits = std::get<1>(key) ? 3 : shared_circuits;
+						for (const SharedCandidate &c : candidates) expand_vehicle(c.v, circuits);
+					}
+				} else {
+					for (const Vehicle *v = front; v; v = v->NextShared()) {
+						if (!v->IsPrimaryVehicle() || (v->type == VehicleType::Road && !RoadVehicle::From(v)->IsBus())) continue;
+						expand_vehicle(v, 3);
+					}
 				}
-			}
-			this->services.push_back(std::move(service));
-		}
 	}
 	this->indexed_stations[si] = true;
 	this->station_mask[si] = this->mask_version;
@@ -1264,53 +1476,70 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 	this->station_stale[si] = false;
 	/* Two departures can never exceed the two-per-service-number cap. */
 	if (options.size() <= 2) return options;
-	using Key = std::tuple<OrderListID, VehicleOrderID, std::string_view>;
-	std::map<Key, std::vector<std::pair<int64_t, size_t>>> departures;
-	std::vector<bool> keep(options.size(), true);
-	std::map<std::tuple<OrderListID, VehicleOrderID, int, int64_t>, size_t> exclusive;
-	bool dropped = false;
-	for (size_t i = 0; i < options.size(); ++i) {
-		const auto &option = options[i];
-		const Service &service = this->services[option.service];
-		const auto &call = service.calls[option.call];
-		const Vehicle *v = Vehicle::Get(service.train);
-		/* The forecast is a snapshot of this tick. A vehicle removed since then
-		 * can even have its id reused by a unit that carries no orders, so the
-		 * entry has to be revalidated before anything dereferences it. */
-		if (v == nullptr || v->orders == nullptr) {
-			keep[i] = false;
-			dropped = true;
-			continue;
-		}
-		/* Scheduled departures are capped per service number. Buses are sold on
-		 * arrival instead, so their calls are never collapsed here. */
-		if (!call.timed || v->type == VehicleType::Road ||
-				(v->orders->GetTimetableDurationIncomplete() == 0 && !v->vehicle_flags.Test(VehicleFlag::ScheduledDispatch))) continue;
-		if (call.exclusive_slot_tick >= 0 && v->orders->GetNumVehicles() > 1) {
-			auto [it, inserted] = exclusive.try_emplace({call.schedule, call.order, call.dispatch_schedule, call.exclusive_slot_tick}, i);
-			if (!inserted) {
-				const BoardingCall &other = options[it->second];
-				const Service &other_service = this->services[other.service];
-				const Call &other_call = other_service.calls[other.call];
-				if (std::tie(call.slot_ready, service.train, call.section) <
-						std::tie(other_call.slot_ready, other_service.train, other_call.section)) {
-					keep[it->second] = false;
-					it->second = i;
-				} else {
-					keep[i] = false;
+		using Key = std::tuple<OrderListID, VehicleOrderID, std::string_view>;
+		std::map<Key, std::vector<std::pair<int64_t, size_t>>> departures;
+		using UnscheduledKey = std::tuple<OrderListID, VehicleOrderID, std::string_view, bool, bool>;
+		using UnscheduledRank = std::tuple<bool, uint8_t, int64_t, VehicleID, size_t>;
+		std::map<UnscheduledKey, std::vector<UnscheduledRank>> unscheduled;
+		std::vector<bool> keep(options.size(), true);
+		std::map<std::tuple<OrderListID, VehicleOrderID, int, int64_t>, size_t> exclusive;
+		bool dropped = false;
+		for (size_t i = 0; i < options.size(); ++i) {
+			const auto &option = options[i];
+			const Service &service = this->services[option.service];
+			const auto &call = service.calls[option.call];
+			const Vehicle *v = Vehicle::Get(service.train);
+			/* The forecast is a snapshot of this tick. A vehicle removed since then
+			 * can even have its id reused by a unit that carries no orders, so the
+			 * entry has to be revalidated before anything dereferences it. */
+			if (v == nullptr || v->orders == nullptr) {
+				keep[i] = false;
+				dropped = true;
+				continue;
+			}
+			/* Buses and untimed shared vehicles are also capped to at most two calls
+			 * per (plan, order, number, timed) so high-frequency fleets do not bloat
+			 * station boarding lists. */
+			if (!call.timed || v->type == VehicleType::Road ||
+					(v->orders->GetTimetableDurationIncomplete() == 0 && !v->vehicle_flags.Test(VehicleFlag::ScheduledDispatch))) {
+				const std::string_view number = v->type == VehicleType::Road ? std::string_view{} : std::string_view(call.number);
+				const OrderList *home = v->IsExecutingSchedule() ? v->GetPrimaryOrderList() : nullptr;
+				const bool returns_home = home != nullptr && home != v->orders && home->GetNumOrders() != 0;
+				unscheduled[{call.schedule, call.order, number, call.timed, returns_home}].emplace_back(
+						!call.boarding_now, call.visit, call.departure, service.train, i);
+				continue;
+			}
+			if (call.exclusive_slot_tick >= 0 && v->orders->GetNumVehicles() > 1) {
+				auto [it, inserted] = exclusive.try_emplace({call.schedule, call.order, call.dispatch_schedule, call.exclusive_slot_tick}, i);
+				if (!inserted) {
+					const BoardingCall &other = options[it->second];
+					const Service &other_service = this->services[other.service];
+					const Call &other_call = other_service.calls[other.call];
+					if (std::tie(call.slot_ready, service.train, call.section) <
+							std::tie(other_call.slot_ready, other_service.train, other_call.section)) {
+						keep[it->second] = false;
+						it->second = i;
+					} else {
+						keep[i] = false;
+					}
 				}
 			}
+			/* The key references the service's own number, which outlives this pass. */
+			departures[{call.schedule, call.order, std::string_view(call.number)}].emplace_back(call.departure, i);
 		}
-		/* The key references the service's own number, which outlives this pass. */
-		departures[{call.schedule, call.order, std::string_view(call.number)}].emplace_back(call.departure, i);
-	}
-	for (auto &[key, calls] : departures) {
-		std::erase_if(calls, [&](const auto &entry) { return !keep[entry.second]; });
-		if (calls.size() <= 2) continue;
-		std::partial_sort(calls.begin(), calls.begin() + 2, calls.end());
-		for (auto it = calls.begin() + 2; it != calls.end(); ++it) keep[it->second] = false;
-		dropped = true;
-	}
+		for (auto &[key, calls] : departures) {
+			std::erase_if(calls, [&](const auto &entry) { return !keep[entry.second]; });
+			if (calls.size() <= 2) continue;
+			std::partial_sort(calls.begin(), calls.begin() + 2, calls.end());
+			for (auto it = calls.begin() + 2; it != calls.end(); ++it) keep[it->second] = false;
+			dropped = true;
+		}
+		for (auto &[key, calls] : unscheduled) {
+			if (calls.size() <= 2) continue;
+			std::partial_sort(calls.begin(), calls.begin() + 2, calls.end());
+			for (auto it = calls.begin() + 2; it != calls.end(); ++it) keep[std::get<4>(*it)] = false;
+			dropped = true;
+		}
 	if (!dropped) return options;
 	size_t result = 0;
 	for (size_t i = 0; i < options.size(); ++i) {
@@ -1339,7 +1568,7 @@ uint64_t PassengerServices::RouteLength(size_t route) const
 			total += leg.total_distance;
 			break;
 		}
-		total += this->timetable->distances.Between(*leg.board, *leg.end_call);
+		total += PassengerServices::_route_distances.Between(*leg.board, *leg.end_call);
 		i = leg.previous;
 	}
 	this->ride_sections[route - 1].total_distance = total;
@@ -1379,6 +1608,8 @@ void PassengerServices::ClearTickTimetable(bool clear_misses)
 	}
 	_tick_timetable.reset();
 	_tick_timetable_tick = UINT64_MAX;
+	_route_distances.Clear();
+	PassengerSeatInventory::ClearTick();
 	auto reset_plan_stops = [](PassengerPlanStops &cache) {
 		cache.tick = UINT64_MAX;
 		cache.order_pools = 0;
@@ -1569,32 +1800,72 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 		 * Both forecasts are offsets from the same simulation tick. */
 		const int64_t ticks_per_minute = std::max<uint16_t>(1, _settings_game.game_time.ticks_per_minute);
 		const int64_t minimum_connection = 10 * ticks_per_minute;
-		/* Keep the fastest two distinct first legs per ride count. The runner-up
-		 * is used by the station tooltip. A shorter forecast with more changes
-		 * must reach the final comparison even when a direct train exists. */
-		struct Options {
-			std::array<Connection, 2> timed{};
-			Connection untimed{};
-			std::vector<Connection> offers;
-			std::vector<Connection> nearby_transfers;
-			std::unique_ptr<std::array<Connection, 2>> ordinary;
-		};
-		const size_t count = this->timetable->stations;
-		/* Record the first ride of every station this search reaches. Later
-		 * interchange probes for this origin read the list instead of searching. */
-		OneRide *one = nullptr;
-		if (!interchange_only) {
-			one = &this->one_ride[from];
-			if (one->legs.size() != count) one->legs.assign(count, Connection{});
-		}
-		std::vector<std::vector<std::pair<uint, Options>>> options(count);
-		/* Timed transfers that differ by only a few minutes can compete on mileage. */
-		auto close_arrival = [&](int64_t earliest) { return earliest + std::max(3 * ticks_per_minute, earliest / 20); };
-		auto record = [&](StationID station, const Connection &c, const RideSection &ride, bool priced) {
-			/* Most candidates arrive in ride-count order. An earlier feeder retained at
-			 * an interchange can also be revisited during a later round. */
-			auto &rounds = options[station.base()];
-			if (rounds.empty() || rounds.back().first < c.rides) rounds.emplace_back(c.rides, Options{});
+			/* Keep the fastest two distinct first legs per ride count. The runner-up
+			 * is used by the station tooltip. A shorter forecast with more changes
+			 * must reach the final comparison even when a direct train exists. */
+			struct Options {
+				std::array<Connection, 2> timed{};
+				Connection untimed{};
+				std::vector<Connection> offers;
+				std::vector<Connection> nearby_transfers;
+				std::unique_ptr<std::array<Connection, 2>> ordinary;
+			};
+			struct Label {
+				VehicleID last = VehicleID::Invalid();
+				int64_t time = -1;
+				VehicleID first = VehicleID::Invalid();
+				const Call *board = nullptr;
+				StationID alight = StationID::Invalid();
+				uint stops = 0, rides = 0;
+				size_t route = 0;
+				uint32_t bus_margin = 0;
+				bool priced = false;
+			};
+			using Arrivals = std::array<Label, 2>;
+			struct SearchScratch {
+				std::vector<std::vector<std::pair<uint, Options>>> options;
+				std::vector<Arrivals> arrivals;
+				std::vector<uint8_t> queued;
+				std::vector<std::pair<StationID, Arrivals>> frontier;
+				std::vector<StationID> next;
+				std::vector<size_t> touched_options;
+				std::vector<size_t> touched_arrivals;
+			};
+			static SearchScratch shared_scratch;
+			SearchScratch local_scratch;
+			SearchScratch &scratch = this->isolated ? local_scratch : shared_scratch;
+			const size_t count = this->timetable->stations;
+			if (scratch.options.size() < count) scratch.options.resize(count);
+			if (!interchange_only) {
+				if (scratch.arrivals.size() < count) scratch.arrivals.resize(count);
+				if (scratch.queued.size() < count) scratch.queued.resize(count, 0);
+			}
+			scratch.touched_options.clear();
+			scratch.touched_arrivals.clear();
+			scratch.frontier.clear();
+			scratch.next.clear();
+			auto &options = scratch.options;
+			auto &arrivals = scratch.arrivals;
+			auto &queued = scratch.queued;
+			auto &frontier = scratch.frontier;
+			auto &next = scratch.next;
+			auto &touched_options = scratch.touched_options;
+			auto &touched_arrivals = scratch.touched_arrivals;
+			/* Record the first ride of every station this search reaches. Later
+			 * interchange probes for this origin read the list instead of searching. */
+			OneRide *one = nullptr;
+			if (!interchange_only) {
+				one = &this->one_ride[from];
+				if (one->legs.size() != count) one->legs.assign(count, Connection{});
+			}
+			/* Timed transfers that differ by only a few minutes can compete on mileage. */
+			auto close_arrival = [&](int64_t earliest) { return earliest + std::max(3 * ticks_per_minute, earliest / 20); };
+			auto record = [&](StationID station, const Connection &c, const RideSection &ride, bool priced) {
+				/* Most candidates arrive in ride-count order. An earlier feeder retained at
+				 * an interchange can also be revisited during a later round. */
+				auto &rounds = options[station.base()];
+				if (rounds.empty()) touched_options.push_back(station.base());
+				if (rounds.empty() || rounds.back().first < c.rides) rounds.emplace_back(c.rides, Options{});
 			auto tier = std::prev(rounds.end());
 			if (tier->first != c.rides) {
 				tier = std::lower_bound(rounds.begin(), tier, c.rides, [](const auto &entry, uint n) { return entry.first < n; });
@@ -1653,27 +1924,12 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 			if (pair[1].board && time_rank(pair[1]) < time_rank(pair[0])) std::swap(pair[0], pair[1]);
 			return true;
 		};
-		struct Label {
-			VehicleID last = VehicleID::Invalid();
-			int64_t time = -1;
-			VehicleID first = VehicleID::Invalid();
-			const Call *board = nullptr;
-			StationID alight = StationID::Invalid();
-			uint stops = 0, rides = 0;
-			size_t route = 0;
-			uint32_t bus_margin = 0;
-			bool priced = false;
-		};
-		auto improves = [](int64_t time, int64_t old) { return time >= 0 && (old < 0 || time < old); };
-		using Arrivals = std::array<Label, 2>;
-		/* A search for the first interchange stops after one vehicle. It has
-		 * no next round to seed, even at a station with thousands of buyers. */
-		std::vector<Arrivals> arrivals(interchange_only ? 0 : count);
-		std::vector<bool> queued(interchange_only ? 0 : count);
-		std::vector<std::pair<StationID, Arrivals>> frontier{{from, {}}};
-		std::vector<StationID> next;
-		/* A journey cannot spend more rides than the budget the reach mask was
-		 * built for. Without an exact mask the frontier is left unbounded. */
+			auto improves = [](int64_t time, int64_t old) { return time >= 0 && (old < 0 || time < old); };
+			/* A search for the first interchange stops after one vehicle. It has
+			 * no next round to seed, even at a station with thousands of buyers. */
+			frontier.emplace_back(from, Arrivals{});
+			/* A journey cannot spend more rides than the budget the reach mask was
+			 * built for. Without an exact mask the frontier is left unbounded. */
 		const uint max_rides = reach != nullptr ? MAX_PASSENGER_RIDES : UINT_MAX;
 		for (uint rides = 1; !frontier.empty(); ++rides) {
 			if (rides > max_rides) break;
@@ -1779,23 +2035,25 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 									}
 								}
 							}
-							if (!interchange_only) {
-								auto &pair = arrivals[stop.station.base()];
-								auto &slot = pair[0].last == service.train || pair[0].board == nullptr ? pair[0] : pair[1];
-								if (slot.board == nullptr || improves(time, slot.time)) {
-									retain_section = true;
-									slot = label;
-									if (pair[1].board != nullptr && improves(pair[1].time, pair[0].time)) std::swap(pair[0], pair[1]);
-									if (!queued[stop.station.base()]) {
-										const size_t to_station = stop.station.base();
-										const uint16_t left = (reach != nullptr && to_station < reach->size()) ? (*reach)[to_station] : UINT16_MAX;
-										if (max_rides == UINT_MAX || left <= max_rides - rides) {
-											queued[to_station] = true;
-											next.push_back(stop.station);
+								if (!interchange_only) {
+									const size_t to_station = stop.station.base();
+									auto &pair = arrivals[to_station];
+									const bool was_empty = pair[0].board == nullptr && pair[1].board == nullptr;
+									auto &slot = pair[0].last == service.train || pair[0].board == nullptr ? pair[0] : pair[1];
+									if (slot.board == nullptr || improves(time, slot.time)) {
+										if (was_empty) touched_arrivals.push_back(to_station);
+										retain_section = true;
+										slot = label;
+										if (pair[1].board != nullptr && improves(pair[1].time, pair[0].time)) std::swap(pair[0], pair[1]);
+										if (!queued[to_station]) {
+											const uint16_t left = (reach != nullptr && to_station < reach->size()) ? (*reach)[to_station] : UINT16_MAX;
+											if (max_rides == UINT_MAX || left <= max_rides - rides) {
+												queued[to_station] = 1;
+												next.push_back(stop.station);
+											}
 										}
 									}
 								}
-							}
 							if (retain_section) this->ride_sections.push_back(ride);
 							if (one != nullptr && rides == 1 && retain_section && stop.station.base() < one->legs.size() &&
 									one->legs[stop.station.base()].board == nullptr) {
@@ -1808,16 +2066,17 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 			}
 			if (interchange_only) break;
 			frontier.clear();
-			for (StationID station : next) {
-				frontier.emplace_back(station, arrivals[station.base()]);
-				queued[station.base()] = false;
+				for (StationID station : next) {
+					frontier.emplace_back(station, arrivals[station.base()]);
+					queued[station.base()] = 0;
+				}
+				next.clear();
 			}
-			next.clear();
-		}
-		for (size_t i = 0; i < options.size(); ++i) {
-			const auto &by_rides = options[i];
-			if (by_rides.empty()) continue;
-			const StationID station{static_cast<uint16_t>(i)};
+			for (size_t idx : touched_arrivals) arrivals[idx] = Arrivals{};
+			destinations.reserve(touched_options.size());
+			for (size_t i : touched_options) {
+				auto &by_rides = options[i];
+				const StationID station{static_cast<uint16_t>(i)};
 			int64_t fastest = INT64_MAX;
 			const Connection *quickest = nullptr;
 			for (const auto &[rides, choices] : by_rides) {
@@ -1843,7 +2102,7 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 			if (!best) continue;
 			const int64_t earliest_in_tier = best->arrival;
 			const int64_t close_limit = std::min(arrival_limit(best->rides), close_arrival(earliest_in_tier));
-			auto &destination = destinations[station];
+				auto &destination = destinations[station.base()];
 			destination.close_limit = close_limit;
 			if (best->rides > 1) {
 				for (auto &[rides, choices] : options[i]) {
@@ -1891,10 +2150,11 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 							other.arrival < destination.other_arrival)) destination.other_arrival = other.arrival;
 				}
 			}
-			selected.alternative_arrival = first_leg(selected) == destination.fastest_leg ? destination.other_arrival : fastest;
+				selected.alternative_arrival = first_leg(selected) == destination.fastest_leg ? destination.other_arrival : fastest;
+			}
+			for (size_t i : touched_options) options[i].clear();
 		}
-	}
-	auto result = destinations.find(to);
+		auto result = destinations.find(to.base());
 	if (result == destinations.end()) {
 		cache->second.resolved[resolved_key] = nullptr;
 		return nullptr;
@@ -2015,7 +2275,7 @@ PassengerJourney PassengerServices::Choose(StationID from, StationID to, std::st
 			connection->alternative_arrival, connection->board->order, connection->board->visit, connection->quoted_fare, {}};
 	const RideSection &last = this->ride_sections[connection->route - 1];
 	if (!held && !interchange_only && last.priced) best.quoted_fare = this->Quote(last, from, to, &best.quoted_shares, &best.quoted_distance, &best.quoted_pending);
-	if (hint && best.arrival >= 0 && connection->rides >= 1 && connection->rides <= 2) {
+	if (hint && best.arrival >= 0 && connection->rides >= 1 && connection->rides <= 4) {
 		hint->destination = to;
 		hint->tick = _scaled_tick_counter;
 		hint->legs = connection->rides;
@@ -2064,6 +2324,11 @@ PassengerJourney PassengerServices::Choose(StationID from, StationID to, std::st
 
 const PassengerServices::Service &PassengerServices::ReplayCache::GetService(const Vehicle &v, bool refresh)
 {
+	if (!refresh && _tick_timetable != nullptr && _tick_timetable_tick == static_cast<uint64_t>(_state_ticks.base())) {
+		if (auto hit = _tick_timetable->service_by_vehicle.find(v.index.base()); hit != _tick_timetable->service_by_vehicle.end()) {
+			return _tick_timetable->services[hit->second];
+		}
+	}
 	auto [it, fresh] = this->services.try_emplace(v.index);
 	if (fresh || refresh) it->second = ForecastService(&v, GetCargoTypeByLabel(CT_PASSENGERS));
 	return it->second;
@@ -2118,13 +2383,13 @@ bool PassengerServices::ReplayCache::CanSellSharedDeparture(const Vehicle &vehic
 
 /** Replay only the proposed calls. Recompute times, direction, transfer margin,
  * public number and availability from live vehicles before selling any seats. */
-PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint &hint, StationID from, PassengerSeatInventory &seats, std::string &number, bool station_sale)
+PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint &hint, StationID from, PassengerSeatInventory &seats, std::string &number, bool station_sale, bool held)
 {
 	PassengerJourney first;
 	int64_t ready = 0;
 	const StationID origin = from;
 	ItineraryFare fare{};
-	const bool priced = _settings_game.linkgraph.passenger_through_fares;
+	const bool priced = !held && _settings_game.linkgraph.passenger_through_fares;
 	for (uint leg = 0; leg < hint.legs; ++leg) {
 		const Vehicle *v = Vehicle::GetIfValid(hint.vehicle[leg]);
 		if (!v || !v->orders || v->orders->index != hint.schedule[leg] || v->cur_real_order_index != hint.cursor[leg] ||
@@ -2158,7 +2423,7 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 		const int64_t wait = board->boarding_now ? 0 : std::max<int64_t>(0, ready + board->headway / 2 - board->departure);
 		first.arrival = end->arrival + wait;
 		if (priced) {
-			const auto length = this->distances.Between(*board, *end);
+				const auto length = PassengerServices::_route_distances.Between(*board, *end);
 			if (length > UINT32_MAX - first.quoted_distance) return {};
 			const bool timetabled = end->untimed_travel_steps == board->untimed_travel_steps && end->travel_time_cum > board->travel_time_cum;
 			const bool measured = end->unmeasured_travel_steps == board->unmeasured_travel_steps && end->travel_time_cum > board->travel_time_cum;
@@ -2268,10 +2533,10 @@ const PassengerTicket &PassengerBoarding::TicketFor(StationID stop, bool interch
 		}
 		auto &routes = Station::Get(this->station)->passenger_routes;
 		PassengerJourney choice;
-		if (!interchange && !held) {
+		if (!interchange) {
 			auto found = routes.find(stop);
 			if (found != routes.end() && _scaled_tick_counter - found->second.tick < 512) {
-				choice = this->replays.Choose(found->second, this->station, this->inventory, ticket.number, this->station_sale);
+				choice = this->replays.Choose(found->second, this->station, this->inventory, ticket.number, this->station_sale, held);
 			}
 		}
 		if (choice.train == VehicleID::Invalid()) {
@@ -2282,11 +2547,13 @@ const PassengerTicket &PassengerBoarding::TicketFor(StationID stop, bool interch
 				planner = &*this->limited;
 			}
 			PassengerRouteHint hint{};
-			choice = planner->Choose(this->station, stop, &ticket.number, interchange, interchange || held ? nullptr : &hint, held);
-			if (!interchange && !held) {
-				routes.erase(stop);
-				if (hint.legs != 0 && routes.size() >= 128) std::erase_if(routes, [](const auto &r) { return _scaled_tick_counter - r.second.tick >= 512; });
-				if (hint.legs != 0 && routes.size() < 128) routes.emplace(stop, hint);
+			choice = planner->Choose(this->station, stop, &ticket.number, interchange, interchange ? nullptr : &hint, held);
+			if (!interchange) {
+				if (!held || routes.find(stop) == routes.end()) {
+					routes.erase(stop);
+					if (hint.legs != 0 && routes.size() >= 256) std::erase_if(routes, [](const auto &r) { return _scaled_tick_counter - r.second.tick >= 512; });
+					if (hint.legs != 0 && routes.size() < 256) routes.emplace(stop, hint);
+				}
 			}
 			if (planner != &*this->services && choice.train == VehicleID::Invalid()) ticket.rebooking = PassengerRebooking::Full;
 		}
@@ -2601,7 +2868,9 @@ CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_onl
 		PassengerTicket pending;
 		pending.number = packet.ticket.number;
 		pending.rebooking = closed ? PassengerRebooking::Departed : PassengerRebooking::ServiceChanged;
+		this->inventory.SetSuppressInvalidation(true);
 		packet.SetPassengerTicket(std::move(pending));
+		this->inventory.SetSuppressInvalidation(false);
 	}
 	if (review_only) return nullptr;
 	const PassengerTicket *replacement = &this->NextLeg(packet);
@@ -2632,11 +2901,12 @@ CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_onl
 		}
 		rest->ticket.rebooking = PassengerRebooking::Full;
 	}
-	this->inventory.Use(t.train, t.call, t.visit, t.alight, packet.Count());
+	this->inventory.Use(t.train, t.call, t.visit, t.alight, packet.Count(), packet.index);
+	this->inventory.SetSuppressInvalidation(true);
 	packet.SetPassengerTicket(t);
+	this->inventory.SetSuppressInvalidation(false);
 	packet.ticket.reviewed = true;
 	packet.LockThroughFare(*Station::Get(this->station));
-	packet.ticket.issued = this->inventory.NextIssue(t.train);
 	if (room == packet.Count()) this->InvalidateSeatChoices();
 	return rest;
 }

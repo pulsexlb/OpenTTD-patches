@@ -806,9 +806,9 @@ struct PassengerRouteHint {
 	StationID destination;
 	uint64_t tick;
 	uint8_t legs;
-	VehicleID vehicle[2];
-	OrderListID schedule[2];
-	VehicleOrderID cursor[2], board[2], leave[2];
+	VehicleID vehicle[4];
+	OrderListID schedule[4];
+	VehicleOrderID cursor[4], board[4], leave[4];
 };
 
 /** A sale found nothing to sell towards one destination. The answer stands while the

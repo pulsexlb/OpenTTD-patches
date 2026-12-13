@@ -1646,10 +1646,10 @@ void StateGameLoop()
 			Game::GameLoop();
 		}
 #endif
-		/* Requests made by production and scripts this tick are sold now, so no
-		 * pending sale is left behind when the map is sent to a joining client. */
-		SellRequestedPassengerTickets();
-		UpdateLandscapingLimits();
+			/* Requests made by production and scripts this tick are sold now, so no
+			 * pending sale is left behind when the map is sent to a joining client. */
+			SellRequestedPassengerTickets();
+			UpdateLandscapingLimits();
 
 		CallWindowGameTickEvent();
 		NewsLoop();
