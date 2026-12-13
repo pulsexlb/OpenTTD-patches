@@ -199,6 +199,14 @@ uint PassengerFareDistanceXY(uint x1, uint y1, uint x2, uint y2, uint external1,
 	return static_cast<uint>(std::abs(int64_t(x1) - int64_t(x2)) + std::abs(int64_t(y1) - int64_t(y2))) + external1 + external2;
 }
 
+/** A depot visit that does not interrupt a passenger ride. */
+bool IsPassengerThroughDepot(const Order &order, bool depot_stops_train)
+{
+	return order.IsType(OT_GOTO_DEPOT) && !order.IsExternalTripOrder() && !depot_stops_train && !order.IsRefit() &&
+			!order.GetDepotOrderType().Test(OrderDepotTypeFlag::Service) &&
+			(order.GetDepotActionType() & (ODATFB_HALT | ODATFB_SELL | ODATFB_UNBUNCH)) == 0;
+}
+
 PassengerForecastStep CapturePassengerForecastStep(const Order &order, CargoType cargo, uint ticks_per_minute, bool depot_stops_train)
 {
 	PassengerForecastStep step;
@@ -235,9 +243,7 @@ PassengerForecastStep CapturePassengerForecastStep(const Order &order, CargoType
 	if (step.external || order.IsType(OT_GOTO_STATION) || order.IsType(OT_GOTO_WAYPOINT)) {
 		step.action = Action::Move;
 		step.station = PassengerStop(order);
-	} else if (order.IsType(OT_GOTO_DEPOT) && !depot_stops_train && !order.IsRefit() &&
-			!order.GetDepotOrderType().Test(OrderDepotTypeFlag::Service) &&
-			(order.GetDepotActionType() & (ODATFB_HALT | ODATFB_SELL | ODATFB_UNBUNCH)) == 0) {
+	} else if (IsPassengerThroughDepot(order, depot_stops_train)) {
 		/* An ordinary depot unloads nothing; missing times only make the arrival uncertain. */
 		step.action = Action::Move;
 	} else {

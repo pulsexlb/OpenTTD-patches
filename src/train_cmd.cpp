@@ -15629,6 +15629,67 @@ static bool StayInBuriedWorkshop(Train &train, bool mode)
 	return false;
 }
 
+/** Keep early requests on a single straight approach. Do not extend from a
+ * junction, platform, curve or across another signal's authority. */
+static bool HasPlainTunnelApproach(const Train *front, TileIndex entrance, Trackdir td)
+{
+	if (front->GetVehicleTrackdir() != td) return false;
+	const TrackBits straight = TrackToTrackBits(TrackdirToTrack(td));
+	TileIndex tile = front->tile;
+	const uint distance = DistanceManhattan(tile, entrance);
+	if (distance == 0 || distance > GetTunnelBridgeSignalSimulationSpacing(entrance)) return false;
+	for (uint i = 0; i < distance; ++i) {
+		if (!IsPlainRailTile(tile) || GetTrackBits(tile) != straight || HasSignals(tile)) return false;
+		tile = TileAddByDiagDir(tile, TrackdirToExitdir(td));
+	}
+	return tile == entrance;
+}
+
+/** Only advance a surface approach if a full, unbranched block separates
+ * the exit from any conflicting route. Never look past a station or junction. */
+static bool HasPlainTunnelExitBlock(TileIndex exit, uint spacing)
+{
+	const Trackdir td = GetTunnelBridgeExitTrackdir(exit);
+	const TrackBits straight = TrackToTrackBits(TrackdirToTrack(td));
+	TileIndex tile = exit;
+	for (uint i = 0; i < spacing; ++i) {
+		tile = TileAddByDiagDir(tile, TrackdirToExitdir(td));
+		if (!IsPlainRailTile(tile) || GetTrackBits(tile) != straight) return false;
+		if (HasSignals(tile)) {
+			return HasSignalOnTrackdir(tile, td) && !HasSignalOnTrackdir(tile, ReverseTrackdir(td)) &&
+					!IsRestrictedSignal(tile) && IsPbsSignal(GetSignalType(tile, TrackdirToTrack(td)));
+		}
+	}
+	return false;
+}
+
+/** A failed attempt at a busy short tunnel can defer the next request until
+ * the entrance itself. Retry through the normal PBS path when the span clears. */
+static bool ShouldRetryStructureExit(const Train *consist, const Train *front, const TrainReservationLookAhead &ahead)
+{
+	const TileIndex tile = ahead.reservation_end_tile;
+	const Trackdir td = ahead.reservation_end_trackdir;
+	if (!IsTunnelBridgeSignalSimulationEntranceTile(tile) || !IsValidTrackdir(td) || !TrackdirEntersTunnelBridge(tile, td)) return false;
+	if (IsBridgeTile(tile)) return true;
+	if (_settings_game.vehicle.realistic_braking_aspect_limited != TRBALM_OFF ||
+			(front->track & TRACK_BIT_WORMHOLE) || IsTrainOnBuriedRail(front)) return false;
+
+	const TileIndex exit = GetOtherTunnelBridgeEnd(tile);
+	if (GetTunnelBridgeLength(tile, exit) >= GetTunnelBridgeSignalSimulationSpacing(tile)) return false;
+	if (IsTrainOnBuriedRail(consist->GetMovingBack())) return true;
+
+	/* The entrance must belong to this train. Leave restricted approaches,
+	 * occupied spans and any existing exit reservation to their normal schedule. */
+	return IsTunnelBridgeSignalSimulationEntranceOnly(tile) && IsTunnelBridgeSignalSimulationExitOnly(exit) &&
+			!IsTunnelBridgeRestrictedSignal(tile) && !IsTunnelBridgeRestrictedSignal(exit) &&
+			GetTunnelBridgeEntranceSignalState(tile) == SignalState::Green &&
+			HasAcrossTunnelBridgeReservation(tile) && !HasAcrossTunnelBridgeReservation(exit) &&
+			HasPlainTunnelApproach(front, tile, td) &&
+			HasPlainTunnelExitBlock(exit, GetTunnelBridgeSignalSimulationSpacing(tile)) &&
+			TunnelBridgeIsFree(tile, exit, nullptr, TBIFM_ACROSS_ONLY).Succeeded() &&
+			GetTrainForReservation(tile, TrackdirToTrack(td)) == consist;
+}
+
 static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_tick, bool &interrupted)
 {
 	if (consist->wait_couple_acquired_slot != TraceRestrictSlotID::Invalid() &&
@@ -16004,14 +16065,6 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		 * the regular long-reserve path still checks signals and occupancy. */
 		const auto *ahead = consist->lookahead.get();
 		const Train *front = consist->GetMovingFront();
-		/* The simulated bridge can be clear while its exit track is still
-		 * unreserved. Its next signal sighting may be too close to that stop
-		 * boundary, especially when there are no intermediate signals. */
-		const bool bridge_exit_pending = ahead != nullptr &&
-				IsBridgeTile(ahead->reservation_end_tile) &&
-				IsTunnelBridgeSignalSimulationEntranceTile(ahead->reservation_end_tile) &&
-				IsValidTrackdir(ahead->reservation_end_trackdir) &&
-				TrackdirEntersTunnelBridge(ahead->reservation_end_tile, ahead->reservation_end_trackdir);
 		/* On an unsignalled bridge the nose uses the wormhole track bit even
 		 * after the native reservation has reached rail beyond the far ramp.
 		 * Retry at that rail on the normal schedule while both ramps are held. */
@@ -16022,7 +16075,8 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		if (consist->UsingRealisticBraking() && consist->cur_speed > 0 && ahead != nullptr &&
 				!ahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd) &&
 				!front->vehstatus.Test(VehState::Hidden) &&
-				(bridge_exit_pending || (ahead->next_extend_position <= ahead->current_position && (!(front->track & TRACK_BIT_WORMHOLE) || beyond_bridge))) &&
+				((ahead->next_extend_position <= ahead->current_position && (!(front->track & TRACK_BIT_WORMHOLE) || beyond_bridge)) ||
+						ShouldRetryStructureExit(consist, front, *ahead)) &&
 				!HasReservationBrakingRoom(consist, ReservationRetryMargin(consist))) {
 			TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
 		}

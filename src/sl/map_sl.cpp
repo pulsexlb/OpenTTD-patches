@@ -15,7 +15,10 @@
 #include "../fios.h"
 #include "../load_check.h"
 #include "../debug.h"
+#include "../scope.h"
+#include "../worker_thread.h"
 #include <array>
+#include <latch>
 
 #include "saveload.h"
 #include "saveload_buffer.h"
@@ -248,6 +251,53 @@ static void Load_WMAP()
 	}
 }
 
+/** Copy large, read-only map arrays while simulation is paused for the snapshot.
+ * Reserve every output span on the game thread first. Workers never access the
+ * dumper or map metadata and must finish before the next chunk is serialized. */
+static void SaveMapArray(MemoryDumper &dumper, const uint8_t *src, size_t bytes)
+{
+	if (bytes < 8 * 1024 * 1024) {
+		dumper.CopyBytes(src, bytes);
+		return;
+	}
+
+	struct Copy {
+		uint8_t *dst;
+		const uint8_t *src;
+		size_t size;
+	};
+	std::vector<Copy> spans;
+	spans.reserve(bytes / MEMORY_CHUNK_SIZE + 2);
+	while (bytes > 0) {
+		const size_t left = dumper.buf == dumper.bufe ? MEMORY_CHUNK_SIZE : static_cast<size_t>(dumper.bufe - dumper.buf);
+		const size_t n = std::min(bytes, left);
+		spans.push_back({dumper.RawWriteBytes(n).buf, src, n});
+		src += n;
+		bytes -= n;
+	}
+
+	constexpr size_t parts = 4;
+	std::latch done(parts - 1);
+	/* If enqueuing throws, wait for submitted jobs before freeing their spans. */
+	std::ptrdiff_t remaining = parts - 1;
+	auto join = scope_guard([&]() {
+		if (remaining != 0) done.count_down(remaining);
+		done.wait();
+	});
+	auto copy = [](const Copy *first, const Copy *last, std::latch *signal) {
+		for (; first != last; ++first) memcpy(first->dst, first->src, first->size);
+		if (signal != nullptr) signal->count_down();
+	};
+	const Copy *begin = spans.data();
+	const size_t step = spans.size() / parts;
+	for (size_t i = 1; i < parts; ++i) {
+		_general_worker_pool.EnqueueJob<copy>(begin, begin + step, &done);
+		--remaining;
+		begin += step;
+	}
+	copy(begin, spans.data() + spans.size(), nullptr);
+}
+
 static void Save_WMAP()
 {
 	static_assert(sizeof(Tile::TileBase) == 8);
@@ -259,8 +309,8 @@ static void Save_WMAP()
 	SlSetLength(size * 12);
 
 	if constexpr (std::endian::native == std::endian::little) {
-		dumper->CopyBytes((uint8_t *) _m.tile_data, size * 8);
-		dumper->CopyBytes((uint8_t *) _me.tile_data, size * 4);
+		SaveMapArray(*dumper, reinterpret_cast<const uint8_t *>(_m.tile_data), size * 8);
+		SaveMapArray(*dumper, reinterpret_cast<const uint8_t *>(_me.tile_data), size * 4);
 	} else {
 		Tile::TileBase *m_start = _m.tile_data;
 		Tile::TileBase *m_end = _m.tile_data + size;

@@ -34,6 +34,12 @@
 
 static constexpr uint PASSENGER_BOARDING_CIRCUITS = 2;
 
+static bool PassengerDepotStopsVehicle(const Vehicle &v)
+{
+	return v.type == VehicleType::Aircraft || v.type == VehicleType::Ship ||
+			(v.type == VehicleType::Train && _settings_game.vehicle.train_no_depot_temporary_stop);
+}
+
 #if defined(__SIZEOF_INT128__)
 using FareWide = unsigned __int128;
 #else
@@ -904,8 +910,7 @@ PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint 
 			/* A hangar or dock visit is a real dwell, so it always produces a
 			 * stop. A rail depot only does when the game setting says so, and a
 			 * bus never does. */
-			const bool depot_stops_train = v->type == VehicleType::Aircraft || v->type == VehicleType::Ship ||
-					(v->type == VehicleType::Train && _settings_game.vehicle.train_no_depot_temporary_stop);
+			const bool depot_stops_train = PassengerDepotStopsVehicle(*v);
 			for (const Order *order : v->Orders()) plan.orders.push_back(CapturePassengerForecastStep(*order, cargo, snapshot.ticks_per_minute, depot_stops_train));
 			/* A branch that cannot resolve anywhere is not a decision point. */
 			for (uint i = 0; i < plan.orders.size(); ++i) {
@@ -2157,6 +2162,8 @@ bool PassengerBoarding::IsTicketValid(const PassengerTicket &ticket, StationID d
 		const VehicleOrderID index = (ticket.call + i) % train->GetNumOrders();
 		const Order *o = train->GetOrder(index);
 		if (IsPassengerAdministrativeOrder(*o) || o->IsType(OT_DECOUPLE) || o->IsType(OT_WAIT_COUPLE) || o->IsType(OT_GOTO_COUPLE) || o->IsType(OT_IMPLICIT)) continue;
+		/* A ticket issued across a through depot is still valid on the next coach's review. */
+		if (IsPassengerThroughDepot(*o, PassengerDepotStopsVehicle(*train))) continue;
 		if (!o->IsType(OT_GOTO_STATION) && !o->IsType(OT_GOTO_WAYPOINT) && !o->IsExternalTripOrder()) return false;
 		const StationID stop = PassengerStop(*o);
 		if (stop == StationID::Invalid()) { if (o->IsExternalTripOrder()) return false; continue; }
@@ -2378,7 +2385,8 @@ PassengerBoarding::LaterStop PassengerBoarding::BetterInterchange(const Passenge
 			if (call == 0 && train->IsExecutingSchedule() && train->GetPrimaryOrderList() != train->orders) break;
 			const Order &order = *train->GetOrder(call);
 			/* Split and couple orders are transparent: seats follow the plan. */
-			if (IsPassengerAdministrativeOrder(order) || order.IsType(OT_GOTO_WAYPOINT) || order.IsType(OT_DECOUPLE) ||
+			if (IsPassengerThroughDepot(order, PassengerDepotStopsVehicle(*train)) || IsPassengerAdministrativeOrder(order) ||
+					order.IsType(OT_GOTO_WAYPOINT) || order.IsType(OT_DECOUPLE) ||
 					order.IsType(OT_WAIT_COUPLE) || order.IsType(OT_GOTO_COUPLE) || order.IsType(OT_IMPLICIT)) continue;
 			if (!order.IsType(OT_GOTO_STATION) && !order.IsExternalTripOrder()) break;
 			const auto stop = PassengerStop(order);
@@ -2732,7 +2740,7 @@ bool CanBoardPassengerBus(const Vehicle &vehicle, const PassengerTicket &plan, C
 	bool first = true;
 	for (uint i = 1; i < vehicle.GetNumOrders(); ++i) {
 		const Order *order = vehicle.GetOrder((vehicle.cur_real_order_index + i) % vehicle.GetNumOrders());
-		if (IsPassengerAdministrativeOrder(*order) || order->IsType(OT_GOTO_WAYPOINT)) continue;
+		if (IsPassengerAdministrativeOrder(*order) || order->IsType(OT_GOTO_WAYPOINT) || IsPassengerThroughDepot(*order, false)) continue;
 		if (!order->IsType(OT_GOTO_STATION) && !order->IsExternalTripOrder()) break;
 		const auto stop = PassengerStop(*order);
 		if (stop == StationID::Invalid()) { if (order->IsExternalTripOrder()) break; continue; }
@@ -2752,7 +2760,8 @@ bool CanContinuePassengerLeg(const Vehicle &v, StationID alight, CargoType cargo
 		const VehicleOrderID index = (v.cur_real_order_index + i) % v.GetNumOrders();
 		const Order *order = v.GetOrder(index);
 		/* Split and couple orders are transparent: seats follow the plan. */
-		if (order && (IsPassengerAdministrativeOrder(*order) || order->IsType(OT_DECOUPLE) || order->IsType(OT_WAIT_COUPLE) ||
+		if (order && (IsPassengerThroughDepot(*order, PassengerDepotStopsVehicle(v)) || IsPassengerAdministrativeOrder(*order) ||
+				order->IsType(OT_DECOUPLE) || order->IsType(OT_WAIT_COUPLE) ||
 				order->IsType(OT_GOTO_COUPLE) || order->IsType(OT_IMPLICIT))) continue;
 		if (!order || (!order->IsType(OT_GOTO_STATION) && !order->IsType(OT_GOTO_WAYPOINT) && !order->IsExternalTripOrder())) break;
 		const auto stop = PassengerStop(*order);
