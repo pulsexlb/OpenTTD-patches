@@ -700,7 +700,10 @@ CommandCost DoCommandPInternal(Commands cmd, TileIndex tile, const CommandPayloa
 	/* Only real, executed route edits affect journey choices on all peers.
 	 * Running a GUI estimate must never discard the simulation's itineraries. */
 	if (res2.Succeeded() && (command.type == CommandType::RouteManagement || command.type == CommandType::VehicleManagement)) {
-		for (Station *station : Station::Iterate()) station->passenger_routes.clear();
+		for (Station *station : Station::Iterate()) {
+			station->passenger_routes.clear();
+			station->passenger_misses.clear();
+		}
 		PassengerServices::ClearTickTimetable();
 	}
 

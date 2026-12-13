@@ -119,7 +119,7 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 		const std::atomic<bool> &cancelled);
 
 /** Forecast a live vehicle from its own orders. Shares the kernel with the query. */
-std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo);
+std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo, bool isolated = false);
 
 /** Call after editing orders/timetables so the per-tick plan cache cannot sell stale numbers. */
 void InvalidatePassengerForecastPlans();

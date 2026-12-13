@@ -981,6 +981,66 @@ struct PassengerRouteHandler final : TypedSaveLoadStructHandler<PassengerRouteHa
 	}
 };
 
+struct SavedPassengerSaleMiss {
+	StationID destination = StationID::Invalid();
+	uint8_t kind = 0;
+	uint64_t tick = 0;
+	PassengerRebooking rebooking = PassengerRebooking::None;
+	int32_t quoted_fare = -1;
+	uint32_t quoted_distance = 0;
+	bool quoted_pending = false;
+	std::vector<uint32_t> quoted_shares;
+};
+
+struct PassengerMissHandler final : TypedSaveLoadStructHandler<PassengerMissHandler, Station> {
+	NamedSaveLoadTable GetDescription() const override
+	{
+		static const NamedSaveLoad desc[] = {
+			NSL("destination", SLE_VAR(SavedPassengerSaleMiss, destination, SLE_UINT16)),
+			NSL("kind", SLE_VAR(SavedPassengerSaleMiss, kind, SLE_UINT8)),
+			NSL("tick", SLE_VAR(SavedPassengerSaleMiss, tick, SLE_UINT64)),
+			NSL("rebooking", SLE_VAR(SavedPassengerSaleMiss, rebooking, SLE_UINT8)),
+			NSL("quoted_fare", SLE_VAR(SavedPassengerSaleMiss, quoted_fare, SLE_INT32)),
+			NSL("quoted_distance", SLE_VAR(SavedPassengerSaleMiss, quoted_distance, SLE_UINT32)),
+			NSL("quoted_pending", SLE_VAR(SavedPassengerSaleMiss, quoted_pending, SLE_BOOL)),
+			NSL("quoted_shares", SLE_VARVEC(SavedPassengerSaleMiss, quoted_shares, SLE_UINT32)),
+		};
+		return desc;
+	}
+	void Save(Station *st) const override
+	{
+		SlSetStructListLength(st->passenger_misses.size());
+		for (const auto &[key, miss] : st->passenger_misses) {
+			SavedPassengerSaleMiss entry{};
+			entry.destination = key.first;
+			entry.kind = key.second;
+			entry.tick = miss.tick;
+			entry.rebooking = miss.ticket.rebooking;
+			entry.quoted_fare = miss.ticket.quoted_fare;
+			entry.quoted_distance = miss.ticket.quoted_distance;
+			entry.quoted_pending = miss.ticket.quoted_pending;
+			entry.quoted_shares = miss.ticket.quoted_shares;
+			SlObject(&entry, this->GetLoadDescription());
+		}
+	}
+	void Load(Station *st) const override
+	{
+		size_t count = SlGetStructListLength(UINT32_MAX);
+		for (size_t i = 0; i < count; ++i) {
+			SavedPassengerSaleMiss entry{};
+			SlObject(&entry, this->GetLoadDescription());
+			PassengerSaleMiss miss{};
+			miss.tick = entry.tick;
+			miss.ticket.rebooking = entry.rebooking;
+			miss.ticket.quoted_fare = entry.quoted_fare;
+			miss.ticket.quoted_distance = entry.quoted_distance;
+			miss.ticket.quoted_pending = entry.quoted_pending;
+			miss.ticket.quoted_shares = std::move(entry.quoted_shares);
+			st->passenger_misses.emplace(std::pair{entry.destination, entry.kind}, std::move(miss));
+		}
+	}
+};
+
 struct SavedAirportTileGraphics {
 	TileIndex tile;
 	AirportTileAppearance appearance;
@@ -1082,7 +1142,9 @@ static const NamedSaveLoad _station_desc[] = {
 	NSL("",                                 SLE_CONDVAR_X(Station, station_cargo_history_cargoes, SLE_FILE_U64 | SLE_VAR_U128, SL_MIN_VERSION,        SL_MAX_VERSION,      SlXvFeatureTest(XSLFTO_AND, XSLFI_STATION_CARGO_HISTORY))),
 	NSLT_STRUCTLIST<StationGoodsStructHandler>("goods"),
 	NSLT_STRUCTLIST<PassengerRouteHandler>("passenger_routes", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7)),
+	NSLT_STRUCTLIST<PassengerMissHandler>("passenger_misses", SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 20)),
 	NSL("next_passenger_sale", SLE_CONDVAR_X(Station, next_passenger_sale, SLE_UINT64, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 7))),
+	NSL("passenger_sale_requested", SLE_CONDVAR_X(Station, passenger_sale_requested, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 20))),
 	NSLT_STRUCT<StationCargoHistoryStructHandler>("cargo_history"),
 };
 

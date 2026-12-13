@@ -43,6 +43,7 @@ struct PlanCache {
 	std::set<OrderListID> visited;
 };
 PlanCache _plan_cache;
+PlanCache _gui_plan_cache;
 std::atomic<uint64_t> _structure_version{1};
 
 } // namespace
@@ -62,6 +63,9 @@ void InvalidatePassengerForecastPlans()
 	_plan_cache.tick = UINT64_MAX;
 	_plan_cache.indices.clear();
 	_plan_cache.visited.clear();
+	_gui_plan_cache.tick = UINT64_MAX;
+	_gui_plan_cache.indices.clear();
+	_gui_plan_cache.visited.clear();
 	BumpPassengerStructureVersion();
 }
 
@@ -446,24 +450,25 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 	return result;
 }
 
-std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo)
+std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle, CargoType cargo, bool isolated)
 {
 	if (vehicle.orders == nullptr || vehicle.cur_real_order_index >= vehicle.GetNumOrders()) return std::nullopt;
 
 	const uint ticks_per_minute = std::max<uint>(1, _settings_game.game_time.ticks_per_minute);
 	const bool depot_stops_train = _settings_game.vehicle.train_no_depot_temporary_stop;
 
+	PlanCache &cache = isolated ? _gui_plan_cache : _plan_cache;
 	const uint64_t tick = _state_ticks.base();
-	if (_plan_cache.tick != tick || _plan_cache.cargo != cargo) {
-		_plan_cache.tick = tick;
-		_plan_cache.cargo = cargo;
-		_plan_cache.plans.clear();
-		_plan_cache.executed.clear();
-		_plan_cache.indices.clear();
-		_plan_cache.visited.clear();
+	if (cache.tick != tick || cache.cargo != cargo) {
+		cache.tick = tick;
+		cache.cargo = cargo;
+		cache.plans.clear();
+		cache.executed.clear();
+		cache.indices.clear();
+		cache.visited.clear();
 	}
 	size_t plan_index;
-	if (const auto found = _plan_cache.indices.find(vehicle.orders->index); found != _plan_cache.indices.end()) {
+	if (const auto found = cache.indices.find(vehicle.orders->index); found != cache.indices.end()) {
 		plan_index = found->second;
 	} else {
 		PassengerForecastPlan plan;
@@ -478,7 +483,7 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 		std::vector<OrderListID> pending;
 		auto collect = [&](const std::vector<PassengerForecastStep> &steps) {
 			for (const auto &step : steps) {
-				if (step.action == Action::Execute && step.execute_plan != plan.id && _plan_cache.visited.insert(step.execute_plan).second) pending.push_back(step.execute_plan);
+				if (step.action == Action::Execute && step.execute_plan != plan.id && cache.visited.insert(step.execute_plan).second) pending.push_back(step.execute_plan);
 			}
 		};
 		collect(plan.orders);
@@ -490,11 +495,11 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 				copy.orders.push_back(CapturePassengerForecastStep(*order, cargo, ticks_per_minute, depot_stops_train));
 			}
 			collect(copy.orders);
-			_plan_cache.executed.emplace(list->index, std::move(copy));
+			cache.executed.emplace(list->index, std::move(copy));
 		}
-		plan_index = _plan_cache.plans.size();
-		_plan_cache.indices.emplace(plan.id, plan_index);
-		_plan_cache.plans.push_back(std::move(plan));
+		plan_index = cache.plans.size();
+		cache.indices.emplace(plan.id, plan_index);
+		cache.plans.push_back(std::move(plan));
 	}
 
 	PassengerForecastCarrier carrier;
@@ -541,7 +546,7 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	 * field, so keep the live path consistent with the snapshot path. */
 	carrier.fare_aging_period = PassengerFareAgingPeriod(&vehicle);
 
-	PassengerForecastContext ctx{_state_ticks, false, &_plan_cache.plans, &_plan_cache.executed};
+	PassengerForecastContext ctx{_state_ticks, false, &cache.plans, &cache.executed};
 	static const std::atomic<bool> not_cancelled{false};
 	/* Ticket sales only need the same two-to-three circuits as before. A huge
 	 * work budget would make dispatch carriers forecast tens of thousands of steps. */

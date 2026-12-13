@@ -1231,7 +1231,10 @@ static CommandCost ApplyTariff(DoCommandFlags flags, Company &company, Vehicle *
 	if (changed == target) return CommandCost();
 	if (flags.Test(DoCommandFlag::Execute)) {
 		target = changed;
-		for (Station *st : Station::Iterate()) st->passenger_routes.clear();
+		for (Station *st : Station::Iterate()) {
+			st->passenger_routes.clear();
+			st->passenger_misses.clear();
+		}
 		PassengerServices::ClearTickTimetable();
 		MarkWholeScreenDirty();
 	}
@@ -1305,7 +1308,10 @@ CommandCost CmdCompanyFareTemplate(DoCommandFlags flags, uint16_t id, uint8_t ac
 	rates.values[PassengerTariff::PerTile] = value ? value : company->passenger_tariff.Get(PassengerTariff::PerTile, company->passenger_tariff) + 1;
 	if (flags.Test(DoCommandFlag::Execute)) {
 		item.Capture(rates, company->passenger_tariff);
-		for (Station *st : Station::Iterate()) st->passenger_routes.clear();
+		for (Station *st : Station::Iterate()) {
+			st->passenger_routes.clear();
+			st->passenger_misses.clear();
+		}
 		PassengerServices::ClearTickTimetable();
 		MarkWholeScreenDirty();
 	}

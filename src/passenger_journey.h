@@ -115,7 +115,7 @@ class PassengerServices {
 		bool priced = false;
 	};
 	static std::string PublicNumber(const Vehicle &vehicle, const Call &call);
-	static Service ForecastService(const Vehicle *vehicle, CargoType cargo);
+	static Service ForecastService(const Vehicle *vehicle, CargoType cargo, bool isolated = false);
 	PassengerSeatInventory *inventory;
 	struct BoardingCall {
 		size_t service, call;
@@ -144,7 +144,8 @@ class PassengerServices {
 		uint64_t mask_version = 0;
 		/** Mask version each station list was built under. */
 		std::vector<uint64_t> station_mask;
-		explicit Timetable();
+		bool isolated = false;
+		explicit Timetable(bool isolated = false);
 		const std::vector<BoardingCall> &At(StationID station);
 	};
 	static std::shared_ptr<Timetable> _tick_timetable;
@@ -226,7 +227,7 @@ class PassengerServices {
 public:
 	explicit PassengerServices(PassengerSeatInventory *inventory = nullptr, bool isolated = false);
 	PassengerServices(PassengerSeatInventory &inventory, const PassengerServices &forecast) : inventory(&inventory), timetable(forecast.timetable), isolated(forecast.isolated) {}
-	static void ClearTickTimetable(); ///< Drop the per-tick forecast snapshot after an order/timetable edit.
+	static void ClearTickTimetable(bool clear_misses = true); ///< Drop the per-tick forecast snapshot after an order/timetable edit.
 	static std::optional<int64_t> DepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit);
 	bool SelectedRouteIsFull(StationID from, StationID to, bool interchange, PassengerSeatInventory &seats, bool held = false) const;
 	void ClearConnections() const { this->connections.clear(); this->prepaid_alternatives.clear(); this->fare_offers.clear(); this->fare_quotes.clear(); this->ride_sections.clear(); this->one_ride.clear(); this->connection_revision.clear(); }

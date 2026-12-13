@@ -1931,7 +1931,9 @@ CommandCost CmdChangeSetting(DoCommandFlags flags, const std::string &name, int3
 		if (_game_mode == GameMode::Normal && previous != current) {
 			for (Station *st : Station::Iterate()) {
 				st->passenger_routes.clear();
+				st->passenger_misses.clear();
 				st->next_passenger_sale = 0;
+				st->passenger_sale_requested = false;
 			}
 			PassengerServices::ClearTickTimetable();
 			if (previous.second && !current.second) {

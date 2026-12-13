@@ -16,6 +16,7 @@
 #include "debug.h"
 #include "debug_desync.h"
 #include "debug_settings.h"
+#include "depot_base.h"
 #include "industry.h"
 #include "object_base.h"
 #include "roadstop_base.h"
@@ -413,7 +414,7 @@ void CheckCaches(bool force_check, std::function<void(std::string_view)> log, Ch
 				if (u->type == VehicleType::Train && u->breakdown_ctr != 0 && !Train::From(v)->flags.Test(VehicleRailFlag::ConsistBreakdown) && (Train::From(u)->IsEngine() || Train::From(u)->IsMultiheaded())) {
 					CCLOGV("VehicleRailFlag::ConsistBreakdown incorrectly not set");
 				}
-				if (u->type == VehicleType::Train && ((Train::From(u)->track & TRACK_BIT_WORMHOLE && !Train::From(u)->vehstatus.Test(VehState::Hidden)) || Train::From(u)->track == TRACK_BIT_DEPOT) && !Train::From(v)->flags.Test(VehicleRailFlag::ConsistSpeedReduction)) {
+				if (u->type == VehicleType::Train && ((Train::From(u)->track & TRACK_BIT_WORMHOLE && !Train::From(u)->vehstatus.Test(VehState::Hidden)) || (Train::From(u)->track == TRACK_BIT_DEPOT && !Depot::IsExternalConnection(u->tile))) && !Train::From(v)->flags.Test(VehicleRailFlag::ConsistSpeedReduction)) {
 					CCLOGV("VehicleRailFlag::ConsistSpeedReduction incorrectly not set");
 				}
 			}

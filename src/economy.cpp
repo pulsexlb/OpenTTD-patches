@@ -1907,9 +1907,16 @@ static void HandleStationRefit(Vehicle *v, Vehicle *v_start, CargoArray &consist
 		 * cases the next hop of the vehicle doesn't really tell us anything if the cargo had been
 		 * "via any station" before reserving. We rather produce some more "any station" cargo than
 		 * misrouting it. */
-		for_parts(ReturnCargoAction(st, StationID::Invalid()));
-		CommandCost cost = Command<Commands::RefitVehicle>::Do(DoCommandFlag::Execute, v_start->index, new_cid, 0xFF, true, false, refit_units); // Auto-refit this complete unit.
-		if (cost.Succeeded()) v->Primary()->profit_this_year -= cost.GetCost() << 8;
+			const CargoType old_cid = GetOverallCargoOfArticulatedVehicle(v_start);
+			for_parts(ReturnCargoAction(st, StationID::Invalid()));
+			CommandCost cost = Command<Commands::RefitVehicle>::Do(DoCommandFlag::Execute, v_start->index, new_cid, 0xFF, true, false, refit_units); // Auto-refit this complete unit.
+			if (cost.Succeeded()) {
+				v->Primary()->profit_this_year -= cost.GetCost() << 8;
+				const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+				if (pax != INVALID_CARGO && (new_cid == pax || old_cid == pax)) {
+					PassengerServices::ClearTickTimetable();
+				}
+			}
 	}
 
 	/* Add new capacity to consist capacity and reserve cargo */

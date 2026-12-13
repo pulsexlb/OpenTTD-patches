@@ -5146,7 +5146,7 @@ bool AfterLoadGame()
 	AfterLoadLabelMaps();
 	AfterLoadCompanyStats();
 	AfterLoadStoryBook();
-	PassengerServices::ClearTickTimetable();
+	PassengerServices::ClearTickTimetable(false);
 
 	InitializeRailGUI(); // Needs to be after AfterLoadCompanyStats
 	/* The first portal prototype did not save a depot role. Migrate only
