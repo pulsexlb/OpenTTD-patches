@@ -6900,7 +6900,7 @@ static bool HasWaitingCoupleTrain()
 	};
 	const Train *last = Train::GetIfValid(previous);
 	if (last != nullptr && ready(last)) return true;
-	for (const Train *train : Train::Iterate()) {
+	for (const Train *train : GetCoupleSearchTrains()) {
 		if (!ready(train)) continue;
 		previous = train->index;
 		return true;
@@ -10235,8 +10235,8 @@ bool HasPotentialCoupleTarget(const Train *moving)
 	 * arrangement and the best direction for every surviving candidate. */
 	const Train *claimed = GetClaimedCoupleTarget(moving);
 	if (claimed != nullptr) return true;
-	for (const Train *candidate : Train::Iterate()) {
-		if (!candidate->IsPrimaryVehicle() || candidate == moving || !IsHoldingForCouple(candidate)) continue;
+	for (const Train *candidate : GetCoupleSearchTrains()) {
+		if (candidate == moving || !IsHoldingForCouple(candidate)) continue;
 		if (CoupleClaimBlocks(candidate, moving, UINT32_MAX)) continue;
 		Train *first = candidate->First();
 		const auto result = GetCoupleVolatileConditionResult(moving, moving->current_order, first, first->tile);
@@ -10437,8 +10437,8 @@ Train *FindBestCoupleCheckpointTarget(Train *moving, const Order &couple)
 {
 	Train *best = nullptr;
 	std::tuple<uint64_t, uint, uint32_t, uint32_t> best_key{};
-	for (Train *candidate : Train::Iterate()) {
-		if (!candidate->IsPrimaryVehicle() || !candidate->current_order.IsType(OT_WAIT_COUPLE) ||
+	for (Train *candidate : GetCoupleSearchTrains()) {
+		if (!candidate->current_order.IsType(OT_WAIT_COUPLE) ||
 				candidate->Primary() == moving->Primary() || candidate->vehstatus.Test(VehState::Crashed)) continue;
 		const uint penalty = GetCoupleSpeedPreferencePenalty(moving, candidate, &couple);
 		for (Train *end : {candidate->First(), candidate->First()->Last()}) {
@@ -10545,7 +10545,7 @@ Train *ResolveCoupleTargetStation(const Train *moving, TileIndex tile, Trackdir 
 	Train *best = nullptr;
 	std::vector<VehicleID> seen;
 	std::tuple<uint64_t, uint, uint32_t> best_key{};
-	bool best_clear = false;
+	std::optional<bool> best_clear;
 	const RailPlatformPosition origin{tile, ReverseTrackdir(td)};
 	for (auto p = origin; p.IsContinuationOf(origin); p = p.Next()) {
 		for (Train *t : VehiclesOnTile<VehicleType::Train>(p.tile)) {
@@ -10560,22 +10560,18 @@ Train *ResolveCoupleTargetStation(const Train *moving, TileIndex tile, Trackdir 
 			if (target != nullptr) {
 				const uint penalty = GetCoupleSpeedPreferencePenalty(moving, target, criteria);
 				const auto key = std::make_tuple(uint64_t(DistanceManhattan(tile, target->tile)) + penalty, penalty, target->index.base());
-				/* The approach walk only ranks candidates, it must never veto them.
-				 * It follows the cheapest tile path, which is not necessarily the
-				 * route the train will take: the pathfinder applies turn, signal
-				 * and reservation costs the walk does not model. A train queued on
-				 * some platform track the walk happens to cross therefore used to
-				 * reject every candidate, leaving the consist without a target and
-				 * permanently stuck even though a clear route existed. A clear
-				 * approach is preferred, but a reported obstruction is only a
-				 * fallback: the regular PBS reservation makes the train wait
-				 * instead of driving through another consist. */
-				const bool path_clear = IsCoupleApproachPathClearTo(moving, target);
-				if (best == nullptr || (path_clear && !best_clear) || (path_clear == best_clear && key < best_key)) {
-					best = target;
-					best_key = key;
+				/* The walk only ranks alternatives. It does not model all YAPF
+				 * costs, so an obstruction must never rule out the only target.
+				 * PBS still checks the actual route. */
+				if (best != nullptr) {
+					if (!best_clear.has_value()) best_clear = IsCoupleApproachPathClearTo(moving, best);
+					if (*best_clear && key >= best_key) continue;
+					const bool path_clear = IsCoupleApproachPathClearTo(moving, target);
+					if (!path_clear && (*best_clear || key >= best_key)) continue;
 					best_clear = path_clear;
 				}
+				best = target;
+				best_key = key;
 			}
 		}
 	}

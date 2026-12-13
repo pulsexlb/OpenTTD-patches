@@ -79,6 +79,7 @@ extern void AdjustVehicleStateTicksBase(StateTicksDelta delta);
 #include "../script/api/script_rail.hpp"
 
 extern std::string _savegame_format;
+extern void RebuildVehicleTickCaches();
 extern bool ValidateVehicleTileHash(const Vehicle *v);
 extern void UpdateVehicleTileHash(Vehicle *v, bool remove);
 extern const Order *_choose_train_track_saved_current_order;
@@ -6955,8 +6956,58 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserved approach recog
 	CHECK(random_checker.Check());
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - preflight finds a newly detached wagon controller behind its physical front")
+{
+	waiting->current_order.Free();
+	RebuildVehicleTickCaches();
+	auto cleanup = scope_guard([] { InvalidateVehicleTickCaches(); ClearVehicleTickCaches(); });
+	REQUIRE_FALSE(HasPotentialCoupleTarget(moving));
+
+	Train *controller = MakeTrain();
+	controller->owner = waiting->owner;
+	Place(controller, 12);
+	controller->ClearEngine();
+	controller->SetFrontWagon();
+	waiting->ClearEngine();
+	waiting->SetNext(controller);
+	BindTrainPrimary(waiting, controller);
+	controller->current_order.MakeWaitCouple();
+	controller->current_order.SetCoupleSlot(TraceRestrictSlotID::Invalid());
+	InvalidateVehicleTickCaches();
+	REQUIRE(waiting->Primary() == controller);
+	CHECK(HasPotentialCoupleTarget(moving));
+	RebuildVehicleTickCaches();
+	CHECK(HasPotentialCoupleTarget(moving));
+	controller->current_order.Free();
+	CHECK_FALSE(HasPotentialCoupleTarget(moving));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a clear approach wins but an obstructed sole target remains eligible")
+{
+	Train *near = MakeTrain();
+	near->SetFrontEngine();
+	near->owner = waiting->owner;
+	near->direction = waiting->direction;
+	near->vcache.cached_max_speed = waiting->vcache.cached_max_speed;
+	Place(near, 11);
+	station->train_station = TileArea(near->tile, 2, 1);
+	station->rect.BeforeAddTile(near->tile, StationRect::ADD_FORCE);
+	MakeRailStation(near->tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
+
+	GameRandomSeedChecker random_checker;
+	REQUIRE_FALSE(IsCoupleApproachPathClearTo(moving, waiting));
+	CHECK(ResolveCoupleTargetStation(moving, waiting->tile, TRACKDIR_X_SW, true) == waiting);
+	near->current_order = waiting->current_order;
+	REQUIRE(IsCoupleApproachPathClearTo(moving, near));
+	CHECK(ResolveCoupleTargetStation(moving, waiting->tile, TRACKDIR_X_SW, true) == near);
+	CHECK(moving->couple_target == VehicleID::Invalid());
+	CHECK(random_checker.Check());
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - direction preflight observes live target conditions without caching")
 {
+	RebuildVehicleTickCaches();
+	auto cleanup = scope_guard([] { InvalidateVehicleTickCaches(); ClearVehicleTickCaches(); });
 	GameRandomSeedChecker random_checker;
 	REQUIRE(HasPotentialCoupleTarget(moving));
 	SECTION("manually stopped partner resumes in the same tick") {

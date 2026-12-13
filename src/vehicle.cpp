@@ -1543,6 +1543,7 @@ bool _tick_caches_valid = false;
 bool _tick_effect_veh_cache_valid = false;
 
 std::vector<Train *> _tick_train_front_cache;
+static std::vector<Train *> _couple_search_trains;
 std::vector<RoadVehicle *> _tick_road_veh_front_cache;
 std::vector<Aircraft *> _tick_aircraft_front_cache;
 std::vector<Ship *> _tick_ship_front_cache;
@@ -1554,6 +1555,7 @@ btree::btree_set<VehicleID> _tick_effect_veh_cache;
 void ClearVehicleTickCaches()
 {
 	_tick_train_front_cache.clear();
+	_couple_search_trains.clear();
 	_tick_road_veh_front_cache.clear();
 	_tick_aircraft_front_cache.clear();
 	_tick_ship_front_cache.clear();
@@ -1563,6 +1565,25 @@ void ClearVehicleTickCaches()
 		_tick_effect_veh_cache.clear();
 		_remove_from_tick_effect_veh_cache.clear();
 	}
+}
+
+/**
+ * Keep the pool order of every marked train, including a wagon controller
+ * behind the physical front. Build this list only for games using coupling.
+ * Orders, claims, slots and cargo can all change between queries in one tick.
+ *
+ * A split or join can invalidate the tick caches while CallVehicleTicks is
+ * iterating them. Until their next rebuild, rescan without touching them.
+ */
+std::span<Train *const> GetCoupleSearchTrains()
+{
+	if (!_tick_caches_valid || _couple_search_trains.empty()) {
+		_couple_search_trains.clear();
+		for (Train *train : Train::Iterate()) {
+			if (train->IsPrimaryVehicle()) _couple_search_trains.push_back(train);
+		}
+	}
+	return _couple_search_trains;
 }
 
 void RemoveFromOtherVehicleTickCache(const Vehicle *v)
@@ -1651,6 +1672,7 @@ void ValidateVehicleTickCaches(std::function<void(std::string_view)> log)
 	_tick_effect_veh_cache_valid = false;
 	if (!_tick_caches_valid) return;
 
+	auto saved_couple_search_trains = std::move(_couple_search_trains);
 	std::vector<Train *> saved_tick_train_front_cache = std::move(_tick_train_front_cache);
 	std::vector<RoadVehicle *> saved_tick_road_veh_front_cache = std::move(_tick_road_veh_front_cache);
 	std::vector<Aircraft *> saved_tick_aircraft_front_cache = std::move(_tick_aircraft_front_cache);
@@ -1678,6 +1700,9 @@ void ValidateVehicleTickCaches(std::function<void(std::string_view)> log)
 	auto check = [&]<typename T>(const T &saved, const T &orig, const char *label) {
 		if (saved != orig) report_error(label);
 	};
+	if (!saved_couple_search_trains.empty() && !std::ranges::equal(saved_couple_search_trains, GetCoupleSearchTrains())) {
+		report_error("Couple search trains");
+	}
 	check(saved_tick_train_front_cache, _tick_train_front_cache, "Train front");
 	check(saved_tick_road_veh_front_cache, _tick_road_veh_front_cache, "Road vehicle front");
 	check(saved_tick_aircraft_front_cache, _tick_aircraft_front_cache, "Aircraft front");
