@@ -309,7 +309,29 @@ public:
 	}
 
 	bool IsFree(std::span<const UndergroundRouteStep> route) const { return this->Free(route, 0, route.size()); }
+	/** Occupancy lookup for planning. The caller's own claim is not an obstacle;
+	 * shared contact pieces still are, exactly as in a normal reservation test. */
+	bool IsFreeFor(VehicleID owner, const UndergroundRouteStep &step) const
+	{
+		return this->Free(std::span(&step, 1), 0, 1, [owner](size_t, const Occupant &other) {
+			return other.owner == owner;
+		});
+	}
 	bool HasOpposingReservation(VehicleID owner, const UndergroundRouteStep &step) const { return this->FindOpposingReservation(owner, step) != nullptr; }
+
+	/** Derive the displayed aspect of a buried head from the claim that owns it.
+	 *
+	 * @todo Buried block signalling is intentionally not aligned with the
+	 * surface system yet. There is no stored per-head SignalState: a head only
+	 * shows an aspect when a claim already covers it, and the aspect chain is
+	 * read from that claim. The native block walker (ExploreSegment) does visit
+	 * buried pieces and derives auto_green for unreserved one-way heads, but
+	 * the planner (SearchUnderground) only sees reservation occupancy through
+	 * EvaluateBuriedOccupancyPenalty, never a red signal, pre-signal or aspect.
+	 * Aligning this fully needs a SignalState per BuriedTrack head, updates
+	 * through UpdateSignalsAroundSegment, save/load support and search costs
+	 * based on that state. Deferred because it re-imports the native signal
+	 * update/staleness bug class and changes the save format. */
 	uint8_t GetSignalAspect(TileIndex tile, int level, Trackdir td) const;
 
 	/** Can the entire train wait before the first protected underground signal? */

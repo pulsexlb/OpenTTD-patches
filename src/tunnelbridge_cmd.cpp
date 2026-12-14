@@ -2296,6 +2296,24 @@ bool CanPassBuriedLegacyOutlet(const Train *train, const UndergroundRouteStep &s
 	return EvaluateUndergroundPathSignal(rail, step.direction, train, {step.tile, step.direction, rail.level}).has_value();
 }
 
+/** Reservation-only occupancy cost for station/waypoint platform planning.
+ * Buried signals have no stored block state, so an occupied platform is priced
+ * like a reserved station tile and other occupied track like a reserved
+ * crossing, mirroring native YAPF. This is deliberately not a red-signal
+ * penalty: see the GetSignalAspect @todo in underground_reservation.h for the
+ * deferred block-signal alignment. */
+static uint32_t EvaluateBuriedOccupancyPenalty(const Train *train, const BuriedTrack &rail, const UndergroundRouteStep &step)
+{
+	if (train == nullptr || _underground_reservations.IsFreeFor(train->index, step)) return 0;
+	const auto &settings = _settings_game.pf.yapf;
+	if (rail.facility != UINT16_MAX && !(rail.style & 1) && GetBuriedPlatformPosition(step, rail.facility).has_value()) {
+		return settings.rail_pbs_station_penalty;
+	}
+	int cost = settings.rail_pbs_cross_penalty;
+	if (!IsDiagonalTrackdir(step.direction)) cost = (cost * YAPF_TILE_CORNER_LENGTH) / YAPF_TILE_LENGTH;
+	return cost;
+}
+
 /* A topology-only search has no vehicle to constrain, but still needs a valid rail type. */
 static bool CanSearchUndergroundRailLabel(uint32_t label, const RailTypes *compatible)
 {
@@ -2384,6 +2402,10 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 	size_t sequence = 0;
 	frontier.push({entry_penalty, sequence++, first, 0, 0});
 	uint64_t best_facility_cost = UINT64_MAX;
+	/* Occupancy pricing is a platform concern (stations and rail waypoints).
+	 * Depot and exit searches compare raw distances, so leave their costs
+	 * untouched; they always pass an invalid station here. */
+	const bool priced_facility = train != nullptr && BaseStation::GetIfValid(station) != nullptr;
 	/* Keep predecessors only when a caller needs the actual route. */
 	std::map<Position, std::pair<Position, UndergroundRouteStep>> predecessors;
 	std::map<Position, uint64_t> best_cost{{first, entry_penalty}};
@@ -2478,7 +2500,8 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 			if (depot && ((rail.style >> 1) != to_underlying(ReverseDiagDir(exit)) || level != next_level)) continue;
 			if (visit != nullptr && !(*visit)(current)) return result;
 			if (allow_step != nullptr && !(*allow_step)(current)) continue;
-			const auto cost = node.cost + YAPF_TILE_LENGTH + *penalty;
+			const uint32_t occupancy = priced_facility ? EvaluateBuriedOccupancyPenalty(train, rail, current) : 0;
+			const auto cost = node.cost + YAPF_TILE_LENGTH + *penalty + occupancy;
 			/* Price workshops during the same directed search as outlets. Only
 			 * compatible, signal-permitted rail reaches this point. */
 			if (workshop != nullptr && cost < workshop->best_length && depot) {
@@ -3369,7 +3392,12 @@ bool ReplanBlockedUndergroundSignal(const Train *train)
 	const bool can_detour = train->cur_speed == 0 && (HasBuriedStationDestination(train->current_order) || train->current_order.IsType(OT_GOTO_DEPOT));
 	const bool opposing = can_detour && HasOpposingBuriedReservation(train, pending);
 	const bool wrong_way = can_detour && std::ranges::any_of(pending, IsWrongWayBuriedSignal);
-	if (!opposing && !wrong_way) {
+	/* A platform held by another train is not an opposing route, so it never
+	 * triggered a replan before. The station search now prices occupied
+	 * platforms, so running it again can pick a free one. */
+	const bool occupied = can_detour && BaseStation::GetIfValid(BuriedRouteDestination(train->current_order)) != nullptr &&
+			!_underground_reservations.IsFreeFor(train->index, pending.front());
+	if (!opposing && !wrong_way && !occupied) {
 		const auto &blocked = claim.route[claim.end];
 		const auto rail = FindBuriedTile(std::min(blocked.entry_level, blocked.exit_level), blocked.tile);
 		if (rail == _buried_tracks.end() || !HasBit(rail->second.signals, blocked.direction)) return false;
@@ -3388,7 +3416,7 @@ bool ReplanBlockedUndergroundSignal(const Train *train)
 	const auto route = opposing ? FindBuriedDetour(train, from) : FindBuriedContinuation(train, from);
 	if (route.empty() || !_underground_reservations.TryReplaceUnreservedSuffixAndExtend(train->index, route)) return false;
 	const auto *primary = train->Primary();
-	const char *reason = wrong_way ? "wrong-way-signal" : opposing ? "opposing-reservation" : "signal-denied";
+	const char *reason = wrong_way ? "wrong-way-signal" : opposing ? "opposing-reservation" : occupied ? "occupied-platform" : "signal-denied";
 	Debug(buried, 2, "unit={} company={} veh={} buried-rail: detour reserved reason={} from={} level={} pieces={}",
 			primary->unitnumber, primary->owner, primary->index, reason, from.tile, from.exit_level, route.size());
 	return true;

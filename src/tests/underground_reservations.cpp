@@ -60,6 +60,19 @@ TEST_CASE("Underground cut shares one exact physical piece", "[underground-reser
 	CHECK_FALSE(reservations.IsFree(std::span(path).subspan(1, 1)));
 }
 
+TEST_CASE("Underground occupancy lookup ignores only the caller's claim", "[underground-reservations]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] { DeallocateMap(); });
+	UndergroundReservations reservations;
+	const VehicleID owner{1}, other{2};
+	const std::vector path{StraightPiece(10), StraightPiece(11)};
+	REQUIRE(reservations.Restore(owner, path, 0));
+	CHECK(reservations.IsFreeFor(owner, path[0]));
+	CHECK_FALSE(reservations.IsFreeFor(other, path[0]));
+	CHECK(reservations.IsFreeFor(other, StraightPiece(12)));
+}
+
 TEST_CASE("Underground split and merge reject outside reservations without changes", "[underground-reservations]")
 {
 	AllocateMap(64, 64);
