@@ -41,6 +41,7 @@
 #include "underground_rail.h"
 #include "waypoint_base.h"
 #include "buried_rail_depot.h"
+#include "depot_base.h"
 #include "rail.h"
 #include "tbtr_template_vehicle.h"
 #include "tbtr_template_vehicle_cmd.h"
@@ -254,15 +255,14 @@ static CommandCost BuildVehicleAtDepot(DoCommandFlags flags, TileIndex tile, Eng
 }
 
 /** Re-resolve the target on every peer, including during cost queries. */
-CommandCost CmdBuildBuriedRailVehicle(DoCommandFlags flags, TileIndex tile, int16_t level, StationID workshop, EngineID eid, bool use_free_vehicles, CargoType cargo, ClientID client_id)
+CommandCost CmdBuildBuriedRailVehicle(DoCommandFlags flags, TileIndex tile, int16_t level, DepotID workshop, EngineID eid, bool use_free_vehicles, CargoType cargo, ClientID client_id)
 {
-	const auto *wp = FindLegacyBuriedRailDepot(tile, level);
-	if (wp == nullptr || wp->index != workshop) return CMD_ERROR;
+	const auto *depot = FindBuriedRailDepot(tile, level);
+	if (depot == nullptr || depot->index != workshop) return CMD_ERROR;
 	const auto &rail = _buried_tracks.at({level, tile});
-	if (rail.owner != wp->owner.base() || rail.portal_mouth || rail.uphill != DiagDirection::Invalid ||
-			(rail.style >> 1) >= to_underlying(DiagDirection::End)) return CMD_ERROR;
-	const auto facing = static_cast<DiagDirection>(rail.style >> 1);
-	if (rail.bits != TrackToTrackBits(DiagDirToDiagTrack(facing)) ||
+	if (rail.depot != depot->index.base() || rail.portal_mouth || rail.uphill != DiagDirection::Invalid ||
+			rail.depot_facing >= DiagDirection::End) return CMD_ERROR;
+	if (rail.bits != TrackToTrackBits(DiagDirToDiagTrack(rail.depot_facing)) ||
 			GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) == INVALID_RAILTYPE) return CMD_ERROR;
 	return BuildVehicleAtDepot(flags, tile, eid, use_free_vehicles, cargo, client_id, &rail);
 }
@@ -273,9 +273,9 @@ CommandCost BuildReplacementAtDepot(DoCommandFlags flags, const Vehicle &source,
 	if (source.type == VehicleType::Train) {
 		const Train *part = Train::From(&source);
 		if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
-			const auto *wp = GetShelteredBuriedRailDepot(*part);
-			if (wp == nullptr) return CMD_ERROR;
-			return Command<Commands::BuildBuriedRailVehicle>::Do(flags, wp->xy, wp->buried_level, wp->index, engine, false, INVALID_CARGO, ClientID::Invalid);
+			const auto *depot = GetShelteredBuriedRailDepot(*part);
+			if (depot == nullptr) return CMD_ERROR;
+			return Command<Commands::BuildBuriedRailVehicle>::Do(flags, depot->xy, depot->buried_level, depot->index, engine, false, INVALID_CARGO, ClientID::Invalid);
 		}
 	}
 	return Command<Commands::BuildVehicle>::Do(flags, source.tile, engine, false, INVALID_CARGO, ClientID::Invalid);
@@ -847,12 +847,14 @@ CommandCost CmdMassStartStopVehicle(DoCommandFlags flags, TileIndex tile, bool d
 	return StartStopVehicleList(flags, list, do_start, vehicle_list_window);
 }
 
-CommandCost CmdBuriedDepotStartStop(DoCommandFlags flags, TileIndex tile, int16_t level, StationID workshop, bool do_start)
+CommandCost CmdBuriedDepotStartStop(DoCommandFlags flags, TileIndex tile, int16_t level, DepotID workshop, bool do_start)
 {
-	const auto *wp = FindLegacyBuriedRailDepot(tile, level);
-	if (wp == nullptr || wp->index != workshop || !IsInfraUsageAllowed(VehicleType::Train, _current_company, wp->owner)) return CMD_ERROR;
+	const auto *depot = FindBuriedRailDepot(tile, level);
+	if (depot == nullptr || depot->index != workshop || !IsInfraUsageAllowed(VehicleType::Train, _current_company, GetDepotOwner(*depot))) return CMD_ERROR;
+	const auto identity = ResolveRailDepotIdentity(tile, level);
+	if (!identity) return CMD_ERROR;
 	VehicleList list;
-	BuildRailDepotVehicleList(*ResolveRailDepotIdentity(tile, level), &list, nullptr);
+	BuildRailDepotVehicleList(*identity, &list, nullptr);
 	return StartStopVehicleList(flags, list, do_start, false);
 }
 
@@ -902,12 +904,14 @@ CommandCost CmdDepotSellAllVehicles(DoCommandFlags flags, TileIndex tile, Vehicl
 	return SellDepotVehicleList(flags, list);
 }
 
-CommandCost CmdBuriedDepotSellAll(DoCommandFlags flags, TileIndex tile, int16_t level, StationID workshop)
+CommandCost CmdBuriedDepotSellAll(DoCommandFlags flags, TileIndex tile, int16_t level, DepotID workshop)
 {
-	const auto *wp = FindLegacyBuriedRailDepot(tile, level);
-	if (wp == nullptr || wp->index != workshop || !IsInfraUsageAllowed(VehicleType::Train, _current_company, wp->owner)) return CMD_ERROR;
+	const auto *depot = FindBuriedRailDepot(tile, level);
+	if (depot == nullptr || depot->index != workshop || !IsInfraUsageAllowed(VehicleType::Train, _current_company, GetDepotOwner(*depot))) return CMD_ERROR;
+	const auto identity = ResolveRailDepotIdentity(tile, level);
+	if (!identity) return CMD_ERROR;
 	VehicleList list;
-	BuildRailDepotVehicleList(*ResolveRailDepotIdentity(tile, level), &list, &list);
+	BuildRailDepotVehicleList(*identity, &list, &list);
 	return SellDepotVehicleList(flags, list);
 }
 
@@ -939,10 +943,10 @@ static CommandCost AutoreplaceDepotList(DoCommandFlags flags, const VehicleList 
 	return cost;
 }
 
-CommandCost CmdBuriedDepotMassAutoReplace(DoCommandFlags flags, TileIndex tile, int16_t level, StationID workshop)
+CommandCost CmdBuriedDepotMassAutoReplace(DoCommandFlags flags, TileIndex tile, int16_t level, DepotID workshop)
 {
-	const auto *wp = FindLegacyBuriedRailDepot(tile, level);
-	if (wp == nullptr || wp->index != workshop || !IsInfraUsageAllowed(VehicleType::Train, _current_company, wp->owner)) return CMD_ERROR;
+	const auto *depot = FindBuriedRailDepot(tile, level);
+	if (depot == nullptr || depot->index != workshop || !IsInfraUsageAllowed(VehicleType::Train, _current_company, GetDepotOwner(*depot))) return CMD_ERROR;
 	const auto identity = ResolveRailDepotIdentity(tile, level);
 	if (!identity) return CMD_ERROR;
 	VehicleList list;
@@ -1661,7 +1665,7 @@ CommandCost CmdDeleteTemplateReplacement(DoCommandFlags flags, GroupID group_id)
  */
 /** Clone purchases once, then map their callback members into source physical
  * order. Source identity resources are only ever read, never transferred. */
-static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *clicked, bool share_orders, const Waypoint *workshop = nullptr)
+static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *clicked, bool share_orders, const Depot *workshop = nullptr)
 {
 	Train *source = clicked->First();
 	Train *source_primary = source->Primary();
@@ -1796,12 +1800,12 @@ static CommandCost CloneTrain(DoCommandFlags flags, TileIndex tile, Train *click
 	return total_cost;
 }
 
-CommandCost CmdCloneBuriedRailVehicle(DoCommandFlags flags, TileIndex tile, int16_t level, StationID workshop, VehicleID veh_id, bool share_orders)
+CommandCost CmdCloneBuriedRailVehicle(DoCommandFlags flags, TileIndex tile, int16_t level, DepotID workshop, VehicleID veh_id, bool share_orders)
 {
-	const auto *wp = FindLegacyBuriedRailDepot(tile, level);
+	const auto *depot = FindBuriedRailDepot(tile, level);
 	auto *clicked = Train::GetIfValid(veh_id);
-	if (wp == nullptr || wp->index != workshop || clicked == nullptr) return CMD_ERROR;
-	return CloneTrain(flags, tile, clicked, share_orders, wp);
+	if (depot == nullptr || depot->index != workshop || clicked == nullptr) return CMD_ERROR;
+	return CloneTrain(flags, tile, clicked, share_orders, depot);
 }
 
 CommandCost CmdCloneVehicle(DoCommandFlags flags, TileIndex tile, VehicleID veh_id, bool share_orders)
@@ -2134,10 +2138,10 @@ CommandCost CmdSendTrainToBuriedDepot(DoCommandFlags flags, TileIndex tile, int1
 {
 	Train *train = Train::GetIfValid(veh_id);
 	if (train == nullptr || !train->IsPrimaryVehicle() || train->IsVirtualOrCarried()) return CMD_ERROR;
-	const auto *wp = FindLegacyBuriedRailDepot(tile, level);
-	if (wp == nullptr || wp->workshop_id != workshop || GetBuriedDepot(*wp) == nullptr) return CMD_ERROR;
+	const auto *depot = FindBuriedRailDepot(tile, level);
+	if (depot == nullptr || depot->index != workshop) return CMD_ERROR;
 	const auto &rail = _buried_tracks.at({level, tile});
-	if (rail.owner != wp->owner.base() || !IsInfraUsageAllowed(VehicleType::Train, train->owner, wp->owner)) return CMD_ERROR;
+	if (!IsInfraUsageAllowed(VehicleType::Train, train->owner, GetDepotOwner(*depot))) return CMD_ERROR;
 	const RailType type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
 	if (type == INVALID_RAILTYPE || !train->compatible_railtypes.Test(type)) return CommandCost(STR_ERROR_UNABLE_TO_FIND_ROUTE_TO);
 	DepotCommandFlags command{DepotCommandFlag::Specific};

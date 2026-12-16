@@ -920,8 +920,17 @@ static void RecomputePasteBlocked(TileIndex origin)
 		block(rt.offset.x, rt.offset.y);
 	}
 	for (const BlueprintRailDepot &depot : bp.rail_depots) {
-		if (tile_valid(depot.offset) && PreviewTest<CMD_BUILD_TRAIN_DEPOT>(target(depot.offset), depot.railtype, depot.dir)) continue;
-		block(depot.offset.x, depot.offset.y);
+		if (!tile_valid(depot.offset)) {
+			block(depot.offset.x, depot.offset.y);
+			continue;
+		}
+		const TileIndex tile = target(depot.offset);
+		const int16_t level = _paste_preview_data.underground_level;
+		const bool buried = level != INT16_MIN && GetTileMaxZ(tile) > level;
+		const bool ok = buried ?
+				PreviewTest<Commands::BuildBuriedRailDepot>(tile, level, depot.railtype, depot.dir) :
+				PreviewTest<CMD_BUILD_TRAIN_DEPOT>(tile, depot.railtype, depot.dir);
+		if (!ok) block(depot.offset.x, depot.offset.y);
 	}
 	for (const BlueprintTunnelBridge &tb : bp.tunnel_bridges) {
 		uint8_t road_rail_type = 0;

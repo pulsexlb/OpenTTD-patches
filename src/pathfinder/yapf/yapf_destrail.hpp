@@ -140,6 +140,7 @@ protected:
 	TileIndex dest_tile;
 	TrackdirBits dest_trackdirs;
 	StationID dest_station_id;
+	DepotID dest_depot_id = DepotID::Invalid();
 	bool any_depot;
 	bool couple_dest = false; ///< goto-couple order with a plain-track partner: detect the partner anywhere in the segment
 	bool couple_station_dest = false; ///< goto-couple order with a station partner: only the partner's own platform counts as the destination
@@ -158,6 +159,7 @@ public:
 	{
 		this->dest_tile = IsValidTile(tile) ? tile : INVALID_TILE;
 		this->dest_station_id = StationID::Invalid();
+		this->dest_depot_id = DepotID::Invalid();
 		this->dest_trackdirs = this->dest_tile == INVALID_TILE ? TRACKDIR_BIT_NONE :
 				(td == INVALID_TRACKDIR ? GetTileTrackdirBits(tile, TransportType::Rail, 0) : TrackdirToTrackdirBits(td));
 		this->any_depot = false;
@@ -170,15 +172,19 @@ public:
 	{
 		if (n.underground_entrance == INVALID_TILE) {
 			const Train *train = Yapf().GetVehicle();
-			if (this->dest_station_id == StationID::Invalid()) return false;
 			const Order &order = train->current_order;
 			if (order.IsBaseStationOrder()) {
-				if (order.GetDestination().ToStationID() != this->dest_station_id) return false;
+				if (this->dest_station_id == StationID::Invalid() || order.GetDestination().ToStationID() != this->dest_station_id) return false;
 			} else {
-				const auto *wp = GetOrderedBuriedRailDepot(order);
-				if (wp == nullptr || wp->index != this->dest_station_id) return false;
+				const auto *depot = GetOrderedBuriedRailDepot(order);
+				if (depot == nullptr || depot->index != this->dest_depot_id) return false;
 			}
 			return !UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty();
+		}
+		if (this->dest_depot_id != DepotID::Invalid()) {
+			const auto *depot = Depot::GetIfValid(this->dest_depot_id);
+			return depot != nullptr && depot->IsBuried() &&
+					BuriedRailRouteVisitsDepot(n.underground_entrance, n.underground_exit, depot->index, Yapf().GetVehicle());
 		}
 		const auto *st = BaseStation::GetIfValid(this->dest_station_id);
 		return st != nullptr && st->buried_level != INT16_MIN && UndergroundRouteVisits(n.underground_entrance, n.underground_exit, st->index.base(), Yapf().GetVehicle());
@@ -236,8 +242,9 @@ public:
 			case OT_GOTO_DEPOT: {
 				/* The surface at the same XY is never the endpoint of a buried depot order.
 				 * Match the exact facility through an accessible portal, including dead ends. */
-				if (const auto *wp = GetOrderedBuriedRailDepot(v->current_order)) {
-					this->SetDestinationStation(v, wp->index, v->GetMovingFront()->tile, StationType::RailWaypoint);
+				if (const auto *depot = GetOrderedBuriedRailDepot(v->current_order)) {
+					this->SetDestinationTile(v, depot->xy, INVALID_TRACKDIR);
+					this->dest_depot_id = depot->index;
 					break;
 				}
 				const bool any_depot = (v->current_order.GetDepotActionType() & ODATFB_NEAREST_DEPOT) != 0;
@@ -280,6 +287,7 @@ public:
 	inline bool PfDetectDestination(TileIndex tile, Trackdir td)
 	{
 		if (!this->HasDestination()) return false;
+		if (this->dest_depot_id != DepotID::Invalid()) return false;
 		if (this->dest_station_id != StationID::Invalid()) {
 			if (IsTileType(tile, TileType::TunnelBridge) && !this->couple_station_dest) {
 				const auto *wp = Waypoint::GetIfValid(this->dest_station_id);
@@ -315,6 +323,10 @@ public:
 	/** @copydoc CYapfBaseT::PfCalcEstimateFunc */
 	inline bool PfCalcEstimate(Node &n)
 	{
+		if (this->dest_depot_id != DepotID::Invalid()) {
+			n.estimate = n.cost;
+			return true;
+		}
 		if (const auto *st = BaseStation::GetIfValid(this->dest_station_id); st != nullptr && st->buried_level != INT16_MIN) {
 			n.estimate = n.cost;
 			return true;

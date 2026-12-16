@@ -323,6 +323,7 @@ bool FreeTrackTile(const Train *v, TileIndex tile, Trackdir td, const Train *dep
 	const Track track = TrackdirToTrack(td);
 	bool blocked = false;
 	for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(part)) continue;
 		if (part->Primary() != v->Primary() && (departing == nullptr || part->Primary() != departing->Primary()) && ((part->track & TrackToTrackBits(track)) != TRACK_BIT_NONE || TracksOverlap(part->track | TrackToTrackBits(track)))) {
 			blocked = true;
 			break;
@@ -430,7 +431,7 @@ std::optional<uint> RouteToRole(const Area &area, const Train *v, TileIndex star
 						 * without executing its program. Keep this probe read-only. */
 						if (std::ranges::any_of(path, [](const auto &step) {
 							const auto rail = _buried_tracks.find({std::min(step.entry_level, step.exit_level), step.tile});
-							return rail != _buried_tracks.end() && (rail->second.facility != UINT16_MAX ||
+							return rail != _buried_tracks.end() && (rail->second.HasFacility() ||
 									(HasBit(rail->second.signals, step.direction) && rail->second.signal_programs[TrackdirToTrack(step.direction)] != 0));
 						})) continue;
 						if (free_path && std::ranges::any_of(_underground_reservations.Claims(), [&](const auto &entry) {
@@ -1729,7 +1730,7 @@ OutletProof ComputeOutlet(const Area &area, const Train *v, TileIndex start = IN
 					FindUndergroundConnections(mouth, exit, &pieces, v);
 					for (const auto &piece : pieces) {
 						const auto rail = _buried_tracks.find({std::min(piece.entry_level, piece.exit_level), piece.tile});
-						if (rail == _buried_tracks.end() || rail->second.facility != UINT16_MAX ||
+						if (rail == _buried_tracks.end() || rail->second.HasFacility() ||
 								rail->second.signal_programs[TrackdirToTrack(piece.direction)] != 0) { unknown = true; break; }
 					}
 					if (unknown) break;
@@ -2381,6 +2382,7 @@ bool StoppedQueueBehind(const Train *arrival, const Train *follower)
 	uint travelled = 0;
 	const auto contact = [&](TileIndex at, Trackdir direction) {
 		for (const Train *part : VehiclesOnTile<VehicleType::Train>(at)) {
+			if (IsTrainInUndergroundLayer(part)) continue;
 			if (part->Primary() == arrival->Primary() &&
 					(part->track & TrackToTrackBits(TrackdirToTrack(direction)))) return true;
 		}
@@ -3578,6 +3580,7 @@ static bool ProvenOrphanLane(const Area &area, const Train *v, TraceRestrictRefI
 	auto body_on = [v](TileIndex tile, Trackdir td) {
 		const TrackBits track = TrackToTrackBits(TrackdirToTrack(td));
 		for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+			if (IsTrainInUndergroundLayer(part)) continue;
 			if (part->Primary() == v->Primary() && ((part->track & track) != TRACK_BIT_NONE || TracksOverlap(part->track | track))) return true;
 		}
 		return false;

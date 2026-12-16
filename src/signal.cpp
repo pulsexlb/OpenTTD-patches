@@ -8,6 +8,7 @@
 /** @file signal.cpp Functions related to rail signals updating. */
 
 #include "stdafx.h"
+#include "underground_rail.h"
 #include "underground_reservation.h"
 #include "debug.h"
 #include "station_map.h"
@@ -310,16 +311,17 @@ void ResetBuriedSignalBlocks()
 
 static uint _num_signals_evaluated; ///< Number of programmable pre-signals evaluated
 
-/** Check whether there is a train on rail, not in a depot */
+/** Check whether there is a train on this surface rail tile, not in a depot or underground layer */
 static bool IsTrainNotInDepot(const Train *t)
 {
-	return t->track != TRACK_BIT_DEPOT;
+	return t->track != TRACK_BIT_DEPOT && !IsTrainInUndergroundLayer(t);
 }
 
 /** Check whether there is a train only on ramp. */
 static bool IsTrainInWormholeTile(const TileIndex veh_tile, const TileIndex portal_tile)
 {
 	for (const Train *v : VehiclesOnTile<VehicleType::Train>(veh_tile)) {
+		if (IsTrainInUndergroundLayer(v)) continue;
 		/* Only look for front engine or last wagon. */
 		if ((v->Previous() != nullptr && v->Next() != nullptr)) continue;
 		if (portal_tile != TileVirtXY(v->x_pos, v->y_pos)) continue;

@@ -17,6 +17,7 @@
 #include "town.h"
 #include "vehicle_gui.h"
 #include "vehiclelist.h"
+#include "buried_rail_depot.h"
 #include "window_func.h"
 
 #include "table/strings.h"
@@ -47,9 +48,9 @@ static bool IsUniqueDepotName(std::string_view name)
 CommandCost CmdRenameDepot(DoCommandFlags flags, DepotID depot_id, const std::string &text)
 {
 	Depot *d = Depot::GetIfValid(depot_id);
-	if (d == nullptr || d->IsBuried()) return CMD_ERROR;
+	if (d == nullptr) return CMD_ERROR;
 
-	CommandCost ret = CheckTileOwnership(d->xy);
+	CommandCost ret = d->IsBuried() ? CheckOwnership(GetDepotOwner(*d)) : CheckTileOwnership(d->xy);
 	if (ret.Failed()) return ret;
 
 	bool reset = text.empty();
@@ -69,11 +70,17 @@ CommandCost CmdRenameDepot(DoCommandFlags flags, DepotID depot_id, const std::st
 
 		/* Update the orders and depot */
 		SetWindowClassesDirty(WindowClass::VehicleOrders);
-		SetWindowDirty(WindowClass::VehicleDepot, d->xy.base());
+		if (d->IsBuried()) {
+			SetWindowDirty(WindowClass::VehicleDepot, BuriedDepotWindowNumber(d->index));
+			SetWindowDirty(WindowClass::BuildVehicle, BuriedDepotWindowNumber(d->index));
+			SetWindowDirty(WindowClass::TrainList, VehicleListIdentifier(VehicleListType::Depot, VehicleType::Train, GetDepotOwner(*d), d->index).ToWindowNumber());
+		} else {
+			SetWindowDirty(WindowClass::VehicleDepot, d->xy.base());
 
-		/* Update the depot list */
-		VehicleType vt = GetDepotVehicleType(d->xy);
-		SetWindowDirty(GetWindowClassForVehicleType(vt), VehicleListIdentifier(VehicleListType::Depot, vt, GetTileOwner(d->xy), d->index).ToWindowNumber());
+			/* Update the depot list */
+			VehicleType vt = GetDepotVehicleType(d->xy);
+			SetWindowDirty(GetWindowClassForVehicleType(vt), VehicleListIdentifier(VehicleListType::Depot, vt, GetTileOwner(d->xy), d->index).ToWindowNumber());
+		}
 	}
 	return CommandCost();
 }

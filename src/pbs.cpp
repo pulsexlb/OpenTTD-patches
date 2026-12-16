@@ -90,6 +90,7 @@ bool IsRailStationPlatformFree(const Train *v, TileIndex start, Trackdir td)
 	const RailPlatformPosition origin{start, td};
 	for (auto p = origin; p.IsContinuationOf(origin); p = p.Next()) {
 		for (const Train *t : VehiclesOnTile<VehicleType::Train>(p.tile)) {
+			if (IsTrainInUndergroundLayer(t)) continue;
 			if (t->vehstatus.Any({VehState::Crashed, VehState::Hidden})) continue;
 			if (t->Primary() == v->Primary()) continue;
 			if (HasBit(t->track, p.GetTrack())) return false;
@@ -372,6 +373,7 @@ bool TryClearUnsignalledRailTunnelBridgeReservationAfterWreck(TileIndex tile, co
 			TrackBits wreck_tracks = TRACK_BIT_NONE;
 			if (remaining_wreck != nullptr) {
 				for (const Train *part : VehiclesOnTile<VehicleType::Train>(approach)) {
+					if (IsTrainInUndergroundLayer(part)) continue;
 					if (part->First() == remaining_wreck) {
 						wreck_tracks |= part->track;
 					} else if ((part->track & (attached | TRACK_BIT_WORMHOLE)) != TRACK_BIT_NONE) {
@@ -1095,6 +1097,7 @@ static void CheckTrainsOnTrack(FindTrainOnTrackInfo &info, TileIndex tile, const
 {
 	if (track == INVALID_TRACK) track = TrackdirToTrack(info.res.trackdir);
 	for (Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(t)) continue;
 		if (t->vehstatus.Test(VehState::Crashed)) continue;
 		if (departing != nullptr && IsDecoupledPartBehindDeparture(departing, t)) continue;
 
@@ -1238,6 +1241,7 @@ Train *FindForeignTrainOnReservation(const Train *v)
 	FollowReservationEnumerate(v, v->owner, v->GetIndirectCompatibleRailTypes(), front->tile, front->GetVehicleTrackdir(), FRF_NONE,
 			[&](TileIndex tile, Trackdir td) -> bool {
 				for (Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
+					if (IsTrainInUndergroundLayer(u)) continue;
 					if (u->Primary() == v->Primary()) continue;
 					/* Sheltered depot parts do not occupy the entrance track.
 					 * Parts still entering or leaving keep ordinary track bits
@@ -1926,6 +1930,7 @@ static bool HoldCrossingIsClear(TileIndex tile, TileIndex far, const Train *keep
 
 	for (TileIndex portal : {tile, far}) {
 		for (const Train *part : VehiclesOnTile<VehicleType::Train>(portal)) {
+			if (IsTrainInUndergroundLayer(part)) continue;
 			if (part->Primary() == keep_body) continue;
 			if (!IsBridge(portal) || (part->track & (TRACK_BIT_WORMHOLE | GetAcrossBridgePossibleTrackBits(portal))) != TRACK_BIT_NONE) return false;
 		}
@@ -1960,7 +1965,7 @@ static bool ProveTrainHoldReservation(const Train *v, TrainHoldReservation &path
 			if ((forwards || !at_front) && !visited.emplace(tile, track).second) return false;
 			if (TracksOverlap(GetReservedTrackbits(tile) | TrackToTrackBits(track))) return false;
 			for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
-				if (part->IsVirtualOrCarried()) continue;
+				if (part->IsVirtualOrCarried() || IsTrainInUndergroundLayer(part)) continue;
 				if (part->Primary() == v && (at_front || !forwards || kept_crossing_exit)) continue;
 				if (sibling != nullptr && !forwards && !at_front && part->Primary() == sibling) continue;
 				const bool uses_portal = IsRailTunnelBridgeTile(tile) && IsTrackAcrossTunnelBridge(tile, track);
@@ -2087,6 +2092,7 @@ CommandCost CheckTrainInTunnelBridgePreventsTrackModification(TileIndex start, T
 	if (_settings_game.vehicle.train_braking_model != TBM_REALISTIC || _settings_game.vehicle.track_edit_ignores_realistic_braking) return CommandCost();
 
 	auto handler = [&](const Train *t) -> bool {
+		if (IsTrainInUndergroundLayer(t)) return false;
 		return CheckTrainReservationPreventsTrackModification(t->First()).Failed();
 	};
 	if (HasVehicleOnTile<VehicleType::Train>(start, handler) || HasVehicleOnTile<VehicleType::Train>(end, handler)) {
@@ -2340,6 +2346,7 @@ bool IsCouplePartnerVehicleTile(const Train *v, TileIndex tile, Track track)
 	if (tgt == nullptr) return false;
 	const Train *partner = tgt->Primary();
 	for (const Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(u)) continue;
 		if (u->Primary() == partner && (track == INVALID_TRACK || HasBit(u->track, track))) return true;
 	}
 	return false;
@@ -2361,6 +2368,7 @@ bool HasForeignConsistOnTile(const Train *v, TileIndex tile, Track track)
 		if (tgt != nullptr) partner = tgt->Primary();
 	}
 	for (const Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(u)) continue;
 		const Train *up = u->Primary();
 		if (up == mover || up == partner) continue;
 		if (!OccupiesRequestedTrack(u, tile, track)) continue;
@@ -2383,6 +2391,7 @@ static bool CouplePlatformStripHasPartner(const Train *partner, TileIndex tile, 
 	for (auto direction : {origin, origin.Reverse()}) {
 		for (auto p = direction; p.IsContinuationOf(direction); p = p.Next()) {
 			for (const Train *u : VehiclesOnTile<VehicleType::Train>(p.tile)) {
+				if (IsTrainInUndergroundLayer(u)) continue;
 				if (u->Primary() == partner && HasBit(u->track, p.GetTrack())) return true;
 			}
 		}
@@ -2439,6 +2448,7 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 
 	auto partner_on = [&](TileIndex t) {
 		for (const Train *u : VehiclesOnTile<VehicleType::Train>(t)) {
+			if (IsTrainInUndergroundLayer(u)) continue;
 			if (u->Primary() == partner) return true;
 		}
 		return false;
@@ -2453,6 +2463,7 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 		 * the depot exit, which the ordinary departure logic handles. */
 		if (IsRailDepotTile(t)) return false;
 		for (const Train *u : VehiclesOnTile<VehicleType::Train>(t)) {
+			if (IsTrainInUndergroundLayer(u)) continue;
 			const Train *up = u->Primary();
 			if (up == partner || up == mover) continue;
 			/* Only a foreign consist occupying the track bit we travel blocks;
@@ -2567,6 +2578,7 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 				int64_t contact = 0;
 				bool have_contact = false;
 				for (const Train *u : VehiclesOnTile<VehicleType::Train>(t)) {
+					if (IsTrainInUndergroundLayer(u)) continue;
 					if (u->Primary() != partner || (u->track & mover_track) == TRACK_BIT_NONE) continue;
 					const int64_t pos = along(u);
 					if (!have_contact || pos < contact) {
@@ -2584,6 +2596,7 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 					if (foreign_on(t, mover_track)) saw_foreign = true;
 				} else {
 					for (const Train *u : VehiclesOnTile<VehicleType::Train>(t)) {
+						if (IsTrainInUndergroundLayer(u)) continue;
 						const Train *up = u->Primary();
 						if (up == partner || up == mover) continue;
 						if ((u->track & mover_track) == TRACK_BIT_NONE) continue;
@@ -2702,6 +2715,7 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 				CFollowTrackRail cft(v, v->GetIndirectCompatibleRailTypes());
 				if (cft.Follow(tile, trackdir)) {
 					for (const Train *u : VehiclesOnTile<VehicleType::Train>(cft.new_tile)) {
+						if (IsTrainInUndergroundLayer(u)) continue;
 						if (u->Primary() == partner && (!IsDiagonalRailStationTile(cft.new_tile) || (u->track & TrackdirBitsToTrackBits(cft.new_td_bits)) != 0)) found = true;
 					}
 				}
@@ -2990,6 +3004,7 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 			if (HasAcrossTunnelBridgeReservation(other_end) && GetTunnelBridgeExitSignalState(other_end) == SignalState::Red) return false;
 			const Direction dir = DiagDirToDir(GetTunnelBridgeDirection(other_end));
 			for (const Train *u : VehiclesOnTile<VehicleType::Train>(other_end)) {
+				if (IsTrainInUndergroundLayer(u)) continue;
 				DirDiff diff = DirDifference(u->direction, dir);
 				if (diff == DirDiff::Same) return false;
 				if (diff == DirDiff::Right45 || diff == DirDiff::Left45) {

@@ -2421,7 +2421,6 @@ static void ViewportAddKdtreeSigns(ViewportDrawerDynamic *vdd, DrawPixelInfo *dp
 
 				/* Don't draw if station is owned by another company and competitor station names are hidden. Stations owned by none are never ignored. */
 				if (!show_competitors && _local_company != st->owner && st->owner != OWNER_NONE) break;
-				if (GetBuriedDepot(*Waypoint::From(st)) != nullptr) break;
 				if (hide_hidden_waypoints && HasBit(Waypoint::From(st)->waypoint_flags, WPF_HIDE_LABEL)) break;
 
 				stations.push_back(st);
@@ -5921,7 +5920,6 @@ static bool CheckClickOnViewportSign(const Viewport *vp, int x, int y)
 				if (!show_waypoints) break;
 				st = BaseStation::Get(item.GetIdAs<StationID>());
 				if (!show_competitors && _local_company != st->owner && st->owner != OWNER_NONE) break;
-				if (GetBuriedDepot(*Waypoint::From(st)) != nullptr) break;
 				if (hide_hidden_waypoints && HasBit(Waypoint::From(st)->waypoint_flags, WPF_HIDE_LABEL)) break;
 				if (CheckClickOnViewportSign(vp, x, y, &st->sign)) last_st = st;
 				break;
@@ -6091,11 +6089,14 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 		}
 		if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (rail != _buried_tracks.end() && rail->second.IsDepot()) {
+				const auto *depot = GetBuriedRailDepot(tile, rail->second.level);
+				if (depot != nullptr && !_ctrl_pressed) ShowBuriedDepotWindow(*depot);
+				return true;
+			}
 			if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX) {
 				const StationID id{rail->second.facility};
-				if (const auto *workshop = FindLegacyBuriedRailDepot(tile, rail->second.level); workshop != nullptr && !_ctrl_pressed) {
-					ShowBuriedDepotWindow(*workshop);
-				} else if (Waypoint::IsValidID(id)) ShowWaypointWindow(Waypoint::Get(id));
+				if (Waypoint::IsValidID(id)) ShowWaypointWindow(Waypoint::Get(id));
 				else ShowStationViewWindow(id);
 				return true;
 			}

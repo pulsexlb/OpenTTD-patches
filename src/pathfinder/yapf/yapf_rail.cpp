@@ -118,6 +118,7 @@ private:
 		/* Reaching a tile occupied by the wait-for-couple partner IS the
 		 * destination -- do not try to reserve its tiles. */
 		for (const Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+			if (IsTrainInUndergroundLayer(t)) continue;
 			if ((!IsDiagonalRailStationTile(tile) || HasBit(t->track, TrackdirToTrack(td))) &&
 					ValidateCoupleCandidate(Yapf().GetVehicle(), t->First(), tile, true) != nullptr) return true;
 		}
@@ -133,6 +134,7 @@ private:
 			Train *second_best = nullptr;
 			auto check_train_on_tile = [&](TileIndex t, Track track) {
 				for (Train *tr : VehiclesOnTile<VehicleType::Train>(t)) {
+					if (IsTrainInUndergroundLayer(tr)) continue;
 					if (tr->vehstatus.Test(VehState::Crashed) || tr->Primary()->vehstatus.Test(VehState::Stopped)) continue;
 					if (tr->track == TRACK_BIT_WORMHOLE || HasBit(tr->track, track)) {
 						Train *head = tr->Primary();
@@ -155,6 +157,7 @@ private:
 			Train *second_best = nullptr;
 			auto check_train_on_tile = [&](TileIndex t) {
 				for (Train *tr : VehiclesOnTile<VehicleType::Train>(t)) {
+					if (IsTrainInUndergroundLayer(tr)) continue;
 					if (tr->vehstatus.Test(VehState::Crashed) || tr->Primary()->vehstatus.Test(VehState::Stopped)) continue;
 					if (tr->track == TRACK_BIT_WORMHOLE || HasBit((TrackBits)tr->track, TrackdirToTrack(td))) {
 						Train *head = tr->Primary();

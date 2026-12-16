@@ -3136,16 +3136,16 @@ void ShowVehicleListWindow(CompanyID company, VehicleType vehicle_type, TileInde
 	ShowVehicleListWindowLocal(company, VehicleListType::Depot, vehicle_type, GetDepotDestinationIndex(depot_tile).base());
 }
 
-void ShowBuriedDepotVehicleList(const Waypoint &wp)
+void ShowBuriedDepotVehicleList(const Depot &depot)
 {
-	if (const auto *d = GetBuriedDepot(wp)) ShowVehicleListWindowLocal(wp.owner, VehicleListType::Depot, VehicleType::Train, d->index.base());
+	if (!depot.IsBuried()) return;
+	ShowVehicleListWindowLocal(GetDepotOwner(depot), VehicleListType::Depot, VehicleType::Train, depot.index.base());
 }
 
-void CloseBuriedDepotVehicleList(const Waypoint &wp)
+void CloseBuriedDepotVehicleList(const Depot &depot)
 {
-	const auto *d = GetBuriedDepot(wp);
-	if (d == nullptr) return;
-	const VehicleListIdentifier list(VehicleListType::Depot, VehicleType::Train, wp.owner, d->index);
+	if (!depot.IsBuried()) return;
+	const VehicleListIdentifier list(VehicleListType::Depot, VehicleType::Train, GetDepotOwner(depot), depot.index);
 	CloseAllWindowsById(WindowClass::TrainList, list.ToWindowNumber());
 }
 
@@ -5142,9 +5142,9 @@ public:
 		if (v->type == VehicleType::Train && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 			if (rail == _buried_tracks.end()) return;
-			const auto *wp = FindLegacyBuriedRailDepot(tile, rail->second.level);
-			if (wp == nullptr || GetBuriedDepot(*wp) == nullptr || !IsInfraUsageAllowed(v->type, v->owner, wp->owner)) return;
-			Command<Commands::SendTrainToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), tile, wp->buried_level, wp->workshop_id, v->index, this->depot_select_ctrl_pressed);
+			const auto *depot = GetBuriedRailDepot(tile, rail->second.level);
+			if (depot == nullptr || !IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) return;
+			Command<Commands::SendTrainToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
 			ResetObjectToPlace();
 			this->UpdateButtons();
 		} else if (IsDepotTile(tile) && GetDepotVehicleType(tile) == v->type && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {

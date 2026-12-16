@@ -830,6 +830,7 @@ enum class Commands : uint16_t {
 	BuriedDepotStartStop,                   ///< Start or stop trains in one underground workshop.
 	BuriedDepotSellAll,                     ///< Sell eligible consists in one underground workshop.
 	BuildBuriedRailDepot,                   ///< Build at an explicit underground level.
+	RemoveBuriedRailDepot,                  ///< Remove one buried railway workshop.
 	BuriedDepotMassAutoreplace,             ///< Apply replacement rules in one underground rail depot.
 	SendTrainToBuriedDepot,                 ///< Send a train to one particular underground workshop.
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)

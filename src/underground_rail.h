@@ -82,6 +82,13 @@ struct BuriedTrack {
 	uint8_t signal_styles[6]{}; ///< NewGRF style per track.
 	BuriedLegacySignal legacy_signal = BuriedLegacySignal::None; ///< Execution context of a transferred native signal.
 	uint16_t auto_green = 0; ///< Derived aspects for unreserved one-way signals in a free block.
+	uint16_t depot = UINT16_MAX; ///< Buried workshop DepotID occupying this rail at this level.
+	DiagDirection depot_facing = DiagDirection::Invalid; ///< Workshop door direction when depot is valid.
+
+	/** Whether this piece carries a buried workshop instead of an ordinary facility. */
+	bool IsDepot() const { return this->depot != UINT16_MAX; }
+	/** Whether a station, waypoint or workshop occupies this piece. */
+	bool HasFacility() const { return this->facility != UINT16_MAX || this->depot != UINT16_MAX; }
 };
 
 using BuriedTrackMap = std::map<std::pair<int, TileIndex>, BuriedTrack>;
@@ -156,6 +163,8 @@ std::vector<UndergroundRouteStep> PlanBuriedRailToStep(const Train *train, const
 bool IsFollowedTrainPartOnAdjacentLevel(const Train *part);
 bool HasIncomingUndergroundConnection(TileIndex mouth);
 bool IsTrainOnBuriedRail(const Train *part);
+/** Whether this part is physically on an underground layer, either buried rail or a buried depot. */
+bool IsTrainInUndergroundLayer(const Train *part);
 bool IsTrainInsideRailTunnel(const Train *part);
 int GetUndergroundDisplayLevel(int pixel_height);
 TileIndex GetUndergroundApproach(TileIndex from, Trackdir direction);

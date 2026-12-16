@@ -24,6 +24,7 @@
 #include "../blueprint.h"
 #include "../blueprint_cmd.h"
 #include "../bridge_map.h"
+#include "../buried_rail_depot.h"
 #include "../company_func.h"
 #include "../company_base.h"
 #include "../command_func.h"
@@ -716,6 +717,7 @@ protected:
 		_buried_roads.clear();
 		_station_pool.CleanPool();
 		_roadstop_pool.CleanPool();
+		_depot_pool.CleanPool();
 		_town_pool.CleanPool();
 		_company_pool.CleanPool();
 		RebuildStationKdtree();
@@ -879,6 +881,107 @@ TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - adjacent buried diagonal p
 	CHECK(track.bits == TrackToTrackBits(parallel));
 	CHECK(track.platform_bits == TrackToTrackBits(parallel));
 	CHECK(track.facility == existing);
+}
+
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried rail depots copy, paste underground and undo", "[blueprint][underground]")
+{
+	const TileIndex source = TileXY(10, 10);
+	const TileIndex target = TileXY(20, 20);
+	const DiagDirection dir = DiagDirection::NE;
+	REQUIRE(CmdBuildBuriedRailDepot(DoCommandFlag::Execute, source, level, RAILTYPE_RAIL, dir).Succeeded());
+	REQUIRE(GetBuriedRailDepot(source, level) != nullptr);
+
+	Blueprint bp;
+	REQUIRE(CopyAreaToBlueprint(TileArea(source, 1, 1), bp) == 1);
+	REQUIRE(bp.rail_depots.size() == 1);
+	CHECK(bp.rail_depots[0].offset.x == 0);
+	CHECK(bp.rail_depots[0].offset.y == 0);
+	CHECK(bp.rail_depots[0].dir == dir);
+	CHECK(bp.rail_depots[0].railtype == RAILTYPE_RAIL);
+	CHECK(bp.rail_tracks.empty());
+
+	BlueprintPasteOptions options;
+	options.rotation = 1;
+	options.reflected = true;
+	auto paste = PrepareBlueprintPaste(bp, options, INVALID_RAILTYPE);
+	REQUIRE(paste.blueprint.rail_depots.size() == 1);
+	CHECK(paste.blueprint.rail_depots[0].dir == TransformBlueprintDiagDir(dir, 1, true));
+	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, paste).Succeeded());
+
+	const Depot *built = GetBuriedRailDepot(target, level);
+	REQUIRE(built != nullptr);
+	CHECK(built->xy == target);
+	CHECK(built->buried_level == level);
+	CHECK(_buried_tracks.at({level, target}).depot_facing == paste.blueprint.rail_depots[0].dir);
+	CHECK_FALSE(IsRailDepotTile(target));
+
+	Undo(target);
+	CHECK_FALSE(_buried_tracks.contains({level, target}));
+	CHECK(GetBuriedRailDepot(target, level) == nullptr);
+	CHECK_FALSE(IsRailDepotTile(target));
+}
+
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried rail depot paste keeps an existing underground track on undo", "[blueprint][underground]")
+{
+	const TileIndex source = TileXY(10, 10);
+	const TileIndex target = TileXY(20, 20);
+	const DiagDirection dir = DiagDirection::SW;
+	REQUIRE(CmdBuildBuriedRailDepot(DoCommandFlag::Execute, source, level, RAILTYPE_RAIL, dir).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, target, target, RAILTYPE_RAIL, DiagDirToDiagTrack(dir), level, false).Succeeded());
+
+	Blueprint bp;
+	REQUIRE(CopyAreaToBlueprint(TileArea(source, 1, 1), bp) == 1);
+	auto paste = PrepareBlueprintPaste(bp, {}, INVALID_RAILTYPE);
+	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, paste).Succeeded());
+	REQUIRE(GetBuriedRailDepot(target, level) != nullptr);
+
+	Undo(target);
+	CHECK(GetBuriedRailDepot(target, level) == nullptr);
+	const auto it = _buried_tracks.find({level, target});
+	REQUIRE(it != _buried_tracks.end());
+	CHECK(it->second.depot == UINT16_MAX);
+	CHECK(it->second.facility == UINT16_MAX);
+	CHECK(it->second.bits == TrackToTrackBits(DiagDirToDiagTrack(dir)));
+}
+
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried rail depots at different levels copy from their own slice", "[blueprint][underground]")
+{
+	const TileIndex source = TileXY(10, 10);
+	const TileIndex target = TileXY(20, 20);
+	constexpr int16_t lower = -4;
+	REQUIRE(CmdBuildBuriedRailDepot(DoCommandFlag::Execute, source, level, RAILTYPE_RAIL, DiagDirection::NE).Succeeded());
+	REQUIRE(CmdBuildBuriedRailDepot(DoCommandFlag::Execute, source, lower, RAILTYPE_RAIL, DiagDirection::SW).Succeeded());
+	REQUIRE(Depot::GetNumItems() == 2);
+
+	_rail_slice_level = level;
+	Blueprint upper_bp;
+	REQUIRE(CopyAreaToBlueprint(TileArea(source, 1, 1), upper_bp) == 1);
+	REQUIRE(upper_bp.rail_depots.size() == 1);
+	CHECK(upper_bp.rail_depots[0].dir == DiagDirection::NE);
+	_rail_slice_level = lower;
+	Blueprint lower_bp;
+	REQUIRE(CopyAreaToBlueprint(TileArea(source, 1, 1), lower_bp) == 1);
+	REQUIRE(lower_bp.rail_depots.size() == 1);
+	CHECK(lower_bp.rail_depots[0].dir == DiagDirection::SW);
+
+	_rail_slice_level = level;
+	auto upper_paste = PrepareBlueprintPaste(upper_bp, {}, INVALID_RAILTYPE);
+	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, upper_paste).Succeeded());
+	const Depot *upper = GetBuriedRailDepot(target, level);
+	REQUIRE(upper != nullptr);
+	CHECK(upper->buried_level == level);
+	CHECK_FALSE(_buried_tracks.contains({lower, target}));
+	CHECK(Depot::GetNumItems() == 3);
+
+	_rail_slice_level = lower;
+	auto lower_paste = PrepareBlueprintPaste(lower_bp, {}, INVALID_RAILTYPE);
+	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, lower_paste).Succeeded());
+	const Depot *pasted_lower = GetBuriedRailDepot(target, lower);
+	REQUIRE(pasted_lower != nullptr);
+	CHECK(pasted_lower->buried_level == lower);
+	CHECK(_buried_tracks.at({lower, target}).depot_facing == DiagDirection::SW);
+	CHECK(GetBuriedRailDepot(target, level) == upper);
+	CHECK(Depot::GetNumItems() == 4);
 }
 
 TEST_CASE("Blueprint - copy respects area and ownership")

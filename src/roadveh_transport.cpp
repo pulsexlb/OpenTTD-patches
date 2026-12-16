@@ -43,6 +43,7 @@
 #include "tilearea_type.h"
 #include "tile_map.h"
 #include "timetable.h"
+#include "underground_rail.h"
 #include "train.h"
 #include "tunnelbridge_map.h"
 #include "vehicle_base.h"
@@ -560,7 +561,14 @@ static void RVTransportClearNearbyPlatformReservations(Train *tr)
 			pt += step;
 			TrackBits reserved = GetReservedTrackbits(pt);
 			if (reserved == TRACK_BIT_NONE) continue;
-			if (GetFirstVehicleOnTile(pt, VehicleType::Train) != nullptr) continue; // a train stands there
+			bool has_train = false;
+			for (const Train *part : VehiclesOnTile<VehicleType::Train>(pt)) {
+				if (!IsTrainInUndergroundLayer(part)) {
+					has_train = true;
+					break;
+				}
+			}
+			if (has_train) continue; // a train stands there
 			for (Track t = TRACK_BEGIN; t < TRACK_END; t++) {
 				if ((reserved & TrackToTrackBits(t)) == TRACK_BIT_NONE) continue;
 				UnreserveRailTrack(pt, t);
@@ -969,7 +977,14 @@ bool RVTransportAttach(Vehicle *carrier, Vehicle *part, Vehicle *rv, bool force)
 					pt += step;
 					TrackBits reserved = GetReservedTrackbits(pt);
 					if (reserved == TRACK_BIT_NONE) continue;
-					if (GetFirstVehicleOnTile(pt, VehicleType::Train) != nullptr) continue; // a train (ours or another) stands there
+					bool has_train = false;
+					for (const Train *part : VehiclesOnTile<VehicleType::Train>(pt)) {
+						if (!IsTrainInUndergroundLayer(part)) {
+							has_train = true;
+							break;
+						}
+					}
+					if (has_train) continue; // a train (ours or another) stands there
 					for (Track t = TRACK_BEGIN; t < TRACK_END; t++) {
 						if ((reserved & TrackToTrackBits(t)) == TRACK_BIT_NONE) continue;
 						UnreserveRailTrack(pt, t);
@@ -1379,7 +1394,9 @@ static bool RVTransportPlaceTrainOnPlatform(Train *tr, const RVTransportRailCand
 	std::vector<RailPlatformPosition> orphaned;
 	for (auto p : candidate.pieces) {
 		if (!RVTransportRailTypeCompatible(tr, GetRailTypeByTrack(p.tile, p.GetTrack()))) return false;
-		if (HasVehicleOnTile<VehicleType::Train>(p.tile, [p](const Train *v) { return HasBit(v->track, p.GetTrack()); })) return false;
+		if (HasVehicleOnTile<VehicleType::Train>(p.tile, [p](const Train *v) {
+				return !IsTrainInUndergroundLayer(v) && HasBit(v->track, p.GetTrack());
+			})) return false;
 		if (HasBit(GetReservedTrackbits(p.tile), p.GetTrack())) {
 			if (GetTrainForReservation(p.tile, p.GetTrack()) != nullptr) return false;
 			orphaned.push_back(p);

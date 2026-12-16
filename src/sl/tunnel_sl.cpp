@@ -92,6 +92,8 @@ static const NamedSaveLoad _buried_desc[] = {
 	NSL("owner", SLE_VAR(BuriedTrack, owner, SLE_UINT8)),
 	NSL("legacy_signal", SLE_CONDVAR_X(BuriedTrack, legacy_signal, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 19))),
 	NSL("platform_bits", SLE_CONDVAR_X(BuriedTrack, platform_bits, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 21))),
+	NSL("depot", SLE_CONDVAR_X(BuriedTrack, depot, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 23))),
+	NSL("depot_facing", SLE_CONDVAR_X(BuriedTrack, depot_facing, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 23))),
 };
 
 static void Save_BTRK()
@@ -118,6 +120,13 @@ static void Load_BTRK()
 		if (track.legacy_signal > max_legacy_signal) SlErrorCorrupt("Invalid legacy buried signal context");
 		for (auto style : track.signal_styles) if (style > MAX_NEW_SIGNAL_STYLES) SlErrorCorrupt("Invalid underground signal style");
 		if ((track.signals & ~allowed) || ((track.one_way | track.semaphore) & ~signalled)) SlErrorCorrupt("Invalid buried signal");
+		if (track.depot != UINT16_MAX) {
+			if (track.depot_facing >= DiagDirection::End || track.facility != UINT16_MAX || track.portal_mouth ||
+					track.uphill != DiagDirection::Invalid || track.signals != 0 ||
+					track.bits != TrackToTrackBits(DiagDirToDiagTrack(track.depot_facing))) SlErrorCorrupt("Invalid buried workshop");
+		} else if (track.depot_facing != DiagDirection::Invalid) {
+			SlErrorCorrupt("Invalid buried workshop facing");
+		}
 		if (track.tile >= Map::Size() || track.level < -16 || track.level > 255 || (track.bits == 0 && track.uphill == DiagDirection::Invalid) || (track.uphill != DiagDirection::Invalid && track.uphill >= DiagDirection::End) || track.bits > 63 ||
 				!_buried_tracks.emplace(std::make_pair(track.level, track.tile), track).second) SlErrorCorrupt("Invalid buried track");
 	}

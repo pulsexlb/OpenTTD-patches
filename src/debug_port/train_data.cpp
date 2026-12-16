@@ -11,6 +11,7 @@
 #include "../train.h"
 #include "../underground_reservation.h"
 #include "../buried_rail_depot.h"
+#include "../depot_base.h"
 #include "../waypoint_base.h"
 #include "../settings_type.h"
 #include "../date_func.h"
@@ -66,8 +67,8 @@ TrainData ReadTrain(const Train &train)
 	out.depot = head->track == TRACK_BIT_DEPOT;
 	/* A sheltered part no longer occupies running track. Keep this separate
 	 * from head_buried so normal arrivals cannot trigger a lost claim. */
-	if (const auto *wp = GetShelteredBuriedRailDepot(*head)) out.head_depot_level = wp->buried_level;
-	if (const auto *wp = GetShelteredBuriedRailDepot(*tail)) out.tail_depot_level = wp->buried_level;
+	if (const auto *depot = GetShelteredBuriedRailDepot(*head)) out.head_depot_level = depot->buried_level;
+	if (const auto *depot = GetShelteredBuriedRailDepot(*tail)) out.tail_depot_level = depot->buried_level;
 	out.structure = (head->track & TRACK_BIT_WORMHOLE) != 0;
 	out.restriction = train.speed_restriction;
 	out.signal_restriction = train.signal_speed_restriction;

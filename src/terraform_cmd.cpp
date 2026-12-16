@@ -480,7 +480,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 			continue;
 		}
 		if (from.owner != _current_company.base()) return CMD_ERROR;
-		if (from.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+		if (from.HasFacility()) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
 		const int16_t rail_low = from.level;
 		const int16_t rail_high = from.uphill != DiagDirection::Invalid ? rail_low + 1 : rail_low;
 		for (const auto &[id, claim] : _underground_reservations.Claims()) {

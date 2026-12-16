@@ -110,10 +110,8 @@ void OrderBackup::DoRestore(Vehicle *v)
 static std::optional<DepotID> GetBackupWorkshop(const Vehicle *v)
 {
 	if (v->type != VehicleType::Train || !Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return DepotID::Invalid();
-	const auto *wp = GetShelteredBuriedRailDepot(*Train::From(v));
-	if (wp != nullptr) {
-		if (const auto *d = GetBuriedDepot(*wp)) return d->index;
-	}
+	const auto *depot = GetShelteredBuriedRailDepot(*Train::From(v));
+	if (depot != nullptr) return depot->index;
 	return std::nullopt;
 }
 

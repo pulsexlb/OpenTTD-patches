@@ -78,7 +78,7 @@ void VehicleListIdentifier::fmt_format_value(format_target &output) const
  * @param buried Underground workshop to select, or nullptr for the surface.
  * @param individual_wagons If true add every wagon to \a wagons which is not attached to an engine. If false only add the first wagon of every row.
  */
-static void CollectDepotVehicles(VehicleType type, TileIndex tile, VehicleList *engines, VehicleList *wagons, bool individual_wagons, const Waypoint *buried)
+static void CollectDepotVehicles(VehicleType type, TileIndex tile, VehicleList *engines, VehicleList *wagons, bool individual_wagons, const Depot *buried)
 {
 	engines->clear();
 	if (wagons != nullptr && wagons != engines) wagons->clear();
@@ -114,7 +114,7 @@ void BuildRailDepotVehicleList(const RailDepotIdentity &identity, VehicleList *e
 		if (wagons != nullptr) wagons->clear();
 		return;
 	}
-	const auto *buried = identity.level ? FindLegacyBuriedRailDepot(identity.tile, *identity.level) : nullptr;
+	const auto *buried = identity.level ? FindBuriedRailDepot(identity.tile, *identity.level) : nullptr;
 	CollectDepotVehicles(VehicleType::Train, identity.tile, engines, wagons, individual_wagons, buried);
 }
 

@@ -674,7 +674,8 @@ CommandCost EnsureNoVehicleOnGround(TileIndex tile)
 	}
 
 	if (IsTileType(tile, TileType::Railway) || IsLevelCrossingTile(tile) || HasStationTileRail(tile) || IsRailTunnelBridgeTile(tile)) {
-		if (GetFirstVehicleOnTile(tile, VehicleType::Train) != nullptr) {
+		for (const Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+			if (IsTrainInUndergroundLayer(t)) continue;
 			return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 		}
 	}
@@ -766,6 +767,7 @@ struct FindTrainClosestToTunnelBridgeEndInfo {
 /** Callback for Has/FindVehicleOnPos to find a train in a signalled tunnel/bridge */
 static void FindClosestTrainToTunnelBridgeEndEnum(const Train *t, FindTrainClosestToTunnelBridgeEndInfo *info)
 {
+	if (IsTrainInUndergroundLayer(t)) return;
 	/* Only look for train heads and tails. */
 	if (t->Previous() != nullptr && t->Next() != nullptr) return;
 
@@ -813,6 +815,7 @@ struct GetAvailableFreeTilesInSignalledTunnelBridgeChecker {
 
 static void GetAvailableFreeTilesInSignalledTunnelBridgeEnum(const Train *v, GetAvailableFreeTilesInSignalledTunnelBridgeChecker *checker)
 {
+	if (IsTrainInUndergroundLayer(v)) return;
 	/* Don't look at wagons between front and back of train. */
 	if ((v->Previous() != nullptr && v->Next() != nullptr)) return;
 
@@ -887,6 +890,7 @@ CommandCost EnsureNoTrainOnTrackBits(const TileIndex tile, const TrackBits track
 	 * Such a message does not affect MP synchronisation.
 	 */
 	for (const Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(t)) continue;
 		TrackBits rail_bits = track_bits;
 		if (rail_bits & TRACK_BIT_WORMHOLE) {
 			if (t->track & TRACK_BIT_WORMHOLE) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);

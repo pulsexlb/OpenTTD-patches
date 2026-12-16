@@ -5176,7 +5176,7 @@ bool AfterLoadGame()
 	if (SlXvIsFeaturePresent(XSLFI_EXTERNAL_CONNECTIONS, 3, 3)) MigrateExternalCityBoundaries();
 	for (Depot *portal : Depot::Iterate()) portal->external_city = ExternalCityID::Invalid();
 	if (!ValidateExternalBoundaries()) SlErrorCorrupt("Invalid external city boundary regions");
-	if (!RestoreBuriedDepotIdentities()) SlErrorCorrupt("Invalid or duplicated buried railway depot");
+	if (!ValidateBuriedRailDepots()) SlErrorCorrupt("Invalid buried railway depot");
 	/* Older builds used the company-deletion sentinel for unowned cities.
 	 * Current snapshots already have authoritative OWNER_NONE ownership. */
 	if (SlXvIsFeaturePresent(XSLFI_EXTERNAL_CONNECTIONS, 1, 18)) {

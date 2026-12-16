@@ -1014,8 +1014,7 @@ public:
 				const auto *d = Depot::GetIfValid(this->source.destination.ToDepotID());
 				if (d == nullptr || d->xy != tile) return;
 				if (d->IsBuried()) {
-					const auto *wp = FindLegacyBuriedRailDepot(tile, d->buried_level);
-					if (wp != nullptr && GetBuriedDepot(*wp) == d) {
+					if (FindBuriedRailDepot(tile, d->buried_level) == d) {
 						new DeparturesWindow(_departures_desc, DepotTag{}, tile, this->depot_type, this->source.destination, this->window_number);
 					}
 					return;
@@ -1075,13 +1074,12 @@ void ShowDepotDeparturesWindow(TileIndex tile, VehicleType vt)
 	new DeparturesWindow(_departures_desc, DeparturesWindow::DepotTag{}, tile, vt, *destination, number);
 }
 
-void ShowBuriedDepotDepartures(const Waypoint &wp)
+void ShowBuriedDepotDepartures(const Depot &depot)
 {
-	const auto *d = GetBuriedDepot(wp);
-	if (d == nullptr) return;
-	const auto number = BuriedDepotBoardNumber(d->index);
+	if (!depot.IsBuried() || FindBuriedRailDepot(depot.xy, depot.buried_level) != &depot) return;
+	const auto number = BuriedDepotBoardNumber(depot.index);
 	if (BringWindowToFrontById(WindowClass::DepartureBoard, number) != nullptr) return;
-	new DeparturesWindow(_departures_desc, DeparturesWindow::DepotTag{}, d->xy, VehicleType::Train, DestinationID(d->index), number);
+	new DeparturesWindow(_departures_desc, DeparturesWindow::DepotTag{}, depot.xy, VehicleType::Train, DestinationID(depot.index), number);
 }
 
 void CloseStationDeparturesWindow(StationID station)

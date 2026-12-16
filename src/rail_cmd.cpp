@@ -1533,7 +1533,7 @@ CommandCost CmdUndergroundGrade(DoCommandFlags flags, TileIndex tile, TileIndex 
 	}
 	BuriedTrack track{tile, static_cast<int16_t>(low), 0, 0, static_cast<uint8_t>(_current_company.base()), dir};
 	if (it != _buried_tracks.end()) {
-		if (it->second.facility != UINT16_MAX || it->second.signals != 0) return CMD_ERROR;
+		if (it->second.HasFacility() || it->second.signals != 0) return CMD_ERROR;
 		if (it->second.owner != _current_company.base() || (!flatten && it->second.uphill != DiagDirection::Invalid)) return CMD_ERROR;
 		track.label = it->second.label;
 		track.bits = it->second.bits;
@@ -1582,7 +1582,7 @@ static CommandCost CmdBuriedSignalImpl(DoCommandFlags flags, TileIndex end, Tile
 		if (it == _buried_tracks.end() || !HasBit(it->second.bits, TrackdirToTrack(td))) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
 		auto &rail = it->second;
 		if (auto cost = CheckOwnership(static_cast<Owner>(rail.owner)); cost.Failed()) return cost;
-		const bool skip = rail.facility != UINT16_MAX;
+		const bool skip = rail.HasFacility();
 		if (skip && (start == end || !HasFlag(drag_flags, SignalDragFlags::SkipOverStations))) break;
 		if (!skip && (remove || (HasFlag(drag_flags, SignalDragFlags::MinimiseGaps) ? distance >= next_signal : distance % (2u * spacing) == 0))) {
 			next_signal = distance + 2u * spacing;
@@ -1683,6 +1683,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		if (it != _buried_tracks.end()) {
 			auto owner = CheckOwnership(static_cast<Owner>(it->second.owner));
 			if (owner.Failed()) return owner;
+			if (it->second.IsDepot()) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
 			if (it->second.facility != UINT16_MAX) {
 				/* A diagonal platform occupies individual half-tracks. An unused
 				 * parallel rail can still be built or removed, as on the surface. */
@@ -2642,7 +2643,7 @@ static bool CheckSignalAutoFill(TileIndex &tile, Trackdir &td, int16_t &level, i
 	const auto bits = static_cast<TrackBits>(rail->second.bits);
 	const auto options = bits & DiagdirReachesTracks(travel);
 	if (TracksOverlap(bits) || !HasExactlyOneBit(options)) return false;
-	if (rail->second.facility != UINT16_MAX && !allow_station) return false;
+	if (rail->second.HasFacility() && !allow_station) return false;
 	const auto next_td = TrackEnterdirToTrackdir(FindFirstTrack(options), travel);
 	if (!GetBuriedRailStep(rail->second, exit_level, next_td)) return false;
 	const auto heads = TrackToTrackdirBits(TrackdirToTrack(next_td));
@@ -2787,7 +2788,7 @@ static CommandCost CmdSignalTrackHelper(DoCommandFlags flags, TileIndex tile, Ti
 		const auto track = TrackdirToTrack(trackdir);
 		if (at_level != INT16_MIN) {
 			const auto rail = FindBuriedTile(at_level, tile);
-			if (rail == _buried_tracks.end() || rail->second.portal_mouth || rail->second.facility != UINT16_MAX) return CMD_ERROR;
+			if (rail == _buried_tracks.end() || rail->second.portal_mouth || rail->second.HasFacility()) return CMD_ERROR;
 			if (remove) {
 				const auto &params = static_cast<const SignalTrackHelperRemoveParams &>(subcommand_params);
 				if (HasFlag(params.remove_flags, RemoveSignalFlags::NoRemoveRestricted) && GetBuriedSignalProgram(rail->second, track) != nullptr) return CommandCost(STR_ERROR_RESTRICTED_SIGNAL);
@@ -3074,6 +3075,7 @@ CommandCost CmdRemoveSignalTrack(DoCommandFlags flags, TileIndex tile, TileIndex
 /** Update power of train under which is the railtype being converted */
 static void UpdateTrainPowerProcAcrossTunnelBridge(const Train *t, TrainList &affected_trains, TrackBits test_track_bits)
 {
+	if (IsTrainInUndergroundLayer(t)) return;
 	TrackBits vehicle_track = t->track;
 	if (!(vehicle_track & TRACK_BIT_WORMHOLE) && !(test_track_bits & vehicle_track)) return;
 
@@ -3083,6 +3085,7 @@ static void UpdateTrainPowerProcAcrossTunnelBridge(const Train *t, TrainList &af
 /** Update power of train under which is the railtype being converted */
 static void UpdateTrainPowerProcOnTrackBits(const Train *t, TrainList &affected_trains, TrackBits test_track_bits)
 {
+	if (IsTrainInUndergroundLayer(t)) return;
 	if (!(test_track_bits & t->track)) return;
 
 	include(affected_trains, t->First());
@@ -3092,6 +3095,7 @@ CommandCost EnsureNoIncompatibleRailtypeTrainOnGround(const TileIndex tile, cons
 {
 	const int max_z = GetTileMaxPixelZ(tile);
 	for (const Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(t)) continue;
 		if (t->z_pos > max_z) continue;
 		if (t->First()->compatible_railtypes.Test(type)) continue;
 
@@ -3103,6 +3107,7 @@ CommandCost EnsureNoIncompatibleRailtypeTrainOnGround(const TileIndex tile, cons
 CommandCost EnsureNoIncompatibleRailtypeTrainOnTrackBits(const TileIndex tile, const TrackBits track_bits, const RailType type)
 {
 	for (const Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (IsTrainInUndergroundLayer(t)) continue;
 		TrackBits rail_bits = track_bits;
 		if (t->First()->compatible_railtypes.Test(type)) continue;
 		if (rail_bits & TRACK_BIT_WORMHOLE) {
@@ -3157,7 +3162,7 @@ static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flag
 		/* A signal record may accompany this mouth. Don't touch a crossing,
 		 * station, lower ramp, or a piece owned by a different company. */
 		if (rail != nullptr && (rail->level != floor || rail->owner != GetTileOwner(tile).base() || rail->label != mouth->second ||
-				rail->bits != bits || rail->uphill != DiagDirection::Invalid || rail->facility != UINT16_MAX)) rail = nullptr;
+				rail->bits != bits || rail->uphill != DiagDirection::Invalid || rail->HasFacility())) rail = nullptr;
 	} else {
 		if (rail == nullptr || rail->bits == 0 || (track != INVALID_TRACK && !HasBit(rail->bits, track))) return no_track;
 		bits = static_cast<TrackBits>(rail->bits);
@@ -3393,6 +3398,7 @@ static CommandCost ConvertRailArea(DoCommandFlags flags, TileIndex tile, TileInd
 				MarkTileDirtyByTile(tile);
 				/* update power of train on this tile */
 				for (Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+					if (IsTrainInUndergroundLayer(t)) continue;
 					include(affected_trains, t->First());
 				}
 			}
@@ -3485,9 +3491,11 @@ static CommandCost ConvertRailArea(DoCommandFlags flags, TileIndex tile, TileInd
 					}
 
 					for (Train *t : VehiclesOnTile<VehicleType::Train>(tile)) {
+						if (IsTrainInUndergroundLayer(t)) continue;
 						include(affected_trains, t->First());
 					}
 					for (Train *t : VehiclesOnTile<VehicleType::Train>(endtile)) {
+						if (IsTrainInUndergroundLayer(t)) continue;
 						include(affected_trains, t->First());
 					}
 
@@ -5771,22 +5779,24 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 	const RailTypeInfo *rti = GetRailTypeInfo(rt);
 	const auto &base = rti->base_sprites;
 	bool depot = false;
-	if (track.facility != UINT16_MAX) {
+	if (track.depot != UINT16_MAX) {
+		const auto *workshop = Depot::GetIfValid(DepotID{track.depot});
+		if (workshop == nullptr) return;
+		/* Use the physical door and owner, never the tile type or company of
+		 * the surface above the workshop. */
+		if (track.depot_facing >= DiagDirection::End) return;
+		const auto dir = track.depot_facing;
+		const bool invisible = IsInvisibilitySet(TransparencyOption::Buildings);
+		const auto &layout = invisible ? _depot_invisible_gfx_table[dir] : _depot_gfx_table[dir];
+		const int sprite = GetCustomRailSprite(rti, INVALID_TILE, RailSpriteType::Depot);
+		const int relocation = sprite != 0 ? sprite - SPR_RAIL_DEPOT_SE_1 : rti->GetRailtypeSpriteOffset();
+		DrawRailTileSeq(ti, &layout, TransparencyOption::Buildings, relocation, 0, GetCompanyPalette(static_cast<Owner>(track.owner)));
+		/* On the open side use the regular underground track and PBS overlay. */
+		if (layout.ground.sprite == SPR_FLAT_GRASS_TILE) return;
+		depot = true;
+	} else if (track.facility != UINT16_MAX) {
 		if (auto *st = BaseStation::GetIfValid(StationID{track.facility})) {
-			if (HasBit(track.style, 0) && FindLegacyBuriedRailDepot(track.tile, track.level) != nullptr) {
-				/* The backing waypoint is not a platform. Use the physical door and owner,
-				 * never the tile type or company of the surface above the workshop. */
-				if ((track.style >> 1) >= to_underlying(DiagDirection::End)) return;
-				const auto dir = static_cast<DiagDirection>(track.style >> 1);
-				const bool invisible = IsInvisibilitySet(TransparencyOption::Buildings);
-				const auto &layout = invisible ? _depot_invisible_gfx_table[dir] : _depot_gfx_table[dir];
-				const int sprite = GetCustomRailSprite(rti, INVALID_TILE, RailSpriteType::Depot);
-				const int relocation = sprite != 0 ? sprite - SPR_RAIL_DEPOT_SE_1 : rti->GetRailtypeSpriteOffset();
-				DrawRailTileSeq(ti, &layout, TransparencyOption::Buildings, relocation, 0, GetCompanyPalette(st->owner));
-				/* On the open side use the regular underground track and PBS overlay. */
-				if (layout.ground.sprite == SPR_FLAT_GRASS_TILE) return;
-				depot = true;
-			} else if (track.platform_bits != 0) {
+			if (track.platform_bits != 0) {
 				for (Track t : SetTrackBitIterator(static_cast<TrackBits>(track.platform_bits))) DrawBuriedDiagonalPlatform(*ti, t, track.level, *st);
 			} else {
 				DrawBuriedPlatform(*ti, rt, pieces == TRACK_BIT_X ? Axis::X : Axis::Y, *st, track.style);

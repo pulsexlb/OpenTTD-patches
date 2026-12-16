@@ -8515,36 +8515,31 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Native workshop identities are layer sp
 		const auto built = CmdBuildBuriedRailDepot(DoCommandFlag::Execute, tile, level, RAILTYPE_RAIL, dir);
 		REQUIRE(built.Succeeded());
 		CHECK(built.GetCost() == preview.GetCost());
-		const auto *wp = FindLegacyBuriedRailDepot(tile, level);
-		REQUIRE(wp != nullptr);
-		const auto *d = GetBuriedDepot(*wp);
+		const auto *d = FindBuriedRailDepot(tile, level);
 		REQUIRE(d != nullptr);
 		CHECK(d != surface);
 		CHECK(d->buried_level == level);
 		Order visit;
 		visit.MakeGoToDepot(d->index, {OrderDepotTypeFlag::PartOfOrders});
-		CHECK(GetOrderedBuriedRailDepot(visit) == wp);
+		CHECK(GetOrderedBuriedRailDepot(visit) == d);
 		visit.SetDepotActionType(ODATFB_HALT);
-		CHECK(GetOrderedBuriedRailDepot(visit) == wp);
+		CHECK(GetOrderedBuriedRailDepot(visit) == d);
 		visit.SetDepotActionType(ODATFB_NEAREST_DEPOT);
 		CHECK(GetOrderedBuriedRailDepot(visit) == nullptr);
 		visit.MakeGoToDepot(surface->index, {OrderDepotTypeFlag::PartOfOrders});
 		CHECK(GetOrderedBuriedRailDepot(visit) == nullptr);
-		visit.MakeGoToWaypoint(wp->index);
-		CHECK(GetOrderedBuriedRailDepot(visit) == nullptr);
-		CHECK(CmdMoveWaypointName({}, wp->index, TileXY(26, 25)).Failed());
-		CHECK(std::get<DepotID>(ResolveRailDepotIdentity(tile, level)->id) == d->index);
-		CHECK((_buried_tracks.at({level, tile}).style >> 1) == to_underlying(dir));
+		CHECK(ResolveRailDepotIdentity(tile, level)->id == d->index);
+		CHECK(_buried_tracks.at({level, tile}).depot == d->index.base());
+		CHECK(_buried_tracks.at({level, tile}).depot_facing == dir);
 		CHECK(HasDepotReservation(tile));
 		CHECK(Depot::GetByTile(tile) == surface);
 	}
 	CHECK(Depot::GetNumItems() == 5);
-	REQUIRE(RestoreBuriedDepotIdentities());
-	CHECK(Depot::GetNumItems() == 5);
+	CHECK(ValidateBuriedRailDepots());
 	CHECK(CmdBuildBuriedRailDepot({}, tile, INT16_MIN, RAILTYPE_RAIL, DiagDirection::SW).Failed());
 	CHECK(CmdBuildBuriedRailDepot({}, tile, -2, RAILTYPE_RAIL, DiagDirection::Invalid).Failed());
-	const auto removed = FindLegacyBuriedRailDepot(tile, -2)->workshop_id;
-	const auto adjacent = FindLegacyBuriedRailDepot(tile, -1)->workshop_id;
+	const auto removed = FindBuriedRailDepot(tile, -2)->index;
+	const auto adjacent = FindBuriedRailDepot(tile, -1)->index;
 	/* A vehicle window sends a temporary order. Neither a stale layer nor
 	 * the surface depot at this XY can substitute for the chosen depot. */
 	const auto send = [&](DoCommandFlags flags, int16_t z, DepotID target, bool service) {
@@ -8588,15 +8583,15 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Native workshop identities are layer sp
 	slow->z_pos = -2 * int(TILE_HEIGHT);
 	slow->track = TRACK_BIT_DEPOT;
 	slow->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);
-	CHECK(CmdRemoveBuriedFacility({}, tile, -2, true, tile, true, INVALID_TRACK).Failed());
+	CHECK(CmdRemoveBuriedRailDepot({}, tile, -2, true).Failed());
 	Place(slow, 26, 25);
-	REQUIRE(CmdRemoveBuriedFacility(DoCommandFlag::Execute, tile, -2, true, tile, true, INVALID_TRACK).Succeeded());
+	REQUIRE(CmdRemoveBuriedRailDepot(DoCommandFlag::Execute, tile, -2, true).Succeeded());
 	CHECK_FALSE(Depot::IsValidID(removed));
 	CHECK(send(DoCommandFlag::Execute, -2, removed, true).Failed());
 	CHECK(listed(removed).empty());
 	CHECK(Depot::GetNumItems() == 4);
 	CHECK(HasDepotReservation(tile));
-	CHECK(FindLegacyBuriedRailDepot(tile, -1) != nullptr);
+	CHECK(FindBuriedRailDepot(tile, -1) != nullptr);
 
 	/* Company removal drops all three remaining underground identities
 	 * without touching the independent surface depot at the same XY. */
@@ -8605,7 +8600,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Native workshop identities are layer sp
 	CHECK(Depot::GetNumItems() == 1);
 	CHECK(Depot::GetByTile(tile) == surface);
 	CHECK(HasDepotReservation(tile));
-	CHECK(RestoreBuriedDepotIdentities());
+	CHECK(ValidateBuriedRailDepots());
 }
 
 TEST_CASE_METHOD(AutomaticYieldFixture, "YAPF separates a surface depot from two underground depots at the same XY", "[buried-depot-route]")
@@ -8646,22 +8641,15 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "YAPF separates a surface depot from two
 	CHECK(GetUndergroundApproach(portal_neighbour, TRACKDIR_X_SW) == mouth);
 	rail(23, 20, TRACK_BIT_X);
 	const auto workshop = [&](int16_t level) {
-		auto *wp = Waypoint::Create(goal);
-		wp->owner = _current_company;
-		wp->buried_level = level;
-		wp->buried_levels.insert(level);
-		wp->facilities.Set(StationFacility::Train);
-		wp->train_station = TileArea(goal, 1, 1);
 		auto *d = Depot::Create(goal);
 		d->buried_level = level;
-		wp->workshop_id = d->index;
 		for (uint x = 25; x <= 28; ++x) {
 			const auto tile = TileXY(x, 20);
 			_buried_tracks.emplace(std::pair{level, tile}, BuriedTrack{tile, level, label, static_cast<uint8_t>(TRACK_BIT_X), _current_company.base()});
 		}
 		auto &track = _buried_tracks.at({level, goal});
-		track.style = 1;
-		track.facility = wp->index.base();
+		track.depot = d->index.base();
+		track.depot_facing = DiagDirection::NE;
 		return d;
 	};
 	auto *accessible = workshop(0);
@@ -8677,27 +8665,23 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "YAPF separates a surface depot from two
 		CHECK(distant.back().tile == goal);
 		CHECK(distant.back().entry_level == 0);
 		const TileIndex door = TileXY(25, 20);
-		auto *wp = Waypoint::Create(door);
-		wp->owner = _current_company;
-		wp->buried_level = 0;
-		wp->buried_levels.insert(0);
-		wp->facilities.Set(StationFacility::Train);
-		wp->train_station = TileArea(door, 1, 1);
+		auto *door_depot = Depot::Create(door);
+		door_depot->buried_level = 0;
 		auto &track = _buried_tracks.at({0, door});
-		AutoRestoreBackup facility(track.facility, wp->index.base());
-		AutoRestoreBackup style(track.style, static_cast<uint16_t>(1));
+		AutoRestoreBackup depot_marker(track.depot, door_depot->index.base());
+		AutoRestoreBackup facing(track.depot_facing, DiagDirection::NE);
 		const auto entry = UndergroundStationApproach(slow, portal_neighbour, TRACKDIR_X_SW);
 		REQUIRE(entry.size() == 2);
 		CHECK(entry.front().tile == mouth);
 		CHECK(entry.back().tile == door);
-		const auto departure = PlanLegacyBuriedRailDepotDeparture(*slow, door, 0);
+		const auto departure = PlanBuriedRailDepotDeparture(*slow, door, 0);
 		REQUIRE(departure.size() == 2);
 		CHECK(departure.back().tile == mouth);
-		track.style = (to_underlying(DiagDirection::SW) << 1) | 1;
+		track.depot_facing = DiagDirection::SW;
 		CHECK(UndergroundStationApproach(slow, portal_neighbour, TRACKDIR_X_SW).empty());
-		CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, goal, 0).size() == 4);
-		track.style = (to_underlying(DiagDirection::NE) << 1) | 1;
-		CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, goal, 0).empty());
+		CHECK(PlanBuriedRailDepotDeparture(*slow, goal, 0).size() == 4);
+		track.depot_facing = DiagDirection::NE;
+		CHECK(PlanBuriedRailDepotDeparture(*slow, goal, 0).empty());
 	}
 	slow->SetDestTile(goal);
 	const auto route = [&](const Depot *target) {
@@ -8730,18 +8714,11 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "YAPF separates a surface depot from two
 		AutoRestoreBackup branches(junction.bits, static_cast<uint8_t>(junction.bits | TRACK_BIT_RIGHT));
 		const auto branch = [&](uint y) {
 			const TileIndex tile = TileXY(26, y);
-			auto *wp = Waypoint::Create(tile);
-			wp->owner = _current_company;
-			wp->buried_level = 0;
-			wp->buried_levels.insert(0);
-			wp->facilities.Set(StationFacility::Train);
-			wp->train_station = TileArea(tile, 1, 1);
 			auto *d = Depot::Create(tile);
 			d->buried_level = 0;
-			wp->workshop_id = d->index;
 			auto &track = _buried_tracks.emplace(std::pair{0, tile}, BuriedTrack{tile, 0, label, static_cast<uint8_t>(TRACK_BIT_Y), _current_company.base()}).first->second;
-			track.style = (to_underlying(DiagDirection::NW) << 1) | 1;
-			track.facility = wp->index.base();
+			track.depot = d->index.base();
+			track.depot_facing = DiagDirection::NW;
 			return d;
 		};
 		const auto *near = branch(21);
@@ -8751,8 +8728,8 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "YAPF separates a surface depot from two
 		/* Turn the short stop into ordinary track to expose the equal-cost
 		 * pair. The original straight track is enumerated first. */
 		auto &short_track = _buried_tracks.at({0, near->xy});
-		short_track.facility = UINT16_MAX;
-		short_track.style = 0;
+		short_track.depot = UINT16_MAX;
+		short_track.depot_facing = DiagDirection::Invalid;
 		CHECK(nearest().buried_depot == accessible->index);
 		CHECK(nearest().best_length == found.best_length);
 		auto &straight = _buried_tracks.at({0, TileXY(27, 20)});
@@ -8776,18 +8753,18 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "YAPF separates a surface depot from two
 		 * neighbour, approach and portal still belong to this train. */
 		AutoRestoreBackup sharing(_settings_game.economy.infrastructure_sharing[0], false);
 		auto &rail = _buried_tracks.at({0, goal});
-		auto *wp = Waypoint::Get(StationID{rail.facility});
-		AutoRestoreBackup owner(wp->owner, Owner{1});
+		const auto *depot = FindBuriedRailDepot(goal, 0);
+		REQUIRE(depot == accessible);
 		AutoRestoreBackup track_owner(rail.owner, uint8_t{1});
 		CHECK_FALSE(route(accessible).complete);
 		CHECK(nearest().buried_depot == DepotID::Invalid());
-		CHECK(CmdBuriedDepotStartStop({}, goal, 0, wp->index, true).Failed());
+		CHECK(CmdBuriedDepotStartStop({}, goal, 0, depot->index, true).Failed());
 		_settings_game.economy.infrastructure_sharing[0] = true;
 		CHECK(route(accessible).complete);
 		CHECK(nearest().buried_depot == accessible->index);
-		CHECK(CmdBuriedDepotStartStop({}, goal, 0, wp->index, true).Succeeded());
-		CHECK(CmdBuriedDepotMassAutoReplace({}, goal, 0, wp->index).Succeeded());
-		CHECK(CmdBuriedDepotStartStop({}, goal, -2, wp->index, true).Failed());
+		CHECK(CmdBuriedDepotStartStop({}, goal, 0, depot->index, true).Succeeded());
+		CHECK(CmdBuriedDepotMassAutoReplace({}, goal, 0, depot->index).Succeeded());
+		CHECK(CmdBuriedDepotStartStop({}, goal, -2, depot->index, true).Failed());
 	}
 	auto &approach = _buried_tracks.at({0, TileXY(26, 20)});
 	approach.one_way = TRACK_BIT_X;
@@ -8810,7 +8787,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "YAPF separates a surface depot from two
 	CHECK(_underground_reservations.Claims().empty());
 }
 
-TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot is not an ordinary waypoint construction target", "[buried-depot]")
+TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop is not a waypoint construction target", "[buried-depot]")
 {
 	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, true);
 	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{16});
@@ -8819,60 +8796,47 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot is not an ordinary 
 	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
 	REQUIRE(ValParamRailType(RAILTYPE_RAIL));
 	REQUIRE(GetRailTypeByLabel(RAILTYPE_LABEL_RAIL) == RAILTYPE_RAIL);
-	REQUIRE(StationClass::Get(STAT_CLASS_WAYP)->GetSpecCount() != 0);
 	REQUIRE(_buried_tracks.empty());
-	auto cleanup = scope_guard([] { _buried_tracks.clear(); });
+	auto cleanup = scope_guard([] {
+		_buried_tracks.clear();
+		_depot_pool.CleanPool();
+	});
 
 	const auto depot_tile = TileXY(25, 25);
 	const auto gap_tile = TileXY(25, 26);
-	const auto waypoint_tile = TileXY(25, 27);
-	const auto add_rail = [&](TileIndex tile, int16_t level) -> BuriedTrack & {
-		const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
+	const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
+	auto add_rail = [&](TileIndex tile, int16_t level) -> BuriedTrack & {
 		return _buried_tracks.emplace(std::pair{level, tile}, BuriedTrack{tile, level, label, static_cast<uint8_t>(TRACK_BIT_X), _current_company.base()}).first->second;
 	};
-	const auto add_waypoint = [&](TileIndex tile, uint16_t style) {
-		auto *wp = Waypoint::Create(tile);
-		wp->owner = _current_company;
-		wp->buried_level = 0;
-		wp->buried_levels.insert(0);
-		wp->facilities.Set(StationFacility::Train);
-		wp->train_station = TileArea(tile, 1, 1);
-		wp->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
-		auto &rail = add_rail(tile, 0);
-		rail.facility = wp->index.base();
-		rail.style = style;
-		return wp->index;
-	};
-	const auto depot = add_waypoint(depot_tile, 5);
-	const auto waypoint = add_waypoint(waypoint_tile, 0);
-	add_rail(gap_tile, 0);
+	auto *depot = Depot::Create(depot_tile);
+	depot->buried_level = 0;
+	auto &depot_rail = add_rail(depot_tile, 0);
+	depot_rail.depot = depot->index.base();
+	depot_rail.depot_facing = DiagDirection::SW;
 	add_rail(depot_tile, -1);
+	add_rail(gap_tile, 0);
 
-	CHECK(FindLegacyBuriedRailDepot(depot_tile, 0) == Waypoint::Get(depot));
-	CHECK(FindLegacyBuriedRailDepot(waypoint_tile, 0) == nullptr);
-	CHECK(FindLegacyBuriedRailDepot(gap_tile, 0) == nullptr);
-	CHECK(FindLegacyBuriedRailDepot(depot_tile, -1) == nullptr);
-	CHECK(FindLegacyBuriedRailDepot(depot_tile, INT16_MIN) == nullptr);
-	/* A matching style and ID on a different floor do not move the depot there. */
-	auto &other_level = _buried_tracks.at({-1, depot_tile});
-	other_level.facility = depot.base();
-	other_level.style = 5;
-	CHECK(FindLegacyBuriedRailDepot(depot_tile, -1) == nullptr);
-	other_level.facility = UINT16_MAX;
-	other_level.style = 0;
+	CHECK(FindBuriedRailDepot(depot_tile, 0) == depot);
+	CHECK(FindBuriedRailDepot(gap_tile, 0) == nullptr);
+	CHECK(FindBuriedRailDepot(depot_tile, -1) == nullptr);
+	CHECK(FindBuriedRailDepot(depot_tile, INT16_MIN) == nullptr);
+	CHECK(ValidateBuriedRailDepots());
 
-	const auto build = [&](TileIndex tile, int16_t level, StationID join, bool adjacent) {
-		return CmdBuriedFacility({}, tile, tile, level, Axis::X, STAT_CLASS_WAYP, 0, RAILTYPE_RAIL, join, adjacent, INVALID_TRACK);
+	const auto build = [&](TileIndex tile, int16_t level, bool adjacent) {
+		return CmdBuriedFacility({}, tile, tile, level, Axis::X, STAT_CLASS_WAYP, 0, RAILTYPE_RAIL, StationID::Invalid(), adjacent, INVALID_TRACK);
 	};
-	CHECK(build(depot_tile, 0, StationID::Invalid(), true).Failed());
-	CHECK(build(gap_tile, 0, depot, true).Failed());
-	CHECK(build(waypoint_tile, 0, StationID::Invalid(), true).Succeeded());
-	CHECK(build(gap_tile, 0, waypoint, true).Succeeded());
-	CHECK(GetAdjacentBuriedFacilities(TileArea(gap_tile, 1, 1), 0, _current_company, true) == std::vector<StationID>{waypoint});
-	CHECK(build(gap_tile, 0, StationID::Invalid(), false).Succeeded());
-	CHECK(build(depot_tile, -1, StationID::Invalid(), true).Succeeded());
-	CHECK(_buried_tracks.at({0, depot_tile}).style == 5);
-	CHECK(_buried_tracks.at({0, depot_tile}).facility == depot.base());
+	CHECK(build(depot_tile, 0, true).Failed());
+	CHECK(build(depot_tile, 0, false).Failed());
+	CHECK(GetAdjacentBuriedFacilities(TileArea(gap_tile, 1, 1), 0, _current_company, true).empty());
+
+	const auto depot_id = depot->index;
+	REQUIRE(CmdRemoveBuriedRailDepot({}, depot_tile, 0, true).Succeeded());
+	CHECK(Depot::IsValidID(depot_id));
+	REQUIRE(CmdRemoveBuriedRailDepot(DoCommandFlag::Execute, depot_tile, 0, true).Succeeded());
+	CHECK_FALSE(Depot::IsValidID(depot_id));
+	CHECK(FindBuriedRailDepot(depot_tile, 0) == nullptr);
+	CHECK(_buried_tracks.at({0, depot_tile}).bits == TRACK_BIT_X);
+	CHECK(ValidateBuriedRailDepots());
 }
 
 TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans from the depot layer and facing", "[buried-depot-departure]")
@@ -8880,12 +8844,24 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans fro
 	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
 	REQUIRE(_buried_tracks.empty());
 	REQUIRE(_underground_reservations.Claims().empty());
-	auto cleanup = scope_guard([] { _buried_tracks.clear(); });
+	auto cleanup = scope_guard([] {
+		_buried_tracks.clear();
+		_depot_pool.CleanPool();
+	});
 
 	const TileIndex center = TileXY(25, 25);
 	const auto add_rail = [&](TileIndex tile, int16_t level) -> BuriedTrack & {
 		const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
 		return _buried_tracks.emplace(std::pair{level, tile}, BuriedTrack{tile, level, label, static_cast<uint8_t>(TRACK_BIT_X), _current_company.base()}).first->second;
+	};
+	const auto add_depot = [&](TileIndex tile, int16_t level, DiagDirection dir) {
+		auto *d = Depot::Create(tile);
+		d->buried_level = level;
+		auto &rail = add_rail(tile, level);
+		rail.depot = d->index.base();
+		rail.depot_facing = (dir >= DiagDirection::End ? DiagDirection::NE : dir);
+		rail.style = 0;
+		return d;
 	};
 	const auto add_waypoint = [&](TileIndex tile, int16_t level, uint16_t style) {
 		auto *wp = Waypoint::Create(tile);
@@ -8906,7 +8882,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans fro
 	for (size_t i = 0; i < facing.size(); ++i) {
 		steps[i] = TileAddByDiagDir(center, facing[i]);
 		goals[i] = TileAddByDiagDir(steps[i], facing[i]);
-		add_waypoint(center, levels[i], (to_underlying(facing[i]) << 1) | 1);
+		add_depot(center, levels[i], facing[i]);
 		add_rail(steps[i], levels[i]);
 		targets[i] = add_waypoint(goals[i], levels[i], 0);
 	}
@@ -8917,40 +8893,40 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans fro
 		const auto identity = ResolveRailDepotIdentity(center, levels[i]);
 		REQUIRE(identity.has_value());
 		CHECK(identity->level == levels[i]);
-		CHECK(std::get<StationID>(identity->id).base() == _buried_tracks.at({levels[i], center}).facility);
+		CHECK(identity->id == _buried_tracks.at({levels[i], center}).depot);
 		CHECK_FALSE(ResolveRailDepotIdentity(center, std::nullopt).has_value());
-		const auto plan = PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[i]);
+		const auto plan = PlanBuriedRailDepotDeparture(*slow, center, levels[i]);
 		REQUIRE(plan.size() == 3);
 		CHECK(plan.front().tile == center);
 		CHECK(plan.front().direction == DiagDirToDiagTrackdir(facing[i]));
 		CHECK(plan[1].tile == steps[i]);
 		CHECK(plan.back().tile == goals[i]);
 		CHECK(plan.back().entry_level == levels[i]);
-		CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[1 - i]).empty());
+		CHECK(PlanBuriedRailDepotDeparture(*slow, center, levels[1 - i]).empty());
 	}
 	/* A through order cannot cross either face of a depot. A direct order
 	 * may enter only through the door, independently on both layers. */
 	for (size_t i = 0; i < facing.size(); ++i) {
 		_buried_tracks.erase({levels[i], steps[i]});
-		const auto middle = add_waypoint(steps[i], levels[i], 1);
+		auto *middle = add_depot(steps[i], levels[i], facing[i]);
 		auto &rail = _buried_tracks.at({levels[i], steps[i]});
 		for (const auto door : facing) {
-			rail.style = (to_underlying(door) << 1) | 1;
+			rail.depot_facing = door;
 			slow->current_order.MakeGoToWaypoint(targets[i]);
-			CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[i]).empty());
-			slow->current_order.MakeGoToWaypoint(middle);
-			const auto direct = PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[i]);
+			CHECK(PlanBuriedRailDepotDeparture(*slow, center, levels[i]).empty());
+			slow->current_order.MakeGoToDepot(middle->index, {OrderDepotTypeFlag::PartOfOrders});
+			const auto direct = PlanBuriedRailDepotDeparture(*slow, center, levels[i]);
 			CHECK(direct.size() == (door == facing[i] ? 0 : 2));
 		}
-		rail.facility = UINT16_MAX;
-		rail.style = 0;
+		rail.depot = UINT16_MAX;
+		rail.depot_facing = DiagDirection::Invalid;
 		slow->current_order.MakeGoToWaypoint(targets[i]);
 	}
 	_buried_tracks.at({levels[1], steps[1]}).one_way = TRACK_BIT_X;
 	_buried_tracks.at({levels[1], steps[1]}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
-	CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[1]).empty());
-	_buried_tracks.at({levels[1], center}).style = 9; // Invalid legacy facing.
-	CHECK(PlanLegacyBuriedRailDepotDeparture(*slow, center, levels[1]).empty());
+	CHECK(PlanBuriedRailDepotDeparture(*slow, center, levels[1]).empty());
+	_buried_tracks.at({levels[1], center}).depot_facing = static_cast<DiagDirection>(9 >> 1);
+	CHECK(PlanBuriedRailDepotDeparture(*slow, center, levels[1]).empty());
 	CHECK(_underground_reservations.Claims().empty());
 	CHECK(GetReservedTrackbits(center) == TRACK_BIT_Y);
 
@@ -8959,7 +8935,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans fro
 		REQUIRE(slow->GetNumOrders() == 0);
 		_buried_tracks.at({0, goals[0]}).facility = UINT16_MAX;
 		for (int x = 28; x <= 42; ++x) add_rail(TileXY(x, 25), 0);
-		const auto route = PlanLegacyBuriedRailDepotDeparture(*slow, center, 0);
+		const auto route = PlanBuriedRailDepotDeparture(*slow, center, 0);
 		REQUIRE(!route.empty());
 		CHECK(route.back().tile == TileXY(42, 25));
 		CHECK(slow->GetNumOrders() == 0);
@@ -8985,7 +8961,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans fro
 		auto release_claims = scope_guard([&] { release(slow->index); release(fast->index); });
 		const UndergroundRouteStep outbound{steps[0], TRACKDIR_X_SW, 0, 0};
 		_buried_tracks.at({0, steps[0]}).signals = TrackdirToTrackdirBits(outbound.direction);
-		REQUIRE(PlanLegacyBuriedRailDepotDeparture(*slow, center, 0).size() == 3);
+		REQUIRE(PlanBuriedRailDepotDeparture(*slow, center, 0).size() == 3);
 		REQUIRE(_underground_reservations.Restore(fast->index, {outbound}, 0));
 		CHECK_FALSE(_underground_reservations.TryReserveDepotDeparture(*slow, center, 0));
 		CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
@@ -9008,6 +8984,119 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans fro
 		CHECK_FALSE(_underground_reservations.TryReserveDepotDeparture(*slow, center, 0));
 		CHECK(GetReservedTrackbits(center) == TRACK_BIT_Y);
 	}
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Drive-through buried depots between back-to-back workshops", "[buried-depot-through]")
+{
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup drive_through(_settings_game.vehicle.drive_through_train_depot, true);
+	AutoRestoreBackup no_temporary(_settings_game.vehicle.train_no_depot_temporary_stop, false);
+	AutoRestoreBackup flip_allowed(_settings_game.difficulty.train_flip_reverse_allowed, TrainFlipReversingAllowed::All);
+	REQUIRE(_buried_tracks.empty());
+	REQUIRE(_underground_reservations.Claims().empty());
+	auto cleanup = scope_guard([] {
+		_buried_tracks.clear();
+		_depot_pool.CleanPool();
+		_station_pool.CleanPool();
+	});
+
+	const auto add_rail = [&](TileIndex tile) -> BuriedTrack & {
+		const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
+		return _buried_tracks.emplace(std::pair{0, tile}, BuriedTrack{tile, 0, label, static_cast<uint8_t>(TRACK_BIT_X), _current_company.base()}).first->second;
+	};
+	const auto add_depot = [&](TileIndex tile, DiagDirection dir) {
+		auto *d = Depot::Create(tile);
+		d->buried_level = 0;
+		auto &rail = add_rail(tile);
+		rail.depot = d->index.base();
+		rail.depot_facing = dir;
+		return d;
+	};
+	const auto add_waypoint = [&](TileIndex tile) {
+		auto *wp = Waypoint::Create(tile);
+		wp->owner = _current_company;
+		wp->buried_level = 0;
+		wp->buried_levels.insert(0);
+		wp->facilities.Set(StationFacility::Train);
+		wp->train_station = TileArea(tile, 1, 1);
+		auto &rail = add_rail(tile);
+		rail.facility = wp->index.base();
+		return wp;
+	};
+
+	const TileIndex tile_a = TileXY(25, 25);
+	const TileIndex tile_b = TileAddByDiagDir(tile_a, DiagDirection::SW);
+	const auto *ahead = add_waypoint(TileAddByDiagDir(tile_a, DiagDirection::NE));
+	const auto *behind = add_waypoint(TileAddByDiagDir(tile_b, DiagDirection::SW));
+	auto *a = add_depot(tile_a, DiagDirection::NE);
+	auto *b = add_depot(tile_b, DiagDirection::SW);
+
+	const auto set_sheltered = [&](const Depot &depot) {
+		slow->tile = depot.xy;
+		slow->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);
+		slow->track = TRACK_BIT_DEPOT;
+		slow->vehstatus.Set(VehState::Hidden);
+		slow->z_pos = depot.buried_level * int(TILE_HEIGHT);
+		slow->x_pos = TileX(depot.xy) * TILE_SIZE + TILE_SIZE / 2;
+		slow->y_pos = TileY(depot.xy) * TILE_SIZE + TILE_SIZE / 2;
+		slow->cur_speed = slow->subspeed = 0;
+		slow->UpdatePosition();
+	};
+
+	/* The target lies behind the pair: depart through the rear workshop.
+	 * The surface entry flip leaves the train reversed until it relocates. */
+	set_sheltered(*a);
+	slow->vehicle_flags.Set(VehicleFlag::DrivingBackwards);
+	slow->flags.Set(VehicleRailFlag::Reversed);
+	slow->current_order.MakeGoToWaypoint(behind->index);
+	CHECK(PlanBuriedRailDepotDeparture(*slow, tile_a, 0).empty());
+	REQUIRE_FALSE(PlanBuriedRailDepotDeparture(*slow, tile_b, 0).empty());
+	CHECK(ChooseThroughBuriedRailDepot(*slow, *a) == b);
+	CHECK(slow->tile == tile_b);
+	CHECK(slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
+	CHECK_FALSE(slow->flags.Test(VehicleRailFlag::Reversed));
+	CHECK_FALSE(slow->vehicle_flags.Test(VehicleFlag::DrivingBackwards));
+	CHECK(slow->direction == DiagDirToDir(DiagDirection::SW));
+	CHECK(slow->track == TRACK_BIT_DEPOT);
+	CHECK(slow->vehstatus.Test(VehState::Hidden));
+	CHECK(GetShelteredBuriedRailDepot(*slow) == b);
+	CHECK(slow->x_pos == TileX(tile_b) * TILE_SIZE + TILE_SIZE / 2);
+	CHECK(slow->y_pos == TileY(tile_b) * TILE_SIZE + TILE_SIZE / 2);
+	CHECK(slow->z_pos == 0);
+
+	/* The target lies ahead: depart from the current workshop unchanged. */
+	set_sheltered(*a);
+	slow->current_order.MakeGoToWaypoint(ahead->index);
+	REQUIRE_FALSE(PlanBuriedRailDepotDeparture(*slow, tile_a, 0).empty());
+	CHECK(ChooseThroughBuriedRailDepot(*slow, *a) == a);
+	CHECK(slow->tile == tile_a);
+	CHECK(GetShelteredBuriedRailDepot(*slow) == a);
+
+	/* Without the setting the rear workshop is never used. */
+	_settings_game.vehicle.drive_through_train_depot = false;
+	slow->current_order.MakeGoToWaypoint(behind->index);
+	CHECK(ChooseThroughBuriedRailDepot(*slow, *a) == a);
+	CHECK(slow->tile == tile_a);
+
+	/* Full tick run through the pair. */
+	_settings_game.vehicle.drive_through_train_depot = true;
+	set_sheltered(*a);
+	slow->vehicle_flags.Set(VehicleFlag::DrivingBackwards);
+	slow->flags.Set(VehicleRailFlag::Reversed);
+	slow->current_order.MakeGoToWaypoint(behind->index);
+	DeleteVehicleOrders(slow);
+	slow->orders = OrderList::Create(Order(slow->current_order), slow);
+	slow->primary_order = slow->orders->index;
+	auto order_cleanup = scope_guard([&] { DeleteVehicleOrders(slow); });
+	slow->gcache.cached_power = 1000;
+	slow->gcache.cached_weight = 100;
+	slow->vehstatus.Reset(VehState::Stopped);
+	BindTrainPrimary(slow, slow);
+	for (int i = 0; i < 100 && slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot); ++i) {
+		REQUIRE(slow->Tick());
+	}
+	CHECK(slow->tile == tile_b);
+	CHECK_FALSE(slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
 }
 
 TEST_CASE_METHOD(AutomaticYieldFixture, "Template replacement reuses stock only on the incoming depot layer", "[buried-depot-replacement]")
@@ -9040,16 +9129,12 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A sheltered legacy buried depot arrival
 	MakeRailDepot(tile, _current_company, surface->index, DiagDirection::NE, RAILTYPE_ELECTRIC);
 	SetDepotReservation(tile, true);
 
-	auto *depot = Waypoint::Create(tile);
-	depot->owner = _current_company;
+	auto *depot = Depot::Create(tile);
 	depot->buried_level = level;
-	depot->buried_levels.insert(level);
-	depot->facilities.Set(StationFacility::Train);
-	depot->train_station = TileArea(tile, 1, 1);
 	const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
 	auto &rail = _buried_tracks.emplace(std::pair{level, tile}, BuriedTrack{tile, level, label, static_cast<uint8_t>(TRACK_BIT_X), _current_company.base()}).first->second;
-	rail.facility = depot->index.base();
-	rail.style = 5;
+	rail.depot = depot->index.base();
+	rail.depot_facing = DiagDirection::SW;
 
 	Train *tail = MakeTrain();
 	tail->owner = slow->owner;
@@ -9060,6 +9145,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A sheltered legacy buried depot arrival
 		}
 		_buried_tracks.clear();
 		slow->SetNext(nullptr);
+		delete depot;
 		delete surface;
 	});
 
@@ -9097,8 +9183,8 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A sheltered legacy buried depot arrival
 	const auto lower = ResolveRailDepotIdentity(tile, level);
 	REQUIRE(upper.has_value());
 	REQUIRE(lower.has_value());
-	CHECK(std::get<DepotID>(upper->id) == surface->index);
-	CHECK(std::get<StationID>(lower->id) == depot->index);
+	CHECK(upper->id == surface->index);
+	CHECK(lower->id == depot->index);
 	CHECK_FALSE(ResolveRailDepotIdentity(tile, 0).has_value());
 	BuildRailDepotVehicleList(*lower, &engines, &wagons);
 	REQUIRE(engines.size() == 1);
@@ -9118,8 +9204,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A sheltered legacy buried depot arrival
 	BuildRailDepotVehicleList(stale, &engines, &engines, true);
 	CHECK(engines.empty());
 	CHECK(GetShelteredBuriedRailDepot(*tail) == nullptr);
-	slow->current_order.MakeGoToWaypoint(depot->index);
-	slow->current_order.SetWaypointFlags({OrderWaypointFlag::Stop});
+	slow->current_order.MakeGoToDepot(depot->index, {});
 	slow->breakdown_chance = 19;
 	/* The slope-approach save owns the line through the depot and on to
 	 * the following station. Keep the shorter terminal-only case too. */
@@ -9131,19 +9216,19 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A sheltered legacy buried depot arrival
 	}
 	REQUIRE(_underground_reservations.Restore(slow->index, approach, 0));
 
-	CHECK_FALSE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, level));
+	CHECK_FALSE(CompleteBuriedRailDepotArrival(*slow, tile, level));
 	CHECK(slow->breakdown_chance == 19);
 	REQUIRE(_underground_reservations.Claims().contains(slow->index));
 	CHECK(_underground_reservations.Claims().at(slow->index).end == approach.size());
 	tail->track = TRACK_BIT_DEPOT;
 	tail->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);
 	check_capture(level, level);
-	CHECK_FALSE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, 0));
-	CHECK(CmdBuriedDepotSellAll({}, tile, level, StationID::Invalid()).Failed());
-	CHECK(CmdBuriedDepotMassAutoReplace({}, tile, level, StationID::Invalid()).Failed());
+	CHECK_FALSE(CompleteBuriedRailDepotArrival(*slow, tile, 0));
+	CHECK(CmdBuriedDepotSellAll({}, tile, level, DepotID::Invalid()).Failed());
+	CHECK(CmdBuriedDepotMassAutoReplace({}, tile, level, DepotID::Invalid()).Failed());
 	CHECK(CmdBuriedDepotMassAutoReplace({}, tile, 0, depot->index).Failed());
 	CHECK(CmdBuriedDepotStartStop({}, tile, 0, depot->index, true).Failed());
-	CHECK(CmdCloneBuriedRailVehicle({}, tile, level, StationID::Invalid(), slow->index, true).Failed());
+	CHECK(CmdCloneBuriedRailVehicle({}, tile, level, DepotID::Invalid(), slow->index, true).Failed());
 	CHECK(CmdBuildBuriedRailVehicle({}, tile, 0, depot->index, slow->engine_type, false, INVALID_CARGO, ClientID::Invalid).Failed());
 	{
 		AutoRestoreBackup stopped_speed(slow->cur_speed, decltype(slow->cur_speed){0});
@@ -9152,36 +9237,36 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A sheltered legacy buried depot arrival
 		CHECK_FALSE(slow->IsChainInDepot());
 		tail->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);
 	}
-	slow->current_order.SetWaypointFlags({OrderWaypointFlag::Reverse});
-	CHECK_FALSE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, level));
-	slow->current_order.SetWaypointFlags({OrderWaypointFlag::Stop});
+	slow->current_order.SetDepotOrderType({OrderDepotTypeFlag::PartOfOrders});
+	slow->current_order.SetDepotActionType(ODATFB_NEAREST_DEPOT);
+	CHECK_FALSE(CompleteBuriedRailDepotArrival(*slow, tile, level));
+	slow->current_order.SetDepotActionType(ODATF_SERVICE_ONLY);
+	slow->current_order.SetDepotOrderType({});
 
 	if (through) {
 		/* A route preview through this depot is insufficient without ownership. */
 		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, approach.size()));
 		REQUIRE(_underground_reservations.Restore(slow->index, approach, 0, 1));
-		CHECK_FALSE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, level));
+		CHECK_FALSE(CompleteBuriedRailDepotArrival(*slow, tile, level));
 		CHECK(slow->breakdown_chance == 19);
 		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, approach.size()));
 		auto disconnected = approach;
 		disconnected.back().tile = TileXY(27, 25);
 		REQUIRE(_underground_reservations.Restore(slow->index, disconnected, 0));
-		CHECK_FALSE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, level));
+		CHECK_FALSE(CompleteBuriedRailDepotArrival(*slow, tile, level));
 		CHECK(slow->breakdown_chance == 19);
 		CHECK(HasDepotReservation(tile));
 		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, disconnected.size()));
 		REQUIRE(_underground_reservations.Restore(slow->index, approach, 0));
 	}
-	REQUIRE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, level));
-	CHECK(slow->current_order.IsType(OT_WAITING));
-	CHECK(slow->last_station_visited == depot->index);
+	REQUIRE(CompleteBuriedRailDepotArrival(*slow, tile, level));
 	CHECK(slow->breakdown_chance == 0);
 	CHECK(slow->date_of_last_service == EconTime::CurDate());
 	CHECK(slow->date_of_last_service_newgrf == CalTime::CurDate());
 	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
 	CHECK(HasDepotReservation(tile));
 	slow->breakdown_chance = 17; // Detect a second call on the same game date.
-	CHECK_FALSE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, level));
+	CHECK_FALSE(CompleteBuriedRailDepotArrival(*slow, tile, level));
 	CHECK(slow->breakdown_chance == 17);
 	CHECK(HasDepotReservation(tile));
 
@@ -9208,12 +9293,8 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 	const int16_t level = adjacent ? 0 : -2;
 	const auto mouth = TileXY(24, 25);
 	REQUIRE(_unfinished_portals.empty());
-	auto *depot = Waypoint::Create(tile);
-	depot->owner = _current_company;
+	auto *depot = Depot::Create(tile);
 	depot->buried_level = level;
-	depot->buried_levels.insert(level);
-	depot->facilities.Set(StationFacility::Train);
-	depot->train_station = TileArea(tile, 1, 1);
 	Train *tail = MakeTrain();
 	tail->owner = slow->owner;
 	slow->SetNext(tail);
@@ -9223,6 +9304,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 		}
 		_buried_tracks.clear();
 		slow->SetNext(nullptr);
+		delete depot;
 		if (adjacent) _unfinished_portals.erase(mouth);
 	});
 	std::vector<UndergroundRouteStep> approach;
@@ -9232,8 +9314,8 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 		const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
 		auto &rail = _buried_tracks.emplace(std::pair{level, here}, BuriedTrack{here, level, label, static_cast<uint8_t>(TRACK_BIT_X), _current_company.base()}).first->second;
 		if (here == tile) {
-			rail.facility = depot->index.base();
-			rail.style = (to_underlying(DiagDirection::NE) << 1) | 1;
+			rail.depot = depot->index.base();
+			rail.depot_facing = DiagDirection::NE;
 		}
 		approach.push_back({here, TRACKDIR_X_SW, level, level});
 	}
@@ -9268,7 +9350,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 		}
 		if (restored == 2) // Cannot enter from the back.
 		{
-			_buried_tracks.at({level, tile}).style = (to_underlying(DiagDirection::SW) << 1) | 1;
+			_buried_tracks.at({level, tile}).depot_facing = DiagDirection::SW;
 			slow->x_pos = centre - TILE_SIZE / 2 - 1;
 			slow->tile = mouth;
 			slow->cur_speed = 20;
@@ -9281,8 +9363,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 	slow->x_pos--;
 	const int spacing = slow->CalcNextVehicleOffset();
 	tail->x_pos = slow->x_pos - spacing;
-	slow->current_order.MakeGoToWaypoint(depot->index);
-	slow->current_order.SetWaypointFlags({OrderWaypointFlag::Stop});
+	slow->current_order.MakeGoToDepot(depot->index, {});
 	slow->breakdown_chance = 19;
 	slow->flags.Reset(VehicleRailFlag::ConsistSpeedReduction);
 	REQUIRE(TrainController(slow, nullptr, false));
@@ -9291,14 +9372,14 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 	CHECK_FALSE(slow->flags.Test(VehicleRailFlag::OnBuriedTrack));
 	CHECK(slow->x_pos == centre);
 	CHECK(tail->x_pos == centre - spacing);
-	CHECK_FALSE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, level));
+	CHECK_FALSE(CompleteBuriedRailDepotArrival(*slow, tile, level));
 	CHECK(slow->breakdown_chance == 19);
 	for (int i = 0; i < spacing; ++i) {
 		REQUIRE(IsTrainOnBuriedRail(tail));
 		REQUIRE(TrainController(tail, nullptr, false));
 	}
 	REQUIRE(GetShelteredBuriedRailDepot(*tail) == depot);
-	REQUIRE(CompleteLegacyBuriedRailDepotArrival(*slow, tile, level));
+	REQUIRE(CompleteBuriedRailDepotArrival(*slow, tile, level));
 	CHECK(slow->breakdown_chance == 0);
 	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
 }

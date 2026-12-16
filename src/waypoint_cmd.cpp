@@ -665,10 +665,6 @@ CommandCost CmdRenameWaypoint(DoCommandFlags flags, StationID waypoint_id, const
 			wp->name = text;
 		}
 
-		if (auto *d = GetBuriedDepot(*wp)) {
-			d->name = wp->name;
-			SetWindowDirty(WindowClass::VehicleDepot, BuriedDepotWindowNumber(wp->index));
-		}
 		wp->UpdateVirtCoord();
 	}
 	return CommandCost();
@@ -685,8 +681,6 @@ CommandCost CmdMoveWaypointName(DoCommandFlags flags, StationID waypoint_id, Til
 {
 	Waypoint *wp = Waypoint::GetIfValid(waypoint_id);
 	if (wp == nullptr) return CMD_ERROR;
-	/* The legacy workshop marker is also the physical depot anchor. */
-	if (tile != wp->xy && FindLegacyBuriedRailDepot(wp->xy, wp->buried_level) == wp) return CMD_ERROR;
 
 	if (wp->owner != OWNER_NONE) {
 		CommandCost ret = CheckOwnership(wp->owner);
@@ -798,13 +792,6 @@ CommandCost CmdExchangeWaypointNames(DoCommandFlags flags, StationID waypoint_id
 		wp2->cached_name.clear();
 		std::swap(wp->name, wp2->name);
 		std::swap(wp->town_cn, wp2->town_cn);
-		for (const auto *item : {wp, wp2}) {
-			if (auto *d = GetBuriedDepot(*item)) {
-				d->town_cn = item->town_cn;
-				d->name = item->name;
-				SetWindowDirty(WindowClass::VehicleDepot, BuriedDepotWindowNumber(item->index));
-			}
-		}
 		wp->UpdateVirtCoord();
 		wp2->UpdateVirtCoord();
 	}

@@ -2164,8 +2164,8 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 
 					if (dp == nullptr) return CMD_ERROR;
 					if (dp->IsBuried()) {
-						const auto *wp = GetOrderedBuriedRailDepot(new_order);
-						if (v->type != VehicleType::Train || wp == nullptr || !IsInfraUsageAllowed(v->type, v->owner, wp->owner)) return CMD_ERROR;
+						if (v->type != VehicleType::Train || GetOrderedBuriedRailDepot(new_order) == nullptr ||
+								!IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*dp))) return CMD_ERROR;
 					} else {
 						CommandCost ret = CheckInfraUsageAllowed(v->type, GetTileOwner(dp->xy), dp->xy);
 						if (ret.Failed()) return ret;

@@ -68,6 +68,7 @@
 #include <variant>
 
 #include "underground_rail.h"
+#include "buried_rail_depot.h"
 #include "safeguards.h"
 
 
@@ -1393,12 +1394,20 @@ struct BuildRailToolbarWindow : Window {
 						break;
 					}
 					if (!bridge_station && _underground_rail_view && GetTileMaxZ(start_tile) > _rail_slice_level) {
+						const int16_t slice_level = int16_t(_rail_slice_level);
+						const bool wp = this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT);
 						if (_remove_button_clicked) {
-								Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, int16_t(_rail_slice_level), this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT), end_tile, !_ctrl_pressed, INVALID_TRACK);
+							if (wp && start_tile == end_tile) {
+								const auto rail = FindBuriedTile(slice_level, start_tile);
+								if (rail != _buried_tracks.end() && rail->second.depot != UINT16_MAX) {
+									Command<Commands::RemoveBuriedRailDepot>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, slice_level, !_ctrl_pressed);
+									break;
+								}
+							}
+							Command<Commands::RemoveBuriedFacility>::Post(STR_ERROR_CAN_T_REMOVE_PART_OF_STATION, start_tile, slice_level, wp, end_tile, !_ctrl_pressed, INVALID_TRACK);
 							break;
 						}
 						const auto it = FindBuriedTile(_rail_slice_level, start_tile);
-						const bool wp = this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT);
 						const Axis axis = wp && it != _buried_tracks.end() ? (it->second.bits == TRACK_BIT_X ? Axis::X : Axis::Y) : _station_gui.axis;
 						const auto cls = wp ? _waypoint_gui.sel_class : _station_gui.sel_class;
 						const auto spec = wp ? _waypoint_gui.sel_type : _station_gui.sel_type;

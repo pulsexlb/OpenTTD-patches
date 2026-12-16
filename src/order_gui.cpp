@@ -3780,15 +3780,11 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 	}
 }
 
-static bool MakeBuriedDepotOrder(Order &order, StationID id)
+static void MakeBuriedDepotOrder(Order &order, const Depot &depot)
 {
-	const auto *wp = Waypoint::GetIfValid(id);
-	const auto *depot = wp == nullptr ? nullptr : GetBuriedDepot(*wp);
-	if (depot == nullptr) return false;
-	order.MakeGoToDepot(depot->index, {OrderDepotTypeFlag::PartOfOrders},
+	order.MakeGoToDepot(depot.index, {OrderDepotTypeFlag::PartOfOrders},
 			(_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) ? ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS : ONSF_STOP_EVERYWHERE);
 	if (_ctrl_pressed) order.SetDepotOrderType({OrderDepotTypeFlag::PartOfOrders, OrderDepotTypeFlag::Service});
-	return true;
 }
 
 /**
@@ -3824,10 +3820,14 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 		if (v->type == VehicleType::Train) {
 			auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (it != _buried_tracks.end() && it->second.IsDepot()) {
+				const auto *depot = GetBuriedRailDepot(tile, it->second.level);
+				if (depot != nullptr && IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) MakeBuriedDepotOrder(order, *depot);
+				return order;
+			}
 			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
 				const StationID id{it->second.facility};
 				if (!IsInfraUsageAllowed(v->type, v->owner, BaseStation::Get(id)->owner)) return order;
-				if (MakeBuriedDepotOrder(order, id)) return order;
 				if (Waypoint::IsValidID(id)) return MakeRailWaypointOrder(id);
 				order.MakeGoToStation(id);
 				if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
@@ -3964,9 +3964,13 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 	Order order;
 	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
 		auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+		if (it != _buried_tracks.end() && it->second.IsDepot()) {
+			const auto *depot = GetBuriedRailDepot(tile, it->second.level);
+			if (depot != nullptr) MakeBuriedDepotOrder(order, *depot);
+			return order;
+		}
 		if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
 			const StationID id{it->second.facility};
-			if (MakeBuriedDepotOrder(order, id)) return order;
 			if (Waypoint::IsValidID(id)) order.MakeGoToWaypoint(id);
 			else {
 				order.MakeGoToStation(id);

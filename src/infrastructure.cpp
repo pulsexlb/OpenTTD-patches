@@ -175,9 +175,8 @@ static bool OrderDestinationIsAllowed(const Order *order, const Vehicle *v, Owne
 				const Depot *depot = Depot::GetIfValid(order->GetDestination().ToDepotID());
 				if (depot == nullptr) return true;
 				if (depot->IsBuried()) {
-					const auto *wp = GetOrderedBuriedRailDepot(*order);
-					if (wp == nullptr) return true;
-					dest_owner = wp->owner;
+					if (GetOrderedBuriedRailDepot(*order) == nullptr) return true;
+					dest_owner = GetDepotOwner(*depot);
 				} else {
 					dest_owner = GetTileOwner(depot->xy);
 				}
@@ -373,8 +372,8 @@ static bool HandleRemovedWorkshopApproach(Vehicle &v, Owner owner)
 	for (size_t i = claim.first; i < claim.route.size(); ++i) {
 		const auto &step = claim.route[i];
 		if (step.entry_level != step.exit_level) continue;
-		const auto *wp = FindLegacyBuriedRailDepot(step.tile, step.entry_level);
-		if (wp == nullptr || wp->owner != owner) continue;
+		const auto *depot = FindBuriedRailDepot(step.tile, step.entry_level);
+		if (depot == nullptr || GetDepotOwner(*depot) != owner) continue;
 		/* Like surface PBS, realistic braking cannot shorten a committed
 		 * reservation. Never sell for a merely planned, unreserved step. */
 		if (i < claim.end && _settings_game.vehicle.train_braking_model == TBM_REALISTIC) return true;

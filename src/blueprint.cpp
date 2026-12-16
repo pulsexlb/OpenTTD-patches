@@ -15,6 +15,7 @@
 #include "blueprint.h"
 #include "blueprint_cmd.h"
 #include "bridge_map.h"
+#include "buried_rail_depot.h"
 #include "command_func.h"
 #include "company_func.h"
 #include "core/math_func.hpp"
@@ -600,6 +601,14 @@ static void CopyBuriedRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDi
 	const BuriedTrack &rail = it->second;
 	const RailType railtype = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
 	if (railtype == INVALID_RAILTYPE) return;
+
+	if (rail.depot != UINT16_MAX) {
+		/* A buried depot is stored like a surface rail depot; the target slice
+		 * decides on paste whether it lands underground. */
+		if (rail.depot_facing >= DiagDirection::End) return;
+		blueprint.rail_depots.push_back({offset, rail.depot_facing, railtype});
+		return;
+	}
 
 	const StationID facility{rail.facility};
 	if (rail.facility != UINT16_MAX && rail.platform_bits == 0) {
@@ -2230,7 +2239,14 @@ static void TrimBlueprintUndoRecord(BlueprintUndoRecord &record)
 		return !(ours(t) && HasSignalOnTrack(t, v.track));
 	});
 	std::erase_if(bp.rail_depots, [&](const BlueprintRailDepot &v) {
-		return !on_map(v.offset) || !IsRailDepotTile(target(v.offset)) || !ours(target(v.offset));
+		if (!on_map(v.offset)) return true;
+		const TileIndex t = target(v.offset);
+		if (IsBlueprintBuriedTarget(t, record.underground_level)) {
+			const auto it = _buried_tracks.find({record.underground_level, t});
+			return it == _buried_tracks.end() || it->second.depot == UINT16_MAX ||
+					it->second.owner != _local_company.base() || it->second.depot_facing != v.dir;
+		}
+		return !IsRailDepotTile(t) || !ours(t);
 	});
 	std::erase_if(bp.road_depots, [&](const BlueprintRoadDepot &v) {
 		return !on_map(v.offset) || !IsRoadDepotTile(target(v.offset)) || !ours(target(v.offset));
@@ -2954,7 +2970,11 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	for (const BlueprintRailDepot &depot : bp.rail_depots) {
 		if (!tile_valid(depot.offset)) continue;
 		TileIndex tile = target_tile(depot.offset);
-		BlueprintDoCommand<CMD_BUILD_TRAIN_DEPOT>(state, flags, tile, depot.railtype, depot.dir);
+		if (buried_target(tile)) {
+			BlueprintDoCommand<Commands::BuildBuriedRailDepot>(state, flags, tile, data.underground_level, depot.railtype, depot.dir);
+		} else {
+			BlueprintDoCommand<CMD_BUILD_TRAIN_DEPOT>(state, flags, tile, depot.railtype, depot.dir);
+		}
 	}
 	for (const BlueprintRoad &road : bp.roads) {
 		if (!tile_valid(road.offset) || road.bits.None()) continue;
@@ -3599,6 +3619,13 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintRailDepot &depot : bp.rail_depots) {
 		if (!tile_valid(depot.offset)) continue;
 		TileIndex tile = target_tile(depot.offset);
+		if (buried_target(tile)) {
+			const auto it = _buried_tracks.find({data.underground_level, tile});
+			if (it == _buried_tracks.end() || it->second.depot == UINT16_MAX || it->second.owner != _current_company.base()) continue;
+			/* Newly laid track is recorded separately as a rail track. */
+			BlueprintDoCommand<Commands::RemoveBuriedRailDepot>(state, flags, tile, data.underground_level, true);
+			continue;
+		}
 		if (!IsRailDepotTile(tile) || !IsTileOwner(tile, _current_company)) continue;
 		BlueprintDoCommand<CMD_LANDSCAPE_CLEAR>(state, flags, tile);
 	}
