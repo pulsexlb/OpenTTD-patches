@@ -857,8 +857,13 @@ struct BuildRoadToolbarWindow : Window {
 				break;
 
 			case WID_ROT_DEPOT:
-				Command<Commands::BuildRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::RoadDepot,
-						tile, _cur_roadtype, _road_depot_orientation);
+				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+					Command<Commands::BuildBuriedRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::PlaySound_CONSTRUCTION_OTHER,
+							tile, int16_t(_rail_slice_level), _cur_roadtype, _road_depot_orientation);
+				} else {
+					Command<Commands::BuildRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::RoadDepot,
+							tile, _cur_roadtype, _road_depot_orientation);
+				}
 				break;
 
 			case WID_ROT_BUILD_WAYPOINT:

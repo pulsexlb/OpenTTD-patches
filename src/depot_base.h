@@ -12,8 +12,13 @@
 
 #include "depot_map.h"
 #include "external_city_type.h"
+#include "vehicle_type.h"
 #include "core/pool_type.hpp"
 #include "core/tinystring_type.hpp"
+
+/** Resolve the vehicle type of a depot, including buried rail and road depots. */
+struct Depot;
+VehicleType GetDepotVehicleType(const Depot &depot);
 
 typedef Pool<Depot, DepotID, 64> DepotPool;
 extern DepotPool _depot_pool;
@@ -67,8 +72,7 @@ struct Depot : DepotPool::PoolItem<&_depot_pool> {
 	 */
 	inline bool IsOfType(const Depot *d) const
 	{
-		if (this->IsBuried() || d->IsBuried()) return (this->IsBuried() || IsRailDepotTile(this->xy)) && (d->IsBuried() || IsRailDepotTile(d->xy));
-		return GetTileType(d->xy) == GetTileType(this->xy);
+		return GetDepotVehicleType(*this) == GetDepotVehicleType(*d);
 	}
 };
 

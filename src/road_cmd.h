@@ -12,10 +12,14 @@
 
 #include "direction_type.h"
 #include "road_type.h"
+#include "company_type.h"
 #include "command_type.h"
 #include "town_type.h"
 
+struct TileInfo;
 void DrawRoadDepotSprite(int x, int y, DiagDirection dir, RoadType rt);
+/** Draw the depot building and canopy for a buried road depot tile. */
+void DrawRoadDepotCanopy(const TileInfo *ti, RoadType rt, DiagDirection dir, Owner owner);
 bool UpdateNearestTownForRoadTiles(bool invalidate);
 DiagDirection GetExternalRoadConnectionDirection(TileIndex tile, RoadType roadtype);
 

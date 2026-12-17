@@ -51,6 +51,7 @@
 #include "tracerestrict_cmd.h"
 #include "depot_base.h"
 #include "buried_rail_depot.h"
+#include "underground_road.h"
 #include "underground_rail.h"
 #include "waypoint_base.h"
 #include "external_city.h"
@@ -3139,14 +3140,18 @@ void ShowVehicleListWindow(CompanyID company, VehicleType vehicle_type, TileInde
 void ShowBuriedDepotVehicleList(const Depot &depot)
 {
 	if (!depot.IsBuried()) return;
-	ShowVehicleListWindowLocal(GetDepotOwner(depot), VehicleListType::Depot, VehicleType::Train, depot.index.base());
+	const VehicleType vt = GetDepotVehicleType(depot);
+	if (vt == VehicleType::Invalid) return;
+	ShowVehicleListWindowLocal(GetDepotOwner(depot), VehicleListType::Depot, vt, depot.index.base());
 }
 
 void CloseBuriedDepotVehicleList(const Depot &depot)
 {
 	if (!depot.IsBuried()) return;
-	const VehicleListIdentifier list(VehicleListType::Depot, VehicleType::Train, GetDepotOwner(depot), depot.index);
-	CloseAllWindowsById(WindowClass::TrainList, list.ToWindowNumber());
+	const VehicleType vt = GetDepotVehicleType(depot);
+	if (vt == VehicleType::Invalid) return;
+	const VehicleListIdentifier list(VehicleListType::Depot, vt, GetDepotOwner(depot), depot.index);
+	CloseAllWindowsById(GetWindowClassForVehicleType(vt), list.ToWindowNumber());
 }
 
 void DirtyVehicleListWindowForVehicle(const Vehicle *v)
@@ -5145,6 +5150,15 @@ public:
 			const auto *depot = GetBuriedRailDepot(tile, rail->second.level);
 			if (depot == nullptr || !IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) return;
 			Command<Commands::SendTrainToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
+			ResetObjectToPlace();
+			this->UpdateButtons();
+		} else if (v->type == VehicleType::Road && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+			const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (road == _buried_roads.end()) return;
+			const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
+			if (depot == nullptr || !IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) return;
+			if (road->second.roadtype >= ROADTYPE_END || !RoadVehicle::From(v)->compatible_roadtypes.Test(static_cast<RoadType>(road->second.roadtype))) return;
+			Command<Commands::SendRoadVehicleToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
 			ResetObjectToPlace();
 			this->UpdateButtons();
 		} else if (IsDepotTile(tile) && GetDepotVehicleType(tile) == v->type && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {

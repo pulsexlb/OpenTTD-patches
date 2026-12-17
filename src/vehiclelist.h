@@ -97,6 +97,8 @@ typedef std::vector<const Vehicle *> VehicleList;
 bool VehicleCargoFilter(const Vehicle *v, const CargoType cid);
 bool GenerateVehicleSortList(VehicleList *list, const VehicleListIdentifier &identifier, const CargoType cid = CargoFilterCriteria::CF_ANY);
 void BuildDepotVehicleList(VehicleType type, TileIndex tile, VehicleList *engine_list, VehicleList *wagon_list, bool individual_wagons = false);
+struct Depot;
+void BuildBuriedDepotVehicleList(const Depot &depot, VehicleList *engine_list, VehicleList *wagon_list, bool individual_wagons = false);
 uint GetUnitNumberDigits(VehicleList &vehicles);
 
 #endif /* VEHICLELIST_H */

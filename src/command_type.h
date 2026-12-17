@@ -830,6 +830,14 @@ enum class Commands : uint16_t {
 	BuriedDepotStartStop,                   ///< Start or stop trains in one underground workshop.
 	BuriedDepotSellAll,                     ///< Sell eligible consists in one underground workshop.
 	BuildBuriedRailDepot,                   ///< Build at an explicit underground level.
+	BuildBuriedRoadDepot,                   ///< Build a road depot at an explicit underground level.
+	RemoveBuriedRoadDepot,                  ///< Remove a buried road depot, optionally keeping the road.
+	BuildBuriedRoadVehicle,                 ///< Buy a road vehicle in an explicitly identified underground depot.
+	BuriedRoadDepotStartStop,               ///< Start or stop road vehicles in one buried depot.
+	BuriedRoadDepotSellAll,                 ///< Sell all road vehicles in one buried depot.
+	BuriedRoadDepotMassAutoreplace,         ///< Apply replacement rules in one buried road depot.
+	CloneBuriedRoadVehicle,                 ///< Clone a road vehicle in a buried depot.
+	SendRoadVehicleToBuriedDepot,           ///< Send a road vehicle to a buried depot.
 	RemoveBuriedRailDepot,                  ///< Remove one buried railway workshop.
 	BuriedDepotMassAutoreplace,             ///< Apply replacement rules in one underground rail depot.
 	SendTrainToBuriedDepot,                 ///< Send a train to one particular underground workshop.

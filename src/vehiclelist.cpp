@@ -18,6 +18,9 @@
 #include "core/serialisation.hpp"
 
 #include "underground_rail.h"
+#include "underground_road.h"
+#include "roadveh.h"
+#include "depot_base.h"
 #include "safeguards.h"
 
 /**
@@ -95,6 +98,13 @@ static void CollectDepotVehicles(VehicleType type, TileIndex tile, VehicleList *
 				if (individual_wagons ? (!t->IsArticulatedPart() && !t->IsRearDualheaded()) : t == t->First()) wagons->push_back(t);
 				continue;
 			}
+		} else if (type == VehicleType::Road) {
+			const RoadVehicle *rv = RoadVehicle::From(v);
+			if (buried != nullptr) {
+				if (GetShelteredBuriedRoadDepot(*rv) != buried) continue;
+			} else if (rv->buried_level != INT16_MIN) {
+				continue;
+			}
 		}
 
 		if (v->IsMovingFront()) engines->push_back(v->Primary());
@@ -116,6 +126,18 @@ void BuildRailDepotVehicleList(const RailDepotIdentity &identity, VehicleList *e
 	}
 	const auto *buried = identity.level ? FindBuriedRailDepot(identity.tile, *identity.level) : nullptr;
 	CollectDepotVehicles(VehicleType::Train, identity.tile, engines, wagons, individual_wagons, buried);
+}
+
+void BuildBuriedDepotVehicleList(const Depot &depot, VehicleList *engines, VehicleList *wagons, bool individual_wagons)
+{
+	const bool valid = depot.IsBuried() &&
+			(FindBuriedRailDepot(depot.xy, depot.buried_level) == &depot || FindBuriedRoadDepot(depot.xy, depot.buried_level) == &depot);
+	if (!valid) {
+		engines->clear();
+		if (wagons != nullptr) wagons->clear();
+		return;
+	}
+	CollectDepotVehicles(GetDepotVehicleType(depot), depot.xy, engines, wagons, individual_wagons, &depot);
 }
 
 /** Cargo filter functions */

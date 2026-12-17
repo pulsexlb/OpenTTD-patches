@@ -44,6 +44,7 @@
 #include "newgrf_roadstop.h"
 #include "tile_cmd.h"
 #include "underground_road.h"
+#include "buried_rail_depot.h"
 #include "slope_func.h"
 
 #include "script/api/script_event_types.hpp"
@@ -108,6 +109,27 @@ static VehicleEnterTileStates RoadVehicleEnterTile(RoadVehicle *v, TileIndex til
 	if (v->IsFrontEngine() && v->state < RVSB_IN_ROAD_STOP && !IsReversingRoadTrackdir((Trackdir)v->state) && v->frame == 0) {
 		RoadStop *rs = GetBuriedRoadStop(tile, level);
 		if (rs != nullptr) { auto ret = rs->Enter(v) ? VehicleEnterTileStates{} : VehicleEnterTileState::CannotEnter; v->frame = old_frame; return ret; }
+	}
+	/* Buried road depot: mirror VehicleEnterTile_Road() when the sheltering
+	 * vehicle reaches its stop frame. */
+	if (!map_tile && level != INT16_MIN && v->frame == RVC_DEPOT_STOP_FRAME) {
+		const auto road = FindBuriedRoadTile(level, tile);
+		if (road != _buried_roads.end() && road->second.IsDepot() && road->second.depot_facing < DiagDirection::End &&
+				static_cast<Trackdir>(v->state) == DiagDirToDiagTrackdir(road->second.depot_facing)) {
+			if (const auto *depot = FindBuriedRoadDepot(tile, level); depot != nullptr) {
+				v->InvalidateImageCache();
+				v->state = RVSB_IN_DEPOT;
+				v->vehstatus.Set(VehState::Hidden);
+				v->direction = ReverseDir(v->direction);
+				v->tile = tile;
+				v->buried_level = level;
+				if (v->Next() == nullptr) VehicleEnterDepot(v->First());
+				v->UpdateIsDrawn();
+				InvalidateWindowData(WindowClass::VehicleDepot, BuriedDepotWindowNumber(depot->index));
+				v->frame = old_frame;
+				return VehicleEnterTileState::EnteredWormhole;
+			}
+		}
 	}
 	v->frame = old_frame;
 	return {};
@@ -348,19 +370,24 @@ void RoadVehUpdateCache(RoadVehicle *v, bool same_length)
  * @param[out] ret the vehicle that has been built.
  * @return the cost of this operation or an error.
  */
-CommandCost CmdBuildRoadVehicle(TileIndex tile, DoCommandFlags flags, const Engine *e, Vehicle **ret)
+CommandCost CmdBuildRoadVehicle(TileIndex tile, DoCommandFlags flags, const Engine *e, Vehicle **ret, const BuriedRoad *buried)
 {
 	/* Check that the vehicle can drive on the road in question */
 	RoadType rt = e->VehInfo<RoadVehicleInfo>().roadtype;
 	const RoadTypeInfo *rti = GetRoadTypeInfo(rt);
-	if (!HasTileAnyRoadType(tile, rti->powered_roadtypes)) return CommandCost(STR_ERROR_DEPOT_WRONG_DEPOT_TYPE);
+	if (buried != nullptr) {
+		if (buried->roadtype >= ROADTYPE_END || !HasPowerOnRoad(rt, static_cast<RoadType>(buried->roadtype)) ||
+				buried->depot_facing >= DiagDirection::End) return CommandCost(STR_ERROR_DEPOT_WRONG_DEPOT_TYPE);
+	} else if (!HasTileAnyRoadType(tile, rti->powered_roadtypes)) {
+		return CommandCost(STR_ERROR_DEPOT_WRONG_DEPOT_TYPE);
+	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		const RoadVehicleInfo *rvi = &e->VehInfo<RoadVehicleInfo>();
 
 		RoadVehicle *v = RoadVehicle::Create();
 		*ret = v;
-		v->direction = DiagDirToDir(GetRoadDepotDirection(tile));
+		v->direction = DiagDirToDir(buried != nullptr ? buried->depot_facing : GetRoadDepotDirection(tile));
 		v->owner = _current_company;
 
 		v->tile = tile;
@@ -368,7 +395,8 @@ CommandCost CmdBuildRoadVehicle(TileIndex tile, DoCommandFlags flags, const Engi
 		int y = TileY(tile) * TILE_SIZE + TILE_SIZE / 2;
 		v->x_pos = x;
 		v->y_pos = y;
-		v->z_pos = GetSlopePixelZ(x, y, true);
+		v->buried_level = buried != nullptr ? buried->level : INT16_MIN;
+		v->z_pos = buried != nullptr ? buried->level * int(TILE_HEIGHT) : GetSlopePixelZ(x, y, true);
 
 		v->state = RVSB_IN_DEPOT;
 		v->vehstatus = {VehState::Hidden, VehState::Stopped, VehState::DefaultPalette};
@@ -435,6 +463,13 @@ CommandCost CmdBuildRoadVehicle(TileIndex tile, DoCommandFlags flags, const Engi
 static FindDepotData FindClosestRoadDepot(const RoadVehicle *v, int max_distance)
 {
 	if (v->buried_level == INT16_MIN && IsRoadDepotTile(v->tile)) return FindDepotData(v->tile, 0);
+	if (v->buried_level != INT16_MIN && v->IsInDepot()) {
+		if (const auto *depot = GetShelteredBuriedRoadDepot(*v); depot != nullptr) {
+			FindDepotData self(depot->xy, 0);
+			self.buried_depot = depot->index;
+			return self;
+		}
+	}
 
 	return YapfRoadVehicleFindNearestDepot(v, max_distance);
 }
@@ -444,7 +479,8 @@ ClosestDepot RoadVehicle::FindClosestDepot() const
 	FindDepotData rfdd = FindClosestRoadDepot(this, 0);
 	if (rfdd.best_length == UINT_MAX) return ClosestDepot();
 
-	return ClosestDepot(rfdd.tile, GetDepotIndex(rfdd.tile));
+	const DepotID id = rfdd.buried_depot != DepotID::Invalid() ? rfdd.buried_depot : GetDepotIndex(rfdd.tile);
+	return ClosestDepot(rfdd.tile, DestinationID(id));
 }
 
 inline bool IsOneWayRoadTile(TileIndex tile)
@@ -1316,7 +1352,9 @@ static Trackdir RoadFindPathToDestBuried(RoadVehicle *v, TileIndex tile, DiagDir
 		const bool station_order = v->current_order.IsType(OT_GOTO_STATION);
 		const Station *st = station_order ? Station::GetIfValid(v->current_order.GetDestination().ToStationID()) : nullptr;
 		const auto goal_dir = station_order ? v->current_order.GetRoadVehTravelDirection() : DiagDirection::Invalid;
-		auto network = FindBuriedRoadConnections(v, v->tile, v->buried_level, enterdir, st, INVALID_TILE, goal_dir);
+		const Depot *goal_depot = GetOrderedBuriedRoadDepot(v->current_order);
+		auto network = FindBuriedRoadConnections(v, v->tile, v->buried_level, enterdir, st, INVALID_TILE, goal_dir,
+				goal_depot != nullptr ? goal_depot->index : DepotID::Invalid());
 		if (network.goal == INVALID_TILE) {
 			const TileIndex exit = YapfRoadVehicleChooseBuriedExit(v, network.exits);
 			if (exit != INVALID_TILE) network = FindBuriedRoadConnections(v, v->tile, v->buried_level, enterdir, nullptr, exit);
@@ -1479,10 +1517,13 @@ static bool RoadVehLeaveDepot(RoadVehicle *v, bool first)
 {
 	/* Don't leave unless v and following wagons are in the depot. */
 	for (const RoadVehicle *u = v; u != nullptr; u = u->Next()) {
-		if (u->state != RVSB_IN_DEPOT || u->tile != v->tile) return false;
+		if (u->state != RVSB_IN_DEPOT || u->tile != v->tile || u->buried_level != v->buried_level) return false;
 	}
 
-	DiagDirection dir = GetRoadDepotDirection(v->tile);
+	const Depot *buried_depot = v->buried_level != INT16_MIN ? GetShelteredBuriedRoadDepot(*v) : nullptr;
+	if (v->buried_level != INT16_MIN && buried_depot == nullptr) return false;
+	DiagDirection dir = buried_depot != nullptr ? GetRoadDepotExitDirection(*v) : GetRoadDepotDirection(v->tile);
+	if (!IsValidDiagDirection(dir)) return false;
 	v->direction = DiagDirToDir(dir);
 
 	Trackdir tdir = DiagDirToDiagTrackdir(dir);
@@ -1493,14 +1534,17 @@ static bool RoadVehLeaveDepot(RoadVehicle *v, bool first)
 
 	if (first) {
 		/* We are leaving a depot, but have to go to the exact same one; re-enter */
-		if (v->current_order.IsType(OT_GOTO_DEPOT) && v->tile == v->dest_tile) {
+		const Depot *ordered = v->current_order.IsType(OT_GOTO_DEPOT) ? GetOrderedBuriedRoadDepot(v->current_order) : nullptr;
+		if (v->current_order.IsType(OT_GOTO_DEPOT) && v->tile == v->dest_tile &&
+				(buried_depot != nullptr ? ordered == buried_depot : ordered == nullptr)) {
 			VehicleEnterDepot(v);
 			return true;
 		}
 
 		if (RoadVehFindCloseTo(v, x, y, v->direction, false) != nullptr) return true;
 
-		if (!Depot::IsExternalConnection(v->tile)) VehicleServiceInDepot(v);
+		const bool external = buried_depot != nullptr ? buried_depot->is_external_connection : Depot::IsExternalConnection(v->tile);
+		if (!external) VehicleServiceInDepot(v);
 		v->LeaveUnbunchingDepot();
 
 		StartRoadVehSound(v);
@@ -1526,7 +1570,7 @@ static bool RoadVehLeaveDepot(RoadVehicle *v, bool first)
 	v->UpdatePosition();
 	v->UpdateInclination(true, true);
 
-	InvalidateWindowData(WindowClass::VehicleDepot, v->tile.base());
+	InvalidateWindowData(WindowClass::VehicleDepot, buried_depot != nullptr ? BuriedDepotWindowNumber(buried_depot->index) : v->tile.base());
 
 	return true;
 }
@@ -2310,7 +2354,9 @@ again:
 	/* This vehicle is not in a wormhole and it hasn't entered a new tile. If
 	 * it's on a depot tile, check if it's time to activate the next vehicle in
 	 * the chain yet. */
-	if (v->Next() != nullptr && v->buried_level == INT16_MIN && IsRoadDepotTile(v->tile)) {
+	const bool on_surface_depot = v->buried_level == INT16_MIN && IsRoadDepotTile(v->tile);
+	const bool on_buried_depot = v->buried_level != INT16_MIN && FindBuriedRoadDepot(v->tile, v->buried_level) != nullptr;
+	if (v->Next() != nullptr && (on_surface_depot || on_buried_depot)) {
 		if (v->frame == v->gcache.cached_veh_length + RVC_DEPOT_START_FRAME) {
 			RoadVehLeaveDepot(v->Next(), false);
 		}
@@ -2629,8 +2675,9 @@ static void CheckIfRoadVehNeedsService(RoadVehicle *v)
 	uint max_penalty = _settings_game.pf.yapf.maximum_go_to_depot_penalty;
 
 	FindDepotData rfdd = FindClosestRoadDepot(v, max_penalty * (v->current_order.IsType(OT_GOTO_DEPOT) ? 2 : 1));
+	const DepotID found_depot = rfdd.buried_depot != DepotID::Invalid() ? rfdd.buried_depot : GetDepotIndex(rfdd.tile);
 	/* Only go to the depot if it is not too far out of our way. */
-	if (rfdd.best_length == UINT_MAX || rfdd.best_length > max_penalty * (v->current_order.IsType(OT_GOTO_DEPOT) && v->current_order.GetDestination() == GetDepotIndex(rfdd.tile) ? 2 : 1)) {
+	if (rfdd.best_length == UINT_MAX || rfdd.best_length > max_penalty * (v->current_order.IsType(OT_GOTO_DEPOT) && v->current_order.GetDestination() == found_depot ? 2 : 1)) {
 		if (v->current_order.IsType(OT_GOTO_DEPOT)) {
 			/* If we were already heading for a depot but it has
 			 * suddenly moved farther away, we continue our normal
@@ -2641,7 +2688,7 @@ static void CheckIfRoadVehNeedsService(RoadVehicle *v)
 		return;
 	}
 
-	DepotID depot = GetDepotIndex(rfdd.tile);
+	const DepotID depot = found_depot;
 
 	if (v->current_order.IsType(OT_GOTO_DEPOT) &&
 			v->current_order.GetNonStopType() & ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS &&
@@ -2694,7 +2741,8 @@ Trackdir RoadVehicle::GetVehicleTrackdir() const
 
 	if (this->IsInDepot()) {
 		/* We'll assume the road vehicle is facing outwards */
-		return DiagDirToDiagTrackdir(GetRoadDepotDirection(this->tile));
+		const DiagDirection dir = GetRoadDepotExitDirection(*this);
+		return IsValidDiagDirection(dir) ? DiagDirToDiagTrackdir(dir) : INVALID_TRACKDIR;
 	}
 
 	if (IsBayRoadStopForVehicle(this)) {

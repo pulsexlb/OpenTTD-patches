@@ -6102,6 +6102,11 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 			}
 			/* Same handling for a buried road stop. */
 			const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			if (road != _buried_roads.end() && road->second.IsDepot()) {
+				const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
+				if (depot != nullptr && !_ctrl_pressed) ShowBuriedDepotWindow(*depot);
+				return true;
+			}
 			if (road != _buried_roads.end() && road->second.stop_kind != 0 && road->second.facility != UINT16_MAX) {
 				ShowStationViewWindow(StationID{road->second.facility});
 				return true;

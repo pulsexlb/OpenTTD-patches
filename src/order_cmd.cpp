@@ -35,6 +35,7 @@
 #include "vehicle_type.h"
 #include "depot_base.h"
 #include "buried_rail_depot.h"
+#include "underground_road.h"
 #include "core/bitmath_func.hpp"
 #include "core/container_func.hpp"
 #include "core/pool_func.hpp"
@@ -2164,8 +2165,20 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 
 					if (dp == nullptr) return CMD_ERROR;
 					if (dp->IsBuried()) {
-						if (v->type != VehicleType::Train || GetOrderedBuriedRailDepot(new_order) == nullptr ||
-								!IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*dp))) return CMD_ERROR;
+						if (v->type == VehicleType::Train) {
+							if (GetOrderedBuriedRailDepot(new_order) == nullptr ||
+									!IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*dp))) return CMD_ERROR;
+						} else if (v->type == VehicleType::Road) {
+							if (GetOrderedBuriedRoadDepot(new_order) != dp) return CMD_ERROR;
+							const auto road = _buried_roads.find({dp->buried_level, dp->xy});
+							if (road == _buried_roads.end() || !road->second.IsDepot() || road->second.depot != dp->index.base() ||
+									road->second.roadtype >= ROADTYPE_END) return CMD_ERROR;
+							const RoadType rt = static_cast<RoadType>(road->second.roadtype);
+							if (!RoadVehicle::From(v)->compatible_roadtypes.Test(rt) ||
+									!IsInfraUsageAllowed(VehicleType::Road, v->owner, GetDepotOwner(*dp))) return CMD_ERROR;
+						} else {
+							return CMD_ERROR;
+						}
 					} else {
 						CommandCost ret = CheckInfraUsageAllowed(v->type, GetTileOwner(dp->xy), dp->xy);
 						if (ret.Failed()) return ret;
@@ -6686,8 +6699,11 @@ bool UpdateOrderDest(Vehicle *v, const Order *order, int conditional_depth, bool
 					/* Set the order's destination first: SetDestTile derives the target airport from it. */
 					v->current_order.SetDestination(closest_depot.destination);
 					/* Pin only the active leg. The timetable keeps its nearest-depot order. */
-					if (v->type == VehicleType::Train && Depot::Get(closest_depot.destination.ToDepotID())->IsBuried()) {
-						v->current_order.SetDepotActionType(v->current_order.GetDepotActionType() & ~ODATFB_NEAREST_DEPOT);
+					if (v->type == VehicleType::Train || v->type == VehicleType::Road) {
+						const Depot *closest = Depot::GetIfValid(closest_depot.destination.ToDepotID());
+						if (closest != nullptr && closest->IsBuried()) {
+							v->current_order.SetDepotActionType(v->current_order.GetDepotActionType() & ~ODATFB_NEAREST_DEPOT);
+						}
 					}
 					v->SetDestTile(closest_depot.location);
 

@@ -71,9 +71,12 @@ CommandCost CmdRenameDepot(DoCommandFlags flags, DepotID depot_id, const std::st
 		/* Update the orders and depot */
 		SetWindowClassesDirty(WindowClass::VehicleOrders);
 		if (d->IsBuried()) {
+			const VehicleType vt = GetDepotVehicleType(*d);
 			SetWindowDirty(WindowClass::VehicleDepot, BuriedDepotWindowNumber(d->index));
 			SetWindowDirty(WindowClass::BuildVehicle, BuriedDepotWindowNumber(d->index));
-			SetWindowDirty(WindowClass::TrainList, VehicleListIdentifier(VehicleListType::Depot, VehicleType::Train, GetDepotOwner(*d), d->index).ToWindowNumber());
+			if (vt != VehicleType::Invalid) {
+				SetWindowDirty(GetWindowClassForVehicleType(vt), VehicleListIdentifier(VehicleListType::Depot, vt, GetDepotOwner(*d), d->index).ToWindowNumber());
+			}
 		} else {
 			SetWindowDirty(WindowClass::VehicleDepot, d->xy.base());
 

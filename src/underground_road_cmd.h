@@ -17,5 +17,7 @@ DEF_CMD_TUPLE(Commands::BuriedRoad, CmdBuriedRoad, CMD_AUTO, CommandType::Landsc
 DEF_CMD_TUPLE(Commands::BuildLongBuriedRoad, CmdBuildLongBuriedRoad, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, uint8_t, uint8_t, bool, bool, bool, int16_t, DisallowedRoadDirections>)
 DEF_CMD_TUPLE(Commands::RoadUndergroundPortal, CmdRoadUndergroundPortal, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<uint8_t, int16_t>)
 DEF_CMD_TUPLE(Commands::BuriedRoadStation, CmdBuriedRoadStation, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, uint8_t, uint8_t, uint8_t, uint8_t, bool, RoadStopClassID, uint16_t, StationID>)
+DEF_CMD_TUPLE(Commands::BuildBuriedRoadDepot, CmdBuildBuriedRoadDepot, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, RoadType, DiagDirection>)
+DEF_CMD_TUPLE(Commands::RemoveBuriedRoadDepot, CmdRemoveBuriedRoadDepot, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<int16_t, bool>)
 
 #endif /* UNDERGROUND_ROAD_CMD_H */

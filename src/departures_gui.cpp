@@ -35,6 +35,7 @@
 #include "zoom_func.h"
 #include "depot_base.h"
 #include "buried_rail_depot.h"
+#include "underground_road.h"
 #include "depot_map.h"
 #include "tilehighlight_func.h"
 #include "viewport_func.h"
@@ -1010,15 +1011,13 @@ public:
 	{
 		if (this->source_type == DST_DEPOT) {
 			const TileIndex tile = this->depot_tile;
-			if (this->depot_type == VehicleType::Train) {
-				const auto *d = Depot::GetIfValid(this->source.destination.ToDepotID());
-				if (d == nullptr || d->xy != tile) return;
-				if (d->IsBuried()) {
-					if (FindBuriedRailDepot(tile, d->buried_level) == d) {
-						new DeparturesWindow(_departures_desc, DepotTag{}, tile, this->depot_type, this->source.destination, this->window_number);
-					}
-					return;
+			const auto *d = Depot::GetIfValid(this->source.destination.ToDepotID());
+			if (d != nullptr && d->xy == tile && d->IsBuried()) {
+				const bool valid = FindBuriedRailDepot(tile, d->buried_level) == d || FindBuriedRoadDepot(tile, d->buried_level) == d;
+				if (valid && GetDepotVehicleType(*d) == this->depot_type) {
+					new DeparturesWindow(_departures_desc, DepotTag{}, tile, this->depot_type, this->source.destination, this->window_number);
 				}
+				return;
 			}
 			const auto destination = GetDepotSource(tile, this->depot_type);
 			if (destination.has_value() && *destination == this->source.destination) {
@@ -1076,10 +1075,13 @@ void ShowDepotDeparturesWindow(TileIndex tile, VehicleType vt)
 
 void ShowBuriedDepotDepartures(const Depot &depot)
 {
-	if (!depot.IsBuried() || FindBuriedRailDepot(depot.xy, depot.buried_level) != &depot) return;
+	if (!depot.IsBuried()) return;
+	if (FindBuriedRailDepot(depot.xy, depot.buried_level) != &depot && FindBuriedRoadDepot(depot.xy, depot.buried_level) != &depot) return;
+	const VehicleType vt = GetDepotVehicleType(depot);
+	if (vt == VehicleType::Invalid) return;
 	const auto number = BuriedDepotBoardNumber(depot.index);
 	if (BringWindowToFrontById(WindowClass::DepartureBoard, number) != nullptr) return;
-	new DeparturesWindow(_departures_desc, DeparturesWindow::DepotTag{}, depot.xy, VehicleType::Train, DestinationID(depot.index), number);
+	new DeparturesWindow(_departures_desc, DeparturesWindow::DepotTag{}, depot.xy, vt, DestinationID(depot.index), number);
 }
 
 void CloseStationDeparturesWindow(StationID station)

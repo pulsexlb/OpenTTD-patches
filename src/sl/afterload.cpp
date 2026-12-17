@@ -78,6 +78,7 @@
 #include "../tracerestrict.h"
 #include "../tunnel_map.h"
 #include "../underground_rail.h"
+#include "../underground_road.h"
 #include "../bridge_signal_map.h"
 #include "../water.h"
 #include "../settings_func.h"
@@ -5176,7 +5177,7 @@ bool AfterLoadGame()
 	if (SlXvIsFeaturePresent(XSLFI_EXTERNAL_CONNECTIONS, 3, 3)) MigrateExternalCityBoundaries();
 	for (Depot *portal : Depot::Iterate()) portal->external_city = ExternalCityID::Invalid();
 	if (!ValidateExternalBoundaries()) SlErrorCorrupt("Invalid external city boundary regions");
-	if (!ValidateBuriedRailDepots()) SlErrorCorrupt("Invalid buried railway depot");
+	if (!ValidateBuriedRailDepots() || !ValidateBuriedRoadDepots()) SlErrorCorrupt("Invalid buried depot");
 	/* Older builds used the company-deletion sentinel for unowned cities.
 	 * Current snapshots already have authoritative OWNER_NONE ownership. */
 	if (SlXvIsFeaturePresent(XSLFI_EXTERNAL_CONNECTIONS, 1, 18)) {

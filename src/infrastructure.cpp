@@ -11,6 +11,7 @@
 #include "infrastructure_func.h"
 #include "train.h"
 #include "aircraft.h"
+#include "roadveh.h"
 #include "error.h"
 #include "vehicle_func.h"
 #include "station_base.h"
@@ -29,6 +30,7 @@
 #include "underground_rail.h"
 #include "underground_reservation.h"
 #include "buried_rail_depot.h"
+#include "underground_road.h"
 #include "waypoint_base.h"
 
 #include "table/strings.h"
@@ -121,6 +123,15 @@ static bool VehiclePositionIsAllowed(const Vehicle *v, Owner owner = INVALID_OWN
 		case VehicleType::Road:
 			for (const Vehicle *u = v; u != nullptr; u = u->Next()) {
 				if (!IsValidTile(u->tile)) continue;
+				const RoadVehicle *rv = RoadVehicle::From(u);
+				if (rv->buried_level != INT16_MIN) {
+					const auto road = FindBuriedRoadTile(rv->buried_level, u->tile);
+					if (road != _buried_roads.end()) {
+						const Owner road_owner = static_cast<Owner>(road->second.owner);
+						if (road_owner == owner || !IsInfraUsageAllowed(VehicleType::Road, v->owner, road_owner)) return false;
+					}
+					continue;
+				}
 				if (IsRoadDepotTile(u->tile) || IsBayRoadStopTile(u->tile)) {
 					if (!IsInfraTileUsageAllowed(VehicleType::Road, v->owner, u->tile) || GetTileOwner(u->tile) == owner) return false;
 				}
@@ -175,7 +186,7 @@ static bool OrderDestinationIsAllowed(const Order *order, const Vehicle *v, Owne
 				const Depot *depot = Depot::GetIfValid(order->GetDestination().ToDepotID());
 				if (depot == nullptr) return true;
 				if (depot->IsBuried()) {
-					if (GetOrderedBuriedRailDepot(*order) == nullptr) return true;
+					if (GetOrderedBuriedRailDepot(*order) == nullptr && GetOrderedBuriedRoadDepot(*order) == nullptr) return true;
 					dest_owner = GetDepotOwner(*depot);
 				} else {
 					dest_owner = GetTileOwner(depot->xy);

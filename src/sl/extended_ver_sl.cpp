@@ -298,7 +298,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_BRIDGE_PLATFORMS, XSCF_NULL, 7, 7, "bridge_platforms", nullptr, nullptr, nullptr },
 					{ XSLFI_PASSENGER_DESTINATIONS, XSCF_NULL, 22, 22, "passenger_destinations", nullptr, nullptr, nullptr },
 	{ XSLFI_AIRPORT_GRF_TILES, XSCF_NULL, 3, 3, "airport_grf_tiles", nullptr, nullptr, nullptr },
-	{ XSLFI_UNDERGROUND_ROAD, XSCF_NULL, 2, 3, "underground_road", nullptr, nullptr, "BRSR,BRPT" },
+	{ XSLFI_UNDERGROUND_ROAD, XSCF_NULL, 2, 4, "underground_road", nullptr, nullptr, "BRSR,BRPT" },
 	{ XSLFI_BRIDGE_ROAD_STOP, XSCF_NULL, 2, 2, "bridge_road_stop", nullptr, nullptr, nullptr },
 	{ XSLFI_BURIED_DEPOT_SHELTER, XSCF_NULL, 1, 1, "pxp_buried_depot_shelter", nullptr, nullptr, nullptr },
 };
@@ -431,6 +431,9 @@ void SlXvSetCurrentState()
 	}
 	if (std::ranges::any_of(_buried_roads, [](const auto &item) { return item.second.one_way.Any(); })) {
 		_sl_xv_feature_versions[XSLFI_UNDERGROUND_ROAD] = 3;
+	}
+	if (std::ranges::any_of(_buried_roads, [](const auto &item) { return item.second.depot != UINT16_MAX; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_ROAD] = 4;
 	}
 	for (const auto *slot : TraceRestrictSlot::Iterate()) {
 		if (slot->automatic_yield_level == INT16_MIN) continue;

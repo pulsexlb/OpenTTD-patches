@@ -58,6 +58,7 @@
 
 #include "underground_rail.h"
 #include "buried_rail_depot.h"
+#include "underground_road.h"
 #include "depot_base.h"
 #include "waypoint_base.h"
 #include "safeguards.h"
@@ -1452,7 +1453,8 @@ struct BuildVehicleWindowBase : Window {
 	{
 		if (this->workshop == DepotID::Invalid()) return nullptr;
 		const auto *d = Depot::GetIfValid(this->workshop);
-		return d != nullptr && d->IsBuried() && d->xy == this->tile && FindBuriedRailDepot(d->xy, d->buried_level) == d ? d : nullptr;
+		if (d == nullptr || !d->IsBuried() || d->xy != this->tile) return nullptr;
+		return FindBuriedRailDepot(d->xy, d->buried_level) == d || FindBuriedRoadDepot(d->xy, d->buried_level) == d ? d : nullptr;
 	}
 
 	void OnGameTick() override
@@ -1485,12 +1487,30 @@ struct BuildVehicleWindowBase : Window {
 		return GetRailType(this->tile);
 	}
 
+	RoadType PurchaseRoadType() const
+	{
+		if (this->workshop != DepotID::Invalid()) {
+			const auto *depot = this->Workshop();
+			if (depot == nullptr) return INVALID_ROADTYPE;
+			const auto road = _buried_roads.find({depot->buried_level, depot->xy});
+			if (road == _buried_roads.end() || !road->second.IsDepot() || road->second.roadtype >= ROADTYPE_END) return INVALID_ROADTYPE;
+			return static_cast<RoadType>(road->second.roadtype);
+		}
+		RoadType rt = GetRoadTypeRoad(this->tile);
+		if (rt == INVALID_ROADTYPE) rt = GetRoadTypeTram(this->tile);
+		return rt;
+	}
+
 	void BuyVehicle(EngineID engine, CargoType cargo, CommandCallback callback)
 	{
 		if (this->workshop != DepotID::Invalid()) {
 			const auto *depot = this->Workshop();
 			if (depot == nullptr) return;
-			Command<Commands::BuildBuriedRailVehicle>::Post(GetCmdBuildVehMsg(this->vehicle_type), callback, depot->xy, depot->buried_level, depot->index, engine, true, cargo, ClientID::Invalid);
+			if (this->vehicle_type == VehicleType::Road) {
+				Command<Commands::BuildBuriedRoadVehicle>::Post(GetCmdBuildVehMsg(this->vehicle_type), callback, depot->xy, depot->buried_level, depot->index, engine, true, cargo, ClientID::Invalid);
+			} else {
+				Command<Commands::BuildBuriedRailVehicle>::Post(GetCmdBuildVehMsg(this->vehicle_type), callback, depot->xy, depot->buried_level, depot->index, engine, true, cargo, ClientID::Invalid);
+			}
 			return;
 		}
 		Command<Commands::BuildVehicle>::Post(GetCmdBuildVehMsg(this->vehicle_type), callback, this->tile, engine, true, cargo, ClientID::Invalid);
@@ -1588,6 +1608,9 @@ struct BuildVehicleWindowBase : Window {
 					[&]() -> CommandCost {
 						const auto *depot = this->Workshop();
 						if (depot == nullptr) return CMD_ERROR;
+						if (this->vehicle_type == VehicleType::Road) {
+							return Command<Commands::BuildBuriedRoadVehicle>::Do(DoCommandFlag::QueryCost, depot->xy, depot->buried_level, depot->index, engine, true, cargo, ClientID::Invalid);
+						}
 						return Command<Commands::BuildBuriedRailVehicle>::Do(DoCommandFlag::QueryCost, depot->xy, depot->buried_level, depot->index, engine, true, cargo, ClientID::Invalid);
 					}() :
 					Command<Commands::BuildVehicle>::Do(DoCommandFlag::QueryCost, this->tile, engine, true, cargo, ClientID::Invalid);
@@ -1773,10 +1796,7 @@ struct BuildVehicleWindow : BuildVehicleWindowBase {
 				if (this->listview_mode || this->virtual_train_mode) {
 					this->filter.roadtype = INVALID_ROADTYPE;
 				} else {
-					this->filter.roadtype = GetRoadTypeRoad(this->tile);
-					if (this->filter.roadtype == INVALID_ROADTYPE) {
-						this->filter.roadtype = GetRoadTypeTram(this->tile);
-					}
+					this->filter.roadtype = this->PurchaseRoadType();
 				}
 				break;
 
@@ -3642,7 +3662,9 @@ void ShowBuildVehicleWindow(const TileIndex tile, const VehicleType type)
 void ShowBuriedPurchaseWindow(const Depot &depot)
 {
 	CloseWindowById(WindowClass::BuildVehicle, BuriedDepotWindowNumber(depot.index));
-	if (_settings_client.gui.dual_pane_train_purchase_window) {
+	if (GetDepotVehicleType(depot) == VehicleType::Road) {
+		new BuildVehicleWindow(_build_vehicle_desc, depot.xy, VehicleType::Road, nullptr, &depot);
+	} else if (_settings_client.gui.dual_pane_train_purchase_window) {
 		new BuildVehicleWindowTrainAdvanced(_build_vehicle_desc_train_advanced, depot.xy, nullptr, &depot);
 	} else {
 		new BuildVehicleWindow(_build_vehicle_desc, depot.xy, VehicleType::Train, nullptr, &depot);

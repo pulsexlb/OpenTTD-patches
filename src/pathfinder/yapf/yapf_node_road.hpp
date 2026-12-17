@@ -12,6 +12,7 @@
 
 #include "../../tile_type.h"
 #include "../../track_type.h"
+#include "../../depot_type.h"
 #include "nodelist.hpp"
 #include "yapf_node.hpp"
 
@@ -28,6 +29,7 @@ struct CYapfRoadNode : CYapfNodeT<CYapfNodeKeyExitDir, CYapfRoadNode> {
 	uint16_t buried_distance = 0;
 	/** The buried section ends on its destination: the node stands on a buried stop tile. */
 	bool buried_goal = false;
+	DepotID buried_depot = DepotID::Invalid(); ///< Buried depot reached by this synthetic goal, if any.
 
 	void Set(CYapfRoadNode *parent, TileIndex tile, Trackdir td, bool is_choice)
 	{
@@ -38,6 +40,7 @@ struct CYapfRoadNode : CYapfNodeT<CYapfNodeKeyExitDir, CYapfRoadNode> {
 		this->buried_exit = INVALID_TILE;
 		this->buried_distance = 0;
 		this->buried_goal = false;
+		this->buried_depot = DepotID::Invalid();
 	}
 };
 

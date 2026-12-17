@@ -10,6 +10,7 @@
 #include "stdafx.h"
 #include "train.h"
 #include "buried_rail_depot.h"
+#include "underground_road.h"
 #include "train_settings.h"
 #include "roadveh.h"
 #include "depot_map.h"
@@ -378,6 +379,15 @@ bool GroundVehicle<T, Type>::IsChainInDepot() const
 			if (workshop == nullptr) return false;
 			for (v = v->Next(); v != nullptr; v = v->Next()) {
 				if (GetShelteredBuriedRailDepot(*v) != workshop) return false;
+			}
+			return true;
+		}
+	} else if constexpr (Type == VehicleType::Road) {
+		if (v->buried_level != INT16_MIN) {
+			const auto *workshop = GetShelteredBuriedRoadDepot(*v);
+			if (workshop == nullptr) return false;
+			for (v = v->Next(); v != nullptr; v = v->Next()) {
+				if (GetShelteredBuriedRoadDepot(*v) != workshop) return false;
 			}
 			return true;
 		}

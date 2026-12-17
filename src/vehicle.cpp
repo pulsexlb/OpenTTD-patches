@@ -3078,7 +3078,8 @@ void VehicleEnterDepot(Vehicle *v)
 {
 	/* Always work with the primary (consist info carrier) of the vehicle */
 	dbg_assert(v == v->Primary());
-	const bool buried = v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
+	const Depot *buried_road = v->type == VehicleType::Road ? GetShelteredBuriedRoadDepot(*RoadVehicle::From(v)) : nullptr;
+	const bool buried = (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) || buried_road != nullptr;
 
 	switch (v->type) {
 		case VehicleType::Train: {
@@ -3119,7 +3120,7 @@ void VehicleEnterDepot(Vehicle *v)
 	}
 	DirtyVehicleListWindowForVehicle(v);
 
-	if (v->type != VehicleType::Train) {
+	if (v->type != VehicleType::Train && !buried) {
 		/* Trains update the vehicle list when the first unit enters the depot and calls VehicleEnterDepot() when the last unit enters.
 		 * We only increase the number of vehicles when the first one enters, so we will not need to search for more vehicles in the depot */
 		InvalidateWindowData(WindowClass::VehicleDepot, v->tile.base());
@@ -3165,8 +3166,17 @@ void VehicleEnterDepot(Vehicle *v)
 	if (v->current_order.IsType(OT_GOTO_DEPOT)) {
 		const Order *real_order = v->GetOrder(v->cur_real_order_index);
 
-		const bool wrong_depot = v->type == VehicleType::Aircraft ? v->current_order.GetDestination() != GetStationIndex(v->tile) :
-				v->dest_tile != v->tile || (v->type == VehicleType::Train && buried != (GetOrderedBuriedRailDepot(v->current_order) != nullptr));
+		bool wrong_depot;
+		if (v->type == VehicleType::Aircraft) {
+			wrong_depot = v->current_order.GetDestination() != GetStationIndex(v->tile);
+		} else if (v->type == VehicleType::Road) {
+			const RoadVehicle *rv = RoadVehicle::From(v);
+			const auto *entered_buried = rv->state == RVSB_IN_DEPOT && rv->buried_level != INT16_MIN ? GetShelteredBuriedRoadDepot(*rv) : nullptr;
+			const auto *ordered_buried = GetOrderedBuriedRoadDepot(v->current_order);
+			wrong_depot = v->dest_tile != v->tile || (entered_buried != nullptr ? ordered_buried != entered_buried : ordered_buried != nullptr);
+		} else {
+			wrong_depot = v->dest_tile != v->tile || (v->type == VehicleType::Train && buried != (GetOrderedBuriedRailDepot(v->current_order) != nullptr));
+		}
 
 		/* Test whether we are heading for this depot. If not, do nothing.
 		 * Note: The target depot for nearest-/manual-depot-orders is only updated on junctions, but we want to accept every depot. */

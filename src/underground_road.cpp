@@ -53,6 +53,13 @@
 #include "company_gui.h"
 #include "blueprint.h"
 #include "station_cmd.h"
+#include "road_cmd.h"
+#include "depot_base.h"
+#include "window_func.h"
+#include "town.h"
+#include "departures_gui.h"
+#include "buried_rail_depot.h"
+#include "order_base.h"
 
 extern const TrackBits _road_trackbits[16];
 
@@ -165,6 +172,11 @@ TileIndex GetRoadPortalApproach(TileIndex tile, Trackdir td, const RoadVehicle *
 static TrackdirBits GetBuriedRoadTrackdirs(const BuriedRoad &piece, const RoadVehicle *v)
 {
 	if (!IsBuriedRoadUsableBy(piece, v)) return TRACKDIR_BIT_NONE;
+	if (piece.IsDepot()) {
+		/* A depot admits only its exit lane; other traffic can never use it as a shortcut. */
+		if (piece.depot_facing >= DiagDirection::End) return TRACKDIR_BIT_NONE;
+		return TrackdirToTrackdirBits(DiagDirToDiagTrackdir(piece.depot_facing));
+	}
 	if (piece.stop_kind == 2) {
 		/* A bay admits its own vehicle type from its open side only, and no articulated vehicle. */
 		if (piece.stop_type != (v->IsBus() ? 0 : 1) || v->HasArticulatedPart() || !IsValidDiagDirection(piece.bay_dir)) return TRACKDIR_BIT_NONE;
@@ -224,7 +236,7 @@ BuriedRoadTransition FollowBuriedRoad(const RoadVehicle *v, TileIndex from, int1
 }
 
 BuriedRoadConnections FindBuriedRoadConnections(const RoadVehicle *v, TileIndex from, int16_t level, DiagDirection travel,
-		const Station *goal_station, TileIndex route_exit, DiagDirection goal_direction)
+		const Station *goal_station, TileIndex route_exit, DiagDirection goal_direction, DepotID goal_depot)
 {
 	BuriedRoadConnections result;
 	const auto first = FollowBuriedRoad(v, from, level, travel);
@@ -260,16 +272,22 @@ BuriedRoadConnections FindBuriedRoadConnections(const RoadVehicle *v, TileIndex 
 		}
 
 		const auto &road = FindBuriedRoadTile(entry, tile)->second;
-		if (result.goal == INVALID_TILE && goal_station != nullptr && road.facility == goal_station->index.base() &&
-				road.stop_kind != 0 && road.stop_type == (v->IsBus() ? 0 : 1) &&
-				(goal_direction == DiagDirection::Invalid || incoming == goal_direction)) {
-			result.goal = tile;
-			result.goal_direction = incoming;
-			result.goal_distance = node.distance;
-			if (route_exit == INVALID_TILE) route_end = node.position;
+		if (result.goal == INVALID_TILE) {
+			const bool station_goal = goal_station != nullptr && road.facility == goal_station->index.base() &&
+					road.stop_kind != 0 && road.stop_type == (v->IsBus() ? 0 : 1) &&
+					(goal_direction == DiagDirection::Invalid || incoming == goal_direction);
+			const bool depot_goal = goal_depot != DepotID::Invalid() && road.depot == goal_depot.base() &&
+					road.depot_facing < DiagDirection::End && incoming == road.depot_facing;
+			if (station_goal || depot_goal) {
+				result.goal = tile;
+				result.goal_direction = incoming;
+				result.goal_distance = node.distance;
+				result.goal_depot = depot_goal ? goal_depot : DepotID::Invalid();
+				if (route_exit == INVALID_TILE) route_end = node.position;
+			}
 		}
-		/* A bay cannot be used as a shortcut, and a grade only has its axial tracks. */
-		if (road.stop_kind == 2 || node.distance >= max_distance) continue;
+		/* A bay, a depot lane and a grade only have their own way on. */
+		if (road.stop_kind == 2 || road.IsDepot() || node.distance >= max_distance) continue;
 
 		uint continuations = 0;
 		for (Trackdir td : SetTrackdirBitIterator(node.trackdirs)) {
@@ -297,6 +315,84 @@ BuriedRoadConnections FindBuriedRoadConnections(const RoadVehicle *v, TileIndex 
 		std::reverse(result.route.begin(), result.route.end());
 	}
 	return result;
+}
+
+BuriedRoadDepotReach FindNearestBuriedRoadDepot(const RoadVehicle *v, TileIndex from, int16_t level, DiagDirection travel)
+{
+	BuriedRoadDepotReach result;
+	if (v == nullptr) return result;
+	const auto first = FollowBuriedRoad(v, from, level, travel);
+	if (first.tile == INVALID_TILE) return result;
+
+	using Position = std::tuple<TileIndex, int16_t, DiagDirection>;
+	struct Node {
+		Position position;
+		TrackdirBits trackdirs;
+		uint distance;
+	};
+	std::queue<Node> frontier;
+	std::set<Position> visited;
+	const Position origin{first.tile, first.level, travel};
+	visited.insert(origin);
+	frontier.push({origin, first.trackdirs, 1});
+	const uint max_distance = 4096;
+
+	while (!frontier.empty()) {
+		const Node node = frontier.front();
+		frontier.pop();
+		const auto &[tile, entry, incoming] = node.position;
+		if (entry == INT16_MIN) continue;
+		const auto it = FindBuriedRoadTile(entry, tile);
+		if (it == _buried_roads.end()) continue;
+		const BuriedRoad &road = it->second;
+		if (road.IsDepot()) {
+			if (road.depot != UINT16_MAX && road.depot_facing < DiagDirection::End && incoming == road.depot_facing) {
+				result = {DepotID{road.depot}, tile, node.distance, incoming};
+				return result;
+			}
+			continue;
+		}
+		if (road.stop_kind == 2 || node.distance >= max_distance) continue;
+		for (Trackdir td : SetTrackdirBitIterator(node.trackdirs)) {
+			const DiagDirection direction = TrackdirToExitdir(td);
+			const auto next = FollowBuriedRoad(v, tile, entry, direction);
+			if (next.tile == INVALID_TILE) continue;
+			const Position successor{next.tile, next.level, direction};
+			if (visited.insert(successor).second) frontier.push({successor, next.trackdirs, node.distance + 1});
+		}
+	}
+	return result;
+}
+
+/** Resolve a buried road workshop from an order destination DepotID. */
+const Depot *GetOrderedBuriedRoadDepot(const Order &order)
+{
+	if (!order.IsType(OT_GOTO_DEPOT) || order.IsExternalTripOrder() || (order.GetDepotActionType() & ODATFB_NEAREST_DEPOT)) return nullptr;
+	const auto *d = Depot::GetIfValid(order.GetDestination().ToDepotID());
+	if (d == nullptr || !d->IsBuried()) return nullptr;
+	return FindBuriedRoadDepot(d->xy, d->buried_level) == d ? d : nullptr;
+}
+
+/** Resolve an explicitly sheltered road vehicle using its physical tile and level. */
+const Depot *GetShelteredBuriedRoadDepot(const RoadVehicle &part)
+{
+	if (!part.IsInDepot() || !IsValidTile(part.tile) || part.buried_level == INT16_MIN) return nullptr;
+	const auto it = _buried_roads.find({part.buried_level, part.tile});
+	if (it == _buried_roads.end() || !it->second.IsDepot()) return nullptr;
+	const auto *d = FindBuriedRoadDepot(part.tile, part.buried_level);
+	if (d == nullptr || d->index != DepotID{it->second.depot}) return nullptr;
+	if (!IsInfraUsageAllowed(VehicleType::Road, part.owner, static_cast<Owner>(it->second.owner))) return nullptr;
+	return d;
+}
+
+/** Exit direction of the depot a road vehicle is in, surface or buried. */
+DiagDirection GetRoadDepotExitDirection(const RoadVehicle &v)
+{
+	if (v.IsInDepot() && v.buried_level != INT16_MIN) {
+		const auto it = _buried_roads.find({v.buried_level, v.tile});
+		return it != _buried_roads.end() && it->second.IsDepot() ? it->second.depot_facing : DiagDirection::Invalid;
+	}
+	return IsValidTile(v.tile) && IsRoadDepotTile(v.tile) ? GetRoadDepotDirection(v.tile) : DiagDirection::Invalid;
 }
 
 std::pair<const BuriedRoad *, RoadBits> GetBuriedRoadForView(int level, TileIndex tile)
@@ -333,6 +429,10 @@ void DrawBuriedRoad(TileInfo *ti, const BuriedRoad &road)
 		if (overlay != 0) DrawGroundSprite(overlay + offset, PALETTE_TO_BARE_LAND);
 	} else {
 		DrawGroundSprite(SPR_ROAD_Y + offset, PALETTE_TO_BARE_LAND);
+	}
+	if (road.IsDepot()) {
+		DrawRoadDepotCanopy(ti, road_rt, road.depot_facing, static_cast<Owner>(road.owner));
+		return;
 	}
 	if (road.stop_kind != 0) {
 		/* Draw exactly like a surface road stop: its base layout supplies the
@@ -429,6 +529,133 @@ static CommandCost EnsureNoVehicleOnBuriedRoad(const BuriedRoad &road)
 	return CommandCost();
 }
 
+CommandCost CmdBuildBuriedRoadDepot(DoCommandFlags flags, TileIndex tile, int16_t level, RoadType type, DiagDirection dir)
+{
+	if (!IsValidTile(tile) || !ValParamRoadType(type) || RoadTypeIsTram(type) || !IsValidDiagDirection(dir) ||
+			level < -16 || level > _settings_game.construction.map_height_limit || !Depot::CanAllocateItem()) return CMD_ERROR;
+	const RoadBits required = AxisToRoadBits(DiagDirToAxis(dir));
+	auto it = _buried_roads.find({level, tile});
+	const bool new_road = it == _buried_roads.end();
+	CommandCost cost(ExpensesType::Construction);
+	if (it != _buried_roads.end()) {
+		const BuriedRoad &road = it->second;
+		if (auto ret = CheckOwnership(static_cast<Owner>(road.owner)); ret.Failed()) return ret;
+		if (road.portal_mouth || road.uphill != DiagDirection::Invalid || road.facility != UINT16_MAX ||
+				road.stop != UINT16_MAX || road.stop_kind != 0 || road.depot != UINT16_MAX || road.one_way.Any() ||
+				road.roadtype != static_cast<uint8_t>(type) || static_cast<RoadBits>(road.bits) != required) return CMD_ERROR;
+		if (auto ret = EnsureNoVehicleOnBuriedRoad(road); ret.Failed()) return ret;
+	} else {
+		const auto [slope, height] = GetUndergroundGround(level, tile);
+		if (slope != SLOPE_FLAT || height != level) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
+		auto check = CmdBuriedRoad({}, tile, tile, static_cast<uint8_t>(type), required.base(), level, false);
+		if (check.Failed()) return check;
+		cost.AddCost(check.GetCost());
+	}
+	cost.AddCost(_price[Price::BuildDepotRoad]);
+	if (!flags.Test(DoCommandFlag::Execute)) return cost;
+
+	Depot *d = Depot::Create(tile);
+	d->buried_level = level;
+	if (it == _buried_roads.end()) {
+		BuriedRoad road{tile, level, static_cast<uint8_t>(required.base()), static_cast<uint8_t>(_current_company.base()), static_cast<uint8_t>(type)};
+		road.depot = d->index.base();
+		road.depot_facing = dir;
+		it = _buried_roads.emplace(std::make_pair(level, tile), road).first;
+	} else {
+		it->second.depot = d->index.base();
+		it->second.depot_facing = dir;
+	}
+	MakeDefaultName(d);
+	SetBlueprintUndoGroupLevel(level);
+	RecordBlueprintUndoRoadDepot(tile, dir, type);
+	if (new_road) RecordBlueprintUndoBuriedRoad(tile, level, type, required, DRD_NONE, DRD_NONE);
+	MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, level);
+	NotifyBuriedRoadLayoutChange();
+	MarkAllViewportMapLandscapesDirty();
+	return cost;
+}
+
+CommandCost CmdRemoveBuriedRoadDepot(DoCommandFlags flags, TileIndex tile, int16_t level, bool keep_road)
+{
+	if (!IsValidTile(tile) || level < -16 || level > _settings_game.construction.map_height_limit) return CMD_ERROR;
+	auto it = _buried_roads.find({level, tile});
+	if (it == _buried_roads.end() || it->second.depot == UINT16_MAX) return CMD_ERROR;
+	auto *d = GetBuriedRoadDepot(tile, level);
+	if (d == nullptr || d->index.base() != it->second.depot) return CMD_ERROR;
+	if (auto ret = CheckOwnership(static_cast<Owner>(it->second.owner)); ret.Failed()) return ret;
+	for (const RoadVehicle *v : VehiclesOnTile<VehicleType::Road>(tile)) {
+		if (v->buried_level == level && v->IsInDepot()) return CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
+	}
+	if (auto ret = EnsureNoVehicleOnBuriedRoad(it->second); ret.Failed()) return ret;
+
+	CommandCost cost(ExpensesType::Construction, _price[Price::ClearDepotRoad]);
+	if (!keep_road) {
+		cost.AddCost(CountBits(it->second.bits) * _price[Price::ClearRoad]);
+		cost.AddCost(_price[Price::ClearTunnel]);
+	}
+	if (!flags.Test(DoCommandFlag::Execute)) return cost;
+
+	CloseBuriedDepotVehicleList(*d);
+	CloseAllWindowsById(WindowClass::DepartureBoard, BuriedDepotBoardNumber(d->index));
+	CloseWindowById(WindowClass::VehicleDepot, BuriedDepotWindowNumber(d->index));
+	CloseWindowById(WindowClass::BuildVehicle, BuriedDepotWindowNumber(d->index));
+	delete d;
+	it->second.depot = UINT16_MAX;
+	it->second.depot_facing = DiagDirection::Invalid;
+	if (!keep_road) {
+		_buried_roads.erase(it);
+	} else {
+		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, level);
+	}
+	NotifyBuriedRoadLayoutChange();
+	MarkAllViewportMapLandscapesDirty();
+	return cost;
+}
+
+const Depot *FindBuriedRoadDepot(TileIndex tile, int16_t level)
+{
+	if (level == INT16_MIN || !IsValidTile(tile)) return nullptr;
+	const auto road = _buried_roads.find({level, tile});
+	if (road == _buried_roads.end() || road->second.depot == UINT16_MAX) return nullptr;
+	const auto *d = Depot::GetIfValid(DepotID{road->second.depot});
+	if (d == nullptr || !d->IsBuried() || d->xy != tile || d->buried_level != level) return nullptr;
+	return d;
+}
+
+Depot *GetBuriedRoadDepot(TileIndex tile, int16_t level)
+{
+	if (level == INT16_MIN || !IsValidTile(tile)) return nullptr;
+	const auto road = _buried_roads.find({level, tile});
+	if (road == _buried_roads.end() || road->second.depot == UINT16_MAX) return nullptr;
+	auto *d = Depot::GetIfValid(DepotID{road->second.depot});
+	if (d == nullptr || !d->IsBuried() || d->xy != tile || d->buried_level != level) return nullptr;
+	return d;
+}
+
+bool ValidateBuriedRoadDepots()
+{
+	for (const auto &[key, road] : _buried_roads) {
+		if (road.depot == UINT16_MAX) continue;
+		const auto *d = Depot::GetIfValid(DepotID{road.depot});
+		if (d == nullptr || !d->IsBuried() || d->is_external_connection || d->xy != road.tile || d->buried_level != road.level) return false;
+		if (road.depot_facing >= DiagDirection::End || road.facility != UINT16_MAX || road.stop != UINT16_MAX || road.stop_kind != 0 ||
+				road.portal_mouth || road.uphill != DiagDirection::Invalid || road.one_way.Any() ||
+				road.roadtype >= ROADTYPE_END || RoadTypeIsTram(static_cast<RoadType>(road.roadtype)) ||
+				road.bits != AxisToRoadBits(DiagDirToAxis(road.depot_facing)).base()) return false;
+		/* A rail depot marker on the same tile and level would alias the identity. */
+		const auto rail = _buried_tracks.find({road.level, road.tile});
+		if (rail != _buried_tracks.end() && rail->second.depot != UINT16_MAX) return false;
+	}
+	for (const Depot *d : Depot::Iterate()) {
+		if (!d->IsBuried()) continue;
+		const auto road = _buried_roads.find({d->buried_level, d->xy});
+		if (road != _buried_roads.end() && road->second.depot == d->index.base()) continue;
+		const auto rail = _buried_tracks.find({d->buried_level, d->xy});
+		if (rail == _buried_tracks.end() || rail->second.depot != d->index.base()) return false;
+	}
+	return true;
+}
+
 /**
  * Lay or remove buried road along a straight line.
  * One-way bits toggle the restrictions on a complete straight road, as on the surface.
@@ -517,6 +744,10 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 		if (road != nullptr) {
 			if (auto owner = CheckOwnership(static_cast<Owner>(road->owner)); owner.Failed()) return owner;
 			if (road->roadtype != type && !remove) return CMD_ERROR;
+			if (road->IsDepot() && (remove || updated != old || updated_one_way != old_one_way)) {
+				return CommandCost(STR_ERROR_BUILDING_MUST_BE_DEMOLISHED);
+			}
+			if (road->roadtype != type && road->IsDepot()) return CommandCost(STR_ERROR_BUILDING_MUST_BE_DEMOLISHED);
 			/* A drive-through stop can have one-way traffic, but the underlying pieces cannot change. */
 			if (road->facility != UINT16_MAX && road->stop_kind != 0 && (remove || road->stop_kind != 1 || old != updated)) {
 				return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
@@ -571,6 +802,8 @@ std::optional<CommandCost> ConvertUndergroundRoadType(DoCommandFlags flags, Tile
 	auto road = surface ? _buried_roads.find({floor, tile}) : FindBuriedRoadTile(floor, tile);
 	BuriedRoad *piece = road == _buried_roads.end() ? nullptr : &road->second;
 	if (!surface && (piece == nullptr || piece->bits == 0)) return std::nullopt;
+	if (piece != nullptr && piece->IsDepot()) return CMD_ERROR;
+	if (surface && piece != nullptr && piece->IsDepot()) return CMD_ERROR;
 	const auto from_type = static_cast<RoadType>(surface ? mouth->second : piece->roadtype);
 	if (from_type >= ROADTYPE_END || GetRoadTypeInfo(from_type)->label.Empty()) return CMD_ERROR;
 	if (GetRoadTramType(from_type) != GetRoadTramType(to_type) || from_type == to_type) return std::nullopt;
@@ -584,7 +817,7 @@ std::optional<CommandCost> ConvertUndergroundRoadType(DoCommandFlags flags, Tile
 		if (dir == DiagDirection::Invalid) return CMD_ERROR;
 		/* Only the exact, flat approach on the mouth's axis can share its type. */
 		if (piece != nullptr && (piece->owner != owner.base() || piece->roadtype != mouth->second || piece->level != floor ||
-				piece->uphill != DiagDirection::Invalid || piece->facility != UINT16_MAX ||
+				piece->uphill != DiagDirection::Invalid || piece->HasFacility() ||
 				piece->bits != AxisToRoadBits(DiagDirToAxis(dir)).base())) piece = nullptr;
 	}
 
@@ -640,6 +873,7 @@ CommandCost ClearBuriedRoadAt(DoCommandFlags flags, TileIndex tile, int16_t leve
 	const int z = GetUndergroundGround(level, tile).second;
 	auto road = FindBuriedRoadTile(z, tile);
 	if (road == _buried_roads.end() || road->second.bits == 0) return CommandCost(STR_ERROR_THERE_IS_NO_ROAD);
+	if (road->second.IsDepot()) return CmdRemoveBuriedRoadDepot(flags, tile, level, false);
 	if (auto owner = CheckOwnership(static_cast<Owner>(road->second.owner)); owner.Failed()) return owner;
 	if (auto free = EnsureNoVehicleOnBuriedRoad(road->second); free.Failed()) return free;
 	/* A stop has to go before the road underneath it. */
@@ -744,7 +978,7 @@ CommandCost CmdRoadUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8
 		} else {
 			if (road->second.owner != _current_company.base() || road->second.roadtype != rt_byte ||
 					road->second.bits != straight.base() || road->second.uphill != uphill ||
-					road->second.facility != UINT16_MAX) return CMD_ERROR;
+					road->second.HasFacility()) return CMD_ERROR;
 			if (road->second.portal_mouth) return CommandCost(STR_ERROR_ALREADY_BUILT);
 			cost.AddCost(_price[Price::BuildTunnel]);
 		}
@@ -827,6 +1061,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 
 	if (remove) {
 		if (road == _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_ROAD_STOP);
+		if (road->second.IsDepot()) return CommandCost(STR_ERROR_UNDERGROUND_NO_ROAD_STOP);
 		if (auto owner = CheckOwnership(static_cast<Owner>(road->second.owner)); owner.Failed()) return owner;
 		if (road->second.stop_kind == 0 || road->second.stop == UINT16_MAX) return CommandCost(STR_ERROR_UNDERGROUND_NO_ROAD_STOP);
 		RoadStop *rs = RoadStop::GetIfValid(RoadStopID{road->second.stop});
@@ -879,6 +1114,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 		if (road != _buried_roads.end()) {
 			/* The owner and type checks come first, so the road command only reports terrain problems. */
 			if (auto owner = CheckOwnership(static_cast<Owner>(road->second.owner)); owner.Failed()) return owner;
+			if (road->second.IsDepot()) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
 			if (road->second.roadtype != static_cast<uint8_t>(rt) || road->second.uphill != DiagDirection::Invalid) return CMD_ERROR;
 			if (road->second.stop_kind != 0) return CommandCost(STR_ERROR_ALREADY_BUILT);
 		}
@@ -887,6 +1123,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 		cost.AddCost(ret.GetCost());
 	} else {
 		if (auto owner = CheckOwnership(static_cast<Owner>(road->second.owner)); owner.Failed()) return owner;
+		if (road->second.IsDepot()) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
 		if (road->second.roadtype != static_cast<uint8_t>(rt) || road->second.uphill != DiagDirection::Invalid) return CMD_ERROR;
 		if (road->second.stop_kind != 0) return CommandCost(STR_ERROR_ALREADY_BUILT);
 	}
@@ -1150,6 +1387,16 @@ void ChangeOwnerOfBuriedRoads(Owner old_owner, Owner new_owner)
 		if (it->second.owner == old_owner.base()) {
 			changed = true;
 			if (new_owner == INVALID_OWNER) {
+				if (it->second.depot != UINT16_MAX) {
+					Depot *d = Depot::GetIfValid(DepotID{it->second.depot});
+					if (d != nullptr && d->IsBuried()) {
+						CloseBuriedDepotVehicleList(*d);
+						CloseAllWindowsById(WindowClass::DepartureBoard, BuriedDepotBoardNumber(d->index));
+						CloseWindowById(WindowClass::VehicleDepot, BuriedDepotWindowNumber(d->index));
+						CloseWindowById(WindowClass::BuildVehicle, BuriedDepotWindowNumber(d->index));
+						delete d;
+					}
+				}
 				if (it->second.facility != UINT16_MAX) {
 					Station *st = Station::GetIfValid(StationID{it->second.facility});
 					RoadStop *rs = it->second.stop != UINT16_MAX ? RoadStop::GetIfValid(RoadStopID{it->second.stop}) : nullptr;

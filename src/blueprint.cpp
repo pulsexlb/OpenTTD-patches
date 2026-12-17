@@ -646,6 +646,13 @@ static void CopyBuriedRoadTile(Blueprint &blueprint, TileIndex tile, TileIndexDi
 	const BuriedRoad &road = it->second;
 	const RoadType roadtype = static_cast<RoadType>(road.roadtype);
 	if (roadtype >= ROADTYPE_END || RoadTypeIsTram(roadtype)) return;
+	if (road.depot != UINT16_MAX) {
+		/* A buried road depot is stored like a surface road depot; the target
+		 * slice decides on paste whether it lands underground. */
+		if (road.depot_facing >= DiagDirection::End) return;
+		blueprint.road_depots.push_back({offset, road.depot_facing, roadtype});
+		return;
+	}
 	/* Stops are separate from the road: the road (including its directions) is
 	 * still useful if stations are filtered out, and must precede the stop. */
 	blueprint.roads.push_back({offset, static_cast<RoadBits>(road.bits), roadtype, road.one_way});
@@ -2249,7 +2256,14 @@ static void TrimBlueprintUndoRecord(BlueprintUndoRecord &record)
 		return !IsRailDepotTile(t) || !ours(t);
 	});
 	std::erase_if(bp.road_depots, [&](const BlueprintRoadDepot &v) {
-		return !on_map(v.offset) || !IsRoadDepotTile(target(v.offset)) || !ours(target(v.offset));
+		if (!on_map(v.offset)) return true;
+		const TileIndex t = target(v.offset);
+		if (IsBlueprintBuriedTarget(t, record.underground_level)) {
+			const auto it = _buried_roads.find({record.underground_level, t});
+			return it == _buried_roads.end() || it->second.depot == UINT16_MAX ||
+					it->second.owner != _local_company.base() || it->second.depot_facing != v.dir;
+		}
+		return !IsRoadDepotTile(t) || !ours(t);
 	});
 	std::erase_if(bp.roads, [&](const BlueprintRoad &v) {
 		if (!on_map(v.offset)) return true;
@@ -2992,7 +3006,13 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 	}
 	for (const BlueprintRoadDepot &depot : bp.road_depots) {
 		if (!tile_valid(depot.offset)) continue;
-		BlueprintDoCommand<CMD_BUILD_ROAD_DEPOT>(state, flags, target_tile(depot.offset), depot.roadtype, depot.dir);
+		TileIndex tile = target_tile(depot.offset);
+		if (buried_target(tile)) {
+			if (RoadTypeIsTram(depot.roadtype)) continue;
+			BlueprintDoCommand<Commands::BuildBuriedRoadDepot>(state, flags, tile, data.underground_level, depot.roadtype, depot.dir);
+		} else {
+			BlueprintDoCommand<CMD_BUILD_ROAD_DEPOT>(state, flags, tile, depot.roadtype, depot.dir);
+		}
 	}
 
 	/* Parts of one original station are joined into one new station again. */
@@ -3567,6 +3587,13 @@ CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const 
 	for (const BlueprintRoadDepot &depot : bp.road_depots) {
 		if (!tile_valid(depot.offset)) continue;
 		TileIndex tile = target_tile(depot.offset);
+		if (buried_target(tile)) {
+			const auto it = _buried_roads.find({data.underground_level, tile});
+			if (it == _buried_roads.end() || it->second.depot == UINT16_MAX || it->second.owner != _current_company.base()) continue;
+			/* Newly laid road is recorded separately as road bits. */
+			BlueprintDoCommand<Commands::RemoveBuriedRoadDepot>(state, flags, tile, data.underground_level, true);
+			continue;
+		}
 		if (!IsRoadDepotTile(tile) || !IsTileOwner(tile, _current_company)) continue;
 		BlueprintDoCommand<CMD_LANDSCAPE_CLEAR>(state, flags, tile);
 	}

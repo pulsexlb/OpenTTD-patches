@@ -14,6 +14,8 @@
 #include "network/network_func.h"
 #include "order_backup.h"
 #include "train.h"
+#include "roadveh.h"
+#include "underground_road.h"
 #include "buried_rail_depot.h"
 #include "depot_base.h"
 #include "order_cmd.h"
@@ -109,10 +111,15 @@ void OrderBackup::DoRestore(Vehicle *v)
 /** A missing binding must not silently fall back to a surface backup. */
 static std::optional<DepotID> GetBackupWorkshop(const Vehicle *v)
 {
-	if (v->type != VehicleType::Train || !Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return DepotID::Invalid();
-	const auto *depot = GetShelteredBuriedRailDepot(*Train::From(v));
-	if (depot != nullptr) return depot->index;
-	return std::nullopt;
+	if (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
+		if (const auto *depot = GetShelteredBuriedRailDepot(*Train::From(v)); depot != nullptr) return depot->index;
+		return std::nullopt;
+	}
+	if (v->type == VehicleType::Road) {
+		if (const auto *depot = GetShelteredBuriedRoadDepot(*RoadVehicle::From(v)); depot != nullptr) return depot->index;
+		return std::nullopt;
+	}
+	return DepotID::Invalid();
 }
 
 /**

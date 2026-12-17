@@ -2443,11 +2443,25 @@ Depot *GetBuriedRailDepot(TileIndex tile, int16_t level)
 Owner GetDepotOwner(const Depot &depot)
 {
 	if (depot.IsBuried()) {
-		const auto rail = _buried_tracks.find({depot.buried_level, depot.xy});
-		if (rail == _buried_tracks.end()) return INVALID_OWNER;
-		return static_cast<Owner>(rail->second.owner);
+		if (FindBuriedRailDepot(depot.xy, depot.buried_level) == &depot) {
+			const auto rail = _buried_tracks.find({depot.buried_level, depot.xy});
+			return rail == _buried_tracks.end() ? INVALID_OWNER : static_cast<Owner>(rail->second.owner);
+		}
+		if (FindBuriedRoadDepot(depot.xy, depot.buried_level) == &depot) {
+			const auto road = _buried_roads.find({depot.buried_level, depot.xy});
+			return road == _buried_roads.end() ? INVALID_OWNER : static_cast<Owner>(road->second.owner);
+		}
+		return INVALID_OWNER;
 	}
 	return IsValidTile(depot.xy) ? GetTileOwner(depot.xy) : INVALID_OWNER;
+}
+
+VehicleType GetDepotVehicleType(const Depot &depot)
+{
+	if (!depot.IsBuried()) return GetDepotVehicleType(depot.xy);
+	if (FindBuriedRailDepot(depot.xy, depot.buried_level) == &depot) return VehicleType::Train;
+	if (FindBuriedRoadDepot(depot.xy, depot.buried_level) == &depot) return VehicleType::Road;
+	return VehicleType::Invalid;
 }
 
 bool ValidateBuriedRailDepots()
@@ -2458,11 +2472,16 @@ bool ValidateBuriedRailDepots()
 		if (d == nullptr || !d->IsBuried() || d->is_external_connection || d->xy != rail.tile || d->buried_level != rail.level) return false;
 		if (rail.depot_facing >= DiagDirection::End || rail.facility != UINT16_MAX || rail.portal_mouth || rail.uphill != DiagDirection::Invalid || rail.signals != 0 ||
 				rail.bits != TrackToTrackBits(DiagDirToDiagTrack(rail.depot_facing))) return false;
+		const auto road = _buried_roads.find({rail.level, rail.tile});
+		if (road != _buried_roads.end() && road->second.depot != UINT16_MAX) return false;
 	}
 	for (const Depot *d : Depot::Iterate()) {
 		if (!d->IsBuried()) continue;
 		const auto rail = _buried_tracks.find({d->buried_level, d->xy});
-		if (rail == _buried_tracks.end() || rail->second.depot != d->index.base()) return false;
+		if (rail != _buried_tracks.end() && rail->second.depot == d->index.base()) continue;
+		const auto road = _buried_roads.find({d->buried_level, d->xy});
+		if (road != _buried_roads.end() && road->second.depot == d->index.base()) continue;
+		return false;
 	}
 	return true;
 }
@@ -2718,12 +2737,12 @@ CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_
 	if (portal != INVALID_TILE) OpenLaidTunnelForSignals(flags, portal);
 	Depot *d = Depot::Create(tile);
 	d->buried_level = level;
-	MakeDefaultName(d);
 	auto &rail = _buried_tracks.try_emplace({level, tile}, new_track).first->second;
 	rail.depot = d->index.base();
 	rail.depot_facing = dir;
 	rail.facility = UINT16_MAX;
 	rail.style = 0;
+	MakeDefaultName(d);
 	SetBlueprintUndoGroupLevel(level);
 	RecordBlueprintUndoRailDepot(tile, dir, type);
 	if (!existing_tile) RecordBlueprintUndoRailTrack(tile, piece, type);

@@ -2618,6 +2618,16 @@ static void DrawTile_Road(TileInfo *ti, DrawTileProcParams params)
 	DrawBridgeMiddle(ti);
 }
 
+void DrawRoadDepotCanopy(const TileInfo *ti, RoadType rt, DiagDirection dir, Owner owner)
+{
+	if (dir >= DiagDirection::End) return;
+	const RoadTypeInfo *rti = GetRoadTypeInfo(rt);
+	int relocation = GetCustomRoadSprite(rti, ti->tile, RoadSpriteType::Depot);
+	if (relocation != 0) relocation -= SPR_ROAD_DEPOT;
+	const DrawTileSprites *dts = &_road_depot[dir];
+	DrawRailTileSeq(ti, dts, TransparencyOption::Buildings, relocation, 0, GetCompanyPalette(owner));
+}
+
 /**
  * Draw the road depot sprite.
  * @param x   The x offset to draw at.

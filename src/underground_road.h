@@ -10,12 +10,15 @@
 #include "newgrf_station_id.h"
 #include "road_type.h"
 #include "station_type.h"
+#include "depot_type.h"
 #include "track_type.h"
 #include "command_type_fwd_declare.h"
 #include "slope_func.h"
 
 struct RoadVehicle;
 struct Station;
+struct Depot;
+struct Order;
 struct TileInfo;
 struct SpriteBounds;
 
@@ -38,7 +41,24 @@ struct BuriedRoad {
 	DiagDirection bay_dir = DiagDirection::Invalid; ///< Entry face of a bay stop.
 	bool portal_mouth = false;      ///< Surface opening at the end of a ramp.
 	DisallowedRoadDirections one_way{}; ///< Disallowed directions, in the same encoding as a surface road.
+	uint16_t depot = UINT16_MAX;    ///< Road depot occupying this tile, if any.
+	DiagDirection depot_facing = DiagDirection::Invalid; ///< Depot exit direction, valid while #depot is set.
+
+	bool IsDepot() const { return this->depot != UINT16_MAX; }
+	bool HasFacility() const { return this->facility != UINT16_MAX || this->depot != UINT16_MAX; }
 };
+
+/** Resolve the buried road depot occupying this exact tile and level. */
+const Depot *FindBuriedRoadDepot(TileIndex tile, int16_t level);
+Depot *GetBuriedRoadDepot(TileIndex tile, int16_t level);
+/** Validate that every buried road depot marker matches its Depot and owner. */
+bool ValidateBuriedRoadDepots();
+/** Resolve a buried road workshop from an order destination DepotID. */
+const Depot *GetOrderedBuriedRoadDepot(const Order &order);
+/** Resolve an explicitly sheltered road vehicle using its physical tile and level. */
+const Depot *GetShelteredBuriedRoadDepot(const RoadVehicle &part);
+/** Exit direction of the depot a road vehicle is in, surface or buried. */
+DiagDirection GetRoadDepotExitDirection(const RoadVehicle &v);
 
 using BuriedRoadMap = std::map<std::pair<int, TileIndex>, BuriedRoad>;
 extern BuriedRoadMap _buried_roads;
@@ -72,11 +92,22 @@ struct BuriedRoadStep {
 struct BuriedRoadConnections {
 	std::map<TileIndex, uint> exits; ///< Reachable surface mouths with their distance in tiles.
 	std::vector<BuriedRoadStep> route; ///< Physical tiles of the route to #goal, or to the requested surface exit.
-	TileIndex goal = INVALID_TILE; ///< Tile of the destination station's buried stop that was reached, if any.
+	TileIndex goal = INVALID_TILE; ///< Tile of the destination station's buried stop or depot that was reached, if any.
 	DiagDirection goal_direction = DiagDirection::Invalid; ///< Direction of travel onto #goal.
 	uint goal_distance = 0; ///< Distance in tiles to #goal.
+	DepotID goal_depot = DepotID::Invalid(); ///< Destination depot reached, when this is a buried road depot goal.
 	bool has_junction = false;
 };
+
+struct BuriedRoadDepotReach {
+	DepotID depot = DepotID::Invalid();
+	TileIndex tile = INVALID_TILE;
+	uint distance = UINT_MAX;
+	DiagDirection direction = DiagDirection::Invalid;
+};
+
+/** Find the nearest reachable buried road depot from a buried position or portal mouth. */
+BuriedRoadDepotReach FindNearestBuriedRoadDepot(const RoadVehicle *v, TileIndex from, int16_t level, DiagDirection travel);
 
 /**
  * Explore buried road a vehicle reaches by leaving `from` in direction `travel`.
@@ -85,7 +116,8 @@ struct BuriedRoadConnections {
  * The physical route is filled in for that stop, or for `route_exit` when given.
  */
 BuriedRoadConnections FindBuriedRoadConnections(const RoadVehicle *v, TileIndex from, int16_t level, DiagDirection travel,
-		const Station *goal_station = nullptr, TileIndex route_exit = INVALID_TILE, DiagDirection goal_direction = DiagDirection::Invalid);
+		const Station *goal_station = nullptr, TileIndex route_exit = INVALID_TILE, DiagDirection goal_direction = DiagDirection::Invalid,
+		DepotID goal_depot = DepotID::Invalid());
 
 /** Compare routes from the mouths to the current order's destination using road YAPF. */
 TileIndex YapfRoadVehicleChooseBuriedExit(const RoadVehicle *v, const std::map<TileIndex, uint> &exits);
@@ -93,6 +125,8 @@ TileIndex YapfRoadVehicleChooseBuriedExit(const RoadVehicle *v, const std::map<T
 /** Build or remove buried road along a straight line, like CmdBuriedTrack. */
 CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, uint8_t type, uint8_t piece, int16_t level, bool remove,
 		DisallowedRoadDirections one_way = {});
+CommandCost CmdBuildBuriedRoadDepot(DoCommandFlags flags, TileIndex tile, int16_t level, RoadType type, DiagDirection dir);
+CommandCost CmdRemoveBuriedRoadDepot(DoCommandFlags flags, TileIndex tile, int16_t level, bool keep_road);
 /** Lay or remove a dragged buried road, mirroring CmdBuildLongRoad. */
 CommandCost CmdBuildLongBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, uint8_t type, uint8_t axis, bool start_half, bool end_half, bool remove, int16_t level,
 		DisallowedRoadDirections one_way = {});

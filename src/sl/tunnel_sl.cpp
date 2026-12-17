@@ -16,6 +16,7 @@
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
 #include "../underground_road.h"
+#include "../road.h"
 #include "../signal_func.h"
 #include "../train.h"
 
@@ -453,6 +454,8 @@ static const NamedSaveLoad _buried_road_desc[] = {
 	NSL("stop_axis", SLE_VAR(BuriedRoad, stop_axis, SLE_UINT8)),
 	NSL("bay_dir", SLE_VAR(BuriedRoad, bay_dir, SLE_UINT8)),
 	NSL("portal_mouth", SLE_VAR(BuriedRoad, portal_mouth, SLE_BOOL)),
+	NSL("depot", SLE_CONDVAR_X(BuriedRoad, depot, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_ROAD, 4))),
+	NSL("depot_facing", SLE_CONDVAR_X(BuriedRoad, depot_facing, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_ROAD, 4))),
 };
 
 static void Save_BRSR()
@@ -474,8 +477,17 @@ static void Load_BRSR()
 		if (road.tile >= Map::Size() || road.level < -16 || road.level > 255 || road.bits > 15 || road.one_way.base() > DRD_BOTH.base() ||
 				(road.uphill != DiagDirection::Invalid && road.uphill >= DiagDirection::End) ||
 				road.stop_kind > 2 ||
-				(road.bay_dir != DiagDirection::Invalid && road.bay_dir >= DiagDirection::End) ||
-				!_buried_roads.emplace(std::make_pair(road.level, road.tile), road).second) SlErrorCorrupt("Invalid buried road");
+				(road.bay_dir != DiagDirection::Invalid && road.bay_dir >= DiagDirection::End)) SlErrorCorrupt("Invalid buried road");
+		if (road.depot != UINT16_MAX) {
+			if (road.depot_facing >= DiagDirection::End || road.facility != UINT16_MAX || road.stop != UINT16_MAX ||
+					road.stop_kind != 0 || road.uphill != DiagDirection::Invalid || road.portal_mouth ||
+					road.one_way.Any() || road.roadtype >= ROADTYPE_END ||
+					RoadTypeIsTram(static_cast<RoadType>(road.roadtype)) ||
+					road.bits != (DiagDirToAxis(road.depot_facing) == Axis::X ? ROAD_X.base() : ROAD_Y.base())) SlErrorCorrupt("Invalid buried road depot");
+		} else if (road.depot_facing != DiagDirection::Invalid) {
+			SlErrorCorrupt("Invalid buried road depot facing");
+		}
+		if (!_buried_roads.emplace(std::make_pair(road.level, road.tile), road).second) SlErrorCorrupt("Invalid buried road");
 	}
 }
 

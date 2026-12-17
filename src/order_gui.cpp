@@ -3112,7 +3112,9 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 			VehicleType dvt = v != nullptr ? v->type : VehicleType::Train;
 			if (v == nullptr) {
 				const Depot *dep = Depot::GetIfValid(order->GetDestination().ToDepotID());
-				if (dep != nullptr && !dep->IsBuried()) {
+				if (dep != nullptr && dep->IsBuried()) {
+					dvt = GetDepotVehicleType(*dep);
+				} else if (dep != nullptr && !dep->IsBuried()) {
 					TileIndex dt = dep->xy;
 					if (IsHangarTile(dt))               dvt = VehicleType::Aircraft;
 					else if (IsShipDepotTile(dt))       dvt = VehicleType::Ship;
@@ -3840,7 +3842,18 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 			return order;
 		}
 		if (v->type == VehicleType::Road) {
-			const StationID id = GetBuriedRoadStationAt(tile, GetUndergroundGround(_rail_slice_level, tile).second);
+			const int ground = GetUndergroundGround(_rail_slice_level, tile).second;
+			const auto road = FindBuriedRoadTile(ground, tile);
+			if (road != _buried_roads.end() && road->second.IsDepot()) {
+				const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
+				if (depot != nullptr && IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot)) &&
+						road->second.roadtype < ROADTYPE_END &&
+						RoadVehicle::From(v)->compatible_roadtypes.Test(static_cast<RoadType>(road->second.roadtype))) {
+					MakeBuriedDepotOrder(order, *depot);
+				}
+				return order;
+			}
+			const StationID id = GetBuriedRoadStationAt(tile, ground);
 			if (id == StationID::Invalid()) return order;
 			if (!IsInfraUsageAllowed(v->type, v->owner, Station::Get(id)->owner)) return order;
 			order.MakeGoToStation(id);
@@ -3982,7 +3995,14 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 			if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 			return order;
 		}
-		const StationID road_id = GetBuriedRoadStationAt(tile, GetUndergroundGround(_rail_slice_level, tile).second);
+		const int ground = GetUndergroundGround(_rail_slice_level, tile).second;
+		const auto buried_road = FindBuriedRoadTile(ground, tile);
+		if (buried_road != _buried_roads.end() && buried_road->second.IsDepot()) {
+			const auto *depot = FindBuriedRoadDepot(tile, buried_road->second.level);
+			if (depot != nullptr) MakeBuriedDepotOrder(order, *depot);
+			return order;
+		}
+		const StationID road_id = GetBuriedRoadStationAt(tile, ground);
 		if (road_id != StationID::Invalid()) {
 			order.MakeGoToStation(road_id);
 			if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);

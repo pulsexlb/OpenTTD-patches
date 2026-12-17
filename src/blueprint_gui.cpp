@@ -28,6 +28,7 @@
 #include "network/network.h"
 #include "newgrf_roadstop.h"
 #include "newgrf_station.h"
+#include "underground_road_cmd.h"
 #include "newgrf_object.h"
 #include "object_base.h"
 #include "object_cmd.h"
@@ -953,8 +954,17 @@ static void RecomputePasteBlocked(TileIndex origin)
 		block(road.offset.x, road.offset.y);
 	}
 	for (const BlueprintRoadDepot &depot : bp.road_depots) {
-		if (tile_valid(depot.offset) && PreviewTest<CMD_BUILD_ROAD_DEPOT>(target(depot.offset), depot.roadtype, depot.dir)) continue;
-		block(depot.offset.x, depot.offset.y);
+		if (!tile_valid(depot.offset)) {
+			block(depot.offset.x, depot.offset.y);
+			continue;
+		}
+		const TileIndex tile = target(depot.offset);
+		const int16_t level = _paste_preview_data.underground_level;
+		const bool buried = level != INT16_MIN && GetTileMaxZ(tile) > level;
+		const bool ok = buried ?
+				(RoadTypeIsTram(depot.roadtype) ? false : PreviewTest<Commands::BuildBuriedRoadDepot>(tile, level, depot.roadtype, depot.dir)) :
+				PreviewTest<CMD_BUILD_ROAD_DEPOT>(tile, depot.roadtype, depot.dir);
+		if (!ok) block(depot.offset.x, depot.offset.y);
 	}
 	for (const BlueprintStationRect &rect : GroupStationTiles(bp)) {
 		bool ok;

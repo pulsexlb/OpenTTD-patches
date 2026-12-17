@@ -47,6 +47,7 @@
 
 #include "waypoint_base.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "buried_rail_depot.h"
 #include "waypoint_cmd.h"
 #include "autoreplace_cmd.h"
@@ -337,7 +338,14 @@ struct DepotWindow : Window {
 	{
 		if (this->workshop == DepotID::Invalid()) return nullptr;
 		const auto *d = Depot::GetIfValid(this->workshop);
-		return d != nullptr && d->IsBuried() && d->xy == this->depot_tile && FindBuriedRailDepot(d->xy, d->buried_level) == d ? d : nullptr;
+		if (d == nullptr || !d->IsBuried() || d->xy != this->depot_tile) return nullptr;
+		return FindBuriedRailDepot(d->xy, d->buried_level) == d || FindBuriedRoadDepot(d->xy, d->buried_level) == d ? d : nullptr;
+	}
+
+	bool IsBuriedRoad() const
+	{
+		const auto *depot = this->Workshop();
+		return depot != nullptr && FindBuriedRoadDepot(depot->xy, depot->buried_level) == depot;
 	}
 
 	DepotWindow(WindowDesc &desc, TileIndex tile, VehicleType type, DepotID workshop = DepotID::Invalid()) : Window(desc), depot_tile(tile), workshop(workshop)
@@ -538,7 +546,8 @@ struct DepotWindow : Window {
 		if (this->workshop != DepotID::Invalid() && widget == WID_D_CAPTION) {
 			const auto *d = this->Workshop();
 			if (d == nullptr) return {};
-			const auto title = d->town != nullptr ? GetString(STR_DEPOT_CAPTION, VehicleType::Train, d->index) : GetString(STR_WAYPOINT_VIEW_CAPTION, d->index);
+			const auto title = d->town != nullptr || this->type != VehicleType::Train ?
+					GetString(STR_DEPOT_CAPTION, this->type, d->index) : GetString(STR_WAYPOINT_VIEW_CAPTION, d->index);
 			return title + " (Z=" + std::to_string(d->buried_level) + ")";
 		}
 		if (this->workshop == DepotID::Invalid() && widget == WID_D_RENAME && this->type == VehicleType::Train && Depot::GetByTile(this->depot_tile)->is_external_connection) return GetString(STR_EXTERNAL_CITY_TITLE);
@@ -837,7 +846,7 @@ struct DepotWindow : Window {
 			 * It's ok to use the wagon pointers for non-trains as they will be ignored */
 			if (this->workshop != DepotID::Invalid()) {
 				const auto *depot = this->Workshop();
-				if (depot != nullptr) BuildRailDepotVehicleList(RailDepotIdentity{depot->xy, depot->buried_level, depot->index}, &this->vehicle_list, &this->wagon_list);
+				if (depot != nullptr) BuildBuriedDepotVehicleList(*depot, &this->vehicle_list, &this->wagon_list);
 				else { this->vehicle_list.clear(); this->wagon_list.clear(); }
 			} else {
 				BuildDepotVehicleList(this->type, this->depot_tile, &this->vehicle_list, &this->wagon_list, false);
@@ -963,7 +972,13 @@ struct DepotWindow : Window {
 			case WID_D_STOP_ALL:
 			case WID_D_START_ALL: {
 				if (this->workshop != DepotID::Invalid()) {
-					if (const auto *depot = this->Workshop()) Command<Commands::BuriedDepotStartStop>::Post(depot->xy, depot->buried_level, depot->index, widget == WID_D_START_ALL);
+					if (const auto *depot = this->Workshop()) {
+						if (this->IsBuriedRoad()) {
+							Command<Commands::BuriedRoadDepotStartStop>::Post(depot->xy, depot->buried_level, depot->index, widget == WID_D_START_ALL);
+						} else {
+							Command<Commands::BuriedDepotStartStop>::Post(depot->xy, depot->buried_level, depot->index, widget == WID_D_START_ALL);
+						}
+					}
 					break;
 				}
 				VehicleListIdentifier vli(VehicleListType::Depot, this->type, this->owner);
@@ -977,7 +992,7 @@ struct DepotWindow : Window {
 				if (!this->vehicle_list.empty() || !this->wagon_list.empty()) {
 					const auto *depot = this->workshop != DepotID::Invalid() ? this->Workshop() : nullptr;
 					ShowQuery(
-						depot != nullptr ? GetEncodedString(STR_DEPOT_CAPTION, VehicleType::Train, depot->index) :
+						depot != nullptr ? GetEncodedString(STR_DEPOT_CAPTION, this->type, depot->index) :
 								GetEncodedString(STR_DEPOT_CAPTION, this->type, this->GetDestinationIndex()),
 						GetEncodedString(STR_DEPOT_SELL_CONFIRMATION_TEXT),
 						this,
@@ -996,7 +1011,13 @@ struct DepotWindow : Window {
 
 			case WID_D_AUTOREPLACE:
 				if (this->workshop != DepotID::Invalid()) {
-					if (const auto *depot = this->Workshop()) Command<Commands::BuriedDepotMassAutoreplace>::Post(GetCmdAutoreplaceVehMsg(this->type), depot->xy, depot->buried_level, depot->index);
+					if (const auto *depot = this->Workshop()) {
+						if (this->IsBuriedRoad()) {
+							Command<Commands::BuriedRoadDepotMassAutoreplace>::Post(GetCmdAutoreplaceVehMsg(this->type), depot->xy, depot->buried_level, depot->index);
+						} else {
+							Command<Commands::BuriedDepotMassAutoreplace>::Post(GetCmdAutoreplaceVehMsg(this->type), depot->xy, depot->buried_level, depot->index);
+						}
+					}
 				} else {
 					Command<Commands::DepotMassAutoreplace>::Post(GetCmdAutoreplaceVehMsg(this->type), this->depot_tile, this->type);
 				}
@@ -1085,9 +1106,12 @@ struct DepotWindow : Window {
 	{
 		if (this->workshop != DepotID::Invalid()) {
 			const auto *depot = this->Workshop();
-			if (depot == nullptr || v->type != VehicleType::Train) return false;
+			if (depot == nullptr || v->type != this->type) return false;
 			const auto callback = _ctrl_pressed && !_settings_client.gui.open_vehicle_gui_clone_share ? CommandCallback::None : CommandCallback::CloneVehicle;
-			if (Command<Commands::CloneBuriedRailVehicle>::Post(STR_ERROR_CAN_T_BUY_TRAIN, callback, depot->xy, depot->buried_level, depot->index, v->index, _ctrl_pressed) && !_ctrl_pressed) ResetObjectToPlace();
+			const bool ok = this->IsBuriedRoad() ?
+					Command<Commands::CloneBuriedRoadVehicle>::Post(STR_ERROR_CAN_T_BUY_TRAIN + to_underlying(v->type), callback, depot->xy, depot->buried_level, depot->index, v->index, _ctrl_pressed) :
+					Command<Commands::CloneBuriedRailVehicle>::Post(STR_ERROR_CAN_T_BUY_TRAIN + to_underlying(v->type), callback, depot->xy, depot->buried_level, depot->index, v->index, _ctrl_pressed);
+			if (ok && !_ctrl_pressed) ResetObjectToPlace();
 			return true;
 		}
 		if (_ctrl_pressed) {
@@ -1381,7 +1405,13 @@ static void DepotSellAllConfirmationCallback(Window *win, bool confirmed)
 	if (confirmed) {
 		DepotWindow *w = (DepotWindow*)win;
 		if (w->workshop != DepotID::Invalid()) {
-			if (const auto *depot = w->Workshop()) Command<Commands::BuriedDepotSellAll>::Post(GetCmdSellAllVehMsg(w->type), depot->xy, depot->buried_level, depot->index);
+			if (const auto *depot = w->Workshop()) {
+				if (w->IsBuriedRoad()) {
+					Command<Commands::BuriedRoadDepotSellAll>::Post(GetCmdSellAllVehMsg(w->type), depot->xy, depot->buried_level, depot->index);
+				} else {
+					Command<Commands::BuriedDepotSellAll>::Post(GetCmdSellAllVehMsg(w->type), depot->xy, depot->buried_level, depot->index);
+				}
+			}
 			return;
 		}
 		TileIndex tile(w->window_number);
@@ -1412,7 +1442,12 @@ void ShowDepotWindow(TileIndex tile, VehicleType type)
 void ShowBuriedDepotWindow(const Depot &depot)
 {
 	if (BringWindowToFrontById(WindowClass::VehicleDepot, BuriedDepotWindowNumber(depot.index)) == nullptr) {
-		new DepotWindow(_train_depot_desc, depot.xy, VehicleType::Train, depot.index);
+		const VehicleType type = GetDepotVehicleType(depot);
+		if (type == VehicleType::Road) {
+			new DepotWindow(_road_depot_desc, depot.xy, VehicleType::Road, depot.index);
+		} else {
+			new DepotWindow(_train_depot_desc, depot.xy, VehicleType::Train, depot.index);
+		}
 	}
 }
 
@@ -1424,6 +1459,8 @@ static WindowNumber VehicleDepotWindowNumber(const Vehicle *v)
 {
 	if (v->type == VehicleType::Train) {
 		if (const auto *depot = GetShelteredBuriedRailDepot(*Train::From(v))) return BuriedDepotWindowNumber(depot->index);
+	} else if (v->type == VehicleType::Road) {
+		if (const auto *depot = GetShelteredBuriedRoadDepot(*RoadVehicle::From(v))) return BuriedDepotWindowNumber(depot->index);
 	}
 	return v->tile.base();
 }
