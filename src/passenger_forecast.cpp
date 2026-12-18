@@ -294,7 +294,7 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 	/* Sales only consume the first two circuits; the third only supplies arrival
 	 * times for transfers. Reserve the upper bound so the walk never reallocates
 	 * a vector of call records on the way. */
-	result.calls.reserve(std::min<uint>(horizon, 3 * count + 8));
+	result.calls.reserve(std::min({horizon, work, 3 * count + 8}));
 	int64_t eta = 0, late = carrier.late;
 	int64_t travel_time_cum = 0;
 	uint32_t untimed_travel_steps = 0, unmeasured_travel_steps = 0;
@@ -443,8 +443,8 @@ PassengerForecast ForecastPassengerCalls(const PassengerForecastContext &ctx, co
 		}
 		if (step.station == StationID::Invalid()) continue;
 		const bool board = step.board && (!here || carrier.allow_current_boarding);
-		result.calls.push_back({step.station, offset, index, jumps, ride_epoch, arrival, eta, slot, slot_ready, dispatch, step.headway,
-				timed, board, step.alight, step.must_leave, step.deliver, here, travel_time_cum, untimed_travel_steps, unmeasured_travel_steps, number});
+		result.calls.emplace_back(step.station, offset, index, jumps, ride_epoch, arrival, eta, slot, slot_ready, dispatch, step.headway,
+				timed, board, step.alight, step.must_leave, step.deliver, here, travel_time_cum, untimed_travel_steps, unmeasured_travel_steps, number);
 		if (step.full_load) timed = false;
 	}
 	result.end_offset = offset;
@@ -490,6 +490,7 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 		plan.id = vehicle.orders->index;
 		plan.tariff = vehicle.orders->passenger_tariff;
 		plan.dispatch = vehicle.orders->GetScheduledDispatchScheduleSet();
+		plan.orders.reserve(vehicle.GetNumOrders());
 		for (const Order *order : vehicle.Orders()) {
 			plan.orders.push_back(CapturePassengerForecastStep(*order, cargo, ticks_per_minute, depot_stops_train));
 		}
@@ -506,6 +507,7 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 			const OrderList *list = OrderList::GetIfValid(pending[i]);
 			if (list == nullptr || !list->IsPlayerCreated() || list->IsScheduleGroup() || list->GetNumOrders() == 0) continue;
 			PassengerForecastExecutedPlan copy{{}, list->GetScheduledDispatchScheduleSet(), list->GetCompany(), list->IsPublic(), list->IsDispatchEnabled()};
+			copy.orders.reserve(list->GetNumOrders());
 			for (const Order *order : list->Orders()) {
 				copy.orders.push_back(CapturePassengerForecastStep(*order, cargo, ticks_per_minute, depot_stops_train));
 			}
@@ -529,15 +531,17 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	carrier.dispatch = vehicle.type != VehicleType::Road && vehicle.vehicle_flags.Test(VehicleFlag::ScheduledDispatch);
 	carrier.stays_at_station = vehicle.type != VehicleType::Road && Company::Get(vehicle.owner)->settings.remain_if_next_order_same_station;
 	carrier.waiting_here = vehicle.current_order.IsType(OT_WAITING);
-	const bool loading_here = vehicle.current_order.IsAnyLoadingType() && !vehicle.IsInExternalTrip();
-	carrier.loading_here = loading_here;
-	bool boarding_space = true;
-	for (const Vehicle *unit = vehicle.First(); unit != nullptr; unit = unit->Next()) {
-		if (unit->cargo_type != cargo || unit->cargo_cap == 0) continue;
-		boarding_space = unit->cargo.RemainingCount() < unit->cargo_cap || unit->cargo.UnloadCount() > 0;
-		break;
+	carrier.loading_here = vehicle.current_order.IsAnyLoadingType() && !vehicle.IsInExternalTrip();
+	/* Only the current loading call consults the first passenger coach.
+	 * Future calls are independent of the seats occupied right now. */
+	if (carrier.loading_here && PassengerLoadingOpen(vehicle)) {
+		carrier.allow_current_boarding = true;
+		for (const Vehicle *unit = vehicle.First(); unit != nullptr; unit = unit->Next()) {
+			if (unit->cargo_type != cargo || unit->cargo_cap == 0) continue;
+			carrier.allow_current_boarding = unit->cargo.RemainingCount() < unit->cargo_cap || unit->cargo.UnloadCount() > 0;
+			break;
+		}
 	}
-	carrier.allow_current_boarding = boarding_space && PassengerLoadingOpen(vehicle);
 	const OrderList *home = vehicle.IsExecutingSchedule() ? vehicle.GetPrimaryOrderList() : nullptr;
 	carrier.returns_home = home != nullptr && home != vehicle.orders && home->GetNumOrders() != 0;
 	if (vehicle.type != VehicleType::Road && vehicle.timetable_start != 0 && !vehicle.IsExecutingSchedule()) {
@@ -556,10 +560,6 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	carrier.fixed_number = vehicle.fixed_service_number;
 	carrier.dispatch_number = vehicle.GetActiveDispatchServiceNumber();
 	carrier.suppress_number = vehicle.service_number_suppressed;
-	carrier.tariff = vehicle.passenger_tariff;
-	/* The forecast itself never prices a ride, but the query side reads this
-	 * field, so keep the live path consistent with the snapshot path. */
-	carrier.fare_aging_period = PassengerFareAgingPeriod(&vehicle);
 
 	PassengerForecastContext ctx{_state_ticks, false, &cache.plans, &cache.executed};
 	static const std::atomic<bool> not_cancelled{false};

@@ -1949,44 +1949,57 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 	}
 	const uint initial = action.MaxMove();
 	std::vector<std::pair<StationID, CargoPacket *>> splits;
-	for (Iterator it = this->packets.begin(); it != this->packets.end() && action.MaxMove() > 0;) {
+	/* A train's coaches share the static part of the eligibility check. Only
+	 * skip a prefix of other services' tickets and incompatible walk-ups.
+	 * A failed seat or ticket check must be revisited on the next coach. */
+	auto *cursor = boarding->load_cursor;
+	Iterator it = cursor != nullptr && cursor->has_value() ? **cursor : this->packets.begin();
+	bool can_resume = cursor != nullptr;
+	for (; it != this->packets.end() && action.MaxMove() > 0;) {
 		CargoPacket *packet = *it;
 		action.alight = StationID::Invalid();
 		/* A different vehicle cannot honour this ticket. Periodic station sales
 		 * and explicit timetable edits revalidate it even if this vehicle leaves. */
 		if (packet->ticket.train != VehicleID::Invalid() && packet->ticket.train != front->index) { ++it; continue; }
-		/* A bus offers places on arrival, without running a station-wide rail ticket
-		 * sale. Reconsider a different bus when it actually serves this destination. */
-		const bool bus_offer = front->type == VehicleType::Road && packet->ticket.train == VehicleID::Invalid() &&
-				std::ranges::find(next, packet->passenger_destination) != next.end();
-		/* An unsold group, transfers included, waits for the sale its arrival requested.
-		 * Loading never searches for a route; a bus still prices the groups it could serve. */
-		const bool arrival_offer = bus_offer || (front->type == VehicleType::Road && !packet->ticket.reviewed);
-		/* Do not plan a ticket for a vehicle that cannot even reach this
-		 * group's assigned next hop. The old order called CheckTicket first,
-		 * then threw the freshly chosen ticket away in the direction check. */
-		const bool serves_next_hop = it.GetKey() == StationID::Invalid() || std::ranges::find(next, it.GetKey()) != next.end();
-		const bool serves_destination = Station::IsValidID(packet->passenger_destination) &&
-				std::ranges::find(next, packet->passenger_destination) != next.end();
-		if (packet->ticket.train == VehicleID::Invalid() && !bus_offer && !serves_next_hop && !serves_destination) {
-			++it;
-			continue;
+		bool arrival_offer = false;
+		if (front->type == VehicleType::Road) {
+			/* Buses can price a new leg on arrival. Direct service to the final
+			 * destination is an offer even if the assigned hop differs. */
+			arrival_offer = !packet->ticket.reviewed;
+			if (packet->ticket.train == VehicleID::Invalid()) {
+				if (std::ranges::find(next, packet->passenger_destination) != next.end()) {
+					arrival_offer = true;
+				} else if (it.GetKey() != StationID::Invalid() && std::ranges::find(next, it.GetKey()) == next.end()) {
+					++it;
+					continue;
+				}
+			}
+		} else if (packet->ticket.train == VehicleID::Invalid()) {
+			/* Pending groups need a sale. Other walk-ups need their assigned hop. */
+			if (packet->ticket.rebooking != PassengerRebooking::None ||
+					(it.GetKey() != StationID::Invalid() && std::ranges::find(next, it.GetKey()) == next.end())) {
+				++it;
+				continue;
+			}
 		}
+		const bool prefix_only = can_resume;
+		can_resume = false;
 		/* Several coaches of the same consist run this pass with the same
 		 * waiting packet. Reuse a review that changed neither the ticket nor
 		 * the seat inventory; any sale or cancellation bumps the revision and
 		 * forces a fresh check. */
-		const uint64_t noop_key = packet->index.base();
-		const uint64_t noop_stamp = (uint64_t{front->index.base()} << 32) | static_cast<uint32_t>(boarding->inventory.Revision());
-		const auto noop_found = boarding->checked_noop.find(noop_key);
-		const bool noop_valid = noop_found != boarding->checked_noop.end() && noop_found->second == noop_stamp;
-		if (!noop_valid && (arrival_offer || packet->ticket.train != VehicleID::Invalid())) {
-			const PassengerTicket before = packet->ticket;
-			const uint64_t revision = boarding->inventory.Revision();
-			if (CargoPacket *rest = boarding->CheckTicket(*packet); rest != nullptr) {
-				splits.emplace_back(it.GetKey(), rest);
-			} else if (revision == boarding->inventory.Revision() && before == packet->ticket) {
-				boarding->checked_noop[noop_key] = noop_stamp;
+		if (arrival_offer || packet->ticket.train != VehicleID::Invalid()) {
+			const uint64_t noop_key = packet->index.base();
+			const uint64_t noop_stamp = (uint64_t{front->index.base()} << 32) | static_cast<uint32_t>(boarding->inventory.Revision());
+			const auto noop_found = boarding->checked_noop.find(noop_key);
+			if (noop_found == boarding->checked_noop.end() || noop_found->second != noop_stamp) {
+				const PassengerTicket before = packet->ticket;
+				const uint64_t revision = boarding->inventory.Revision();
+				if (CargoPacket *rest = boarding->CheckTicket(*packet); rest != nullptr) {
+					splits.emplace_back(it.GetKey(), rest);
+				} else if (revision == boarding->inventory.Revision() && before == packet->ticket) {
+					boarding->checked_noop[noop_key] = noop_stamp;
+				}
 			}
 		}
 		const PassengerTicket &ticket = packet->ticket;
@@ -2041,8 +2054,13 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 		action.walkup_carrier = front;
 		action.fare_hop = action.alight != StationID::Invalid() || front->type != VehicleType::Road ? action.alight : it.GetKey();
 		action.walkup_station = ticket.train == VehicleID::Invalid() && _settings_game.linkgraph.passenger_through_fares ? boarding->station : StationID::Invalid();
+		can_resume = prefix_only;
 		if (action(*it)) it = this->packets.erase(it);
 		else break;
+	}
+	if (cursor != nullptr) {
+		if (can_resume && splits.empty()) *cursor = it;
+		else cursor->reset();
 	}
 	for (const auto &[via, rest] : splits) this->packets.Insert(via, rest);
 	return initial - action.MaxMove();

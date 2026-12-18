@@ -847,6 +847,16 @@ void PassengerSeatInventory::Use(VehicleID id, VehicleOrderID call, uint8_t visi
 	++this->revision;
 }
 
+/** Route discovery only needs one usable seat, not the total capacity.
+ * Always check the live chain, as a split or a refit can change it between ticks. */
+static bool HasPassengerCapacity(const Vehicle &vehicle, CargoType cargo)
+{
+	for (const Vehicle *part = vehicle.First(); part != nullptr; part = part->Next()) {
+		if (part->cargo_type == cargo && part->cargo_cap != 0) return true;
+	}
+	return false;
+}
+
 /** One forecast for every consumer: the shared kernel walks the order plan,
  * never the live consist, so split and conditional orders resolve the same way
  * for ticket sales and for the journey query. */
@@ -857,56 +867,30 @@ PassengerServices::Service PassengerServices::ForecastService(const Vehicle *veh
 			vehicle->cur_real_order_index >= vehicle->GetNumOrders()) {
 		return service;
 	}
-	bool has_capacity = false;
-	for (const Vehicle *unit = vehicle->First(); unit != nullptr; unit = unit->Next()) {
-		if (unit->cargo_type == cargo && unit->cargo_cap != 0) {
-			has_capacity = true;
-			break;
-		}
-	}
-	if (!has_capacity) return service;
+	if (!HasPassengerCapacity(*vehicle, cargo)) return service;
 
-	const auto forecast = ForecastPassengerVehicle(*vehicle, cargo, isolated, max_circuits);
+	auto forecast = ForecastPassengerVehicle(*vehicle, cargo, isolated, max_circuits);
 	if (!forecast) return service;
 
 	const uint count = std::max<uint>(1, vehicle->GetNumOrders());
 	const uint boarding_circuits = std::min<uint>(PASSENGER_BOARDING_CIRCUITS, max_circuits > 1 ? max_circuits - 1 : 1);
-	service.calls.reserve(forecast->calls.size());
-	for (const auto &call : forecast->calls) {
-		if (call.station == StationID::Invalid()) continue;
-		const Station *station = Station::GetIfValid(call.station);
-		if (station == nullptr) break;
-		Call out{};
-		out.station = call.station;
-		out.arrival = call.arrival;
-		out.departure = call.departure;
-		/* Sales stop after the allowed boarding circuits, as the seat inventory only tracks up to two. */
-		out.board = call.board && call.section < boarding_circuits * count;
-		if (out.board && !station->IsExternalMarket() && station->owner == OWNER_NONE && station->town->exclusive_counter != 0 &&
-				station->town->exclusivity != vehicle->owner) {
-			out.board = false;
+	/* The forecast already owns the calls in stop order. Keep that storage
+	 * (including the service numbers) and apply only the sale-specific rules.
+	 * As before, a deleted station also invalidates the rest of this forecast. */
+	service.calls = std::move(forecast->calls);
+	for (auto it = service.calls.begin(); it != service.calls.end(); ++it) {
+		const Station *station = Station::GetIfValid(it->station);
+		if (station == nullptr) {
+			service.calls.erase(it, service.calls.end());
+			break;
 		}
-		out.alight = call.alight;
-		out.must_leave = call.must_leave;
-		out.boarding_now = call.here;
-		out.deliver = call.deliver;
-		out.order = static_cast<VehicleOrderID>(call.order);
-		out.dispatch_schedule = call.dispatch;
-		out.dispatch_slot = -1;
-		/* Most services run without a public number; assigning an empty string
-		 * per call is pure overhead in the hottest forecast loop. */
-		if (!call.number.empty()) out.number = call.number;
-		out.timed = call.timed;
-		out.visit = static_cast<uint8_t>(std::min<uint>(call.section / count, PASSENGER_BOARDING_CIRCUITS));
-		out.headway = call.headway;
-		out.section = call.section;
-		out.schedule = vehicle->orders->index;
-		out.exclusive_slot_tick = call.slot;
-		out.slot_ready = call.slot_ready;
-		out.travel_time_cum = call.travel_time_cum;
-		out.untimed_travel_steps = call.untimed_travel_steps;
-		out.unmeasured_travel_steps = call.unmeasured_travel_steps;
-		service.calls.push_back(std::move(out));
+		if (it->board && (it->section >= boarding_circuits * count ||
+				(!station->IsExternalMarket() && station->owner == OWNER_NONE && station->town->exclusive_counter != 0 &&
+				station->town->exclusivity != vehicle->owner))) {
+			it->board = false;
+		}
+		it->visit = static_cast<uint8_t>(std::min<uint>(it->section / count, PASSENGER_BOARDING_CIRCUITS));
+		it->schedule = vehicle->orders->index;
 	}
 	return service;
 }
@@ -1164,10 +1148,11 @@ struct PassengerPlanStops {
 	uint64_t version = UINT64_MAX; ///< Order-plan generation this index was built from.
 	size_t order_pools = 0;
 	size_t station_count = 0;
-	std::vector<StationID> stop_data; ///< Concatenated station stops of every plan.
+	std::vector<StationID> stop_data; ///< Unique stops per plan, in order of first appearance.
 	std::vector<uint32_t> stop_begin; ///< Offset of each plan's first stop, plus a final sentinel.
 	std::vector<bool> serves_stations; ///< Plan runs trains or buses, so stations index it.
-	std::vector<bool> carries_passengers; ///< Plan has vehicles with passenger capacity.
+	std::vector<OrderListID> passenger_plans; ///< Plans with passenger capacity, in pool order.
+	std::vector<bool> passenger_stops; ///< Stops on at least one passenger-capable plan.
 	/** Flat (from, to) adjacency over passenger-capable plans, including the loop. */
 	std::vector<std::pair<uint16_t, uint16_t>> edges;
 	/** Inverse index: plans calling at each station, flattened per station. */
@@ -1204,69 +1189,54 @@ static const PassengerPlanStops &PlanStops(bool isolated = false)
 	cache.stop_data.clear();
 	cache.stop_begin.assign(plans + 1, 0);
 	cache.serves_stations.assign(plans, false);
-	cache.carries_passengers.assign(plans, false);
+	cache.passenger_plans.clear();
+	cache.station_count = Station::GetPoolSize();
+	const size_t stations = cache.station_count;
+	cache.passenger_stops.assign(stations, false);
+	cache.line_begin.assign(stations + 1, 0);
+	std::vector<OrderListID> last(stations, OrderListID::Invalid());
 	cache.edges.clear();
 	const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
 	for (size_t plan = 0; plan < plans; ++plan) {
 		cache.stop_begin[plan] = static_cast<uint32_t>(cache.stop_data.size());
-		const OrderList *list = OrderList::GetIfValid(OrderListID(static_cast<uint16_t>(plan)));
+		const OrderListID id = OrderListID(static_cast<uint16_t>(plan));
+		const OrderList *list = OrderList::GetIfValid(id);
 		if (list == nullptr) continue;
 		const Vehicle *front = list->GetFirstSharedVehicle();
 		if (front == nullptr) continue;
 		if (front->type == VehicleType::Train || front->type == VehicleType::Road ||
 				front->type == VehicleType::Aircraft || front->type == VehicleType::Ship) cache.serves_stations[plan] = true;
-		if (cargo != INVALID_CARGO) {
-			uint capacity = 0;
-			for (const Vehicle *unit = front->First(); unit != nullptr; unit = unit->Next()) {
-				if (unit->cargo_type == cargo) capacity += unit->cargo_cap;
-			}
-			cache.carries_passengers[plan] = capacity != 0;
-		}
-		const bool reachable = cache.carries_passengers[plan];
+		const bool reachable = cargo != INVALID_CARGO && HasPassengerCapacity(*front, cargo);
+		if (reachable) cache.passenger_plans.push_back(id);
 		StationID first = StationID::Invalid(), prev = StationID::Invalid();
 		for (const Order *order : list->Orders()) {
 			const StationID stop = PassengerStop(*order);
 			if (!Station::IsValidID(stop)) continue;
-			if (reachable && Station::IsValidID(prev)) cache.edges.emplace_back(prev.base(), stop.base());
-			cache.stop_data.push_back(stop);
-			if (!Station::IsValidID(first)) first = stop;
+			/* Repeated stops affect the ride graph, but each plan only needs one
+			 * entry per station in both lookup directions. */
+			if (reachable && prev != StationID::Invalid()) cache.edges.emplace_back(prev.base(), stop.base());
+			if (first == StationID::Invalid()) first = stop;
 			prev = stop;
+			const size_t at = stop.base();
+			if (last[at] == id) continue;
+			last[at] = id;
+			cache.stop_data.push_back(stop);
+			if (reachable) cache.passenger_stops[at] = true;
+			if (cache.serves_stations[plan]) ++cache.line_begin[at + 1];
 		}
-		if (reachable && Station::IsValidID(first) && Station::IsValidID(prev) && first != prev) {
-			cache.edges.emplace_back(prev.base(), first.base());
-		}
+		if (reachable && first != prev) cache.edges.emplace_back(prev.base(), first.base());
 	}
 	cache.stop_begin[plans] = static_cast<uint32_t>(cache.stop_data.size());
 
-	/* Invert the stop list into a per-station plan index, flattened per station.
-	 * A plan can call at the same station twice; keep the first occurrence. */
-	cache.station_count = Station::GetPoolSize();
-	const size_t stations = cache.station_count;
-	cache.line_begin.assign(stations + 1, 0);
-	std::vector<uint32_t> counts(stations > 0 ? stations : 1, 0);
-	std::vector<OrderListID> last(stations > 0 ? stations : 1, OrderListID::Invalid());
+	/* Fill the inverse index in pool order, keeping the order of departures stable. */
+	for (size_t at = 0; at < stations; ++at) cache.line_begin[at + 1] += cache.line_begin[at];
+	cache.line_data.resize(cache.line_begin.back());
+	auto next = cache.line_begin;
 	for (size_t plan = 0; plan < plans; ++plan) {
 		if (!cache.serves_stations[plan]) continue;
 		const OrderListID id = OrderListID(static_cast<uint16_t>(plan));
 		for (uint32_t i = cache.stop_begin[plan]; i < cache.stop_begin[plan + 1]; ++i) {
-			const size_t at = cache.stop_data[i].base();
-			if (at >= stations || last[at] == id) continue;
-			last[at] = id;
-			++counts[at];
-		}
-	}
-	for (size_t at = 0; at < stations; ++at) cache.line_begin[at + 1] = cache.line_begin[at] + counts[at];
-	cache.line_data.assign(cache.line_begin[stations], OrderListID::Invalid());
-	std::fill(counts.begin(), counts.end(), 0);
-	std::fill(last.begin(), last.end(), OrderListID::Invalid());
-	for (size_t plan = 0; plan < plans; ++plan) {
-		if (!cache.serves_stations[plan]) continue;
-		const OrderListID id = OrderListID(static_cast<uint16_t>(plan));
-		for (uint32_t i = cache.stop_begin[plan]; i < cache.stop_begin[plan + 1]; ++i) {
-			const size_t at = cache.stop_data[i].base();
-			if (at >= stations || last[at] == id) continue;
-			last[at] = id;
-			cache.line_data[cache.line_begin[at] + counts[at]++] = id;
+			cache.line_data[next[cache.stop_data[i].base()]++] = id;
 		}
 	}
 	return cache;
@@ -1408,31 +1378,31 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 								return a.id > b.id;
 							});
 							const size_t n = cyclic.size();
-							std::vector<std::vector<VehicleOrderID>> wanted_orders(n);
 							const VehicleOrderID num_orders = list->GetNumOrders();
+							std::vector<std::array<size_t, 2>> wanted(num_orders, {n, n});
+							std::vector<bool> selected(n);
+							size_t ahead = 0;
 							for (VehicleOrderID k = 0; k < num_orders; ++k) {
 								const Order *o = list->GetOrderAt(k);
 								if (o == nullptr || !o->IsType(OT_GOTO_STATION) || o->GetCargoLoadType(cargo) == OrderLoadType::NoLoad) continue;
-								auto it = std::upper_bound(cyclic.begin(), cyclic.end(), k,
-										[](VehicleOrderID target, const CyclicVeh &c) { return target < c.order; });
-								size_t pos = it == cyclic.begin() ? n - 1 : static_cast<size_t>((it - cyclic.begin()) - 1);
-								for (size_t pick = 0; pick < 2; ++pick) {
-									wanted_orders[pos].push_back(k);
-									pos = (pos == 0 ? n - 1 : pos - 1);
-								}
+								/* Both sequences are sorted, so the upper bound only moves forward. */
+								while (ahead < n && cyclic[ahead].order <= k) ++ahead;
+								const size_t first = ahead == 0 ? n - 1 : ahead - 1;
+								const size_t second = first == 0 ? n - 1 : first - 1;
+								wanted[k] = {first, second};
+								selected[first] = selected[second] = true;
 							}
 							for (size_t vi = 0; vi < n; ++vi) {
-								if (wanted_orders[vi].empty()) continue;
+								if (!selected[vi]) continue;
 								const Vehicle *v = cyclic[vi].v;
 								Service service = ForecastService(v, cargo, this->isolated, 2);
 								service.priced = _settings_game.linkgraph.passenger_through_fares;
 								if (service.calls.size() < 2) continue;
 								const size_t index = this->services.size();
-								const auto &wanted = wanted_orders[vi];
 								for (size_t i = 0; i + 1 < service.calls.size(); ++i) {
 									const Call &call = service.calls[i];
 									if (!call.board || call.visit != 0) continue;
-									if (std::ranges::find(wanted, call.order) == wanted.end()) continue;
+									if (call.order >= num_orders || (wanted[call.order][0] != vi && wanted[call.order][1] != vi)) continue;
 									const size_t bs = call.station.base();
 									if (bs >= this->boardings.size()) continue;
 									this->boardings[bs].push_back({index, i});
@@ -1522,7 +1492,7 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 		std::map<Key, std::vector<std::pair<int64_t, size_t>>> departures;
 		using UnscheduledKey = std::tuple<OrderListID, VehicleOrderID, std::string_view, bool, bool>;
 		using UnscheduledRank = std::tuple<bool, uint8_t, int64_t, VehicleID, size_t>;
-		std::map<UnscheduledKey, std::vector<UnscheduledRank>> unscheduled;
+		std::map<UnscheduledKey, std::pair<UnscheduledRank, UnscheduledRank>> unscheduled;
 		std::vector<bool> keep(options.size(), true);
 		std::map<std::tuple<OrderListID, VehicleOrderID, int, int64_t>, size_t> exclusive;
 		bool dropped = false;
@@ -1547,12 +1517,24 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 				const std::string_view number = v->type == VehicleType::Road ? std::string_view{} : std::string_view(call.number);
 				const OrderList *home = v->IsExecutingSchedule() ? v->GetPrimaryOrderList() : nullptr;
 				const bool returns_home = home != nullptr && home != v->orders && home->GetNumOrders() != 0;
-				unscheduled[{call.schedule, call.order, number, call.timed, returns_home}].emplace_back(
-						!call.boarding_now, call.visit, call.departure, service.train, i);
+				/* Unlike exclusive dispatch slots, these ranks cannot be
+				 * disqualified by another group. Keep just the best two. */
+				UnscheduledRank rank{!call.here, call.visit, call.departure, service.train, i};
+				const UnscheduledRank empty{true, UINT8_MAX, INT64_MAX, VehicleID::Invalid(), SIZE_MAX};
+				auto [entry, inserted] = unscheduled.try_emplace({call.schedule, call.order, number, call.timed, returns_home}, rank, empty);
+				if (!inserted) {
+					auto &[first, second] = entry->second;
+					if (rank < first) std::swap(rank, first);
+					if (rank < second) std::swap(rank, second);
+					if (std::get<4>(rank) != SIZE_MAX) {
+						keep[std::get<4>(rank)] = false;
+						dropped = true;
+					}
+				}
 				continue;
 			}
-			if (call.exclusive_slot_tick >= 0 && v->orders->GetNumVehicles() > 1) {
-				auto [it, inserted] = exclusive.try_emplace({call.schedule, call.order, call.dispatch_schedule, call.exclusive_slot_tick}, i);
+			if (call.slot >= 0 && v->orders->GetNumVehicles() > 1) {
+				auto [it, inserted] = exclusive.try_emplace({call.schedule, call.order, call.dispatch, call.slot}, i);
 				if (!inserted) {
 					const BoardingCall &other = options[it->second];
 					const Service &other_service = this->services[other.service];
@@ -1574,12 +1556,6 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 			if (calls.size() <= 2) continue;
 			std::partial_sort(calls.begin(), calls.begin() + 2, calls.end());
 			for (auto it = calls.begin() + 2; it != calls.end(); ++it) keep[it->second] = false;
-			dropped = true;
-		}
-		for (auto &[key, calls] : unscheduled) {
-			if (calls.size() <= 2) continue;
-			std::partial_sort(calls.begin(), calls.begin() + 2, calls.end());
-			for (auto it = calls.begin() + 2; it != calls.end(); ++it) keep[std::get<4>(*it)] = false;
 			dropped = true;
 		}
 	if (!dropped) return options;
@@ -1639,8 +1615,6 @@ struct PassengerReachSlot {
 static constexpr size_t PASSENGER_REACH_SLOTS = 8;
 static std::array<PassengerReachSlot, PASSENGER_REACH_SLOTS> _reach_slots;
 static uint64_t _reach_clock = 0;
-/** Scratch bitmap of the destinations waiting at the origin of the current call. */
-static std::vector<uint8_t> _reach_wanted;
 
 void PassengerServices::ClearTickTimetable(bool clear_misses)
 {
@@ -1659,7 +1633,8 @@ void PassengerServices::ClearTickTimetable(bool clear_misses)
 		cache.stop_begin.clear();
 		cache.stop_data.clear();
 		cache.serves_stations.clear();
-		cache.carries_passengers.clear();
+		cache.passenger_plans.clear();
+		cache.passenger_stops.clear();
 		cache.edges.clear();
 		cache.line_begin.clear();
 		cache.line_data.clear();
@@ -1723,25 +1698,16 @@ static PassengerReachResult PreparePassengerReach(std::vector<bool> &reach_usefu
 	slot->exact = false;
 
 	const size_t stations = Station::GetPoolSize();
-	_reach_wanted.assign(stations, 0);
+	slot->remaining.assign(stations, UINT16_MAX);
+	bool buyer_is_a_stop = false;
 	if (station != nullptr && cargo != INVALID_CARGO && station->goods[cargo].data != nullptr) {
 		for (const auto &[via, packets] : *station->goods[cargo].ConstCargoList().Packets()) {
 			for (const CargoPacket *packet : packets) {
-				if (Station::IsValidID(packet->passenger_destination)) _reach_wanted[packet->passenger_destination.base()] = 1;
+				if (!Station::IsValidID(packet->passenger_destination)) continue;
+				const size_t at = packet->passenger_destination.base();
+				slot->remaining[at] = 0;
+				if (at < index.passenger_stops.size() && index.passenger_stops[at]) buyer_is_a_stop = true;
 			}
-		}
-	}
-
-	slot->remaining.assign(stations, UINT16_MAX);
-	for (size_t i = 0; i < stations && i < _reach_wanted.size(); ++i) {
-		if (_reach_wanted[i] != 0) slot->remaining[i] = 0;
-	}
-	bool buyer_is_a_stop = false;
-	for (size_t plan = 0; plan < index.carries_passengers.size() && !buyer_is_a_stop; ++plan) {
-		if (!index.carries_passengers[plan]) continue;
-		for (uint32_t i = index.stop_begin[plan]; i < index.stop_begin[plan + 1]; ++i) {
-			const StationID stop = index.stop_data[i];
-			if (stop.base() < _reach_wanted.size() && _reach_wanted[stop.base()] != 0) { buyer_is_a_stop = true; break; }
 		}
 	}
 
@@ -1766,8 +1732,8 @@ static PassengerReachResult PreparePassengerReach(std::vector<bool> &reach_usefu
 	 * destination within the ride budget. The mask accumulates for the tick, so
 	 * a later origin only ever adds plans and never invalidates station lists. */
 	bool grown = false;
-	for (size_t plan = 0; plan < index.carries_passengers.size(); ++plan) {
-		if (!index.carries_passengers[plan]) continue;
+	for (const OrderListID id : index.passenger_plans) {
+		const size_t plan = id.base();
 		if (plan < reach_useful.size() && reach_useful[plan]) continue;
 		for (uint32_t i = index.stop_begin[plan]; i < index.stop_begin[plan + 1]; ++i) {
 			const size_t s = index.stop_data[i].base();
@@ -1818,11 +1784,9 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 	 * Answer it from that list instead of expanding the station a second time. */
 	if (interchange_only) {
 		auto full = this->one_ride.find(from);
-		if (full != this->one_ride.end() && to.base() < full->second.legs.size()) {
-			auto &resolved = full->second.resolved;
-			auto found = resolved.find(to);
-			if (found == resolved.end()) found = resolved.emplace(to, full->second.legs[to.base()]).first;
-			return found->second.board != nullptr ? &found->second : nullptr;
+		if (full != this->one_ride.end() && to.base() < this->timetable->stations) {
+			const auto leg = full->second.find(to);
+			return leg == full->second.end() ? nullptr : &leg->second;
 		}
 	}
 	auto [cache, inserted] = this->connections.try_emplace(std::pair{from, interchange_only});
@@ -1893,13 +1857,9 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 			auto &next = scratch.next;
 			auto &touched_options = scratch.touched_options;
 			auto &touched_arrivals = scratch.touched_arrivals;
-			/* Record the first ride of every station this search reaches. Later
-			 * interchange probes for this origin read the list instead of searching. */
-			OneRide *one = nullptr;
-			if (!interchange_only) {
-				one = &this->one_ride[from];
-				if (one->legs.size() != count) one->legs.assign(count, Connection{});
-			}
+			/* Only store stops actually reached by a first ride. The table is
+			 * complete before interchange probes take pointers into it. */
+			OneRide *one = interchange_only ? nullptr : &this->one_ride[from];
 			/* Timed transfers that differ by only a few minutes can compete on mileage. */
 			auto close_arrival = [&](int64_t earliest) { return earliest + std::max(3 * ticks_per_minute, earliest / 20); };
 			auto record = [&](StationID station, const Connection &c, const RideSection &ride, bool priced) {
@@ -2014,7 +1974,7 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 					if (rides > 1 && timed && board.departure < ready) {
 						continue;
 					}
-					const int64_t bus_wait = !board.boarding_now && board.headway > 0 ?
+					const int64_t bus_wait = !board.here && board.headway > 0 ?
 							std::max<int64_t>(0, ready + board.headway / 2 - board.departure) : 0;
 					size_t repeat = i;
 					size_t next_query_arrival = i + 1;
@@ -2097,9 +2057,8 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 									}
 								}
 							if (retain_section) this->ride_sections.push_back(ride);
-							if (one != nullptr && rides == 1 && retain_section && stop.station.base() < one->legs.size() &&
-									one->legs[stop.station.base()].board == nullptr) {
-								one->legs[stop.station.base()] = Connection{label.first, label.alight, time, label.board, label.rides, label.stops, label.route};
+							if (one != nullptr && rides == 1 && retain_section && stop.station.base() < count) {
+								one->try_emplace(stop.station, Connection{label.first, label.alight, time, label.board, label.rides, label.stops, label.route});
 							}
 						}
 						if (stop.must_leave) break;
@@ -2313,8 +2272,8 @@ PassengerJourney PassengerServices::Choose(StationID from, StationID to, std::st
 	}
 	const Connection *connection = this->FindConnection(from, to, interchange_only, held);
 	if (!connection) return {};
-	PassengerJourney best{connection->train, connection->alight, connection->board->boarding_now, connection->arrival,
-			connection->alternative_arrival, connection->board->order, connection->board->visit, connection->quoted_fare, {}};
+	PassengerJourney best{connection->train, connection->alight, connection->board->here, connection->arrival,
+			connection->alternative_arrival, static_cast<VehicleOrderID>(connection->board->order), connection->board->visit, connection->quoted_fare, {}};
 	const RideSection &last = this->ride_sections[connection->route - 1];
 	if (!held && !interchange_only && last.priced) best.quoted_fare = this->Quote(last, from, to, &best.quoted_shares, &best.quoted_distance, &best.quoted_pending);
 	if (hint && best.arrival >= 0 && connection->rides >= 1 && connection->rides <= 4) {
@@ -2414,8 +2373,8 @@ bool PassengerServices::ReplayCache::CanSellSharedDeparture(const Vehicle &vehic
 			const uint section = BoardSection(*v, board.order, visit);
 			auto c = std::ranges::lower_bound(calls, section, {}, &Call::section);
 			if (c == calls.end() || c + 1 == calls.end() || c->section != section || !c->board || !c->timed) continue;
-			if (board.exclusive_slot_tick >= 0 && c->dispatch_schedule == board.dispatch_schedule &&
-					c->exclusive_slot_tick == board.exclusive_slot_tick &&
+			if (board.slot >= 0 && c->dispatch == board.dispatch &&
+					c->slot == board.slot &&
 					std::tie(c->slot_ready, v->index, c->section) < std::tie(board.slot_ready, vehicle.index, board.section)) return it->second = false;
 			if ((c->departure < board.departure || (precedes_vehicle && c->departure == board.departure)) && PublicNumber(*v, *c) == number && ++earlier >= 2) return it->second = false;
 		}
@@ -2456,13 +2415,13 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 			first.schedule = board->schedule;
 			first.alight = end->station;
 			first.board_order = board->order;
-			first.boarding_now = board->boarding_now;
+			first.boarding_now = board->here;
 			if (v->type == VehicleType::Road) first.bus_via = (board + 1)->station;
 		}
 		/* A bus ticket is identified by its direction, so the public number only
 		 * comes from clocked services: rail, air and water. */
 		if (v->type != VehicleType::Road && (leg == 0 || first.bus_via != StationID::Invalid())) number = PublicNumber(*v, *board);
-		const int64_t wait = board->boarding_now ? 0 : std::max<int64_t>(0, ready + board->headway / 2 - board->departure);
+		const int64_t wait = board->here ? 0 : std::max<int64_t>(0, ready + board->headway / 2 - board->departure);
 		first.arrival = end->arrival + wait;
 		if (priced) {
 				const auto length = PassengerServices::_route_distances.Between(*board, *end);
