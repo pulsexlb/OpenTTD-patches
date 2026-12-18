@@ -6543,7 +6543,21 @@ static void UpdateStationPassengerLeaving(Station *st)
 		const uint64_t waiting = cargo.TotalCount();
 		if (waiting <= lg.passenger_leave_capacity) continue;
 		const uint64_t over = waiting - lg.passenger_leave_capacity;
-		const unsigned __int128 leaving = static_cast<unsigned __int128>(lg.passenger_leave_factor) * waiting * over / lg.passenger_leave_capacity / 100;
+		/* TotalCount() is a uint, so waiting * over fits in uint64_t exactly.
+		 * Re-divide the factor scaling so MSVC (which has no __int128) keeps
+		 * the same result as the other compilers, saturating at UINT_MAX. */
+		const uint64_t capacity = lg.passenger_leave_capacity;
+		const uint64_t limit = static_cast<uint64_t>(UINT_MAX) * 100;
+		const uint64_t product = waiting * over;
+		const uint64_t factor = lg.passenger_leave_factor;
+		const uint64_t quotient = product / capacity;
+		const uint64_t remainder = product % capacity;
+		uint64_t scaled = factor != 0 && quotient > limit / factor ? limit : factor * quotient;
+		if (scaled < limit) {
+			const uint64_t rest = (factor * remainder) / capacity;
+			scaled = rest >= limit - scaled ? limit : scaled + rest;
+		}
+		const uint64_t leaving = scaled / 100;
 		cargo.Abandon(leaving > UINT_MAX ? UINT_MAX : static_cast<uint>(leaving), lg.passenger_ticketing);
 	}
 }
