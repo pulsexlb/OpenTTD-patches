@@ -467,7 +467,7 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 	if (vehicle.orders == nullptr || vehicle.cur_real_order_index >= vehicle.GetNumOrders()) return std::nullopt;
 
 	const uint ticks_per_minute = std::max<uint>(1, _settings_game.game_time.ticks_per_minute);
-	const bool depot_stops_train = _settings_game.vehicle.train_no_depot_temporary_stop;
+	const bool depot_stops_train = vehicle.type == VehicleType::Train && _settings_game.vehicle.train_no_depot_temporary_stop;
 
 	PlanCache &cache = isolated ? _gui_plan_cache : _plan_cache;
 	const uint64_t version = PassengerStructureVersion();

@@ -173,9 +173,9 @@ static TrackdirBits GetBuriedRoadTrackdirs(const BuriedRoad &piece, const RoadVe
 {
 	if (!IsBuriedRoadUsableBy(piece, v)) return TRACKDIR_BIT_NONE;
 	if (piece.IsDepot()) {
-		/* A depot admits only its exit lane; other traffic can never use it as a shortcut. */
+		/* A depot is entered from its door side, opposite the exit direction. */
 		if (piece.depot_facing >= DiagDirection::End) return TRACKDIR_BIT_NONE;
-		return TrackdirToTrackdirBits(DiagDirToDiagTrackdir(piece.depot_facing));
+		return TrackdirToTrackdirBits(DiagDirToDiagTrackdir(ReverseDiagDir(piece.depot_facing)));
 	}
 	if (piece.stop_kind == 2) {
 		/* A bay admits its own vehicle type from its open side only, and no articulated vehicle. */
@@ -212,6 +212,8 @@ BuriedRoadTransition FollowBuriedRoad(const RoadVehicle *v, TileIndex from, int1
 		const BuriedRoad &road = source->second;
 		if (road.stop_kind == 2) {
 			if (travel != road.bay_dir || GetBuriedRoadTrackdirs(road, v) == TRACKDIR_BIT_NONE) return {};
+		} else if (road.IsDepot()) {
+			if (travel != road.depot_facing || GetBuriedRoadTrackdirs(road, v) == TRACKDIR_BIT_NONE) return {};
 		} else {
 			bool can_exit = false;
 			for (Trackdir td : SetTrackdirBitIterator(GetBuriedRoadTrackdirs(road, v))) {
@@ -277,7 +279,7 @@ BuriedRoadConnections FindBuriedRoadConnections(const RoadVehicle *v, TileIndex 
 					road.stop_kind != 0 && road.stop_type == (v->IsBus() ? 0 : 1) &&
 					(goal_direction == DiagDirection::Invalid || incoming == goal_direction);
 			const bool depot_goal = goal_depot != DepotID::Invalid() && road.depot == goal_depot.base() &&
-					road.depot_facing < DiagDirection::End && incoming == road.depot_facing;
+					road.depot_facing < DiagDirection::End && incoming == ReverseDiagDir(road.depot_facing);
 			if (station_goal || depot_goal) {
 				result.goal = tile;
 				result.goal_direction = incoming;
@@ -346,7 +348,7 @@ BuriedRoadDepotReach FindNearestBuriedRoadDepot(const RoadVehicle *v, TileIndex 
 		if (it == _buried_roads.end()) continue;
 		const BuriedRoad &road = it->second;
 		if (road.IsDepot()) {
-			if (road.depot != UINT16_MAX && road.depot_facing < DiagDirection::End && incoming == road.depot_facing) {
+			if (road.depot != UINT16_MAX && road.depot_facing < DiagDirection::End && incoming == ReverseDiagDir(road.depot_facing)) {
 				result = {DepotID{road.depot}, tile, node.distance, incoming};
 				return result;
 			}

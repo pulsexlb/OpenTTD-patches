@@ -115,7 +115,7 @@ static VehicleEnterTileStates RoadVehicleEnterTile(RoadVehicle *v, TileIndex til
 	if (!map_tile && level != INT16_MIN && v->frame == RVC_DEPOT_STOP_FRAME) {
 		const auto road = FindBuriedRoadTile(level, tile);
 		if (road != _buried_roads.end() && road->second.IsDepot() && road->second.depot_facing < DiagDirection::End &&
-				static_cast<Trackdir>(v->state) == DiagDirToDiagTrackdir(road->second.depot_facing)) {
+				static_cast<Trackdir>(v->state) == DiagDirToDiagTrackdir(ReverseDiagDir(road->second.depot_facing))) {
 			if (const auto *depot = FindBuriedRoadDepot(tile, level); depot != nullptr) {
 				v->InvalidateImageCache();
 				v->state = RVSB_IN_DEPOT;
@@ -2675,7 +2675,10 @@ static void CheckIfRoadVehNeedsService(RoadVehicle *v)
 	uint max_penalty = _settings_game.pf.yapf.maximum_go_to_depot_penalty;
 
 	FindDepotData rfdd = FindClosestRoadDepot(v, max_penalty * (v->current_order.IsType(OT_GOTO_DEPOT) ? 2 : 1));
-	const DepotID found_depot = rfdd.buried_depot != DepotID::Invalid() ? rfdd.buried_depot : GetDepotIndex(rfdd.tile);
+	DepotID found_depot = rfdd.buried_depot;
+	if (found_depot == DepotID::Invalid() && rfdd.best_length != UINT_MAX && IsValidTile(rfdd.tile)) {
+		found_depot = GetDepotIndex(rfdd.tile);
+	}
 	/* Only go to the depot if it is not too far out of our way. */
 	if (rfdd.best_length == UINT_MAX || rfdd.best_length > max_penalty * (v->current_order.IsType(OT_GOTO_DEPOT) && v->current_order.GetDestination() == found_depot ? 2 : 1)) {
 		if (v->current_order.IsType(OT_GOTO_DEPOT)) {

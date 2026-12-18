@@ -977,10 +977,12 @@ struct PassengerRouteHandler final : TypedSaveLoadStructHandler<PassengerRouteHa
 	void Load(Station *st) const override
 	{
 		size_t count = SlGetStructListLength(256);
+		const uint max_legs = SlXvIsFeaturePresent(XSLFI_PASSENGER_DESTINATIONS, 22) ? 4 : 2;
 		for (size_t i = 0; i < count; ++i) {
 			PassengerRouteHint hint{};
 			SlObject(&hint, this->GetLoadDescription());
 			if (hint.legs == 0 || hint.legs > 4) SlErrorCorrupt("Invalid passenger itinerary length");
+			if (hint.legs > max_legs) hint.legs = max_legs;
 			st->passenger_routes.emplace(hint.destination, hint);
 		}
 	}
@@ -990,11 +992,7 @@ struct SavedPassengerSaleMiss {
 	StationID destination = StationID::Invalid();
 	uint8_t kind = 0;
 	uint64_t tick = 0;
-	PassengerRebooking rebooking = PassengerRebooking::None;
-	int32_t quoted_fare = -1;
-	uint32_t quoted_distance = 0;
-	bool quoted_pending = false;
-	std::vector<uint32_t> quoted_shares;
+	PassengerTicket ticket{};
 };
 
 struct PassengerMissHandler final : TypedSaveLoadStructHandler<PassengerMissHandler, Station> {
@@ -1004,11 +1002,22 @@ struct PassengerMissHandler final : TypedSaveLoadStructHandler<PassengerMissHand
 			NSL("destination", SLE_VAR(SavedPassengerSaleMiss, destination, SLE_UINT16)),
 			NSL("kind", SLE_VAR(SavedPassengerSaleMiss, kind, SLE_UINT8)),
 			NSL("tick", SLE_VAR(SavedPassengerSaleMiss, tick, SLE_UINT64)),
-			NSL("rebooking", SLE_VAR(SavedPassengerSaleMiss, rebooking, SLE_UINT8)),
-			NSL("quoted_fare", SLE_VAR(SavedPassengerSaleMiss, quoted_fare, SLE_INT32)),
-			NSL("quoted_distance", SLE_VAR(SavedPassengerSaleMiss, quoted_distance, SLE_UINT32)),
-			NSL("quoted_pending", SLE_VAR(SavedPassengerSaleMiss, quoted_pending, SLE_BOOL)),
-			NSL("quoted_shares", SLE_VARVEC(SavedPassengerSaleMiss, quoted_shares, SLE_UINT32)),
+			NSL("rebooking", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.rebooking, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 4))),
+			NSL("quoted_fare", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.quoted_fare, SLE_INT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9))),
+			NSL("quoted_distance", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.quoted_distance, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 13))),
+			NSL("quoted_pending", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.quoted_pending, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 17))),
+			NSL("quoted_shares", SLE_CONDVARVEC_X(SavedPassengerSaleMiss, ticket.quoted_shares, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 9))),
+			NSL("ticket_train", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.train, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_schedule", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.schedule, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_call", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.call, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("bus_via", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.bus_via, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 6))),
+			NSL("ticket_alight", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.alight, SLE_UINT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_timetable_duration", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.timetable_duration, SLE_INT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_untimed", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.untimed, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_number", SLE_CONDSSTR_X(SavedPassengerSaleMiss, ticket.number, SLE_STR, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 3))),
+			NSL("ticket_visit", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.visit, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
+			NSL("ticket_reviewed", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.reviewed, SLE_BOOL, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
+			NSL("ticket_capacity", SLE_CONDVAR_X(SavedPassengerSaleMiss, ticket.capacity, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_PASSENGER_DESTINATIONS, 5))),
 		};
 		return desc;
 	}
@@ -1020,27 +1029,38 @@ struct PassengerMissHandler final : TypedSaveLoadStructHandler<PassengerMissHand
 			entry.destination = key.first;
 			entry.kind = key.second;
 			entry.tick = miss.tick;
-			entry.rebooking = miss.ticket.rebooking;
-			entry.quoted_fare = miss.ticket.quoted_fare;
-			entry.quoted_distance = miss.ticket.quoted_distance;
-			entry.quoted_pending = miss.ticket.quoted_pending;
-			entry.quoted_shares = miss.ticket.quoted_shares;
+			entry.ticket = miss.ticket;
 			SlObject(&entry, this->GetLoadDescription());
 		}
 	}
 	void Load(Station *st) const override
 	{
+		/* A busy station legitimately holds one miss per (destination, kind) pair, so
+		 * there is no meaningful fixed cap here. UINT32_MAX keeps the plausibility
+		 * check in SlGetStructListLength() that rejects a length exceeding the
+		 * remaining field length, which is what stops a corrupt save from looping. */
 		size_t count = SlGetStructListLength(UINT32_MAX);
 		for (size_t i = 0; i < count; ++i) {
 			SavedPassengerSaleMiss entry{};
 			SlObject(&entry, this->GetLoadDescription());
-			PassengerSaleMiss miss{};
+			if (entry.kind > 3) SlErrorCorrupt("Invalid passenger sale miss kind");
+			if (static_cast<uint8_t>(entry.ticket.rebooking) > static_cast<uint8_t>(PassengerRebooking::Bus)) {
+				SlErrorCorrupt("Invalid passenger sale miss rebooking state");
+			}
+			if (!entry.ticket.quoted_shares.empty()) {
+				if (entry.ticket.quoted_fare < 0 || entry.ticket.quoted_shares.size() % 2 != 0) {
+					SlErrorCorrupt("Invalid passenger sale miss fare allocation");
+				}
+				uint64_t total = 0;
+				for (size_t j = 1; j < entry.ticket.quoted_shares.size(); j += 2) total += entry.ticket.quoted_shares[j];
+				const uint64_t fare = static_cast<uint64_t>(entry.ticket.quoted_fare);
+				if (total != fare && !(fare == INT32_MAX && total > fare)) {
+					SlErrorCorrupt("Inconsistent passenger sale miss fare allocation");
+				}
+			}
+			PassengerSaleMiss miss;
 			miss.tick = entry.tick;
-			miss.ticket.rebooking = entry.rebooking;
-			miss.ticket.quoted_fare = entry.quoted_fare;
-			miss.ticket.quoted_distance = entry.quoted_distance;
-			miss.ticket.quoted_pending = entry.quoted_pending;
-			miss.ticket.quoted_shares = std::move(entry.quoted_shares);
+			miss.ticket = std::move(entry.ticket);
 			st->passenger_misses.emplace(std::pair{entry.destination, entry.kind}, std::move(miss));
 		}
 	}

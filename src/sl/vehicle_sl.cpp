@@ -43,6 +43,8 @@
 
 #include "../safeguards.h"
 
+bool IsShelteredBuriedRailDepotStateValid(const Train &part);
+
 extern btree::btree_multimap<VehicleID, PendingSpeedRestrictionChange> _pending_speed_restriction_change_map;
 
 extern SaveLoadStructHandlerFactory MakeOrderExtraDataStructHandler();
@@ -637,8 +639,16 @@ void AfterLoadVehiclesPhase1(bool part_of_load)
 		if (part_of_load && v->type == VehicleType::Train) {
 			auto *train = Train::From(v);
 			if (train->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
-				if (SlXvIsFeatureMissing(XSLFI_BURIED_DEPOT_SHELTER) || GetShelteredBuriedRailDepot(*train) == nullptr) {
+				if (SlXvIsFeatureMissing(XSLFI_BURIED_DEPOT_SHELTER)) {
 					SlErrorCorrupt("Invalid sheltered underground depot vehicle");
+				} else if (GetShelteredBuriedRailDepot(*train) == nullptr) {
+					if (IsShelteredBuriedRailDepotStateValid(*train)) {
+						/* The topology is valid; only the current infrastructure-usage policy
+						 * disallows this depot. Let the normal invalid-vehicle cleanup handle it. */
+						train->flags.Reset(VehicleRailFlag::ShelteredInBuriedDepot);
+					} else {
+						SlErrorCorrupt("Invalid sheltered underground depot vehicle");
+					}
 				}
 			}
 		}

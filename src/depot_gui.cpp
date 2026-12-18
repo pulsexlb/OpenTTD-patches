@@ -1510,6 +1510,8 @@ void ShowDepotTooltip(Window *w, const TileIndex tile)
 	depot_totals totals;
 
 	for (const Vehicle *v : VehiclesOnTile(tile, GetDepotVehicleType(tile))) {
+		if (v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN) continue;
+		if (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) continue;
 		if (v->IsInDepot()) {
 			const Vehicle *carrier = v->First()->Primary();
 			if (carrier->IsPrimaryVehicle()) {

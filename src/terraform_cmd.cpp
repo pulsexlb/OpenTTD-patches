@@ -458,7 +458,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 		if (old_road != _buried_roads.end()) {
 			/* The road follows the new terrain shape exactly as a buried track does. */
 			if (old_road->second.owner != _current_company.base()) return CMD_ERROR;
-			if (old_road->second.facility != UINT16_MAX) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
+			if (old_road->second.HasFacility()) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
 			const int16_t road_low = old_road->second.level;
 			const int16_t road_high = old_road->second.uphill != DiagDirection::Invalid ? road_low + 1 : road_low;
 			for (const RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {

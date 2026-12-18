@@ -2958,6 +2958,9 @@ protected:
 		_station_pool.CleanPool();
 		_company_pool.CleanPool();
 		DeallocateMap();
+		/* A test can stop ticking mid-journey while a buried reservation is still
+		 * held; later tests assert a clean reservation state. */
+		_underground_reservations = UndergroundReservations{};
 	}
 	Train *MakeActor(uint x, uint y, uint16_t speed)
 	{

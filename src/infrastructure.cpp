@@ -126,10 +126,9 @@ static bool VehiclePositionIsAllowed(const Vehicle *v, Owner owner = INVALID_OWN
 				const RoadVehicle *rv = RoadVehicle::From(u);
 				if (rv->buried_level != INT16_MIN) {
 					const auto road = FindBuriedRoadTile(rv->buried_level, u->tile);
-					if (road != _buried_roads.end()) {
-						const Owner road_owner = static_cast<Owner>(road->second.owner);
-						if (road_owner == owner || !IsInfraUsageAllowed(VehicleType::Road, v->owner, road_owner)) return false;
-					}
+					if (road == _buried_roads.end()) return false;
+					const Owner road_owner = static_cast<Owner>(road->second.owner);
+					if (road_owner == owner || !IsInfraUsageAllowed(VehicleType::Road, v->owner, road_owner)) return false;
 					continue;
 				}
 				if (IsRoadDepotTile(u->tile) || IsBayRoadStopTile(u->tile)) {

@@ -452,6 +452,7 @@ void AddArticulatedParts(Vehicle *first)
 
 				rv->roadtype = front->roadtype;
 				rv->compatible_roadtypes = front->compatible_roadtypes;
+				rv->buried_level = front->buried_level;
 
 				rv->spritenum = e_artic->VehInfo<RoadVehicleInfo>().image_index;
 				if (e_artic->CanCarryCargo()) {

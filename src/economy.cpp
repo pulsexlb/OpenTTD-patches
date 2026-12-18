@@ -368,7 +368,7 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 	/* During liquidation the sharing checks still need the physical owner
 	 * of each underground vehicle position and depot order. */
 	if (new_owner != INVALID_OWNER) ChangeOwnerOfBuriedRail(old_owner, new_owner);
-	ChangeOwnerOfBuriedRoads(old_owner, new_owner);
+	if (new_owner != INVALID_OWNER) ChangeOwnerOfBuriedRoads(old_owner, new_owner);
 	if (!_buried_tracks.empty() || !_buried_roads.empty() || new_owner == INVALID_OWNER) MarkAllViewportMapLandscapesDirty();
 	/* In all cases, make spectators of clients connected to that company */
 	if (_networking) NetworkClientsToSpectators(old_owner);
@@ -570,6 +570,7 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 		 * Let the infrastructure sharing code handle this. */
 		HandleSharingCompanyDeletion(old_owner);
 		ChangeOwnerOfBuriedRail(old_owner, INVALID_OWNER);
+		ChangeOwnerOfBuriedRoads(old_owner, INVALID_OWNER);
 	}
 	TraceRestrictUpdateCompanyID(old_owner, new_owner);
 

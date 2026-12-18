@@ -4412,7 +4412,7 @@ CommandCost RemoveRoadStop(TileIndex tile, DoCommandFlags flags, int replacement
 				 * turn on road stop tiles, so only clear the 'road stop' state
 				 * bits and only when the state was 'in road stop', otherwise
 				 * we'll end up clearing the turn around bits. */
-				if (HasBit(rv->state, RVS_IN_DT_ROAD_STOP)) rv->state &= RVSB_ROAD_STOP_TRACKDIR_MASK;
+				if (rv->buried_level == INT16_MIN && HasBit(rv->state, RVS_IN_DT_ROAD_STOP)) rv->state &= RVSB_ROAD_STOP_TRACKDIR_MASK;
 			}
 		}
 	} else {
@@ -6543,7 +6543,7 @@ static void UpdateStationPassengerLeaving(Station *st)
 		const uint64_t waiting = cargo.TotalCount();
 		if (waiting <= lg.passenger_leave_capacity) continue;
 		const uint64_t over = waiting - lg.passenger_leave_capacity;
-		const uint64_t leaving = lg.passenger_leave_factor * waiting * over / lg.passenger_leave_capacity / 100;
+		const unsigned __int128 leaving = static_cast<unsigned __int128>(lg.passenger_leave_factor) * waiting * over / lg.passenger_leave_capacity / 100;
 		cargo.Abandon(leaving > UINT_MAX ? UINT_MAX : static_cast<uint>(leaving), lg.passenger_ticketing);
 	}
 }
@@ -7043,10 +7043,12 @@ static uint UpdateStationWaiting(Station *st, CargoType cargo, uint amount, Sour
 			via = following;
 		}
 	}
+	const StationID passenger_destination = packet->passenger_destination;
 	ge.CreateData().cargo.Append(packet, next);
 	/* The new group asks for its first ticket now, so it is priced before the next
-	 * service calls instead of when one arrives. */
-	if (packet->passenger_destination != StationID::Invalid()) RequestOnwardPassengerSale(*st);
+	 * service calls instead of when one arrives. Append() may merge and delete
+	 * packet, so only the destination saved beforehand may be read here. */
+	if (passenger_destination != StationID::Invalid()) RequestOnwardPassengerSale(*st);
 	LinkGraph *lg = nullptr;
 	if (ge.link_graph == LinkGraphID::Invalid()) {
 		if (LinkGraph::CanAllocateItem()) {

@@ -5583,6 +5583,9 @@ static void RemoveOrderDestinations(Match match, StationID removed_station = Sta
 	if (any_changed) {
 		InvalidateStandaloneOrderListWindows(); // Also invalidates the destination refcount cache.
 		InvalidateWindowClassesData(WindowClass::DepartureBoard);
+		/* Orders now reference a different destination set: every cached route
+		 * and forecast must be rebuilt, whatever the command type was. */
+		PassengerServices::InvalidateStructure();
 	}
 }
 

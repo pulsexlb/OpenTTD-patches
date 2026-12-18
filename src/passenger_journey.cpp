@@ -10,6 +10,8 @@
 #include "passenger_journey.h"
 #include "cargopacket_fare.h"
 #include "train.h"
+#include "underground_rail.h"
+#include "rail_platform_geometry.h"
 #include "roadveh.h"
 #include "station_base.h"
 #include "linkgraph/linkgraph.h"
@@ -286,7 +288,7 @@ int32_t PassengerServices::ComputeQuote(const RideSection &last, StationID, Stat
 	uint64_t total_dist = 0;
 	ItineraryFare fare{};
 	for (auto leg = &last; leg != nullptr; leg = previous(leg)) {
-		const uint64_t length_u64 = PassengerServices::_route_distances.Between(*leg->board, *leg->end_call);
+		const uint64_t length_u64 = PassengerServices::GetRouteDistances(this->isolated).Between(*leg->board, *leg->end_call);
 		if (length_u64 > UINT32_MAX - total_dist) return -1;
 		total_dist += length_u64;
 		const uint length = static_cast<uint>(length_u64);
@@ -366,6 +368,7 @@ struct RouteMileage {
 /** Lazily build the mileage at each order once per shared plan and sale.
  * The final entry completes the trip back to order zero for rides spanning the cycle. */
 PassengerServices::RouteDistances PassengerServices::_route_distances;
+PassengerServices::RouteDistances PassengerServices::_gui_route_distances;
 
 uint64_t PassengerServices::RouteDistances::Between(const Call &board, const Call &end)
 {
@@ -534,8 +537,11 @@ bool PassengerLoadingOpen(const Vehicle &v)
 	const TileIndex tile = Train::From(&v)->GetStationLoadingVehicle()->tile;
 	const Train *loading = Train::From(&v)->GetStationLoadingVehicle();
 	const Station *deck = loading->track == TRACK_BIT_WORMHOLE ? GetBridgePlatform(TileVirtXY(loading->x_pos, loading->y_pos)) : nullptr;
+	const auto buried = GetTrainBuriedPosition(loading);
+	const bool on_buried_platform = buried.has_value() && GetBuriedPlatformPosition(*buried, v.last_station_visited.base()).has_value();
 	const bool at_platform = (IsTileType(tile, TileType::Station) && GetStationIndex(tile) == v.last_station_visited) ||
-			(deck != nullptr && deck->index == v.last_station_visited && deck->train_station.Contains(TileVirtXY(loading->x_pos, loading->y_pos)));
+			(deck != nullptr && deck->index == v.last_station_visited && deck->train_station.Contains(TileVirtXY(loading->x_pos, loading->y_pos))) ||
+			on_buried_platform;
 	return at_platform && v.current_order.IsType(OT_LOADING) &&
 			v.current_order.GetLeaveType() != OLT_LEAVE_EARLY &&
 			int64_t(v.current_order_time) + v.load_unload_ticks < int64_t(v.current_order.GetTimetabledWait()) - v.lateness_counter;
@@ -798,7 +804,9 @@ CargoPacket *PassengerSeatInventory::ExtendReservation(CargoPacket &packet, Stat
 	if (room == 0) return nullptr;
 	CargoPacket *rest = nullptr;
 	if (packet.Count() > room) {
+		this->SetSuppressInvalidation(true);
 		rest = packet.Split(packet.Count() - room);
+		this->SetSuppressInvalidation(false);
 		if (rest == nullptr) return nullptr;
 		seats.retained[rest->retain_serial] = rest->Count();
 		seats.retained[packet.retain_serial] = packet.Count();
@@ -853,6 +861,18 @@ static bool HasPassengerCapacity(const Vehicle &vehicle, CargoType cargo)
 {
 	for (const Vehicle *part = vehicle.First(); part != nullptr; part = part->Next()) {
 		if (part->cargo_type == cargo && part->cargo_cap != 0) return true;
+	}
+	return false;
+}
+
+/** A vehicle with no passenger capacity or no boarding space is not a usable
+ * service for pruning, although it may still be forecast on its own. A single
+ * walk over the consist answers both questions. */
+static bool IsUsablePassengerService(const Vehicle &vehicle, CargoType cargo)
+{
+	for (const Vehicle *part = vehicle.First(); part != nullptr; part = part->Next()) {
+		if (part->cargo_type != cargo || part->cargo_cap == 0) continue;
+		if (part->cargo.RemainingCount() < part->cargo_cap || part->cargo.UnloadCount() > 0) return true;
 	}
 	return false;
 }
@@ -1204,9 +1224,14 @@ static const PassengerPlanStops &PlanStops(bool isolated = false)
 		if (list == nullptr) continue;
 		const Vehicle *front = list->GetFirstSharedVehicle();
 		if (front == nullptr) continue;
-		if (front->type == VehicleType::Train || front->type == VehicleType::Road ||
-				front->type == VehicleType::Aircraft || front->type == VehicleType::Ship) cache.serves_stations[plan] = true;
-		const bool reachable = cargo != INVALID_CARGO && HasPassengerCapacity(*front, cargo);
+		bool serves = false;
+		bool reachable = false;
+		for (const Vehicle *v = front; v != nullptr && !(serves && reachable); v = v->NextShared()) {
+			if (v->type == VehicleType::Train || v->type == VehicleType::Road ||
+					v->type == VehicleType::Aircraft || v->type == VehicleType::Ship) serves = true;
+			if (cargo != INVALID_CARGO && HasPassengerCapacity(*v, cargo)) reachable = true;
+		}
+		if (serves) cache.serves_stations[plan] = true;
 		if (reachable) cache.passenger_plans.push_back(id);
 		StationID first = StationID::Invalid(), prev = StationID::Invalid();
 		for (const Order *order : list->Orders()) {
@@ -1356,7 +1381,8 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 							const OrderList *home = v->IsExecutingSchedule() ? v->GetPrimaryOrderList() : nullptr;
 							const bool returns_home = home != nullptr && home != v->orders && home->GetNumOrders() != 0;
 							if (returns_home || v->IsInExternalTrip() || v->timetable_start != 0 ||
-									!v->fixed_service_number.empty() || v->service_number_suppressed) {
+									!v->fixed_service_number.empty() || v->service_number_suppressed ||
+									!IsUsablePassengerService(*v, cargo)) {
 								special.push_back(v);
 								continue;
 							}
@@ -1428,6 +1454,7 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 					const size_t keep_per_order = std::max<size_t>(2, distinct_dispatch_routes * 2);
 					struct SharedCandidate {
 						const Vehicle *v;
+						bool usable;
 						bool loading;
 						bool has_timetable_start;
 						int64_t timetable_start;
@@ -1435,7 +1462,7 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 						int32_t lateness;
 						VehicleID id;
 					};
-					std::map<std::tuple<VehicleOrderID, bool, uint8_t, std::string_view, std::string>, std::vector<SharedCandidate>> by_order;
+					std::map<std::tuple<VehicleOrderID, bool, uint8_t, std::string_view, std::string, bool>, std::vector<SharedCandidate>> by_order;
 					std::vector<const Vehicle *> external_vehicles;
 					size_t active_looping = 0;
 					for (const Vehicle *v = front; v; v = v->NextShared()) {
@@ -1447,11 +1474,12 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 						}
 						const OrderList *home = v->IsExecutingSchedule() ? v->GetPrimaryOrderList() : nullptr;
 						const bool returns_home = home != nullptr && home != v->orders && home->GetNumOrders() != 0;
-						if (!returns_home) ++active_looping;
+						const bool usable = IsUsablePassengerService(*v, cargo);
+						if (!returns_home && usable) ++active_looping;
 						const uint8_t decouple_part = v->type == VehicleType::Train ? Train::From(v)->decouple_part : 0;
 						std::string dispatch_num = v->GetActiveDispatchServiceNumber();
-						by_order[{v->cur_real_order_index, returns_home, decouple_part, std::string_view(v->fixed_service_number), std::move(dispatch_num)}].push_back(
-								{v, v->current_order.IsAnyLoadingType(), v->timetable_start != 0, v->timetable_start.base(), v->current_order_time, v->lateness_counter, v->index});
+						by_order[{v->cur_real_order_index, returns_home, decouple_part, std::string_view(v->fixed_service_number), std::move(dispatch_num), v->service_number_suppressed}].push_back(
+								{v, usable, v->current_order.IsAnyLoadingType(), v->timetable_start != 0, v->timetable_start.base(), v->current_order_time, v->lateness_counter, v->index});
 					}
 					/* When enough looping vehicles share this plan, each vehicle only needs
 					 * two circuits (visit 0 boarding + full alighting) because later visits
@@ -1462,6 +1490,7 @@ const std::vector<PassengerServices::BoardingCall> &PassengerServices::Timetable
 						if (candidates.size() > keep_per_order) {
 							std::partial_sort(candidates.begin(), candidates.begin() + keep_per_order, candidates.end(),
 									[](const SharedCandidate &a, const SharedCandidate &b) {
+										if (a.usable != b.usable) return a.usable > b.usable;
 										if (a.loading != b.loading) return a.loading > b.loading;
 										if (a.has_timetable_start != b.has_timetable_start) return a.has_timetable_start < b.has_timetable_start;
 										if (a.has_timetable_start && a.timetable_start != b.timetable_start) return a.timetable_start < b.timetable_start;
@@ -1586,7 +1615,7 @@ uint64_t PassengerServices::RouteLength(size_t route) const
 			total += leg.total_distance;
 			break;
 		}
-		total += PassengerServices::_route_distances.Between(*leg.board, *leg.end_call);
+		total += PassengerServices::GetRouteDistances(this->isolated).Between(*leg.board, *leg.end_call);
 		i = leg.previous;
 	}
 	this->ride_sections[route - 1].total_distance = total;
@@ -1651,6 +1680,16 @@ void PassengerServices::ClearTickTimetable(bool clear_misses)
 		slot.remaining.clear();
 	}
 	_reach_clock = 0;
+}
+
+/** The order/destination topology changed: drop every route hint and forecast. */
+void PassengerServices::InvalidateStructure()
+{
+	for (Station *st : Station::Iterate()) {
+		st->passenger_routes.clear();
+		st->passenger_misses.clear();
+	}
+	ClearTickTimetable();
 }
 
 struct PassengerReachResult {
@@ -1796,7 +1835,7 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 	const uint32_t resolved_key = (uint32_t{to.base()} << 1) | (held ? 1u : 0u);
 	if (!inserted) {
 		auto hit = cache->second.resolved.find(resolved_key);
-		if (hit != cache->second.resolved.end()) return hit->second;
+		if (hit != cache->second.resolved.end()) return hit->second.has_value() ? &hit->second.value() : nullptr;
 	}
 	auto first_leg = [](const Connection &c) { return std::pair{c.train, c.alight}; };
 	auto time_rank = [](const Connection &c) { return std::tuple{c.arrival, c.board->departure, c.train, c.alight}; };
@@ -1981,7 +2020,7 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 					const uint known = this->inventory ? this->inventory->FirstKnownFullSection(service.train, board.section) : UINT_MAX;
 					uint available_until = known;
 					if (!this->banned_sections.empty()) {
-						const auto ban = this->banned_sections.find(service.train.base());
+						const auto ban = this->banned_sections.find(service.train);
 						if (ban != this->banned_sections.end() && ban->second < available_until) available_until = ban->second;
 					}
 					uint repeat_available_until = UINT_MAX;
@@ -2157,7 +2196,7 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 		}
 		auto result = destinations.find(to.base());
 	if (result == destinations.end()) {
-		cache->second.resolved[resolved_key] = nullptr;
+		cache->second.resolved[resolved_key] = std::nullopt;
 		return nullptr;
 	}
 	auto &destination = result->second;
@@ -2211,7 +2250,7 @@ const PassengerServices::Connection *PassengerServices::FindConnection(StationID
 		auto original = this->prepaid_alternatives.find(key);
 		if (original != this->prepaid_alternatives.end()) answer = &original->second;
 	}
-	cache->second.resolved[resolved_key] = answer;
+	cache->second.resolved[resolved_key] = answer != nullptr ? std::optional<Connection>(*answer) : std::nullopt;
 	return answer;
 }
 
@@ -2229,7 +2268,7 @@ bool PassengerServices::SelectedRouteIsFull(StationID from, StationID to, bool i
 			if (leg.end > limit) {
 				/* Record the obstruction so the rebuilt search skips just this
 				 * stretch instead of rediscovering the same full section. */
-				auto [it, fresh] = this->banned_sections.try_emplace(leg.train.base(), limit);
+				auto [it, fresh] = this->banned_sections.try_emplace(leg.train, limit);
 				if (!fresh && limit < it->second) it->second = limit;
 				return true;
 			}
@@ -2325,13 +2364,13 @@ PassengerJourney PassengerServices::Choose(StationID from, StationID to, std::st
 
 const PassengerServices::Service &PassengerServices::ReplayCache::GetService(const Vehicle &v, bool refresh)
 {
-	if (!refresh && _tick_timetable != nullptr && _tick_timetable_tick == static_cast<uint64_t>(_state_ticks.base())) {
+	if (!this->isolated && !refresh && _tick_timetable != nullptr && _tick_timetable_tick == static_cast<uint64_t>(_state_ticks.base())) {
 		if (auto hit = _tick_timetable->service_by_vehicle.find(v.index.base()); hit != _tick_timetable->service_by_vehicle.end()) {
 			return _tick_timetable->services[hit->second];
 		}
 	}
 	auto [it, fresh] = this->services.try_emplace(v.index);
-	if (fresh || refresh) it->second = ForecastService(&v, GetCargoTypeByLabel(CT_PASSENGERS));
+	if (fresh || refresh) it->second = ForecastService(&v, GetCargoTypeByLabel(CT_PASSENGERS), this->isolated);
 	return it->second;
 }
 
@@ -2424,7 +2463,7 @@ PassengerJourney PassengerServices::ReplayCache::Choose(const PassengerRouteHint
 		const int64_t wait = board->here ? 0 : std::max<int64_t>(0, ready + board->headway / 2 - board->departure);
 		first.arrival = end->arrival + wait;
 		if (priced) {
-				const auto length = PassengerServices::_route_distances.Between(*board, *end);
+				const auto length = PassengerServices::GetRouteDistances(this->isolated).Between(*board, *end);
 			if (length > UINT32_MAX - first.quoted_distance) return {};
 			const bool timetabled = end->untimed_travel_steps == board->untimed_travel_steps && end->travel_time_cum > board->travel_time_cum;
 			const bool measured = end->unmeasured_travel_steps == board->unmeasured_travel_steps && end->travel_time_cum > board->travel_time_cum;

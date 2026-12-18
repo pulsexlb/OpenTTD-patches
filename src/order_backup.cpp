@@ -116,7 +116,9 @@ static std::optional<DepotID> GetBackupWorkshop(const Vehicle *v)
 		return std::nullopt;
 	}
 	if (v->type == VehicleType::Road) {
-		if (const auto *depot = GetShelteredBuriedRoadDepot(*RoadVehicle::From(v)); depot != nullptr) return depot->index;
+		const auto *rv = RoadVehicle::From(v);
+		if (rv->buried_level == INT16_MIN || !rv->IsInDepot()) return DepotID::Invalid();
+		if (const auto *depot = GetShelteredBuriedRoadDepot(*rv); depot != nullptr) return depot->index;
 		return std::nullopt;
 	}
 	return DepotID::Invalid();

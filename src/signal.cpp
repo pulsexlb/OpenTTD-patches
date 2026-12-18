@@ -343,14 +343,19 @@ static bool IsTrainInWormholeTile(const TileIndex veh_tile, const TileIndex port
  * @param d1 direction (tile side) we are entering
  * @param t2 tile we are leaving
  * @param d2 direction (tile side) we are leaving
- * @return false iff reverse direction was in Todo set
+ * @return false iff the new direction is already in Todo set or reverse direction was in Todo set
  */
 static inline bool CheckAddToTodoSet(TileIndex t1, DiagDirection d1, TileIndex t2, DiagDirection d2)
 {
 	_globset.Remove(t1, d1); // it can be in Global but not in Todo
 	_globset.Remove(t2, d2); // remove in all cases
 
-	assert(!_tbdset.IsIn(t1, d1)); // it really shouldn't be there already
+	/* The same edge can be reached twice when the surface and buried search
+	 * frontiers meet again. Keep the pending entry and do not add it twice. */
+	if (_tbdset.IsIn(t1, d1)) {
+		_tbdset.Remove(t2, d2);
+		return false;
+	}
 
 	return !_tbdset.Remove(t2, d2);
 }

@@ -1236,7 +1236,8 @@ uint VehicleCargoList::Reassign<VehicleCargoList::MoveToAction::Deliver, Vehicle
 		sum += cp->Count();
 		if (sum <= this->action_counts[MoveToAction::Transfer]) continue;
 		if (sum > this->action_counts[MoveToAction::Transfer] + max_move) {
-			CargoPacket *cp_split = cp->Split(sum - this->action_counts[MoveToAction::Transfer] + max_move);
+			CargoPacket *cp_split = cp->Split(sum - this->action_counts[MoveToAction::Transfer] - max_move);
+			if (cp_split == nullptr) break;
 			sum -= cp_split->Count();
 			it = this->packets.insert(it, cp_split);
 			/* it points to the inserted value, which is just before the previous value of it.
@@ -1727,12 +1728,15 @@ uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 			leave -= c.packet->count;
 		}
 	}
-	std::sort(chosen.begin(), chosen.end());
+	const auto by_index = [](const CargoPacket *a, const CargoPacket *b) {
+		return a->index.base() < b->index.base();
+	};
+	std::sort(chosen.begin(), chosen.end(), by_index);
 
 	for (auto &[via, list] : this->packets) {
 		for (size_t i = 0; i < list.size();) {
 			CargoPacket *cp = list[i];
-			if (!std::binary_search(chosen.begin(), chosen.end(), cp)) {
+			if (!std::binary_search(chosen.begin(), chosen.end(), cp, by_index)) {
 				++i;
 				continue;
 			}

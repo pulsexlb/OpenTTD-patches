@@ -1380,6 +1380,59 @@ bool CargoSorter::SortStation(StationID st1, StationID st2) const
 	}
 }
 
+/** Resolve an order's passenger stop. Defined in passenger_journey.cpp. */
+StationID PassengerStop(const Order &order);
+
+/** Forecast calls for a vehicle using the GUI-only plan cache, applying the
+ * same visibility rules as PassengerServices::ForecastService() so GUI reads
+ * never touch the simulation's shared caches. */
+static std::optional<std::vector<PassengerForecastCall>> IsolatedPassengerCalls(const Vehicle &vehicle, CargoType cargo)
+{
+	if (!vehicle.IsPrimaryVehicle() || vehicle.vehstatus.Any({VehState::Stopped, VehState::Crashed}) ||
+			vehicle.cur_real_order_index >= vehicle.GetNumOrders()) return std::nullopt;
+	bool capacity = false;
+	for (const Vehicle *part = vehicle.First(); part != nullptr; part = part->Next()) {
+		if (part->cargo_type == cargo && part->cargo_cap != 0) {
+			capacity = true;
+			break;
+		}
+	}
+	if (!capacity) return std::nullopt;
+	auto forecast = ForecastPassengerVehicle(vehicle, cargo, true, 3);
+	if (!forecast) return std::nullopt;
+	auto calls = std::move(forecast->calls);
+	const uint count = std::max<uint>(1, vehicle.GetNumOrders());
+	for (auto it = calls.begin(); it != calls.end(); ++it) {
+		const Station *station = Station::GetIfValid(it->station);
+		if (station == nullptr) {
+			calls.erase(it, calls.end());
+			break;
+		}
+		if (it->board && (it->section >= 2 * count ||
+				(!station->IsExternalMarket() && station->owner == OWNER_NONE && station->town->exclusive_counter != 0 &&
+				station->town->exclusivity != vehicle.owner))) {
+			it->board = false;
+		}
+		it->visit = static_cast<uint8_t>(std::min<uint>(it->section / count, 2));
+	}
+	return calls;
+}
+
+/** GUI-side replacement for PassengerServices::DepartureDelay() using the isolated cache. */
+static std::optional<int64_t> IsolatedDepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit)
+{
+	const CargoType cargo = GetCargoTypeByLabel(CT_PASSENGERS);
+	if (train == nullptr || cargo == INVALID_CARGO || order >= train->GetNumOrders()) return std::nullopt;
+	const Order *boarding = train->GetOrder(order);
+	if (PassengerStop(*boarding) != station || IsFullLoadOrderLoadType(boarding->GetCargoLoadType(cargo))) return std::nullopt;
+	auto calls = IsolatedPassengerCalls(*train, cargo);
+	if (!calls) return std::nullopt;
+	for (const PassengerForecastCall &call : *calls) {
+		if (call.station == station && call.order == order && call.visit == visit && call.board && call.timed) return call.departure;
+	}
+	return std::nullopt;
+}
+
 /**
  * The StationView window
  */
@@ -1671,7 +1724,7 @@ struct StationViewWindow : public Window {
 	void BuildServiceRows(CargoType cargo, const StationCargoList &packets)
 	{
 		std::array<ServiceNode, 4> sections;
-		PassengerServices::ReplayCache boarding_numbers;
+		PassengerServices::ReplayCache boarding_numbers(true);
 		struct BookedCall {
 			std::vector<const CargoPacket *> packets;
 			const PassengerTicket *number_source = nullptr;
@@ -2453,7 +2506,7 @@ struct StationViewWindow : public Window {
 						std::string label = row.label;
 						if (departure && row.count != 0) {
 							const auto &key = row.path.back();
-							auto delay = row.untimed ? std::nullopt : PassengerServices::DepartureDelay(Vehicle::GetIfValid(key.train), StationID{static_cast<uint16_t>(this->window_number)}, key.call, key.visit);
+							auto delay = row.untimed ? std::nullopt : IsolatedDepartureDelay(Vehicle::GetIfValid(key.train), StationID{static_cast<uint16_t>(this->window_number)}, key.call, key.visit);
 							label += delay ? GetString(STR_PASSENGER_LIST_DEPARTURE, STR_JUST_TT_TIME, _state_ticks + *delay) : GetString(STR_PASSENGER_SERVICE_TIME_PENDING);
 						}
 						if (name.left <= name.right) DrawString(name.left, name.right, y + text_y_offset, label);

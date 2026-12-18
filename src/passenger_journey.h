@@ -42,7 +42,7 @@ struct PassengerJourney {
 class PassengerSeatInventory {
 		struct TrainSeats {
 			std::vector<uint32_t> remaining;
-			robin_hood::unordered_flat_map<uint32_t, uint> retained;
+			robin_hood::unordered_flat_map<uint64_t, uint> retained;
 			OrderListID schedule = OrderListID::Invalid();
 			VehicleOrderID cur_order = INVALID_VEH_ORDER_ID;
 			bool loading = false;
@@ -122,6 +122,9 @@ class PassengerServices {
 		void Clear() { this->version = UINT64_MAX; this->plans.clear(); }
 	};
 	static RouteDistances _route_distances;
+	static RouteDistances _gui_route_distances;
+	/** Isolated (GUI) callers get a private cache and never touch the simulation's. */
+	static RouteDistances &GetRouteDistances(bool isolated = true) { return isolated ? _gui_route_distances : _route_distances; }
 	struct Timetable {
 		std::vector<Service> services;
 		robin_hood::unordered_flat_map<uint32_t, size_t> service_by_vehicle;
@@ -192,8 +195,8 @@ class PassengerServices {
 	/** A station sale shares the longer itineraries across all waiting destinations. */
 	struct ConnectionSet {
 		robin_hood::unordered_flat_map<uint16_t, Destination> destinations;
-		/** Resolved answers per (destination, held); a null pointer records "no journey". */
-		robin_hood::unordered_flat_map<uint32_t, const Connection *> resolved;
+		/** Resolved answers per (destination, held); an empty optional records "no journey". */
+		robin_hood::unordered_flat_map<uint32_t, std::optional<Connection>> resolved;
 	};
 	mutable std::map<std::pair<StationID, bool>, ConnectionSet> connections;
 	/** Single-ride connections enumerated by the full search for one origin.
@@ -206,7 +209,7 @@ class PassengerServices {
 	/** First section known to have no room left, per train. A full section only
 	 * vetoes the itinerary that hit it, so the rebuilt search skips just this
 	 * stretch instead of rediscovering it. */
-	mutable robin_hood::unordered_flat_map<uint16_t, uint> banned_sections;
+	mutable robin_hood::unordered_flat_map<VehicleID, uint> banned_sections;
 	mutable std::map<std::pair<StationID, StationID>, Connection> prepaid_alternatives;
 	mutable std::map<std::pair<StationID, StationID>, std::vector<Connection>> fare_offers;
 	enum class Demand : uint8_t { None, Prepaid, NeedsQuote };
@@ -221,6 +224,8 @@ public:
 	explicit PassengerServices(PassengerSeatInventory *inventory = nullptr, bool isolated = false);
 	PassengerServices(PassengerSeatInventory &inventory, const PassengerServices &forecast) : inventory(&inventory), timetable(forecast.timetable), isolated(forecast.isolated) {}
 	static void ClearTickTimetable(bool clear_misses = true); ///< Drop the per-tick forecast snapshot after an order/timetable edit.
+	/** Drop every cached route and forecast after the order/destination topology changed. */
+	static void InvalidateStructure();
 	static std::optional<int64_t> DepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit);
 	bool SelectedRouteIsFull(StationID from, StationID to, bool interchange, PassengerSeatInventory &seats, bool held = false) const;
 	void ClearConnections() const { this->connections.clear(); this->prepaid_alternatives.clear(); this->fare_offers.clear(); this->fare_quotes.clear(); this->ride_sections.clear(); this->one_ride.clear(); this->connection_revision.clear(); }
@@ -231,9 +236,11 @@ public:
 	class ReplayCache {
 		std::map<std::pair<VehicleID, VehicleOrderID>, bool> shared_departures;
 		std::map<VehicleID, Service> services;
+		bool isolated = true;
 		bool CanSellSharedDeparture(const Vehicle &vehicle, const Call &board);
 		const Service &GetService(const Vehicle &v, bool refresh = false);
 	public:
+		explicit ReplayCache(bool isolated = true) : isolated(isolated) {}
 		std::string_view BookedNumber(const PassengerTicket &ticket, StationID station);
 		PassengerJourney Choose(const PassengerRouteHint &hint, StationID from, PassengerSeatInventory &seats, std::string &number, bool station_sale, bool held = false);
 	};
@@ -282,7 +289,7 @@ struct PassengerBoarding {
 	 * per-tick cost. A sale requested by arrivals is never sliced: every group it
 	 * covers has to be priced before the next service calls. */
 	bool sliced = false;
-	explicit PassengerBoarding(StationID station, bool station_sale = false) : station(station), inventory(PassengerSeatInventory::ForTick()), station_sale(station_sale) {}
+	explicit PassengerBoarding(StationID station, bool station_sale = false) : station(station), inventory(PassengerSeatInventory::ForTick()), replays(false), station_sale(station_sale) {}
 	CargoPacket *CheckTicket(CargoPacket &packet, bool review_only = false);
 	/** A recent sale of this platform found nothing to sell towards the destination. */
 	bool RecentSaleMiss(StationID stop, bool held = false) const;

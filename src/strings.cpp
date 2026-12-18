@@ -2213,8 +2213,11 @@ static void FormatString(StringBuilder builder, std::string_view str_arg, String
 						break;
 					}
 
-					const Depot *d = Depot::Get(args.GetNextParameter<DepotID>());
-					if (!d->IsBuried() && Depot::IsExternalConnection(d->xy)) {
+					const Depot *d = Depot::GetIfValid(args.GetNextParameter<DepotID>());
+					if (d == nullptr) {
+						auto tmp_params = MakeParameters(TownID::Invalid());
+						GetStringWithArgs(builder, STR_FORMAT_DEPOT_NAME_TRAIN + 2 * to_underlying(vt), tmp_params);
+					} else if (!d->IsBuried() && Depot::IsExternalConnection(d->xy)) {
 						const ExternalCity *city = ExternalCity::GetIfValid(GetExternalCityForEntrance(d->xy));
 						const std::string name = city != nullptr ? std::string(city->name) : GetString(STR_EXTERNAL_UNASSIGNED_CITY);
 						auto tmp_params = MakeParameters(name, TileX(d->xy), TileY(d->xy));

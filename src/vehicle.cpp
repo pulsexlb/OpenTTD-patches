@@ -680,7 +680,8 @@ CommandCost EnsureNoVehicleOnGround(TileIndex tile)
 		}
 	}
 	if (IsTileType(tile, TileType::Road) || IsAnyRoadStopTile(tile) || (IsTileType(tile, TileType::TunnelBridge) && GetTunnelBridgeTransportType(tile) == TransportType::Road)) {
-		if (GetFirstVehicleOnTile(tile, VehicleType::Road) != nullptr) {
+		for (const RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {
+			if (rv->buried_level != INT16_MIN) continue;
 			return CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
 		}
 	}
@@ -715,6 +716,7 @@ CommandCost EnsureFreeHangar(TileIndex tile)
 bool IsTrainCollidableRoadVehicleOnGround(TileIndex tile)
 {
 	for (const RoadVehicle *rv : VehiclesOnTile<VehicleType::Road>(tile)) {
+		if (rv->buried_level != INT16_MIN) continue;
 		if (!_roadtypes_non_train_colliding.Test(rv->roadtype)) return true;
 	}
 
@@ -3030,7 +3032,7 @@ bool Vehicle::TickExternalTrip()
 					this->external_return_tick += StateTicksDelta{1};
 					return true;
 				}
-				if (this->type == VehicleType::Train) {
+				if (this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) {
 					const ExternalCity *city = ExternalCity::GetIfValid(this->external_trip_city);
 					if (city) ReleaseMissedPassengerTickets(*this, city->market_station);
 				}

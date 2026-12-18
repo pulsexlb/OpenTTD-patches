@@ -1298,6 +1298,13 @@ bool AfterLoadGame()
 	if (SlXvIsFeatureMissing(XSLFI_PASSENGER_DESTINATIONS, 14)) {
 		_settings_game.linkgraph.MigratePassengerTicketing();
 	}
+	/* Older saves used a fixed 16 ticks/tile linear speed formula without distance decay. */
+	if (SlXvIsFeatureMissing(XSLFI_PASSENGER_DESTINATIONS, 19)) {
+		_settings_game.linkgraph.fare_reference_ticks = 16;
+		_settings_game.linkgraph.fare_speed_mode = PassengerFareSpeedMode::Linear;
+		_settings_game.linkgraph.fare_decay_distance = 0;
+		_settings_game.linkgraph.fare_decay_rate = 0;
+	}
 	if (IsSavegameVersionBefore(SLV_183) && SlXvIsFeatureMissing(XSLFI_CHILLPP)) {
 		_settings_game.linkgraph.distribution_pax = DistributionType::Manual;
 		_settings_game.linkgraph.distribution_mail = DistributionType::Manual;

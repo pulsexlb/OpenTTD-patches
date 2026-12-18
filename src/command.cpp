@@ -698,7 +698,8 @@ CommandCost DoCommandPInternal(Commands cmd, TileIndex tile, const CommandPayloa
 	/* Blueprint patch: close the undo step this command opened. */
 	EndBlueprintUndoGroup(res2.Succeeded());
 	/* Only real, executed route edits affect journey choices on all peers.
-	 * Running a GUI estimate must never discard the simulation's itineraries. */
+	 * Running a GUI estimate must never discard the simulation's itineraries.
+	 * Destination removals invalidate the structure themselves. */
 	if (res2.Succeeded() && (command.type == CommandType::RouteManagement || command.type == CommandType::VehicleManagement)) {
 		for (Station *station : Station::Iterate()) {
 			station->passenger_routes.clear();

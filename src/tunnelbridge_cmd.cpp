@@ -3151,7 +3151,7 @@ TileIndex GetReservedUndergroundExit(TileIndex from, Trackdir direction, const T
 	return INVALID_TILE;
 }
 
-const Depot *GetShelteredBuriedRailDepot(const Train &part)
+static const Depot *FindShelteredBuriedRailDepot(const Train &part, const BuriedTrack **result_rail = nullptr)
 {
 	if (!part.flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) || part.track != TRACK_BIT_DEPOT ||
 			!part.vehstatus.Test(VehState::Hidden) || part.z_pos % int(TILE_HEIGHT) != 0) return nullptr;
@@ -3165,8 +3165,22 @@ const Depot *GetShelteredBuriedRailDepot(const Train &part)
 	if (!rail.IsDepot() || rail.depot_facing >= DiagDirection::End || rail.portal_mouth || rail.uphill != DiagDirection::Invalid ||
 			rail.bits != TrackToTrackBits(DiagDirToDiagTrack(rail.depot_facing))) return nullptr;
 	const auto *depot = Depot::GetIfValid(DepotID{rail.depot});
-	if (depot == nullptr || !depot->IsBuried() || depot->xy != part.tile || depot->buried_level != level16 ||
-			!IsInfraUsageAllowed(VehicleType::Train, part.owner, Owner{rail.owner})) return nullptr;
+	if (depot == nullptr || !depot->IsBuried() || depot->xy != part.tile || depot->buried_level != level16) return nullptr;
+	if (result_rail != nullptr) *result_rail = &rail;
+	return depot;
+}
+
+/** Check the saved topology of a sheltered buried rail vehicle, ignoring infrastructure usage policy. */
+bool IsShelteredBuriedRailDepotStateValid(const Train &part)
+{
+	return FindShelteredBuriedRailDepot(part) != nullptr;
+}
+
+const Depot *GetShelteredBuriedRailDepot(const Train &part)
+{
+	const BuriedTrack *rail = nullptr;
+	const auto *depot = FindShelteredBuriedRailDepot(part, &rail);
+	if (depot == nullptr || !IsInfraUsageAllowed(VehicleType::Train, part.owner, Owner{rail->owner})) return nullptr;
 	return depot;
 }
 

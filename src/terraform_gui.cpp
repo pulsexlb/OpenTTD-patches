@@ -283,7 +283,7 @@ bool GUIPlaceProcDragXY(ViewportDragDropSelectionProcess proc, TileIndex start_t
 					const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, *it).second, *it);
 					if (rail != _buried_tracks.end() && rail->second.HasFacility()) confirm = true;
 					const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, *it).second, *it);
-					if (road != _buried_roads.end() && road->second.facility != UINT16_MAX) confirm = true;
+					if (road != _buried_roads.end() && road->second.HasFacility()) confirm = true;
 				}
 				if (buried && surface) {
 					ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_CLEAR_THIS_AREA), GetEncodedString(STR_UNDERGROUND_CLEAR_MIXED), WarningLevel::Error);
