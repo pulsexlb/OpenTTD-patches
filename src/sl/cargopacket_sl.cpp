@@ -321,6 +321,11 @@ static void Save_CAPA()
 		auto encode = [&](CargoPacketSaveRow *first, size_t n) {
 			for (size_t i = 0; i < n; ++i) first[i].Encode(fields);
 		};
+#if defined(_MSC_VER) && defined(_M_ARM64)
+		/* MSVC 14.52 arm64 hits an internal compiler error (C1001) when
+		 * instantiating EnqueueJob for the local encode job lambda. */
+		encode(rows.get(), count);
+#else
 		constexpr size_t parts = 4;
 		const size_t step = count / parts;
 		if (count < 1024) {
@@ -348,6 +353,7 @@ static void Save_CAPA()
 			}
 			encode(rows.get() + (parts - 1) * step, count - (parts - 1) * step);
 		}
+#endif
 		/* Keep array indices, holes and all shared save state on this thread. */
 		for (size_t i = 0; i < count; ++i) {
 			auto &row = rows[i];

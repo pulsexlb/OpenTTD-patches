@@ -256,6 +256,11 @@ static void Load_WMAP()
  * dumper or map metadata and must finish before the next chunk is serialized. */
 static void SaveMapArray(MemoryDumper &dumper, const uint8_t *src, size_t bytes)
 {
+#if defined(_MSC_VER) && defined(_M_ARM64)
+	/* MSVC 14.52 arm64 hits an internal compiler error (C1001) when
+	 * instantiating EnqueueJob for the local copy lambda. */
+	dumper.CopyBytes(src, bytes);
+#else
 	if (bytes < 8 * 1024 * 1024) {
 		dumper.CopyBytes(src, bytes);
 		return;
@@ -296,6 +301,7 @@ static void SaveMapArray(MemoryDumper &dumper, const uint8_t *src, size_t bytes)
 		begin += step;
 	}
 	copy(begin, spans.data() + spans.size(), nullptr);
+#endif
 }
 
 static void Save_WMAP()

@@ -54,7 +54,11 @@ jobs:
           mingw-w64-${{ matrix.prefix }}-zlib
           mingw-w64-${{ matrix.prefix }}-zstd
           mingw-w64-${{ matrix.prefix }}-xz
-          mingw-w64-${{ matrix.prefix }}-opusfile
+
+    - name: Install opusfile (not in mingw64 index)
+      run: |
+        pacman --noconfirm -S --needed mingw-w64-x86_64-libogg mingw-w64-x86_64-opus
+        pacman --noconfirm -U https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-opusfile-0.12-5-any.pkg.tar.zst
 
     - name: Download source (called from Release)
       if: github.event_name != 'workflow_dispatch'
