@@ -71,6 +71,9 @@ struct PassengerForecastCall {
 	uint32_t untimed_travel_steps = 0; ///< Steps along the forecast without explicit timetabled travel time.
 	uint32_t unmeasured_travel_steps = 0; ///< Steps along the forecast with zero travel time recorded.
 	std::string number;
+	/* Set by the ticket office when adopting the forecast as its timetable. */
+	OrderListID schedule = OrderListID::Invalid();
+	uint8_t visit = 0; ///< Intervening departures at this order before boarding.
 };
 
 struct PassengerForecast {

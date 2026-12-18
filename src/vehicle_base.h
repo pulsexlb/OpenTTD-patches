@@ -261,10 +261,36 @@ struct Vehicle : VehiclePool::PoolItem<&_vehicle_pool>, BaseVehicle, BaseConsist
 	CargoType cargo_type{};                      ///< type of cargo this vehicle is carrying
 	EngineID engine_type = EngineID::Invalid();  ///< The type of engine used for this vehicle.
 	TileIndex tile = INVALID_TILE;               ///< Current tile index
+	TileIndex hash_tile_current = INVALID_TILE;  ///< NOSAVE: current tile used for tile location hash.
+	VehStates vehstatus{};                       ///< Status
+	Direction direction = Direction::Invalid;    ///< facing
+	uint8_t rv_transport_flags = 0;              ///< RoRo: bit0 = waiting to be transported, bit1 = being transported
 
 private:
 	Vehicle *next = nullptr;                     ///< pointer to the next vehicle in the chain
+
+public:
+	/* The per-part tick reads these counters, engine subtype and cargo age
+	 * period together with the next link, including on stationary trains. */
+	uint16_t cargo_age_counter = 0;              ///< Ticks till cargo is aged next.
+	uint8_t tick_counter = 0;                    ///< Increased by one for each tick
+	uint8_t subtype = 0;                         ///< subtype (Filled with values from #AircraftSubType/#DisasterSubType/#EffectVehicleType/#GroundVehicleSubtypeFlags)
+	VehicleCache vcache{};                       ///< Cache of often used vehicle values.
+
+private:
 	Vehicle *previous = nullptr;                 ///< NOSAVE: pointer to the previous vehicle in the chain
+
+public:
+	int32_t x_pos = 0;                           ///< x coordinate.
+	int32_t y_pos = 0;                           ///< y coordinate.
+	int32_t z_pos = 0;                           ///< z coordinate.
+	Rect coord{};                                ///< NOSAVE: Graphical bounding box of the vehicle, i.e. what to redraw on moves.
+	Rect16 sprite_seq_bounds{};
+	SpriteBounds bounds{};                       ///< Bounding box of vehicle.
+	Vehicle *hash_viewport_next = nullptr;       ///< NOSAVE: Next vehicle in the visual location hash.
+	Vehicle **hash_viewport_prev = nullptr;      ///< NOSAVE: Previous vehicle in the visual location hash.
+
+private:
 	Vehicle *first = nullptr;                    ///< NOSAVE: pointer to the first vehicle in the chain
 	Vehicle *primary = nullptr;                  ///< NOSAVE: pointer to the vehicle carrying the consist info; nullptr means same as #first
 	uint8_t consist_primary = 0;                 ///< SAVE(XSLFI_TRAIN_PRIMARY): temporary flag used to persist which vehicle of the chain is the primary
@@ -308,15 +334,8 @@ public:
 	/* Used for timetabling. */
 		uint32_t current_loading_time = 0;           ///< How long loading took. Less than current_order_time if vehicle is early.
 
-
-	Rect coord{};                                ///< NOSAVE: Graphical bounding box of the vehicle, i.e. what to redraw on moves.
-
-	Vehicle *hash_viewport_next = nullptr;       ///< NOSAVE: Next vehicle in the visual location hash.
-	Vehicle **hash_viewport_prev = nullptr;      ///< NOSAVE: Previous vehicle in the visual location hash.
-
 	Vehicle *hash_tile_next = nullptr;           ///< NOSAVE: Next vehicle in the tile location hash.
 	Vehicle *hash_tile_prev = nullptr;           ///< NOSAVE: Previous vehicle in the tile location hash.
-	TileIndex hash_tile_current = INVALID_TILE;  ///< NOSAVE: current tile used for tile location hash.
 
 	uint8_t breakdown_severity = 0;              ///< severity of the breakdown. Note that lower means more severe
 	uint8_t breakdown_type = 0;                  ///< Type of breakdown
@@ -324,7 +343,6 @@ public:
 	Owner owner = INVALID_OWNER;                 ///< Which company owns the vehicle?
 
 	/* Road vehicle transport (RoRo): this road vehicle is carried by another vehicle (train/ship/aircraft). */
-	uint8_t rv_transport_flags = 0;                          ///< RoRo: bit0 = waiting to be transported, bit1 = being transported
 	VehicleID transported_by = VehicleID::Invalid();         ///< RoRo: host carrier front vehicle at the time this road vehicle was loaded. Informational only: consist surgery (splitting, joining, rearranging) does not update it, so which carrier really holds this vehicle is derived from #transported_host_part, see RVTransportGetCarrier().
 	VehicleID transported_host_part = VehicleID::Invalid();  ///< RoRo: host part (wagon/ship part/aircraft body) this vehicle occupies. This decides which carrier holds it and how much of that part's capacity it takes.
 	uint16_t transported_weight = 0;                         ///< RoRo: weight in tonnes this vehicle occupies on the host part
@@ -347,11 +365,6 @@ public:
 	uint8_t breakdowns_since_last_service = 0;   ///< Counter for the amount of breakdowns.
 	uint8_t breakdown_chance = 0;                ///< Current chance of breakdowns.
 
-	int32_t x_pos = 0;                           ///< x coordinate.
-	int32_t y_pos = 0;                           ///< y coordinate.
-	int32_t z_pos = 0;                           ///< z coordinate.
-	Direction direction = Direction::Invalid;    ///< facing
-
 	/**
 	 * currently displayed sprite index
 	 * 0xfd == custom sprite, 0xfe == custom second head sprite
@@ -360,8 +373,6 @@ public:
 	uint8_t spritenum = 0;
 	UnitID unitnumber = 0;                       ///< unit number, for display purposes only
 	VehicleSpriteSeq sprite_seq{};               ///< Vehicle appearance.
-	Rect16 sprite_seq_bounds{};
-	SpriteBounds bounds{};                       ///< Bounding box of vehicle.
 
 	uint8_t progress = 0;                        ///< The percentage (if divided by 256) this vehicle already crossed the tile unit.
 	TextEffectID fill_percent_te_id = INVALID_TE_ID; ///< a text-effect id to a loading indicator object
@@ -385,17 +396,13 @@ public:
 	VehicleCargoList cargo{};                    ///< The cargo this vehicle is carrying
 	uint16_t cargo_cap = 0;                      ///< total capacity
 	uint16_t refit_cap = 0;                      ///< Capacity left over from before last refit.
-	uint16_t cargo_age_counter = 0;              ///< Ticks till cargo is aged next.
 	int8_t trip_occupancy = 0;                   ///< NOSAVE: Occupancy of vehicle of the current trip (updated after leaving a station).
 
 	uint8_t day_counter = 0;                     ///< Increased by one for each day
-	uint8_t tick_counter = 0;                    ///< Increased by one for each tick
 	uint8_t order_occupancy_average = 0;         ///< NOSAVE: order occupancy average. 0 = invalid, 1 = n/a, 16-116 = 0-100%
 	uint16_t running_ticks = 0;                  ///< Number of ticks this vehicle was not stopped this day
 
-	VehStates vehstatus{};                       ///< Status
 	uint16_t wait_counter = 0;                   ///< waiting ticks (servicing, waiting in front of a signal or forced proceeding)
-	uint8_t subtype = 0;                         ///< subtype (Filled with values from #AircraftSubType/#DisasterSubType/#EffectVehicleType/#GroundVehicleSubtypeFlags)
 	GroupID group_id = GroupID::Invalid();       ///< Index of group Pool array
 
 	Order current_order{};                       ///< The current order (+ status, like: loading)
@@ -420,8 +427,6 @@ public:
 
 	NO_UNIQUE_ADDRESS NewGRFCache grf_cache{};   ///< Cache of often used calculated NewGRF values
 	Direction cur_image_valid_dir = Direction::Invalid; ///< NOSAVE: direction for which cur_image does not need to be regenerated on the next tick
-
-	VehicleCache vcache{};                       ///< Cache of often used vehicle values.
 
 	std::unique_ptr<VehicleUnbunchState> unbunch_state{};
 
@@ -1088,6 +1093,7 @@ public:
 	}
 
 	void UpdateViewport(bool dirty);
+	void UpdateViewportAt(Point pt, bool dirty);
 	void UpdateViewportDeferred();
 	void UpdatePositionAndViewport();
 	void MarkAllViewportsDirty() const;
@@ -1966,7 +1972,7 @@ public:
 		SetBit(this->vcache.cached_veh_flags, VCF_IMAGE_REFRESH);
 
 		if (force_update) {
-			this->Vehicle::UpdateViewport(IsPointInViewportVehicleRedrawArea(_viewport_vehicle_map_redraw_rects, pt));
+			this->UpdateViewportAt(pt, IsPointInViewportVehicleRedrawArea(_viewport_vehicle_map_redraw_rects, pt));
 		} else if (always_update_viewport) {
 			this->Vehicle::UpdateViewport(false);
 		}

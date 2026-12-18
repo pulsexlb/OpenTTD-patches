@@ -4900,70 +4900,42 @@ CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, 
 	return cost;
 }
 
-void Train::UpdateDeltaXY()
-{
-	/* Set common defaults. */
-	this->bounds = {{-1, -1, 0}, {3, 3, 6}, {}};
-
-	/* Set if flipped and engine is NOT flagged with custom flip handling. */
-	int flipped = this->flags.Test(VehicleRailFlag::Flipped) && !EngInfo(this->engine_type)->misc_flags.Test(EngineMiscFlag::RailFlips);
-	/* If flipped and vehicle length is odd, we need to adjust the bounding box offset slightly. */
-	int flip_offs = flipped && (this->gcache.cached_veh_length & 1);
-
-	/* The sprite direction is reversed for every Flipped vehicle in GetImage(),
-	 * including old depot-flip NewGRFs. Keep its anchor on the same facing;
-	 * RailFlips only opts out of the additional shortening/rounding correction. */
-	Direction dir = this->direction;
-	if (this->flags.Test(VehicleRailFlag::Flipped)) dir = ReverseDir(dir);
-
-	if (!IsDiagonalDirection(dir)) {
-		static constexpr DiagDirectionIndexArray<Point> _sign_table{{{
-			/* x, y */
-			{-1, -1}, // DiagDirection::N
-			{-1,  1}, // DiagDirection::E
-			{ 1,  1}, // DiagDirection::S
-			{ 1, -1}, // DiagDirection::W
-		}}};
-
-		int half_shorten = (VEHICLE_LENGTH - this->gcache.cached_veh_length + flipped) / 2;
-
-		/* For all straight directions, move the bound box to the centre of the vehicle, but keep the size. */
-		this->bounds.offset.x -= half_shorten * _sign_table[DirToDiagDir(dir)].x;
-		this->bounds.offset.y -= half_shorten * _sign_table[DirToDiagDir(dir)].y;
-	} else {
-		switch (dir) {
-				/* Shorten southern corner of the bounding box according the vehicle length
-				 * and center the bounding box on the vehicle. */
-			case Direction::NE:
-				this->bounds.origin.x = -(this->gcache.cached_veh_length + 1) / 2 + flip_offs;
-				this->bounds.extent.x = this->gcache.cached_veh_length;
-				this->bounds.offset.x = 1;
-				break;
-
-			case Direction::NW:
-				this->bounds.origin.y = -(this->gcache.cached_veh_length + 1) / 2 + flip_offs;
-				this->bounds.extent.y = this->gcache.cached_veh_length;
-				this->bounds.offset.y = 1;
-				break;
-
-				/* Move northern corner of the bounding box down according to vehicle length
-				 * and center the bounding box on the vehicle. */
-			case Direction::SW:
-				this->bounds.origin.x = -(this->gcache.cached_veh_length) / 2 - flip_offs;
-				this->bounds.extent.x = this->gcache.cached_veh_length;
-				this->bounds.offset.x = 1 - (VEHICLE_LENGTH - this->gcache.cached_veh_length);
-				break;
-
-			case Direction::SE:
-				this->bounds.origin.y = -(this->gcache.cached_veh_length) / 2 - flip_offs;
-				this->bounds.extent.y = this->gcache.cached_veh_length;
-				this->bounds.offset.y = 1 - (VEHICLE_LENGTH - this->gcache.cached_veh_length);
-				break;
-
-			default:
-				NOT_REACHED();
+/** Sprite geometry is independent of position. Build it once for every length and facing. */
+static constexpr auto _train_sprite_bounds = [] {
+	std::array<std::array<DirectionIndexArray<SpriteBounds>, VEHICLE_LENGTH + 1>, 2> table{};
+	for (int flipped : {0, 1}) {
+		/* Include zero for parts whose length cache has not yet been filled. */
+		for (uint8_t length = 0; length <= VEHICLE_LENGTH; ++length) {
+			auto &bounds = table[flipped][length];
+			/* Reversing an odd-length sprite changes which end gets the extra pixel. */
+			const int8_t half = (VEHICLE_LENGTH - length + flipped) / 2;
+			const int8_t near_origin = -(length + 1 - flipped) / 2;
+			const int8_t far_origin = -(length + flipped) / 2;
+			const int8_t far_offset = 1 + length - static_cast<int>(VEHICLE_LENGTH);
+			bounds[Direction::NE] = {{near_origin, -1, 0}, {length, 3, 6}, {1, 0, 0}};
+			bounds[Direction::NW] = {{-1, near_origin, 0}, {3, length, 6}, {0, 1, 0}};
+			bounds[Direction::SW] = {{far_origin, -1, 0}, {length, 3, 6}, {far_offset, 0, 0}};
+			bounds[Direction::SE] = {{-1, far_origin, 0}, {3, length, 6}, {0, far_offset, 0}};
+			/* On a bend the box stays 3 by 3 and only its centre shifts. */
+			const int8_t opposite = -half;
+			bounds[Direction::N] = {{-1, -1, 0}, {3, 3, 6}, {half, half, 0}};
+			bounds[Direction::E] = {{-1, -1, 0}, {3, 3, 6}, {half, opposite, 0}};
+			bounds[Direction::S] = {{-1, -1, 0}, {3, 3, 6}, {opposite, opposite, 0}};
+			bounds[Direction::W] = {{-1, -1, 0}, {3, 3, 6}, {opposite, half, 0}};
 		}
 	}
+	return table;
+}();
+
+void Train::UpdateDeltaXY()
+{
+	/* GetImage reverses the facing even when a NewGRF handles the flip itself.
+	 * RailFlips only opts out of the shortening and rounding correction. */
+	const bool flipped = this->flags.Test(VehicleRailFlag::Flipped);
+	const Direction dir = flipped ? ReverseDir(this->direction) : this->direction;
+	const bool adjust = flipped && !EngInfo(this->engine_type)->misc_flags.Test(EngineMiscFlag::RailFlips);
+	dbg_assert(this->gcache.cached_veh_length <= VEHICLE_LENGTH && IsValidDirection(dir));
+	this->bounds = _train_sprite_bounds[adjust][this->gcache.cached_veh_length][dir];
 }
 
 /**
@@ -10381,8 +10353,8 @@ std::vector<const Train *> GetBuriedCoupleContactEnds(const Train *moving)
 	if (!moving->current_order.IsType(OT_GOTO_COUPLE)) return {};
 	if (const Train *claimed = GetClaimedCoupleTarget(moving); claimed != nullptr && GetTrainBuriedPosition(claimed).has_value()) return {claimed};
 	std::vector<const Train *> ends;
-	for (Train *carrier : Train::Iterate()) {
-		if (!carrier->IsPrimaryVehicle() || carrier == moving || !IsHoldingForCouple(carrier) || CoupleClaimBlocks(carrier, moving, UINT32_MAX)) continue;
+	for (Train *carrier : GetCoupleSearchTrains()) {
+		if (carrier == moving || !IsHoldingForCouple(carrier) || CoupleClaimBlocks(carrier, moving, UINT32_MAX)) continue;
 		Train *first = carrier->First();
 		const auto piece = GetTrainBuriedPosition(first);
 		if (!piece.has_value() || GetCoupleVolatileConditionResult(moving, moving->current_order, first, piece->tile) != CoupleCandidateResult::Valid ||
@@ -10558,8 +10530,8 @@ static Train *SelectPowerCoupleClaimant(Train *moving, Train *carrier, Train *&c
 		uint distance;
 	};
 	std::vector<Candidate> candidates;
-	for (Train *other : Train::Iterate()) {
-		if (other == moving || !other->IsPrimaryVehicle()) continue;
+	for (Train *other : GetCoupleSearchTrains()) {
+		if (other == moving) continue;
 		const auto priority = GetCoupleClaimPriority(other, waiting_speed);
 		if (priority > original_priority) continue;
 		const Order *criteria = GetReadyPowerCoupleOrder(other);
@@ -14025,17 +13997,19 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 			break;
 		}
 
-		/* Fetch movement data one part ahead, only when the train actually moves.
-		 * Re-read the live link after processing v, as a callback may change it. */
-		if (const Train *next = v->GetMovingNext()) {
-			PrefetchTrainField(&next->x_pos);
-			PrefetchTrainField(&next->coord);
-			PrefetchTrainField(&next->bounds);
-			PrefetchTrainField(&next->track);
-			PrefetchTrainField(&next->hash_tile_current);
-			PrefetchTrainField(&next->reverse_distance);
-			PrefetchTrainField(&next->lookahead);
-			if (next->tile < Map::Size()) PrefetchTrainField(&_m[next->tile]);
+		/* The next part needs its position and bounds. Start fetching the flags
+		 * for the part after it now, without waiting on the next part's tile.
+		 * These are hints only. Follow the live link again after callbacks. */
+		const Train *next_part = v->GetMovingNext();
+		if (next_part != nullptr) {
+			PrefetchTrainField(&next_part->x_pos);
+			PrefetchTrainField(&next_part->bounds);
+			PrefetchTrainField(&next_part->reverse_distance);
+			const Train *after = v->IsDrivingBackwards() ? next_part->Previous() : next_part->Next();
+			if (after != nullptr) {
+				PrefetchTrainField(&after->vehicle_flags);
+				PrefetchTrainField(&after->flags);
+			}
 		}
 
 		/* The direction offsets are unit steps, so they also give the one-pixel
@@ -14045,14 +14019,19 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		const int next_y = v->y_pos + pixel_step.y;
 		GetNewVehiclePosResult gp{next_x, next_y, v->tile, TileVirtXY(next_x, next_y)};
 
-		/* A middle vehicle moving within a plain rail tile cannot trigger a depot
-		 * callback, enter a portal or release a rear reservation. Keep the full
-		 * path when the tile index still needs to be populated (e.g. on load). */
-		if (gp.old_tile == gp.new_tile && v->Previous() != nullptr && v->Next() != nullptr &&
+		/* A following vehicle staying on a surface tile cannot release a surface
+		 * reservation. The tail can still clear a buried portal. On a platform
+		 * VehicleEnterTile_Station checks the first part still on the platform,
+		 * which can be a follower if its predecessor is beyond the end. */
+		if (gp.old_tile == gp.new_tile && (next_part != nullptr || _underground_reservations.Claims().empty()) &&
 				!(v->track & (TRACK_BIT_DEPOT | TRACK_BIT_WORMHOLE)) && !v->vehstatus.Test(VehState::Hidden) &&
-				v->hash_tile_current == v->tile && !v->IsVirtualOrCarried() && IsPlainRailTile(v->tile)) {
-			UpdateTrainPartPosition(v, gp, false);
-			continue;
+				v->hash_tile_current == v->tile && !v->IsVirtualOrCarried()) {
+			const Train *ahead = v->GetMovingPrev();
+			if (ahead != nullptr && (IsPlainRailTile(v->tile) || IsLevelCrossingTile(v->tile) ||
+					(IsTileType(v->tile, TileType::Station) && !ahead->flags.Test(VehicleRailFlag::BeyondPlatformEnd)))) {
+				UpdateTrainPartPosition(v, gp, false);
+				continue;
+			}
 		}
 
 		old_direction = v->direction;
@@ -14355,16 +14334,18 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 
 				enter_new_tile:
 
-				/* Get the status of the tracks in the new tile and mask
-				 * away the bits that aren't reachable. */
-				TrackStatus ts = GetTileTrackStatus(gp.new_tile, TransportType::Rail, 0, (v->track & TRACK_BIT_WORMHOLE) ? DiagDirection::Invalid : ReverseDiagDir(enterdir));
+				/* Only the leading vehicle looks at signal aspects and the 90-degree
+				 * turn policy. Followers still validate the track taken by their predecessor. */
+				const bool plain_rail = IsPlainRailTile(gp.new_tile);
+				const TrackStatus ts = prev != nullptr && plain_rail ?
+						TrackStatus{TrackBitsToTrackdirBits(GetTrackBits(gp.new_tile)), TRACKDIR_BIT_NONE} :
+						GetTileTrackStatus(gp.new_tile, TransportType::Rail, prev == nullptr ? 0U : static_cast<uint>(TTSSM_NO_RED_SIGNALS),
+								(v->track & TRACK_BIT_WORMHOLE) ? DiagDirection::Invalid : ReverseDiagDir(enterdir));
 				TrackdirBits reachable_trackdirs = DiagdirReachesTrackdirs(enterdir);
 
 				TrackdirBits trackdirbits = ts.trackdirs & reachable_trackdirs;
-				TrackBits red_signals = TrackdirBitsToTrackBits(ts.signals & reachable_trackdirs);
-
 				TrackBits bits = TrackdirBitsToTrackBits(trackdirbits);
-				if (Rail90DegTurnDisallowedTilesFromDiagDir(gp.old_tile, gp.new_tile, enterdir, _settings_game.pf.forbid_90_deg) && prev == nullptr) {
+				if (prev == nullptr && Rail90DegTurnDisallowedTilesFromDiagDir(gp.old_tile, gp.new_tile, enterdir, _settings_game.pf.forbid_90_deg)) {
 					/* We allow wagons to make 90 deg turns, because forbid_90_deg
 					 * can be switched on halfway a turn */
 					if (!(v->track & TRACK_BIT_WORMHOLE)) {
@@ -14417,6 +14398,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					}
 
 					/* Check if it's a red signal and that force proceed is not clicked. */
+					const TrackBits red_signals = TrackdirBitsToTrackBits(ts.signals & reachable_trackdirs);
 					if ((red_signals & chosen_track) && consist->force_proceed == TFP_NONE) {
 						/* In front of a red signal */
 						Trackdir i = FindFirstTrackdir(trackdirbits);
@@ -14498,7 +14480,8 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					}
 				} else {
 					/* The wagon is active, simply follow the prev vehicle. */
-					if (TileVirtXY(prev->x_pos, prev->y_pos) == gp.new_tile) {
+					const TileIndex prev_tile = TileVirtXY(prev->x_pos, prev->y_pos);
+					if (prev_tile == gp.new_tile) {
 						/* Choose the same track as prev */
 						if (prev->track & TRACK_BIT_WORMHOLE) {
 							/* Vehicles entering tunnels enter the wormhole earlier than for bridges.
@@ -14522,7 +14505,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							{TRACK_BIT_NONE,  TRACK_BIT_RIGHT, TRACK_BIT_X,     TRACK_BIT_UPPER},
 							{TRACK_BIT_RIGHT, TRACK_BIT_NONE,  TRACK_BIT_LOWER, TRACK_BIT_Y    }
 						}}};
-						DiagDirection exitdir = DiagdirBetweenTiles(gp.new_tile, TileVirtXY(prev->x_pos, prev->y_pos));
+						DiagDirection exitdir = DiagdirBetweenTiles(gp.new_tile, prev_tile);
 						/* prev must be on a tile adjacent to the entered one. A consist
 						 * whose spatial and chain order disagree (e.g. mid-couple
 						 * states after a turnaround and rollback) can violate this;
@@ -14543,8 +14526,25 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				/* Update XY to reflect the entrance to the new tile, and select the direction to use */
 				Direction chosen_dir = VehicleEnterTileCoordinates(gp, enterdir, TrackBitsToTrack(chosen_track));
 
-				/* Call the landscape function and tell it that the vehicle entered the tile */
-				auto vets = (v->track & TRACK_BIT_WORMHOLE) ? VehicleEnterTileStates{} : VehicleEnterTile(v, gp.new_tile, gp.x, gp.y);
+				/* A middle part crossing ordinary rail needs neither end's signal
+				 * processing. Keep track selection and access checks above, and use
+				 * the normal path for changes of rail type and portal transitions. */
+				if (prev != nullptr && plain_rail && buried_anchor == INVALID_TILE &&
+						v->GetMovingNext() != nullptr && v->GetMovingPrev() != nullptr &&
+						!(old_trackbits & (TRACK_BIT_DEPOT | TRACK_BIT_WORMHOLE)) && IsPlainRailTile(gp.old_tile) &&
+						GetTileRailTypeByTrackBit(gp.old_tile, old_trackbits) == GetTileRailTypeByTrackBit(gp.new_tile, chosen_track)) {
+					v->tile = gp.new_tile;
+					v->track = chosen_track;
+					if (chosen_dir != v->GetMovingDirection()) {
+						direction_changed = true;
+						v->SetMovingDirection(chosen_dir);
+					}
+					UpdateTrainPartPosition(v, gp, true);
+					continue;
+				}
+
+				/* The railway tile entry callback acts only on depots. */
+				auto vets = ((v->track & TRACK_BIT_WORMHOLE) || plain_rail) ? VehicleEnterTileStates{} : VehicleEnterTile(v, gp.new_tile, gp.x, gp.y);
 				if (vets.Test(VehicleEnterTileState::CannotEnter)) {
 					goto invalid_rail;
 				}
@@ -15505,8 +15505,9 @@ static bool TrainCheckIfLineEnds(Train *moving_front, bool reverse)
 
 	/* mask unreachable track bits if we are forbidden to do 90deg turns */
 	TrackBits bits = TrackdirBitsToTrackBits(trackdirbits);
-	if (Rail90DegTurnDisallowedTilesFromDiagDir(moving_front->tile, tile, dir, _settings_game.pf.forbid_90_deg)) {
-		bits &= ~TrackCrossesTracks(FindFirstTrack(moving_front->track));
+	const TrackBits crossing = TrackCrossesTracks(FindFirstTrack(moving_front->track));
+	if ((bits & crossing) != TRACK_BIT_NONE && Rail90DegTurnDisallowedTilesFromDiagDir(moving_front->tile, tile, dir, _settings_game.pf.forbid_90_deg)) {
+		bits &= ~crossing;
 	}
 
 	/* no suitable trackbits at all || unusable rail (wrong type or owner) || impassable depot */
@@ -16054,7 +16055,7 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 
 	/* Keep the requested travel direction, but place a driving cab at the leading
 	 * end when full flipping is allowed. This also recovers already-running saves. */
-	if (consist->NeedsCabFlip() && consist->cur_speed == 0) {
+	if (consist->cur_speed == 0 && consist->NeedsCabFlip()) {
 		if (IsTrainInsideRailTunnel(consist->GetMovingFront())) {
 			const Train *front = consist->GetMovingFront(), *back = consist->GetMovingBack();
 			int x = front->x_pos, y = front->y_pos;

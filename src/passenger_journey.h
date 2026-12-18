@@ -10,6 +10,7 @@
 #define PASSENGER_JOURNEY_H
 
 #include "cargopacket.h"
+#include "passenger_forecast.h"
 #include "vehicle_type.h"
 #include "order_type.h"
 #include "station_type.h"
@@ -100,24 +101,7 @@ struct PassengerQueryRoute {
 };
 
 class PassengerServices {
-	struct Call {
-		StationID station;
-		int64_t arrival, departure;
-		bool board, alight, must_leave, boarding_now, deliver;
-		VehicleOrderID order;
-		int dispatch_schedule, dispatch_slot;
-		bool timed;
-		uint8_t visit;
-		uint32_t headway; ///< Observed bus interval in the absence of a fixed departure.
-		uint section; ///< Order offset in this train's forecast.
-		OrderListID schedule; ///< Plan this departure was sold against.
-		std::string number; ///< Public service number resolved by the shared forecast.
-		int64_t exclusive_slot_tick; ///< Absolute dispatch time, or -1 for unrestricted departures.
-		int64_t slot_ready; ///< Expected readiness at the dispatch order, before waiting for the slot.
-		int64_t travel_time_cum = 0; ///< Cumulative scheduled/measured travel ticks (excluding wait time).
-		uint32_t untimed_travel_steps = 0; ///< Steps without explicit timetabled travel time.
-		uint32_t unmeasured_travel_steps = 0; ///< Steps without any recorded travel time.
-	};
+	using Call = PassengerForecastCall;
 	struct Service {
 		VehicleID train;
 		std::vector<Call> calls;
@@ -215,10 +199,7 @@ class PassengerServices {
 	/** Single-ride connections enumerated by the full search for one origin.
 	 * An interchange probe only asks whether a first leg exists, which the
 	 * full search has already answered for every station it reached. */
-	struct OneRide {
-		std::vector<Connection> legs; ///< Best one-ride connection per station.
-		std::map<StationID, Connection> resolved;
-	};
+	using OneRide = robin_hood::unordered_flat_map<StationID, Connection>;
 	mutable std::map<StationID, OneRide> one_ride;
 	/** Seat revision each connection cache was validated against. */
 	mutable std::map<std::pair<StationID, bool>, uint64_t> connection_revision;
@@ -269,7 +250,7 @@ struct PassengerBoarding {
 	std::map<StationID, PassengerTicket> interchange_tickets;
 	std::map<StationID, PassengerTicket> prepaid_tickets;
 	/** For each passenger origin, the first rail leg on an unrestricted flow path to each destination. */
-	std::map<StationID, std::map<StationID, StationID>> interchange_by_origin;
+	std::map<StationID, robin_hood::unordered_flat_map<StationID, StationID>> interchange_by_origin;
 	std::vector<StationID> onward_hops;
 	struct LaterStop { StationID station; uint offset; bool deliver; };
 	std::map<std::tuple<VehicleID, VehicleOrderID, StationID>, std::vector<LaterStop>> later_stops;
@@ -284,6 +265,9 @@ struct PassengerBoarding {
 	PassengerTicket extended_ticket;
 	const PassengerTicket &FallbackTicket(StationID stop, StationID destination);
 	robin_hood::unordered_flat_map<uint64_t, bool> valid_rides;
+	/** Only set while loading consecutive coaches with the same next stops.
+	 * The vehicle loading loop owns and invalidates this position. */
+	std::optional<StationCargoList::Iterator> *load_cursor = nullptr;
 	/** One boarding pass may inspect the same packet for several coaches. Skip
 	 * the repeat while the ticket and the seat inventory are unchanged. */
 	robin_hood::unordered_flat_map<uint64_t, uint64_t> checked_noop;

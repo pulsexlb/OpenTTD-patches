@@ -1262,7 +1262,76 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Train relocation - crossing a tile durin
 	CHECK(random.Check());
 }
 
-TEST_CASE_METHOD(TrainDecoupleFixture, "Train movement - a middle vehicle moves within a rail tile in either direction")
+TEST_CASE_METHOD(TrainDecoupleFixture, "Train movement - short flipped sprites keep their facing and pixel anchor")
+{
+	Train *part = MakeTrain();
+	part->gcache.cached_veh_length = 5;
+	part->flags.Set(VehicleRailFlag::Flipped);
+	const bool custom = GENERATE(false, true);
+	engine->info.misc_flags.Set(EngineMiscFlag::RailFlips, custom);
+
+	part->direction = Direction::SW;
+	part->UpdateDeltaXY();
+	CHECK(part->bounds.extent.x == 5);
+	CHECK(part->bounds.origin.x == (custom ? -3 : -2));
+	CHECK(part->bounds.offset.x == 1);
+
+	part->direction = Direction::NW;
+	part->UpdateDeltaXY();
+	CHECK(part->bounds.extent.y == 5);
+	CHECK(part->bounds.origin.y == (custom ? -2 : -3));
+	CHECK(part->bounds.offset.y == -2);
+
+	part->direction = Direction::W;
+	part->UpdateDeltaXY();
+	CHECK(part->bounds.extent.x == 3);
+	CHECK(part->bounds.extent.y == 3);
+	CHECK(part->bounds.offset.x == (custom ? 1 : 2));
+	CHECK(part->bounds.offset.y == (custom ? -1 : -2));
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Train movement - a middle part only follows reachable rail and leaves reservations intact")
+{
+	AllocateMap(64, 64);
+	ResetVehicleHash();
+	auto cleanup = scope_guard([]() { _vehicle_pool.CleanPool(); ResetVehicleHash(); DeallocateMap(); });
+	Train *head = MakeTrain(), *part = MakeTrain(), *tail = MakeTrain();
+	head->SetFrontEngine();
+	head->SetNext(part);
+	part->SetNext(tail);
+	const bool backwards = GENERATE(false, true);
+	const bool connected = GENERATE(false, true);
+	const TileIndex from = TileXY(10, 10), to = TileXY(11, 10);
+	for (Train *u : {head, part, tail}) {
+		u->owner = CompanyID{0};
+		u->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+		u->SetMovingDirection(Direction::SW);
+		u->track = TRACK_BIT_X;
+	}
+	MakeRailNormal(from, head->owner, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(to, head->owner, connected ? TRACK_BIT_CROSS : TRACK_BIT_Y, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(from, TRACK_X));
+	Train *ahead = part->GetMovingPrev();
+	ahead->tile = to;
+	ahead->x_pos = 11 * TILE_SIZE + 7;
+	ahead->y_pos = 10 * TILE_SIZE + 8;
+	part->tile = from;
+	part->x_pos = 11 * TILE_SIZE - 1;
+	part->y_pos = ahead->y_pos;
+	part->reverse_distance = 4;
+	part->UpdatePosition();
+	REQUIRE(TrainController(part, part->GetMovingNext(), false));
+	CHECK(part->tile == (connected ? to : from));
+	CHECK(part->x_pos == 11 * TILE_SIZE - (connected ? 0 : 1));
+	CHECK(part->y_pos == ahead->y_pos);
+	CHECK(part->track == TRACK_BIT_X);
+	CHECK(part->GetMovingDirection() == Direction::SW);
+	CHECK(part->reverse_distance == (connected ? 3 : 4));
+	CHECK(HasReservedTracks(from, TRACK_BIT_X));
+	CHECK(ValidateVehicleTileHash(part));
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Train movement - middle and trailing vehicles move within a rail tile in either direction")
 {
 	AllocateMap(64, 64);
 	ResetVehicleHash();
@@ -1279,6 +1348,7 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Train movement - a middle vehicle moves 
 		u->direction = TrackdirToDirection(td);
 		u->track = TrackToTrackBits(TrackdirToTrack(td));
 	}
+	if (GENERATE(false, true)) part = front->GetMovingBack();
 	/* Start four pixels into the track, away from both ends even on a curve. */
 	GetNewVehiclePosResult entry{};
 	VehicleEnterTileCoordinates(entry, ReverseDiagDir(TrackdirToExitdir(ReverseTrackdir(td))), TrackdirToTrack(td));
@@ -7109,6 +7179,29 @@ protected:
 		UpdateVehicleTileHash(train, false);
 	}
 };
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Train movement - a follower brakes on the platform when its predecessor has passed the end")
+{
+	const bool overhang = GENERATE(false, true);
+	Train *part = MakeTrain();
+	moving->SetNext(part);
+	moving->current_order.MakeGoToStation(station->index);
+	moving->current_order.SetStopLocation(OrderStopLocation::FarEnd);
+	moving->gcache.cached_total_length = 2 * VEHICLE_LENGTH;
+	moving->cur_speed = 20;
+	moving->flags.Set(VehicleRailFlag::BeyondPlatformEnd, overhang);
+	Place(moving, 13);
+	Place(part, 12);
+	part->direction = Direction::SW;
+	part->owner = moving->owner;
+	/* After this step the part is one pixel short of the stop at offset 12. */
+	part->x_pos = 12 * TILE_SIZE + 10;
+	REQUIRE(TrainController(part, nullptr, false));
+	CHECK(part->x_pos == 12 * TILE_SIZE + 11);
+	CHECK(moving->vehstatus.Test(VehState::TrainSlowing) == overhang);
+	CHECK(moving->cur_speed == (overhang ? 5 : 20));
+	CHECK(ValidateVehicleTileHash(part));
+}
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - waiting maintains existing reservations and restores missing ones")
 {

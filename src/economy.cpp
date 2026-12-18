@@ -2219,6 +2219,9 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 
 	uint artic_part = 0; // Articulated part we are currently trying to load. (not counting parts without capacity)
 	bool suppress_artic_load = false;
+	/* All coaches use the same passenger queue and next stops. An unload
+	 * (including returned reservations) or a refit can change that queue. */
+	std::optional<StationCargoList::Iterator> passenger_cursor;
 	Vehicle *moving_front = front->GetMovingFront();
 	for (Vehicle *v = moving_front; v != nullptr; v = v->GetMovingNext()) {
 		if (pull_through_mode && Train::From(v)->flags.Test(VehicleRailFlag::BeyondPlatformEnd)) {
@@ -2281,6 +2284,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 		}
 
 		if (v->vehicle_flags.Test(VehicleFlag::CargoUnloading) && (GetUnloadType(v) != OrderUnloadType::NoUnload)) {
+			passenger_cursor.reset();
 			uint cargo_count = v->cargo.UnloadCount();
 			uint amount_unloaded = _settings_game.order.gradual_loading ? std::min(cargo_count, GetLoadAmount(v)) : cargo_count;
 			bool remaining = false; // Are there cargo entities in this vehicle that can still be unloaded here?
@@ -2358,6 +2362,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 				suppress_artic_load = true;
 				continue;
 			}
+			passenger_cursor.reset();
 			HandleStationRefit(v, v_start, consist_capleft, st, next_station, front->current_order.GetRefitCargo(), false, boarding);
 			ge = &st->goods[v->cargo_type];
 			ged = &ge->CreateData();
@@ -2409,6 +2414,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 				if (v->cargo.StoredCount() == 0) TriggerVehicleRandomisation(v, VehicleRandomTrigger::NewCargo);
 				if (_settings_game.order.gradual_loading) cap_left = std::min(cap_left, GetLoadAmount(v));
 
+				AutoRestoreBackup cursor(boarding->load_cursor, front->type == VehicleType::Train ? &passenger_cursor : nullptr);
 				uint loaded = ged->cargo.Load(cap_left, &v->cargo, next_station.Get(v->cargo_type), v->GetCargoTile(), v, boarding);
 				if (v->cargo.ActionCount(VehicleCargoList::MoveToAction::Load) > 0) {
 					/* Remember if there are reservations left so that we don't stop
@@ -2631,7 +2637,7 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
 }
 
 /**
- * Drop the loading-queue entries which cannot describe a vehicle loading here.
+ * Advance loading timers while dropping entries that no longer load here.
  *
  * An entry refers to its vehicle by pointer and to the station through the
  * vehicle's last_station_visited at the time PrepareUnload() registered it.
@@ -2649,10 +2655,12 @@ static void LoadUnloadVehicle(Vehicle *front, PassengerBoarding *boarding)
  * own; the vehicle is the authority on whether it is loading, and dropping a
  * stranded entry simply stops the station from processing a vehicle it has no
  * business processing.
- * @param st The station whose loading list to clean up.
+ * @param st The station whose loading list to process.
+ * @return Last vehicle due for loading this tick, or nullptr if none is due.
  */
-static void DropStrandedLoadingVehicles(Station *st)
+static Vehicle *AdvanceStationLoading(Station *st)
 {
+	Vehicle *last_loading = nullptr;
 	auto &vehicles = st->loading_vehicles;
 	for (auto it = vehicles.begin(); it != vehicles.end(); ) {
 		Vehicle *v = *it;
@@ -2673,6 +2681,10 @@ static void DropStrandedLoadingVehicles(Station *st)
 				!v->current_order.IsAnyLoadingType();
 
 		if (!stranded) {
+			if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) {
+				assert(v->load_unload_ticks != 0);
+				if (--v->load_unload_ticks == 0) last_loading = v;
+			}
 			++it;
 			continue;
 		}
@@ -2681,6 +2693,7 @@ static void DropStrandedLoadingVehicles(Station *st)
 				st->index, index, v->name.c_str());
 		it = vehicles.erase(it);
 	}
+	return last_loading;
 }
 
 /**
@@ -2702,19 +2715,7 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 	/* No vehicle is here... */
 	if (st->loading_vehicles.empty()) return;
 
-	DropStrandedLoadingVehicles(st);
-	if (st->loading_vehicles.empty()) return;
-
-	Vehicle *last_loading = nullptr;
-
-	/* Check if anything will be loaded at all. Otherwise we don't need to reserve either. */
-	for (Vehicle *v : st->loading_vehicles) {
-		if (v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || v->current_order.IsType(OT_LOADING_ADVANCE)) continue;
-
-		assert(v->load_unload_ticks != 0);
-		if (--v->load_unload_ticks == 0) last_loading = v;
-	}
-
+	Vehicle *last_loading = AdvanceStationLoading(st);
 	/* We only need to reserve and load/unload up to the last loading vehicle.
 	 * Anything else will be forgotten anyway after returning from this function.
 	 *
