@@ -1856,9 +1856,8 @@ void CallVehicleTicks()
 			v = front;
 			if (!record_parts && _tick_caches_valid) {
 				while (const Train *part = *hint++) {
-					PrefetchTrainField(&part->tile);
+					/* The next link, tick counter, engine bit and cargo ageing fields are adjacent. */
 					PrefetchTrainField(&part->tick_counter);
-					PrefetchTrainField(&part->vcache.cached_cargo_age_period);
 				}
 			}
 
@@ -3273,10 +3272,15 @@ void Vehicle::UpdateViewport(bool dirty)
 	/* Skip updating sprites on dedicated servers without screen */
 	if (IsHeadless()) return;
 
-	Rect new_coord = ConvertRect<Rect16, Rect>(this->sprite_seq_bounds);
-
 	/* z-bounds are not used. */
 	Point pt = RemapCoords(this->x_pos + this->bounds.origin.x + this->bounds.offset.x, this->y_pos + this->bounds.origin.y + this->bounds.offset.y, this->z_pos);
+	this->UpdateViewportAt(pt, dirty);
+}
+
+/** Reuse the projected sprite origin when the visibility check already computed it. */
+void Vehicle::UpdateViewportAt(Point pt, bool dirty)
+{
+	Rect new_coord = ConvertRect<Rect16, Rect>(this->sprite_seq_bounds);
 	new_coord.left   += pt.x;
 	new_coord.top    += pt.y;
 	new_coord.right  += pt.x + 2 * ZOOM_BASE;

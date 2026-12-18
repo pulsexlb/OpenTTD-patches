@@ -227,12 +227,16 @@ struct TrainCache {
 struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	TrackBits track{}; ///< On which track the train currently is.
 	VehicleRailFlags flags{};
+	std::unique_ptr<TrainReservationLookAhead> lookahead{};
+	uint16_t reverse_distance = 0;
+	uint16_t speed_restriction = 0;
+	uint16_t signal_speed_restriction = 0;
+	uint16_t crash_anim_pos = 0; ///< Crash animation counter, also used for realistic braking train brake overheating
 	TrainCache tcache{};
 
 	/** Link between the two ends of a multiheaded engine. */
 	Train *other_multiheaded_part = nullptr;
 
-	std::unique_ptr<TrainReservationLookAhead> lookahead{};
 	std::vector<uint32_t> early_route; ///< Saved native multi-outlet route decision; never a PBS reservation.
 	uint16_t early_route_area = UINT16_MAX; ///< Active detector context survives plan invalidation until actual tail-clear/cancellation.
 
@@ -267,7 +271,6 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	/** Ticks waiting in front of a signal, ticks being stuck or a counter for forced proceeding through signals. */
 	uint16_t wait_counter = 0;
 
-	uint16_t reverse_distance = 0;
 	TileIndex fare_origin = INVALID_TILE, fare_last_tile = INVALID_TILE;
 	uint32_t fare_tiles = 0; ///< Distance since the last scheduled station or waypoint.
 	uint16_t tunnel_bridge_signal_num = 0;
@@ -280,9 +283,6 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	 * 0 = not a decoupled part, 1 = first part (stays at the station), 2 = second part (the decoupled tail).
 	 */
 	uint8_t decouple_part = 0;
-	uint16_t speed_restriction = 0;
-	uint16_t signal_speed_restriction = 0;
-	uint16_t crash_anim_pos = 0; ///< Crash animation counter, also used for realistic braking train brake overheating
 
 	/** Create new Train object. @copydoc GroundVehicle::GroundVehicle */
 	Train(VehicleID index) : GroundVehicleBase(index) {}
