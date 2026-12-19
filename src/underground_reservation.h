@@ -272,6 +272,7 @@ public:
 		std::vector<TileIndex> earlier_exits{};
 		std::vector<TileIndex> announced_entries{};
 		std::vector<SavedShare> shared{};
+		bool suffix_discarded = false;
 	};
 
 	const auto &Claims() const { return this->claims; }
@@ -393,6 +394,9 @@ public:
 			if (!std::ranges::all_of(record.route, [](const auto &step) { return IsValidTrackdir(step.direction); })) return false;
 			Claim claim{std::move(record.route), record.first, record.end, record.joined_exit,
 					std::move(record.earlier_exits), std::move(record.announced_entries)};
+			/* A dropped tail must stay pending across a save or a join. */
+			if (record.suffix_discarded && (claim.end != claim.route.size() || claim.end == 0)) return false;
+			claim.suffix_discarded = record.suffix_discarded;
 			std::set<VehicleID> peers;
 			for (const auto &share : record.shared) {
 				if (share.step < claim.first || share.step >= claim.end || share.peer == record.owner || share.peer == VehicleID::Invalid() ||

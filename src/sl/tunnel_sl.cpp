@@ -203,6 +203,7 @@ struct SavedUndergroundPath {
 	std::vector<uint32_t> shared_steps;
 	std::vector<uint32_t> shared_peers;
 	std::vector<uint8_t> shared_contact_stops;
+	uint8_t suffix_discarded = 0;
 };
 static const NamedSaveLoad _underground_path_desc[] = {
 	NSL("announced_entries", SLE_CONDVARVEC_X(SavedUndergroundPath, announced_entries, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 17))),
@@ -217,6 +218,7 @@ static const NamedSaveLoad _underground_path_desc[] = {
 	NSL("shared_steps", SLE_CONDVARVEC_X(SavedUndergroundPath, shared_steps, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 22))),
 	NSL("shared_peers", SLE_CONDVARVEC_X(SavedUndergroundPath, shared_peers, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 22))),
 	NSL("shared_contact_stops", SLE_CONDVARVEC_X(SavedUndergroundPath, shared_contact_stops, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 22))),
+	NSL("suffix_discarded", SLE_CONDVAR_X(SavedUndergroundPath, suffix_discarded, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 24))),
 };
 
 /** The geometry and vehicles need not precede this chunk in the file. */
@@ -232,6 +234,7 @@ static void Save_UGRS()
 		record.joined_exit = claim.joined_exit;
 		record.earlier_exits = claim.earlier_exits;
 		record.announced_entries = claim.announced_entries;
+		record.suffix_discarded = claim.suffix_discarded ? 1 : 0;
 		record.levels.push_back(claim.route.front().entry_level);
 		for (const auto &piece : claim.route) {
 			record.tiles.push_back(piece.tile);
@@ -286,6 +289,8 @@ static void Load_UGRS()
 			if (record.shared_contact_stops[i] > 1) SlErrorCorrupt("Invalid underground contact flag");
 			path.shared.push_back({record.shared_steps[i], VehicleID(record.shared_peers[i]), record.shared_contact_stops[i] != 0});
 		}
+		if (record.suffix_discarded > 1) SlErrorCorrupt("Invalid underground suffix flag");
+		path.suffix_discarded = record.suffix_discarded != 0;
 		paths.push_back(std::move(path));
 	}
 	_loaded_underground_paths = std::move(paths);

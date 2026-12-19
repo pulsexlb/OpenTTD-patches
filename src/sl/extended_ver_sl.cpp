@@ -293,7 +293,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_AIRCRAFT_ROLLING_RESERVATION,     XSCF_NULL,                9,   9, "aircraft_rolling_reservation",     nullptr, nullptr, nullptr          },
 	{ XSLFI_EXTERNAL_CONNECTIONS, XSCF_NULL, 19, 19, "external_connections", nullptr, nullptr, "EXCT,EXBR" },
 	{ XSLFI_AIRCRAFT_LANDING_BRAKE, XSCF_NULL, 1, 1, "aircraft_landing_brake", nullptr, nullptr, nullptr },
-	{ XSLFI_UNDERGROUND_RAIL, XSCF_NULL, 12, 23, "underground_rail", nullptr, nullptr, nullptr },
+	{ XSLFI_UNDERGROUND_RAIL, XSCF_NULL, 12, 24, "underground_rail", nullptr, nullptr, nullptr },
 	{ XSLFI_RAIL_TUNNEL_MIGRATION_STARTED, XSCF_IGNORABLE_UNKNOWN, 2, 2, "rail_tunnel_migration_started", nullptr, nullptr, "UTMR" },
 	{ XSLFI_BRIDGE_PLATFORMS, XSCF_NULL, 7, 7, "bridge_platforms", nullptr, nullptr, nullptr },
 					{ XSLFI_PASSENGER_DESTINATIONS, XSCF_NULL, 22, 22, "passenger_destinations", nullptr, nullptr, nullptr },
@@ -427,6 +427,11 @@ void SlXvSetCurrentState()
 	}
 	if (_underground_reservations.HasSharedPieces()) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 22;
 	if (std::ranges::any_of(_buried_tracks, [](const auto &item) { return item.second.depot != UINT16_MAX; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 23;
+	}
+	/* Older readers drop the pending replan of a discarded suffix. */
+	if (_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] == 24 &&
+			std::ranges::none_of(_underground_reservations.Claims(), [](const auto &item) { return item.second.suffix_discarded; })) {
 		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 23;
 	}
 	if (std::ranges::any_of(_buried_roads, [](const auto &item) { return item.second.one_way.Any(); })) {
