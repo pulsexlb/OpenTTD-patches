@@ -541,6 +541,7 @@ void Train::ConsistChanged(ConsistChangeFlags allowed_changes)
 	if (allowed_changes.Test(ConsistChangeFlag::RecoverLegacyEmptyCapacity)) RecoverLegacyEmptyArticulatedCapacity(this);
 
 	Vehicle *last_vis_effect = this;
+	bool capacity_changed = false;
 	for (Train *u = this; u != nullptr; u = u->Next()) {
 		const Engine *e_u = u->GetEngine();
 		const RailVehicleInfo &rvi_u = e_u->VehInfo<RailVehicleInfo>();
@@ -595,6 +596,7 @@ void Train::ConsistChanged(ConsistChangeFlags allowed_changes)
 			if (!allowed_changes.Test(ConsistChangeFlag::CheckOnly)) {
 				if (u->cargo.TotalCount() > new_cap) u->cargo.Truncate(u->cargo.TotalCount() - new_cap);
 				u->refit_cap = std::min(new_cap, u->refit_cap);
+				if (u->cargo_cap != new_cap) capacity_changed = true;
 				u->cargo_cap = new_cap;
 			}
 		} else {
@@ -661,6 +663,12 @@ void Train::ConsistChanged(ConsistChangeFlags allowed_changes)
 
 	/* recalculate cached weights and power too (we do this *after* the rest, so it is known which wagons are powered and need extra weight added) */
 	this->CargoChanged();
+
+	if (capacity_changed) {
+		/* Runtime consist surgery changed passenger capacity without a command clear. */
+		if (this->Primary() != nullptr) PassengerSeatInventory::InvalidateVehicle(this->Primary()->index);
+		PassengerSeatInventory::InvalidateVehicle(this->index);
+	}
 
 	this->UpdateAcceleration();
 	if (this->IsFrontEngine()) {
@@ -4406,9 +4414,14 @@ static void NormaliseTrainHead(Train *head, ConsistChangeFlags allowed_changes)
 	 * resolution, valid carrier), then re-key the vehicle windows of the chain to the primary it
 	 * ends up with, so that a couple, a decouple or a depot rebuild keeps the window the player
 	 * is looking at. */
+	std::vector<VehicleID> previous_ids;
 	{
 		std::vector<Train *> members;
-		for (Train *u = head; u != nullptr; u = u->Next()) members.push_back(u);
+		for (Train *u = head; u != nullptr; u = u->Next()) {
+			members.push_back(u);
+			previous_ids.push_back(u->index);
+			if (u->Primary() != nullptr) previous_ids.push_back(u->Primary()->index);
+		}
 
 		BindTrainPrimary(head, head->Primary());
 		Train *new_prim = head->Primary();
@@ -4422,6 +4435,9 @@ static void NormaliseTrainHead(Train *head, ConsistChangeFlags allowed_changes)
 	/* Tell the 'world' the train changed. Physical caches are always recomputed
 	 * on the chain head, even when 'head' is the primary vehicle mid-chain. */
 	head->First()->ConsistChanged(allowed_changes);
+	/* A consist change can alter passenger capacities and the primary identity. */
+	PassengerSeatInventory::InvalidateVehicle(head->Primary()->index);
+	for (VehicleID id : previous_ids) PassengerSeatInventory::InvalidateVehicle(id);
 	UpdateTrainGroupID(head->Primary());
 	head->flags.Set(VehicleRailFlag::ConsistSpeedReduction);
 
@@ -5203,6 +5219,8 @@ static void ReverseTrainNoSwapVehicles(Train *v)
 	/* CCF_COUPLE (not CCF_ARRANGE): ARRANGE includes DepotDirection which
 	 * would overwrite the per-vehicle directions we just reversed. */
 	new_first->ConsistChanged(CCF_COUPLE);
+	PassengerSeatInventory::InvalidateVehicle(primary->index);
+	PassengerSeatInventory::InvalidateVehicle(new_first->Primary()->index);
 
 	/* The front vehicle changes when flipping; invalidate the tick caches or the new front will not be ticked. */
 	InvalidateVehicleTickCaches();
@@ -9443,6 +9461,12 @@ static bool TryTrainDecouple(Train *v, Train *u, const std::function<bool()> &co
 		/* Restore the train we had. */
 		RestoreTrainBackup(original_src);
 		v->ConsistChanged(CCF_ARRANGE_STATION);
+		if (v->Primary() != nullptr) PassengerSeatInventory::InvalidateVehicle(v->Primary()->index);
+		PassengerSeatInventory::InvalidateVehicle(v->index);
+		if (u != nullptr) {
+			if (u->Primary() != nullptr) PassengerSeatInventory::InvalidateVehicle(u->Primary()->index);
+			PassengerSeatInventory::InvalidateVehicle(u->index);
+		}
 		return false;
 	}
 	/* This caller intentionally keeps a successful split for DecoupleTrain. */
@@ -9715,6 +9739,8 @@ static uint8_t SplitOrders(Train *v, Train *u, uint8_t &load_trains, std::unique
 		default: NOT_REACHED();
 	}
 	ProcessOrders(v);
+	/* Runtime split/replacement created, replaced or freed order lists; no player command cleared the caches. */
+	PassengerServices::ClearTickTimetable(false);
 	return reset_lateness;
 }
 
@@ -11133,6 +11159,8 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 				contact != nullptr ? contact->index : u->index, u->unitnumber, u->owner, u->index);
 	}
 	DeleteVehicleOrders(u);
+	/* Coupling frees the absorbed consist's order list and its schedule may be replaced. */
+	PassengerServices::ClearTickTimetable(false);
 	u->ReleaseUnitNumber();
 	GroupStatistics::CountVehicle(u, -1);
 
@@ -11273,6 +11301,10 @@ static bool TryTrainCouple(Train *v, Train *u, const std::function<bool()> &comm
 
 		v->ConsistChanged(CCF_ARRANGE_STATION);
 		u->ConsistChanged(CCF_ARRANGE_STATION);
+		if (v->Primary() != nullptr) PassengerSeatInventory::InvalidateVehicle(v->Primary()->index);
+		PassengerSeatInventory::InvalidateVehicle(v->index);
+		if (u->Primary() != nullptr) PassengerSeatInventory::InvalidateVehicle(u->Primary()->index);
+		PassengerSeatInventory::InvalidateVehicle(u->index);
 		return false;
 	}
 
@@ -15170,6 +15202,7 @@ void Train::ClearReferencesToRemovedPart(Train *head, const Train *removed)
 static void DeleteLastWagon(Train *v)
 {
 	Train *first = v->First();
+	const VehicleID old_primary = first->Primary() != nullptr ? first->Primary()->index : first->index;
 
 	/* Go to the last wagon and delete the link pointing there
 	 * new_last is then the one-before-last wagon, and v the last
@@ -15189,6 +15222,8 @@ static void DeleteLastWagon(Train *v)
 		/* Recalculate cached train properties while a valid logical carrier is
 		 * still part of the remaining wreckage. */
 		if (!deleting_primary && first->Primary()->IsPrimaryVehicle()) first->ConsistChanged(CCF_ARRANGE);
+		PassengerSeatInventory::InvalidateVehicle(first->index);
+		if (first->Primary() != nullptr) PassengerSeatInventory::InvalidateVehicle(first->Primary()->index);
 		/* Update the depot window in case a part of the consist is in a depot.
 		 * If v == first, then it is updated in PreDestructor(). */
 
@@ -15200,6 +15235,9 @@ static void DeleteLastWagon(Train *v)
 		}
 		v->last_station_visited = first->last_station_visited; // for PreDestructor
 	}
+
+	PassengerSeatInventory::InvalidateVehicle(old_primary);
+	PassengerSeatInventory::InvalidateVehicle(v->index);
 
 	/* 'v' shouldn't be accessed after it has been deleted */
 	const TrackBits orig_trackbits = v->track;

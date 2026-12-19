@@ -43,10 +43,69 @@ struct PlanCache {
 	std::map<OrderListID, PassengerForecastExecutedPlan> executed;
 	std::map<OrderListID, size_t> indices;
 	std::set<OrderListID> visited;
+	/** Reverse Execute references: every cached root plan or executed copy that reads its timings. */
+	std::map<OrderListID, std::set<OrderListID>> referrers;
 };
 PlanCache _plan_cache;
 PlanCache _gui_plan_cache;
 std::atomic<uint64_t> _structure_version{1};
+
+/** Drop every cached root plan and executed-plan copy that depends on one order list. */
+void InvalidatePlanCacheForList(PlanCache &cache, OrderListID id)
+{
+	if (id == OrderListID::Invalid()) return;
+	const auto referred = cache.referrers.find(id);
+	if (cache.indices.find(id) == cache.indices.end() && !cache.executed.contains(id) && referred == cache.referrers.end()) return;
+
+	/* Editing a list also changes every executed schedule whose forecast includes it,
+	 * and every root plan that reaches any affected schedule through Execute steps. */
+	std::set<OrderListID> affected{id};
+	std::vector<OrderListID> pending{id};
+	for (size_t i = 0; i < pending.size(); ++i) {
+		const auto it = cache.referrers.find(pending[i]);
+		if (it == cache.referrers.end()) continue;
+		for (OrderListID referrer : it->second) {
+			if (affected.insert(referrer).second) pending.push_back(referrer);
+		}
+	}
+
+	auto drop_referrer = [&](OrderListID source, const std::vector<PassengerForecastStep> &steps) {
+		for (const PassengerForecastStep &step : steps) {
+			if (step.action != Action::Execute) continue;
+			const auto it = cache.referrers.find(step.execute_plan);
+			if (it == cache.referrers.end()) continue;
+			it->second.erase(source);
+			if (it->second.empty()) cache.referrers.erase(it);
+		}
+	};
+
+	for (OrderListID key : affected) {
+		const auto it = cache.executed.find(key);
+		if (it != cache.executed.end()) {
+			drop_referrer(key, it->second.orders);
+			cache.executed.erase(it);
+		}
+		cache.visited.erase(key);
+	}
+
+	bool removed = false;
+	auto &plans = cache.plans;
+	for (auto it = plans.begin(); it != plans.end();) {
+		if (affected.contains(it->id)) {
+			drop_referrer(it->id, it->orders);
+			it = plans.erase(it);
+			removed = true;
+		} else {
+			++it;
+		}
+	}
+	for (OrderListID key : affected) cache.referrers.erase(key);
+	if (removed) {
+		/* Removing entries from the vector shifts every following plan index. */
+		cache.indices.clear();
+		for (size_t i = 0; i < plans.size(); ++i) cache.indices.emplace(plans[i].id, i);
+	}
+}
 
 } // namespace
 
@@ -67,12 +126,35 @@ void InvalidatePassengerForecastPlans()
 	_plan_cache.executed.clear();
 	_plan_cache.indices.clear();
 	_plan_cache.visited.clear();
+	_plan_cache.referrers.clear();
 	_gui_plan_cache.version = UINT64_MAX;
 	_gui_plan_cache.plans.clear();
 	_gui_plan_cache.executed.clear();
 	_gui_plan_cache.indices.clear();
 	_gui_plan_cache.visited.clear();
+	_gui_plan_cache.referrers.clear();
 	BumpPassengerStructureVersion();
+}
+
+/** Drop only the cached plans that read this order list's timings. */
+void InvalidatePassengerForecastPlan(OrderListID schedule)
+{
+	if (schedule == OrderListID::Invalid()) return;
+	InvalidatePlanCacheForList(_plan_cache, schedule);
+	InvalidatePlanCacheForList(_gui_plan_cache, schedule);
+}
+
+bool IsPassengerForecastPlanCached(OrderListID schedule, bool isolated)
+{
+	const PlanCache &cache = isolated ? _gui_plan_cache : _plan_cache;
+	const auto it = cache.indices.find(schedule);
+	return it != cache.indices.end() && it->second < cache.plans.size() && cache.plans[it->second].id == schedule;
+}
+
+bool IsPassengerForecastExecutedPlanCached(OrderListID schedule, bool isolated)
+{
+	const PlanCache &cache = isolated ? _gui_plan_cache : _plan_cache;
+	return cache.executed.contains(schedule);
 }
 
 namespace {
@@ -481,6 +563,7 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 		cache.executed.clear();
 		cache.indices.clear();
 		cache.visited.clear();
+		cache.referrers.clear();
 	}
 	size_t plan_index;
 	if (const auto found = cache.indices.find(vehicle.orders->index); found != cache.indices.end()) {
@@ -493,6 +576,9 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 		plan.orders.reserve(vehicle.GetNumOrders());
 		for (const Order *order : vehicle.Orders()) {
 			plan.orders.push_back(CapturePassengerForecastStep(*order, cargo, ticks_per_minute, depot_stops_train));
+		}
+		for (const PassengerForecastStep &step : plan.orders) {
+			if (step.action == Action::Execute) cache.referrers[step.execute_plan].insert(plan.id);
 		}
 
 		/* Copy referenced schedules once, including nested references. */
@@ -510,6 +596,9 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 			copy.orders.reserve(list->GetNumOrders());
 			for (const Order *order : list->Orders()) {
 				copy.orders.push_back(CapturePassengerForecastStep(*order, cargo, ticks_per_minute, depot_stops_train));
+			}
+			for (const PassengerForecastStep &step : copy.orders) {
+				if (step.action == Action::Execute) cache.referrers[step.execute_plan].insert(list->index);
 			}
 			collect(copy.orders);
 			cache.executed.emplace(list->index, std::move(copy));

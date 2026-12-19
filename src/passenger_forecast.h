@@ -128,6 +128,14 @@ std::optional<PassengerForecast> ForecastPassengerVehicle(const Vehicle &vehicle
 /** Call after editing orders/timetables so the per-tick plan cache cannot sell stale numbers. */
 void InvalidatePassengerForecastPlans();
 
+/** Drop only the cached plans (and executed-schedule copies) that reference this order list's timings. */
+void InvalidatePassengerForecastPlan(OrderListID schedule);
+
+/** Whether the cached plan holds a root entry for this order list. */
+bool IsPassengerForecastPlanCached(OrderListID schedule, bool isolated = false);
+/** Whether the cached plan holds an executed-schedule copy for this order list. */
+bool IsPassengerForecastExecutedPlanCached(OrderListID schedule, bool isolated = false);
+
 /** Bumped whenever an order plan changes. Structural caches key their contents
  * on it so they can outlive a single tick. */
 uint64_t PassengerStructureVersion();

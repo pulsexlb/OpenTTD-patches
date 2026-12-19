@@ -224,6 +224,10 @@ public:
 	explicit PassengerServices(PassengerSeatInventory *inventory = nullptr, bool isolated = false);
 	PassengerServices(PassengerSeatInventory &inventory, const PassengerServices &forecast) : inventory(&inventory), timetable(forecast.timetable), isolated(forecast.isolated) {}
 	static void ClearTickTimetable(bool clear_misses = true); ///< Drop the per-tick forecast snapshot after an order/timetable edit.
+	/** Drop the cached plans and route lengths that read one order list's measured timings. */
+	static void InvalidateOrderListTimings(OrderListID schedule);
+	static bool IsRouteDistanceCached(OrderListID schedule, bool isolated = false);
+	static void PrimeRouteDistancesForTest(OrderListID schedule, bool isolated = false);
 	/** Drop every cached route and forecast after the order/destination topology changed. */
 	static void InvalidateStructure();
 	static std::optional<int64_t> DepartureDelay(const Vehicle *train, StationID station, VehicleOrderID order, uint8_t visit);

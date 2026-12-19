@@ -100,6 +100,13 @@ static void ChangeTimetable(Vehicle *v, VehicleOrderID order_number, uint32_t va
 	 * entirely. Travel times are unaffected: they live in flags bit 7. */
 	if (mtf == MTF_WAIT_TIME && order->IsType(OT_GOTO_COUPLE)) return;
 
+	const OrderListID order_list = v->orders->index;
+	const TimetableTicks old_wait_time = order->GetWaitTime();
+	const bool old_wait_timetabled = order->IsWaitTimetabled();
+	const TimetableTicks old_travel_time = order->GetTravelTime();
+	const bool old_travel_timetabled = order->IsTravelTimetabled();
+	const int old_dispatch_index = order->GetDispatchScheduleIndex();
+
 	int total_delta = 0;
 	int timetable_delta = 0;
 
@@ -166,6 +173,11 @@ static void ChangeTimetable(Vehicle *v, VehicleOrderID order_number, uint32_t va
 	v->orders->UpdateTotalDuration(total_delta);
 	v->orders->UpdateTimetableDuration(timetable_delta);
 
+	const bool timings_changed = order->GetWaitTime() != old_wait_time || order->IsWaitTimetabled() != old_wait_timetabled ||
+			order->GetTravelTime() != old_travel_time || order->IsTravelTimetabled() != old_travel_timetabled ||
+			order->GetDispatchScheduleIndex() != old_dispatch_index;
+	if (timings_changed) PassengerServices::InvalidateOrderListTimings(order_list);
+
 	SetTimetableWindowsDirty(v, (mtf == MTF_ASSIGN_SCHEDULE) ? STWDF_SCHEDULED_DISPATCH : STWDF_NONE);
 
 	for (v = v->FirstShared(); v != nullptr; v = v->NextShared()) {
@@ -226,6 +238,12 @@ static void ChangeTimetableOnOrderList(OrderList *ol, VehicleOrderID order_numbe
 	 * entirely. Travel times are unaffected: they live in flags bit 7. */
 	if (mtf == MTF_WAIT_TIME && order->IsType(OT_GOTO_COUPLE)) return;
 
+	const TimetableTicks old_wait_time = order->GetWaitTime();
+	const bool old_wait_timetabled = order->IsWaitTimetabled();
+	const TimetableTicks old_travel_time = order->GetTravelTime();
+	const bool old_travel_timetabled = order->IsTravelTimetabled();
+	const int old_dispatch_index = order->GetDispatchScheduleIndex();
+
 	int total_delta = 0;
 	int timetable_delta = 0;
 
@@ -284,6 +302,11 @@ static void ChangeTimetableOnOrderList(OrderList *ol, VehicleOrderID order_numbe
 	}
 	ol->UpdateTotalDuration(total_delta);
 	ol->UpdateTimetableDuration(timetable_delta);
+
+	const bool timings_changed = order->GetWaitTime() != old_wait_time || order->IsWaitTimetabled() != old_wait_timetabled ||
+			order->GetTravelTime() != old_travel_time || order->IsTravelTimetabled() != old_travel_timetabled ||
+			order->GetDispatchScheduleIndex() != old_dispatch_index;
+	if (timings_changed) PassengerServices::InvalidateOrderListTimings(ol->index);
 
 	/* Refresh the standalone order-list windows and any vehicles sharing this list. */
 	SetTimetableWindowsDirty(nullptr, STWDF_SCHEDULED_DISPATCH);

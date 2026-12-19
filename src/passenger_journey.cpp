@@ -1682,6 +1682,29 @@ void PassengerServices::ClearTickTimetable(bool clear_misses)
 	_reach_clock = 0;
 }
 
+void PassengerServices::InvalidateOrderListTimings(OrderListID schedule)
+{
+	if (schedule == OrderListID::Invalid()) return;
+	InvalidatePassengerForecastPlan(schedule);
+	_route_distances.plans.erase(schedule);
+	_gui_route_distances.plans.erase(schedule);
+}
+
+bool PassengerServices::IsRouteDistanceCached(OrderListID schedule, bool isolated)
+{
+	const RouteDistances &distances = GetRouteDistances(isolated);
+	return distances.plans.find(schedule) != distances.plans.end();
+}
+
+void PassengerServices::PrimeRouteDistancesForTest(OrderListID schedule, bool isolated)
+{
+	Call board, end;
+	board.schedule = end.schedule = schedule;
+	board.order = 0;
+	end.order = 1;
+	GetRouteDistances(isolated).Between(board, end);
+}
+
 /** The order/destination topology changed: drop every route hint and forecast. */
 void PassengerServices::InvalidateStructure()
 {
