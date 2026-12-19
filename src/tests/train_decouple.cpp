@@ -7119,6 +7119,8 @@ protected:
 	AutoRestoreBackup<RailTypes> rail_direct{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->compatible_railtypes, RailTypes{RAILTYPE_RAIL}};
 	AutoRestoreBackup<RailTypes> rail_power{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->powered_railtypes, RailTypes{RAILTYPE_RAIL}};
 	AutoRestoreBackup<RailTypes> rail_compatibility{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->indirect_compatible_railtypes, RailTypes{RAILTYPE_RAIL}};
+	/* Unloaded settings are zero; the stuck retry cadence divides by this. */
+	AutoRestoreBackup<uint8_t> backoff{_settings_game.pf.path_backoff_interval, 20};
 	Train *moving;
 	Train *waiting;
 	Station *station;
@@ -7440,7 +7442,15 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - moving claimed trains r
 		CHECK_FALSE(ProcessOrders(moving));
 		return;
 	}
-	SECTION("zero retry setting is safe") { _settings_game.pf.path_backoff_interval = 0; expected = true; }
+	SECTION("zero retry setting is safe") {
+		AutoRestoreBackup<uint8_t> zero_backoff(_settings_game.pf.path_backoff_interval, 0);
+		expected = true;
+		GameRandomSeedChecker random_checker;
+		CHECK(ProcessOrders(moving) == expected);
+		CHECK(moving->cur_speed == 80);
+		CHECK(random_checker.Check());
+		return;
+	}
 	GameRandomSeedChecker random_checker;
 	CHECK(ProcessOrders(moving) == expected);
 	CHECK(moving->cur_speed == 80);
@@ -8412,8 +8422,7 @@ protected:
 	AutoRestoreBackup<bool> headless{_network_dedicated, true};
 	AutoRestoreBackup<BuriedTrackMap> tracks{_buried_tracks, BuriedTrackMap{}};
 	AutoRestoreBackup<UndergroundReservations> reservations{_underground_reservations, UndergroundReservations{}};
-	/* Unloaded settings are zero; the stuck retry divides by both. */
-	AutoRestoreBackup<uint8_t> backoff{_settings_game.pf.path_backoff_interval, 20};
+	/* Unloaded settings are zero; the stuck timeout divides by this. */
 	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
 
 	TileIndex PlaceBuried(Train *train, uint x, int offset, StationID platform = StationID::Invalid())
