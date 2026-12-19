@@ -16257,8 +16257,15 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
 		}
 	}
-	if (CheckBuriedTrainContact(consist->GetMovingFront()) || WaitAtBuriedSignal(consist) ||
-			StillWaitingAtStructureSignal(consist) || StillWaitingAtBuriedEntrance(consist)) {
+	/* A hold on buried rail is a blocked path like a red signal, so it is
+	 * "stuck" in the same way. The retry block above then reports it and
+	 * drops the flag again once the reservation succeeds. Force proceeding
+	 * is not offered here: that block would drop and this would re-set the
+	 * flag on every retry. */
+	const bool buried_wait = CheckBuriedTrainContact(consist->GetMovingFront()) || WaitAtBuriedSignal(consist) ||
+			StillWaitingAtStructureSignal(consist) || StillWaitingAtBuriedEntrance(consist);
+	if (buried_wait) {
+		if (consist->force_proceed == TFP_NONE && !consist->current_order.IsType(OT_NOTHING)) MarkTrainAsStuck(consist);
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
 		consist->SetLastSpeed();

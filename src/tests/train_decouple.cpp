@@ -7397,7 +7397,6 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - direction preflight obs
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - unchanged blocked orders use native reservation retry cadence")
 {
-	AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
 	moving->orders = OrderList::Create(Order(moving->current_order), moving);
 	moving->primary_order = moving->orders->index;
 	moving->SetDestTile(INVALID_TILE);
@@ -7420,7 +7419,6 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - unchanged blocked order
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - moving claimed trains recheck direction on distributed native retries")
 {
-	AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
 	AutoRestoreBackup ticks(_scaled_tick_counter, uint64_t(GENERATE(0, 1, 19, 20, 21)));
 	moving->orders = OrderList::Create(Order(moving->current_order), moving);
 	moving->primary_order = moving->orders->index;
@@ -8414,6 +8412,9 @@ protected:
 	AutoRestoreBackup<bool> headless{_network_dedicated, true};
 	AutoRestoreBackup<BuriedTrackMap> tracks{_buried_tracks, BuriedTrackMap{}};
 	AutoRestoreBackup<UndergroundReservations> reservations{_underground_reservations, UndergroundReservations{}};
+	/* Unloaded settings are zero; the stuck retry divides by both. */
+	AutoRestoreBackup<uint8_t> backoff{_settings_game.pf.path_backoff_interval, 20};
+	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
 
 	TileIndex PlaceBuried(Train *train, uint x, int offset, StationID platform = StationID::Invalid())
 	{
@@ -8449,6 +8450,75 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train couples at the actual
 	CHECK(waiting->Primary() == moving);
 	CHECK_FALSE(_underground_reservations.Claims().contains(waiting->index));
 	CHECK(waiting->x_pos - moving->x_pos == VEHICLE_LENGTH);
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train held at its last reserved pixel is stuck like one at a red signal", "[underground-movement]")
+{
+	PlaceBuried(moving, 24, TILE_SIZE - 1);
+	bool stuck = true;
+	SECTION("blocked path") { moving->orders = OrderList::Create(Order(moving->current_order), moving); }
+	SECTION("force proceed is not reported as stuck") {
+		moving->orders = OrderList::Create(Order(moving->current_order), moving);
+		moving->force_proceed = TFP_SIGNAL;
+		stuck = false;
+	}
+	/* A tick restores the current order from the list, so only a train without any has none. */
+	SECTION("train without an order list is not reported as stuck") { moving->current_order.Free(); stuck = false; }
+	for (int i = 0; i < 4; ++i) {
+		REQUIRE(moving->Tick());
+		CHECK(moving->cur_speed == 0);
+		CHECK(moving->flags.Test(VehicleRailFlag::Stuck) == stuck);
+	}
+	/* A retry on the native cadence finds the same hold and keeps the flag. */
+	for (int i = 0; i < _settings_game.pf.path_backoff_interval + 2; ++i) REQUIRE(moving->Tick());
+	CHECK(moving->flags.Test(VehicleRailFlag::Stuck) == stuck);
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train clears the stuck flag once its reservation reaches on", "[underground-movement]")
+{
+	AutoRestoreBackup reverse_at_signals(_settings_game.pf.reverse_at_signals, false);
+	const TileIndex held = PlaceBuried(moving, 24, TILE_SIZE - 1);
+	const TileIndex next = TileXY(25, 10);
+	const auto label = _buried_tracks.at({level, held}).label;
+	_buried_tracks.emplace(std::pair{int(level), next}, BuriedTrack{next, level, label, TRACK_BIT_X, _current_company.base()});
+	moving->current_order.MakeGoToStation(station->index);
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->primary_order = moving->orders->index;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->acceleration = 8;
+	REQUIRE(moving->Tick());
+	REQUIRE(moving->flags.Test(VehicleRailFlag::Stuck));
+
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	REQUIRE(_underground_reservations.Restore(moving->index, {{held, TRACKDIR_X_SW, level, level}, {next, TRACKDIR_X_SW, level, level}}, 0));
+	bool cleared = false;
+	for (int i = 0; i < 2 * _settings_game.pf.path_backoff_interval + 2 && !cleared; ++i) {
+		REQUIRE(moving->Tick());
+		cleared = !moving->flags.Test(VehicleRailFlag::Stuck);
+	}
+	CHECK(cleared);
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train waiting on a couple partner that is not ready is stuck", "[underground-movement]")
+{
+	PlaceBuried(moving, 24, TILE_SIZE - 1);
+	PlaceBuried(waiting, 25, VEHICLE_LENGTH - 1, station->index);
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->primary_order = moving->orders->index;
+	moving->couple_target = waiting->index;
+	waiting->couple_claimant = moving->index;
+	REQUIRE(GetCoupleClaimant(waiting) == moving);
+	/* A moving partner is never coupled into. */
+	waiting->cur_speed = 10;
+	for (int i = 0; i < 4; ++i) REQUIRE(moving->Tick());
+	CHECK(waiting->Primary() != moving);
+	CHECK(moving->flags.Test(VehicleRailFlag::Stuck));
+
+	waiting->cur_speed = 0;
+	for (int i = 0; i < 32 && waiting->Primary() != moving; ++i) REQUIRE(moving->Tick());
+	CHECK(waiting->Primary() == moving);
 }
 
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train finishes a waypoint runout on its last reserved pixel", "[underground-movement]")
