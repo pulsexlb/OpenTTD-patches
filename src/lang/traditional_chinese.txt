@@ -3342,6 +3342,10 @@ STR_FRAMERATE_RATE_BLITTER                                      :{BLACK}畫面�
 STR_FRAMERATE_RATE_BLITTER_TOOLTIP                              :{BLACK}每秒圖形彩現的幀數
 STR_FRAMERATE_SPEED_FACTOR                                      :{BLACK}目前遊戲速度：{DECIMAL}x
 STR_FRAMERATE_SPEED_FACTOR_TOOLTIP                              :{BLACK}相對於標準速度的當前遊戲速度
+STR_FRAMERATE_SERVER_SPEED                                      :{BLACK}伺服器速度：{DECIMAL}x
+STR_FRAMERATE_SERVER_SPEED_TOOLTIP                              :{BLACK}伺服器目前放行的遊戲速度
+STR_FRAMERATE_LAG_SERVER                                        :{BLACK}落後伺服器：{COMMA} 毫秒
+STR_FRAMERATE_LAG_SERVER_TOOLTIP                                :{BLACK}本地遊戲狀態落後伺服器的程度，未落後時為 0 毫秒
 STR_FRAMERATE_CURRENT                                           :{WHITE}目前
 STR_FRAMERATE_AVERAGE                                           :{WHITE}平均
 STR_FRAMERATE_MEMORYUSE                                         :{WHITE}記憶體

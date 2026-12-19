@@ -2294,6 +2294,7 @@ void NetworkServer_Tick(bool send_frame)
 					cs->SendError(NetworkErrorCode::TimeoutComputer);
 					continue;
 				}
+
 				break;
 
 			case NetworkClientSocket::ClientStatus::Inactive:

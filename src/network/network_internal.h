@@ -53,6 +53,7 @@ enum class NetworkJoinStatus : uint8_t {
 extern uint32_t _frame_counter_server; // The frame_counter of the server, if in network-mode
 extern uint32_t _frame_counter_max; // To where we may go with our clients
 extern uint32_t _frame_counter;
+extern double _network_server_speed; // The current smoothed server speed factor
 
 extern uint32_t _last_sync_frame; // Used in the server to store the last time a sync packet was sent to clients.
 

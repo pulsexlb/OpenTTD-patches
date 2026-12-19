@@ -3386,6 +3386,10 @@ STR_FRAMERATE_RATE_BLITTER                                      :{BLACK}帧率�
 STR_FRAMERATE_RATE_BLITTER_TOOLTIP                              :{BLACK}每秒渲染更新的图像帧
 STR_FRAMERATE_SPEED_FACTOR                                      :{BLACK}当前游戏速度：{DECIMAL}×
 STR_FRAMERATE_SPEED_FACTOR_TOOLTIP                              :{BLACK}当前游戏运行速度与正常速度相比的比值
+STR_FRAMERATE_SERVER_SPEED                                      :{BLACK}服务器速度：{DECIMAL}×
+STR_FRAMERATE_SERVER_SPEED_TOOLTIP                              :{BLACK}服务器当前放行的游戏运行速度
+STR_FRAMERATE_LAG_SERVER                                        :{BLACK}落后服务器：{COMMA} 毫秒
+STR_FRAMERATE_LAG_SERVER_TOOLTIP                                :{BLACK}本地游戏状态落后服务器的程度，未落后时为 0 毫秒
 STR_FRAMERATE_CURRENT                                           :{WHITE}当前
 STR_FRAMERATE_AVERAGE                                           :{WHITE}平均
 STR_FRAMERATE_MEMORYUSE                                         :{WHITE}内存

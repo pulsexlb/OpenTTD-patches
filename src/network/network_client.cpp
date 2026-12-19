@@ -1222,9 +1222,10 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::ReceiveServerFrame(Packet &p)
 	Debug(net, 7, "Received FRAME {}", _frame_counter_server);
 
 	/* Let the server know that we received this frame correctly
-	 *  We do this only once per day, to save some bandwidth ;) */
+	 *  We do this only once in a while, to save some bandwidth. The server
+	 *  uses it to see how far behind we are, so don't wait too long. */
 	if (!_network_first_time && last_ack_frame < _frame_counter) {
-		last_ack_frame = _frame_counter + DAY_TICKS;
+		last_ack_frame = _frame_counter + 10;
 		Debug(net, 7, "Sent ACK at {}", _frame_counter);
 		SendAck();
 	}

@@ -28,10 +28,13 @@
 #include "timer/timer_window.h"
 #include "zoom_func.h"
 #include "time_type.h"
+#include "network/network.h"
+#include "network/network_internal.h"
 
 #include "widgets/framerate_widget.h"
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -416,6 +419,45 @@ static std::string_view GetAIName(PerformanceElement e)
 	return Company::Get(c)->ai_info->GetName();
 }
 
+/**
+ * Get the current server speed factor for display in the framerate window.
+ * On clients this is measured from the rate at which server frames arrive.
+ * @return The server speed factor.
+ */
+static double GetServerSpeedForDisplay()
+{
+	static bool initialized = false;
+	static uint32_t prev_frame_counter_server = 0;
+	static std::chrono::steady_clock::time_point prev_time{};
+	static double value = 1.0;
+
+	if (!_networking || _network_server) {
+		initialized = false;
+		prev_frame_counter_server = 0;
+		prev_time = {};
+		value = 1.0;
+		return _network_server ? _network_server_speed : 1.0;
+	}
+
+	const auto now = std::chrono::steady_clock::now();
+	if (!initialized) {
+		initialized = true;
+		prev_frame_counter_server = _frame_counter_server;
+		prev_time = now;
+		return value;
+	}
+
+	const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - prev_time).count();
+	if (elapsed_ms >= 1000) {
+		const int64_t delta_frames = (int64_t)_frame_counter_server - (int64_t)prev_frame_counter_server;
+		const double sample = std::clamp((double)delta_frames * MILLISECONDS_PER_TICK / (double)elapsed_ms, 0.0, 1.5);
+		value = value * 0.5 + sample * 0.5;
+		prev_frame_counter_server = _frame_counter_server;
+		prev_time = now;
+	}
+	return value;
+}
+
 /** @hideinitializer */
 static constexpr std::initializer_list<NWidgetPart> _framerate_window_widgets = {
 	NWidget(NWID_HORIZONTAL),
@@ -429,6 +471,12 @@ static constexpr std::initializer_list<NWidgetPart> _framerate_window_widgets = 
 			NWidget(WWT_TEXT, Colours::Invalid, WID_FRW_RATE_GAMELOOP), SetToolTip(STR_FRAMERATE_RATE_GAMELOOP_TOOLTIP), SetFill(1, 0), SetResize(1, 0),
 			NWidget(WWT_TEXT, Colours::Invalid, WID_FRW_RATE_DRAWING),  SetToolTip(STR_FRAMERATE_RATE_BLITTER_TOOLTIP), SetFill(1, 0), SetResize(1, 0),
 			NWidget(WWT_TEXT, Colours::Invalid, WID_FRW_RATE_FACTOR), SetToolTip(STR_FRAMERATE_SPEED_FACTOR_TOOLTIP), SetFill(1, 0), SetResize(1, 0),
+			NWidget(NWID_SELECTION, Colours::Invalid, WID_FRW_RATE_SERVER_SEL),
+				NWidget(WWT_TEXT, Colours::Invalid, WID_FRW_RATE_SERVER), SetToolTip(STR_FRAMERATE_SERVER_SPEED_TOOLTIP), SetFill(1, 0), SetResize(1, 0),
+			EndContainer(),
+			NWidget(NWID_SELECTION, Colours::Invalid, WID_FRW_LAG_SERVER_SEL),
+				NWidget(WWT_TEXT, Colours::Invalid, WID_FRW_LAG_SERVER), SetToolTip(STR_FRAMERATE_LAG_SERVER_TOOLTIP), SetFill(1, 0), SetResize(1, 0),
+			EndContainer(),
 		EndContainer(),
 	EndContainer(),
 	NWidget(NWID_HORIZONTAL),
@@ -481,6 +529,10 @@ struct FramerateWindow : Window {
 	CachedDecimal rate_gameloop{}; ///< cached game loop tick rate
 	CachedDecimal rate_drawing{}; ///< cached drawing frame rate
 	CachedDecimal speed_gameloop{}; ///< cached game loop speed factor
+	CachedDecimal speed_server{}; ///< cached server speed factor
+	uint32_t lag_server_ms = 0; ///< cached lag behind the server in milliseconds
+	bool server_widgets_shown = false; ///< whether the server speed and lag widgets are shown
+	bool lag_widgets_shown = false; ///< whether the lag widget is shown
 	using CachedDecimalArray = EnumIndexArray<CachedDecimal, PerformanceElement, PerformanceElement::End>; ///< Array of cached decimals
 	CachedDecimalArray times_shortterm{}; ///< cached short term average times
 	CachedDecimalArray times_longterm{}; ///< cached long term average times
@@ -489,12 +541,22 @@ struct FramerateWindow : Window {
 
 	FramerateWindow(WindowDesc &desc, WindowNumber number) : Window(desc)
 	{
-		this->InitNested(number);
+		this->CreateNestedTree();
+		this->SetServerWidgetsVisible(_networking, _networking && !_network_server);
+		this->FinishInitNested(number);
 		this->UpdateData();
 		this->num_displayed = this->num_active;
 
 		/* Window is always initialised to MIN_ELEMENTS height, resize to contain num_displayed */
 		ResizeWindow(this, 0, (std::max(MIN_ELEMENTS, this->num_displayed) - MIN_ELEMENTS) * GetCharacterHeight(FontSize::Normal));
+	}
+
+	void SetServerWidgetsVisible(bool show_server, bool show_lag)
+	{
+		this->server_widgets_shown = show_server;
+		this->lag_widgets_shown = show_lag;
+		this->GetWidget<NWidgetStacked>(WID_FRW_RATE_SERVER_SEL)->SetDisplayedPlane(show_server ? 0 : SZSP_NONE);
+		this->GetWidget<NWidgetStacked>(WID_FRW_LAG_SERVER_SEL)->SetDisplayedPlane(show_lag ? 0 : SZSP_NONE);
 	}
 
 	/** Update the window on a regular interval. */
@@ -508,6 +570,14 @@ struct FramerateWindow : Window {
 		double gl_rate = _pf_data[PerformanceElement::GameLoop].GetRate();
 		this->rate_gameloop.SetRate(gl_rate, _pf_data[PerformanceElement::GameLoop].expected_rate);
 		this->speed_gameloop.SetRate(gl_rate / _pf_data[PerformanceElement::GameLoop].expected_rate, 1.0);
+		this->speed_server.SetRate(GetServerSpeedForDisplay(), 1.0);
+		this->lag_server_ms = (uint32_t)(std::max<int64_t>(0, (int64_t)_frame_counter_server - (int64_t)_frame_counter) * MILLISECONDS_PER_TICK);
+		const bool show_server = _networking;
+		const bool show_lag = _networking && !_network_server;
+		if (show_server != this->server_widgets_shown || show_lag != this->lag_widgets_shown) {
+			this->SetServerWidgetsVisible(show_server, show_lag);
+			this->ReInit();
+		}
 		if (this->IsShaded()) return; // in small mode, this is everything needed
 
 		this->rate_drawing.SetRate(_pf_data[PerformanceElement::Drawing].GetRate(), _settings_client.gui.refresh_rate);
@@ -547,6 +617,12 @@ struct FramerateWindow : Window {
 			case WID_FRW_RATE_FACTOR:
 				return GetString(STR_FRAMERATE_SPEED_FACTOR, this->speed_gameloop.GetValue(), this->speed_gameloop.GetDecimals());
 
+			case WID_FRW_RATE_SERVER:
+				return GetString(STR_FRAMERATE_SERVER_SPEED, this->speed_server.GetValue(), this->speed_server.GetDecimals());
+
+			case WID_FRW_LAG_SERVER:
+				return GetString(STR_FRAMERATE_LAG_SERVER, this->lag_server_ms);
+
 			case WID_FRW_INFO_DATA_POINTS:
 				return GetString(STR_FRAMERATE_DATA_POINTS, NUM_FRAMERATE_POINTS);
 
@@ -566,6 +642,12 @@ struct FramerateWindow : Window {
 				break;
 			case WID_FRW_RATE_FACTOR:
 				size = GetStringBoundingBox(GetString(STR_FRAMERATE_SPEED_FACTOR, GetParamMaxDigits(6), 2));
+				break;
+			case WID_FRW_RATE_SERVER:
+				size = GetStringBoundingBox(GetString(STR_FRAMERATE_SERVER_SPEED, GetParamMaxDigits(6), 2));
+				break;
+			case WID_FRW_LAG_SERVER:
+				size = GetStringBoundingBox(GetString(STR_FRAMERATE_LAG_SERVER, 999999));
 				break;
 
 			case WID_FRW_TIMES_NAMES: {
