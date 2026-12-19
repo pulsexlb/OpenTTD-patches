@@ -3964,6 +3964,96 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Automatic yield - station platforms are
 	_station_pool.CleanPool();
 }
 
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - simulated entrance distinguishes the next block from the ramp")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12,12), exit = TileXY(21,12);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 21; ++x) SetBridgeMiddle(TileXY(x,12), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+	Place(slow, 11, 12);
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	REQUIRE(TryReserveRailTrack(slow->tile, TRACK_X));
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	Place(fast, 12, 12);
+	fast->track = TRACK_BIT_WORMHOLE;
+	fast->x_pos += 5 * TILE_SIZE;
+	SECTION("first block cleared") { CHECK(FindForeignTrainOnReservation(slow) == nullptr); }
+	SECTION("tail at signal") {
+		fast->x_pos -= TILE_SIZE;
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	SECTION("entrance occupied") {
+		fast->x_pos -= 5 * TILE_SIZE;
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	SECTION("red signal") {
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Red);
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	SECTION("opposing train") {
+		fast->direction = Direction::NE;
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	SECTION("bidirectional entrance") {
+		SetTunnelBridgeSignalSimulationExit(entrance);
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	CHECK(HasAcrossTunnelBridgeReservation(entrance));
+}
+
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - stopped simulated block retries require a usable own exit")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12, 12), exit = TileXY(21, 12);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 21; ++x) SetBridgeMiddle(TileXY(x, 12), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeExitSignalState(exit, SignalState::Green);
+	Place(slow, 12, 12);
+	slow->track = TRACK_BIT_WORMHOLE;
+	slow->x_pos = 16 * TILE_SIZE - 1;
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->flags.Set(VehicleRailFlag::Stuck);
+	slow->wait_counter = 20;
+	slow->lookahead = std::make_unique<TrainReservationLookAhead>();
+	auto &ahead = *slow->lookahead;
+	ahead.reservation_end_tile = exit;
+	ahead.reservation_end_trackdir = TRACKDIR_X_SW;
+	ahead.reservation_end_position = 6 * TILE_SIZE;
+	ahead.lookahead_end_position = ahead.reservation_end_position;
+	bool resume = false;
+	SECTION("exit booked by the stopped train") { resume = true; }
+	SECTION("exit belongs to a closer train") {
+		Place(fast, 12, 12);
+		fast->track = TRACK_BIT_WORMHOLE;
+		fast->x_pos += 7 * TILE_SIZE;
+	}
+	SECTION("waiting for a restriction") { slow->flags.Set(VehicleRailFlag::WaitingRestriction); }
+	SECTION("no remaining distance") { ahead.reservation_end_position = ahead.current_position; }
+	SECTION("lookahead alone is not a booking") {
+		CHECK_FALSE(TryPathReserve(slow));
+		CHECK(slow->flags.Test(VehicleRailFlag::Stuck));
+		return;
+	}
+	REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+	const Train *owner = GetTrainForReservation(exit, TRACK_X);
+	REQUIRE(owner != nullptr);
+	CHECK(TryPathReserve(slow) == resume);
+	CHECK(slow->flags.Test(VehicleRailFlag::Stuck) == !resume);
+	CHECK(slow->wait_counter == (resume ? 0 : 20));
+	CHECK(GetTrainForReservation(exit, TRACK_X) == owner);
+}
+
 TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "Automatic yield - removing bridge signals safely refreshes detector topology")
 {
 	const TileIndex entrance = TileXY(12,12), exit = TileXY(16,12);

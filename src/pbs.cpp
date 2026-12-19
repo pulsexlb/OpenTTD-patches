@@ -1249,6 +1249,18 @@ Train *FindForeignTrainOnReservation(const Train *v)
 					if (u->track == TRACK_BIT_DEPOT) continue;
 					if (IsDecoupledPartBehindDeparture(v, u)) continue;
 					if (!OccupiesRequestedTrack(u, tile, TrackdirToTrack(td))) continue;
+					/* Simulated signals split the span into blocks. A vehicle still
+					 * indexed at the entrance may be beyond its first block. Only
+					 * the physical position of each part can rule out a conflict. */
+					if (u->track == TRACK_BIT_WORMHOLE && v->UsingRealisticBraking() &&
+							IsTunnelBridgeSignalSimulationEntranceTile(tile) && IsTunnelBridgeSignalSimulationEntranceOnly(tile) &&
+							td == GetTunnelBridgeEntranceTrackdir(tile) && GetTunnelBridgeEntranceSignalState(tile) == SignalState::Green &&
+							!u->vehstatus.Test(VehState::Crashed) && u->GetMovingDirection() == DiagDirToDir(GetTunnelBridgeDirection(tile))) {
+						const TileIndex pos = TileVirtXY(u->x_pos, u->y_pos);
+						const auto offset = DistanceManhattan(tile, pos);
+						if (offset > GetTunnelBridgeSignalSimulationSpacing(tile) && offset < DistanceManhattan(tile, GetOtherTunnelBridgeEnd(tile)) &&
+								tile + TileOffsByDiagDir(GetTunnelBridgeDirection(tile)) * offset == pos) continue;
+					}
 					/* The geometric split-part check above is authoritative: even on
 					 * the cut tile, a real vehicle ahead must block the reservation. */
 					result = u;

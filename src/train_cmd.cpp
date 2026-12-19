@@ -8718,6 +8718,22 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 				if (consist->lookahead != nullptr && !LookaheadWithinCurrentTunnelBridge(consist)) {
 					/* Try to extend the reservation beyond the tunnel/bridge exit */
 					TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
+					/* A stopped train may now have booked the exit. Returning failure
+					 * forever prevents the movement handler from checking the next
+					 * simulated signal again. An empty block alone is not a booking. */
+					const auto *ahead = consist->lookahead.get();
+					if (moving_front->track == TRACK_BIT_WORMHOLE && consist->flags.Test(VehicleRailFlag::Stuck) &&
+							!consist->flags.Test(VehicleRailFlag::WaitingRestriction) && consist->cur_speed == 0 &&
+							ahead != nullptr && ahead->reservation_end_tile != moving_front->tile &&
+							ahead->reservation_end_position > ahead->current_position) {
+						const TileIndex exit = GetOtherTunnelBridgeEnd(moving_front->tile);
+						const TrackBits booked = GetAcrossTunnelBridgeReservationTrackBits(exit);
+						if (!HasExactlyOneBit(booked) || GetTrainForReservation(exit, FindFirstTrack(booked)) != consist) return TPRRF_NONE;
+						consist->wait_counter = 0;
+						consist->flags.Reset(VehicleRailFlag::Stuck);
+						SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+						return TPRRF_RESERVATION_OK;
+					}
 				}
 			} else {
 				TileIndex exit = GetOtherTunnelBridgeEnd(moving_front->tile);
