@@ -699,8 +699,10 @@ CommandCost DoCommandPInternal(Commands cmd, TileIndex tile, const CommandPayloa
 	EndBlueprintUndoGroup(res2.Succeeded());
 	/* Only real, executed route edits affect journey choices on all peers.
 	 * Running a GUI estimate must never discard the simulation's itineraries.
-	 * Destination removals invalidate the structure themselves. */
-	if (res2.Succeeded() && (command.type == CommandType::RouteManagement || command.type == CommandType::VehicleManagement)) {
+	 * Destination removals invalidate the structure themselves.
+	 * Consist, refit and sell commands change a vehicle's capacity and seats,
+	 * so they must also discard the cached journey plans. */
+	if (res2.Succeeded() && (command.type == CommandType::RouteManagement || command.type == CommandType::VehicleManagement || command.type == CommandType::VehicleConstruction)) {
 		for (Station *station : Station::Iterate()) {
 			station->passenger_routes.clear();
 			station->passenger_misses.clear();

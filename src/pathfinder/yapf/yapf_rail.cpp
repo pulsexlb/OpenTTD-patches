@@ -1408,7 +1408,9 @@ static bool YapfCanReachStation(const Train *v, TileIndex tile, Trackdir td, Sta
 		return false;
 	}
 	pf.SetMaxSearchNodes(max_nodes);
-	pf.DisableCache(admission_probe);
+	/* The search is capped by max_nodes, so its result must not depend on a peer's
+	 * local cache history. See the explanation in stFindNearestDepotTwoWay. */
+	pf.DisableCache(true);
 	const bool found = pf.FindPath(v);
 	if (nodes_used != nullptr) *nodes_used = std::min(max_nodes, std::max(1u, uint(pf.num_steps)));
 	return found;

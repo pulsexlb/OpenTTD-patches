@@ -24,6 +24,7 @@
 #include "../sl/saveload_filter.h"
 #include "../sl/saveload_func.h"
 #include "../station_base.h"
+#include "../passenger_journey.h"
 #include "../genworld.h"
 #include "../company_func.h"
 #include "../company_gui.h"
@@ -805,6 +806,15 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendMap()
 		this->map_download_start_frame = _frame_counter;
 		this->last_frame = _frame_counter;
 		this->last_frame_server = _frame_counter;
+
+		/* A joining client rebuilds every cache that is not saved (AfterLoadGame), while the
+		 * server has maintained them incrementally. Reset ours to the same rebuilt state before
+		 * the snapshot, so both sides start from identical catchments, order durations and
+		 * passenger plans. Runs between frames on a paused server. passenger_misses is saved
+		 * state that clients already in the game keep, so it must survive like it does on load. */
+		Station::RecomputeCatchmentForAll();
+		for (OrderList *ol : OrderList::Iterate()) ol->RecalculateDerivedCounters();
+		PassengerServices::ClearTickTimetable(false);
 
 		/* Make a dump of the current game */
 		SaveModeFlags flags = SMF_NET_SERVER;

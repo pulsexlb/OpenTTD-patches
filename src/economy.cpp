@@ -2729,7 +2729,12 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 	 * rotation, both before this loading round. Loading itself only checks tickets. */
 	PassengerBoarding boarding(st->index);
 
-	for (Vehicle *v : st->loading_vehicles) {
+	/* A RoRo detach inside LoadUnloadVehicle() can register another vehicle on this list
+	 * (PrepareUnload). Whether a push_back reallocates depends on unsaved capacity, so only
+	 * walk the vehicles that were queued when this round started. */
+	const size_t loading_count = st->loading_vehicles.size();
+	for (size_t i = 0; i < loading_count; i++) {
+		Vehicle *v = st->loading_vehicles[i];
 		if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) {
 			LoadUnloadVehicle(v, &boarding);
 			PassengerSeatInventory::InvalidateVehicle(v->index);
