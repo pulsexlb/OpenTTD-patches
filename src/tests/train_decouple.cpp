@@ -4007,6 +4007,46 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - simulated entrance di
 	CHECK(HasAcrossTunnelBridgeReservation(entrance));
 }
 
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reversing a stuck approach releases only its own unoccupied red entrance")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12,12), exit = TileXY(21,12);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 21; ++x) SetBridgeMiddle(TileXY(x,12), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Red);
+	Place(slow, 11, 12);
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	REQUIRE(TryReserveRailTrack(slow->tile, TRACK_X));
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	Place(fast, 12, 12);
+	fast->track = TRACK_BIT_WORMHOLE;
+	fast->x_pos += 3 * TILE_SIZE;
+	slow->cur_speed = 0;
+	slow->flags.Set(VehicleRailFlag::Stuck);
+	slow->lookahead = std::make_unique<TrainReservationLookAhead>();
+	slow->lookahead->reservation_end_tile = entrance;
+	slow->lookahead->reservation_end_trackdir = TRACKDIR_X_SW;
+	REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+	bool release = false;
+	SECTION("a train in the first block retains its exit and red aspect") {
+		REQUIRE(GetTrainForReservation(entrance, TRACK_X) == slow);
+		release = true;
+	}
+	SECTION("occupied ramp") { fast->x_pos -= 3 * TILE_SIZE; }
+	SECTION("no approach record") { slow->lookahead.reset(); }
+	SECTION("other direction") { slow->lookahead->reservation_end_trackdir = TRACKDIR_X_NE; }
+	SECTION("two-way protection") { SetTunnelBridgeSignalSimulationExit(entrance); }
+	REQUIRE(CmdReverseTrainDirection(DoCommandFlag::Execute, slow->index, false).Succeeded());
+	CHECK(HasAcrossTunnelBridgeReservation(entrance) == !release);
+	CHECK(HasAcrossTunnelBridgeReservation(exit));
+	CHECK(GetTunnelBridgeEntranceSignalState(entrance) == SignalState::Red);
+}
+
 TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - stopped simulated block retries require a usable own exit")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});

@@ -5563,6 +5563,36 @@ static void RecheckSignalsAndTryReserve(Train *consist)
 	}
 }
 
+/** A stopped approach can still own the red entrance ahead of it. On reversal
+ * release just that endpoint, never the block or exit used by a train inside. */
+static void ReleaseReversedSignalApproach(const Train *consist)
+{
+	const Train *front = consist->GetMovingFront();
+	const auto *ahead = consist->lookahead.get();
+	if (ahead == nullptr || consist->cur_speed != 0 || !IsPlainRailTile(front->tile) || IsTrainOnBuriedRail(front) ||
+			consist->flags.Test(VehicleRailFlag::SameDirDecouplePending)) return;
+	const TileIndex entrance = ahead->reservation_end_tile;
+	if (!IsValidTile(entrance) || !IsTunnelBridgeSignalSimulationEntranceTile(entrance) ||
+			!IsTunnelBridgeSignalSimulationEntranceOnly(entrance) || GetTunnelBridgeEntranceSignalState(entrance) != SignalState::Red) return;
+	const Trackdir td = GetTunnelBridgeEntranceTrackdir(entrance);
+	if (ahead->reservation_end_trackdir != td || front->GetVehicleTrackdir() != td ||
+			TileAddByDiagDir(front->tile, TrackdirToExitdir(td)) != entrance) return;
+	const Track track = TrackdirToTrack(td);
+	if (!HasReservedTracks(front->tile, TrackToTrackBits(track)) ||
+			GetAcrossTunnelBridgeReservationTrackBits(entrance) != TrackToTrackBits(track) ||
+			GetTrainForReservation(entrance, track) != consist) return;
+
+	/* A part inside the span may be indexed at the entrance. Its physical
+	 * position must be beyond the ramp, in the direction of this entrance. */
+	for (const Train *part : VehiclesOnTile<VehicleType::Train>(entrance)) {
+		if (part->track != TRACK_BIT_WORMHOLE || part->vehstatus.Test(VehState::Crashed) ||
+				part->GetMovingDirection() != DiagDirToDir(GetTunnelBridgeDirection(entrance)) ||
+				TileVirtXY(part->x_pos, part->y_pos) == entrance) return;
+	}
+	UnreserveBridgeTunnelTile(entrance);
+	if (_settings_client.gui.show_track_reservation) MarkBridgeOrTunnelDirtyOnReservationChange(entrance, VMDF_NOT_MAP_MODE);
+}
+
 /**
  * Turn a train around.
  * @param consist %Train to turn around.
@@ -5717,14 +5747,17 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 		/* A stopped train can still own the approach to a blocked portal.
 		 * Prove its surface reservation before abandoning the old direction. */
 		if (consist->flags.Test(VehicleRailFlag::Stuck) && !no_near_end_unreserve && !no_far_end_unreserve &&
-				!_unfinished_portals.empty() && !_underground_reservations.Claims().contains(consist->index)) {
-			const auto end = FollowTrainReservation(consist, nullptr, {FollowTrainReservationFlag::IgnoreLookahead, FollowTrainReservationFlag::OkayUnused});
-			uint length = 0;
-			if (IsValidTile(end.tile) && IsValidTrackdir(end.trackdir) && GetUndergroundApproach(end.tile, end.trackdir) != INVALID_TILE &&
-					GetReservedUndergroundExit(end.tile, end.trackdir, nullptr, length) == INVALID_TILE &&
-					HasReservedTracks(end.tile, TrackToTrackBits(TrackdirToTrack(end.trackdir))) &&
-					GetTrainForReservation(end.tile, TrackdirToTrack(end.trackdir)) == consist) {
-				TryReleaseTrainReservationForHold(consist);
+				!_underground_reservations.Claims().contains(consist->index)) {
+			ReleaseReversedSignalApproach(consist);
+			if (!_unfinished_portals.empty()) {
+				const auto end = FollowTrainReservation(consist, nullptr, {FollowTrainReservationFlag::IgnoreLookahead, FollowTrainReservationFlag::OkayUnused});
+				uint length = 0;
+				if (IsValidTile(end.tile) && IsValidTrackdir(end.trackdir) && GetUndergroundApproach(end.tile, end.trackdir) != INVALID_TILE &&
+						GetReservedUndergroundExit(end.tile, end.trackdir, nullptr, length) == INVALID_TILE &&
+						HasReservedTracks(end.tile, TrackToTrackBits(TrackdirToTrack(end.trackdir))) &&
+						GetTrainForReservation(end.tile, TrackdirToTrack(end.trackdir)) == consist) {
+					TryReleaseTrainReservationForHold(consist);
+				}
 			}
 		}
 		consist->lookahead.reset();
