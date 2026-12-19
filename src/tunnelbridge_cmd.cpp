@@ -3060,6 +3060,22 @@ bool ExtendUndergroundStationJourney(Train *train)
 	return appended;
 }
 
+/** Plan a continuation from the booked boundary after its unbooked suffix
+ * was dropped, so the train does not wait at the boundary forever. */
+bool ReplanBuriedSuffix(Train *train)
+{
+	if (train == nullptr) return false;
+	const auto found = _underground_reservations.Claims().find(train->index);
+	if (found == _underground_reservations.Claims().end()) return false;
+	const auto &claim = found->second;
+	/* Stations, waypoints, depots, reversing runouts, coupling and unassigned
+	 * workshop trips all have their continuation planner. A consist in a
+	 * transient order such as loading has no onward destination yet; it keeps
+	 * its flag and is replanned once the order advances. */
+	if (claim.end == 0 || claim.end != claim.route.size()) return false;
+	return ExtendUndergroundStationJourney(train);
+}
+
 bool UndergroundRouteStep::MatchesPosition(TileIndex physical_tile, int pixel_z) const
 {
 	const auto [low, high] = std::minmax(this->entry_level, this->exit_level);

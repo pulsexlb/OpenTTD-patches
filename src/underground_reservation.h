@@ -38,6 +38,7 @@ class UndergroundReservations {
 		std::vector<TileIndex> earlier_exits{};
 		std::vector<TileIndex> announced_entries{}; ///< Detector actions already executed at committed portal entries.
 		std::map<PhysicalPiece, SharedPiece> shared{}; ///< Reciprocal grants on exact, direction-independent pieces.
+		bool suffix_discarded = false; ///< A planned unbooked tail was dropped and still needs replanning.
 		bool HasJoinedExit(TileIndex tile) const
 		{
 			return tile != INVALID_TILE && (tile == joined_exit || std::ranges::find(earlier_exits, tile) != earlier_exits.end());
@@ -616,6 +617,7 @@ public:
 			claim.end -= drop;
 		}
 		claim.route.insert(claim.route.end(), suffix.begin(), suffix.end());
+		claim.suffix_discarded = false;
 		return true;
 	}
 
@@ -642,6 +644,34 @@ public:
 		claim.route.resize(claim.end);
 		claim.route.insert(claim.route.end(), previous.begin(), previous.end());
 		return false;
+	}
+
+	/** Discard the planned but unbooked tail, leaving the reserved blocks
+	 * and their portal bookkeeping in place. The caller replans from
+	 * claim.route.back() afterwards. */
+	bool DiscardUnreservedSuffix(VehicleID owner, size_t reserved_end)
+	{
+		const auto found = this->claims.find(owner);
+		if (found == this->claims.end()) return false;
+		auto &claim = found->second;
+		if (claim.end != reserved_end || claim.end >= claim.route.size()) return false;
+		for (size_t i = claim.end; i < claim.route.size(); ++i) {
+			const auto &piece = claim.route[i];
+			claim.ForgetPortal(piece);
+			MarkUndergroundReservationChanged(piece);
+		}
+		claim.route.resize(claim.end);
+		claim.suffix_discarded = true;
+		this->CancelCoupleContact(owner);
+		return true;
+	}
+
+	/** Stop treating a discarded tail as pending, e.g. when an outlet keeps
+	 * its native surface continuation and is replanned on approach. */
+	void ClearSuffixDiscarded(VehicleID owner)
+	{
+		const auto found = this->claims.find(owner);
+		if (found != this->claims.end()) found->second.suffix_discarded = false;
 	}
 
 	/** Trim ahead of a stopped footprint without touching its held pieces. */

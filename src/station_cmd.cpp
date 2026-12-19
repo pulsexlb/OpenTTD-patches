@@ -2531,6 +2531,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 	CommandCost cost(ExpensesType::Construction);
 	const Track piece = AxisToTrack(axis);
 	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(requested_type)->label);
+	std::map<VehicleID, size_t> affected_reservations;
 	for (TileIndex part : area) {
 		auto it = _buried_tracks.find({level, part});
 		const BuriedTrack new_track{part, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid};
@@ -2587,9 +2588,12 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 			};
 			const auto reserved_end = claim.route.begin() + claim.end;
 			if (std::any_of(claim.route.begin() + claim.first, reserved_end, matches)) return CommandCost(STR_ERROR_UNDERGROUND_TRACK_RESERVED);
-			/* A new passable platform on unchanged rails preserves the planned track beyond the signal. */
+			/* A new passable platform on unchanged rails preserves the planned track beyond the signal.
+			 * Otherwise the planned tail is dropped and replanned once the command succeeds. */
 			if ((waypoint || it == _buried_tracks.end() || rail.label != label || rail.facility != UINT16_MAX) &&
-					std::any_of(reserved_end, claim.route.end(), matches)) return CommandCost(STR_ERROR_UNDERGROUND_PLANNED_ROUTE);
+					std::any_of(reserved_end, claim.route.end(), matches)) {
+				affected_reservations.emplace(id, claim.end);
+			}
 		}
 		auto portal = FindLaidTunnelAt(part, level);
 		if (portal != INVALID_TILE) portals.insert(portal);
@@ -2686,6 +2690,20 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 			st->AfterStationTileSetChange(true, StationType::Rail);
 		}
 		facility->UpdateVirtCoord();
+		if (!affected_reservations.empty()) {
+			for (const auto &[owner, reserved_end] : affected_reservations) {
+				if (!_underground_reservations.DiscardUnreservedSuffix(owner, reserved_end)) continue;
+				const auto &claim = _underground_reservations.Claims().at(owner);
+				/* An outlet keeps its booked native surface continuation; its next
+				 * underground segment is planned again when it approaches one. */
+				if (IsBuriedPortalExit(claim.route.back())) {
+					_underground_reservations.ClearSuffixDiscarded(owner);
+					continue;
+				}
+				if (Train *train = Train::GetIfValid(owner); train != nullptr) ReplanBuriedSuffix(train);
+			}
+			NotifyBuriedTrackLayoutChange();
+		}
 		MarkAllViewportMapLandscapesDirty();
 		if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
 	}

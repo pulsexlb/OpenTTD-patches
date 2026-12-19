@@ -177,6 +177,7 @@ std::vector<UndergroundRouteStep> UndergroundStationApproach(const Train *train,
 bool ShouldReverseForBuriedStation(const Train *train);
 bool ShouldReverseAtBuriedDeadEnd(const Train *train);
 bool ExtendUndergroundStationJourney(Train *train);
+bool ReplanBuriedSuffix(Train *train);
 bool ReplanBlockedUndergroundSignal(const Train *train);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
 TileIndex FindLaidTunnelAt(TileIndex tile, int level);

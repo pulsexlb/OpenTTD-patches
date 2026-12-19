@@ -2032,19 +2032,23 @@ static bool WaitAtBuriedSignal(Train *train)
 			const bool depot = train->current_order.IsType(OT_GOTO_DEPOT);
 			const bool couple = train->current_order.IsType(OT_GOTO_COUPLE);
 			const bool base_order = HasBuriedRailStationOrder(train->current_order);
+			const bool unassigned = train->current_order.IsType(OT_NOTHING) && train->GetNumOrders() == 0;
 			const auto &prior = claims.at(train->index);
 			const auto last = prior.route.back();
+			const bool suffix_retry = prior.suffix_discarded;
 			if (train->reverse_distance > 1 && train->cur_speed == 0 && prior.end == prior.route.size() && !IsBuriedPortal(last)) {
 				if (FinishBuriedWaypointRunoutAtBoundary(train)) return true;
-				ExtendUndergroundStationJourney(train);
+				ReplanBuriedSuffix(train);
 			} else if (train->reverse_distance == 0 && ((couple && train->cur_speed == 0) ||
-					(prior.end == prior.route.size() && !IsBuriedPortal(last) && (depot || base_order)))) {
+					(prior.end == prior.route.size() && (suffix_retry ?
+							(!IsBuriedPortalExit(last) && (depot || base_order || unassigned)) :
+							(!IsBuriedPortal(last) && (depot || base_order)))))) {
 				const auto target = train->current_order.GetDestination().ToStationID();
 				const auto *workshop = depot ? GetOrderedBuriedRailDepot(train->current_order) : nullptr;
 				const bool at_workshop = workshop != nullptr && last.tile == workshop->xy &&
 						last.entry_level == workshop->buried_level && last.exit_level == workshop->buried_level;
-				if (!at_workshop && (couple || depot || !GetBuriedPlatformPosition(last, target.base()).has_value() || train->last_station_visited == target)) {
-					ExtendUndergroundStationJourney(train);
+				if (!at_workshop && (couple || depot || (suffix_retry && unassigned) || !GetBuriedPlatformPosition(last, target.base()).has_value() || train->last_station_visited == target)) {
+					ReplanBuriedSuffix(train);
 				}
 			}
 			/* Redirection can replace the entire reserved range. Reacquire it. */
@@ -2059,7 +2063,7 @@ static bool WaitAtBuriedSignal(Train *train)
 					const bool was_reversed = train->flags.Test(VehicleRailFlag::Reversed);
 					ReverseTrainDirection(train);
 					if (train->current_order.IsType(OT_NOTHING) && train->GetNumOrders() == 0 && claims.contains(train->index) &&
-							train->flags.Test(VehicleRailFlag::Reversed) != was_reversed) ExtendUndergroundStationJourney(train);
+							train->flags.Test(VehicleRailFlag::Reversed) != was_reversed) ReplanBuriedSuffix(train);
 					return true;
 				}
 			}
@@ -13396,13 +13400,18 @@ bool UndergroundReservations::CanAppendTo(VehicleID owner, std::span<const Under
 	}
 
 	/* Positions must be unique while they can still be occupied. A
-	 * return trip may legitimately cross a tile cleared on the outward run. */
+	 * return trip may legitimately cross a tile cleared on the outward run.
+	 * A tail replanned after its suffix was dropped may revisit a tile the
+	 * initial plan already crossed; its blocks are checked when booked. */
 	std::set<TileIndex> tiles;
-	for (const auto &step : retained) tiles.insert(step.tile);
+	if (!claim.suffix_discarded) {
+		for (const auto &step : retained) tiles.insert(step.tile);
+	}
 	const auto contact = this->GetContactOccupant(owner, suffix.back());
-	for (size_t index = 0; index < suffix.size(); ++index) {
-		const auto &step = suffix[index];
-		if (!tiles.insert(step.tile).second) {
+	if (!claim.suffix_discarded) {
+		for (size_t index = 0; index < suffix.size(); ++index) {
+			const auto &step = suffix[index];
+			if (tiles.insert(step.tile).second) continue;
 			if (GetDebugLevel(DebugLevelID::buried) < 2) return false;
 			const auto held = std::ranges::find(retained, step.tile, &UndergroundRouteStep::tile);
 			if (held != retained.end()) {
@@ -13411,6 +13420,9 @@ bool UndergroundReservations::CanAppendTo(VehicleID owner, std::span<const Under
 			const auto earlier = std::ranges::find(suffix.first(index), step.tile, &UndergroundRouteStep::tile);
 			return reject("repeat-tile", step, index, *earlier, owner, "earlier-candidate", earlier - suffix.begin());
 		}
+	}
+	for (size_t index = 0; index < suffix.size(); ++index) {
+		const auto &step = suffix[index];
 		const auto allowed = index + 1 == suffix.size() ? contact : std::nullopt;
 		if (const auto *blocker = this->FindOpposingReservation(owner, step, allowed); blocker != nullptr) {
 			return reject("opposing-route", step, index, this->GetStep(*blocker), blocker->owner, "reserved", blocker->step);
