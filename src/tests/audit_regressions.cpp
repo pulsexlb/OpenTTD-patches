@@ -8,10 +8,14 @@
 
 #include "../blueprint_cmd.h"
 #include "../command_func.h"
+#include "../cargotype.h"
 #include "../company_base.h"
 #include "../company_func.h"
 #include "../core/backup_type.hpp"
+#include "../core/pool_func.hpp"
 #include "../debug_desync.h"
+#include "../economy_func.h"
+#include "../engine_base.h"
 #include "../landscape_cmd.h"
 #include "../linkgraph/mcf_incremental.h"
 #include "../map_func.h"
@@ -21,11 +25,17 @@
 #include "../newgrf_object.h"
 #include "../object_base.h"
 #include "../bridge.h"
+#include "../order_base.h"
+#include "../passenger_journey.h"
 #include "../rail.h"
 #include "../rail_cmd.h"
 #include "../road.h"
 #include "../roadstop_base.h"
+#include "../roadveh.h"
+#include "../roadveh_transport.h"
+#include "../scope.h"
 #include "../settings_type.h"
+#include "../ship.h"
 #include "../sl/saveload_internal.h"
 #include "../station_base.h"
 #include "../station_cmd.h"
@@ -39,6 +49,7 @@
 #include "../underground_road.h"
 #include "../underground_road_cmd.h"
 #include "../viewport_kdtree.h"
+#include "../water_map.h"
 
 #include "../safeguards.h"
 
@@ -363,4 +374,110 @@ TEST_CASE("MCF incremental capacity model matches Path::AddFlow on small capacit
 	CHECK(IsIncrementalMCFEnabled());
 	SetIncrementalMCFEnabled(prev, prev_cfg);
 	CHECK(IsIncrementalMCFEnabled() == prev);
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "LoadUnloadStation handles a waiting road vehicle removed mid-round", "[audit][station][roadveh]")
+{
+	/* 0: waiting before the carrier, only one vehicle after it (old code read past the end).
+	 * 1: waiting before the carrier, two vehicles after it (old code skipped the first one).
+	 * 2: waiting after the carrier (removing it shifts every later entry down). */
+	const int scenario = GENERATE(0, 1, 2);
+
+	AutoRestoreBackup<bool> rv_enabled(_settings_game.vehicle.rv_transport_enabled, true);
+	AutoRestoreBackup<uint8_t> rv_parts(_settings_game.vehicle.rv_transport_carrier_parts,
+			static_cast<uint8_t>(RVTransportCarrierParts::BulkOversizedOrVehicles));
+
+	const CargoSpec saved_cargo = *CargoSpec::Get(RV_TRANSPORT_CARGO_SLOT);
+	auto cleanup = scope_guard([&] {
+		PassengerSeatInventory::ClearTick();
+		_vehicle_pool.CleanPool();
+		_engine_pool.CleanPool();
+		_cargopacket_pool.CleanPool();
+		*CargoSpec::Get(RV_TRANSPORT_CARGO_SLOT) = saved_cargo;
+	});
+	*CargoSpec::Get(RV_TRANSPORT_CARGO_SLOT) = CargoSpec{};
+	CargoSpec::Get(RV_TRANSPORT_CARGO_SLOT)->label = CT_VEHICLES;
+	CargoSpec::Get(RV_TRANSPORT_CARGO_SLOT)->weight = 16;
+	CargoSpec::Get(RV_TRANSPORT_CARGO_SLOT)->bitnum = 1;
+
+	Station *st = Station::Create(TileXY(20, 20));
+	st->owner = _current_company;
+
+	const TileIndex water = TileXY(10, 10);
+	MakeSea(water);
+
+	REQUIRE(Engine::CanAllocateItem());
+	Engine *ship_engine = Engine::Create(VehicleType::Ship, 0);
+	ship_engine->cb36_properties_used = 0;
+
+	REQUIRE(Ship::CanAllocateItem());
+	Ship *carrier = Ship::Create();
+	carrier->owner = _current_company;
+	carrier->engine_type = ship_engine->index;
+	carrier->tile = water;
+	carrier->x_pos = TileX(water) * TILE_SIZE + 8;
+	carrier->y_pos = TileY(water) * TILE_SIZE + 8;
+	carrier->direction = Direction::N;
+	carrier->last_station_visited = st->index;
+	carrier->cargo_type = RV_TRANSPORT_CARGO_SLOT;
+	carrier->cargo_cap = 100;
+	carrier->current_order.MakeLoading(true);
+	carrier->current_order.GetRVTransportFlagsRef() = ORVTF_LOAD;
+	carrier->load_unload_ticks = 1;
+	carrier->vehstatus.Reset({VehState::Stopped, VehState::Crashed});
+
+	auto make_road_vehicle = [&]() {
+		REQUIRE(RoadVehicle::CanAllocateItem());
+		RoadVehicle *rv = RoadVehicle::Create();
+		rv->SetFrontEngine();
+		rv->owner = _current_company;
+		rv->tile = TileXY(18, 18);
+		rv->x_pos = 18 * TILE_SIZE + 8;
+		rv->y_pos = 18 * TILE_SIZE + 8;
+		rv->direction = Direction::N;
+		rv->last_station_visited = st->index;
+		rv->current_order.MakeLoading(true);
+		rv->load_unload_ticks = 1;
+		rv->vehstatus.Reset({VehState::Stopped, VehState::Crashed});
+		return rv;
+	};
+
+	RoadVehicle *waiting = make_road_vehicle();
+	waiting->gcache.cached_weight = 20;
+	waiting->rv_transport_flags = RVTF_WAITING;
+	waiting->vehstatus.Set(VehState::Stopped);
+
+	RoadVehicle *ordinary1 = make_road_vehicle();
+	RoadVehicle *ordinary2 = make_road_vehicle();
+
+	std::vector<Vehicle *> expected;
+	std::vector<RoadVehicle *> ordinaries;
+	switch (scenario) {
+		case 0:
+			st->loading_vehicles = {waiting, carrier, ordinary1};
+			expected = {carrier, ordinary1};
+			ordinaries = {ordinary1};
+			break;
+		case 1:
+			st->loading_vehicles = {waiting, carrier, ordinary1, ordinary2};
+			expected = {carrier, ordinary1, ordinary2};
+			ordinaries = {ordinary1, ordinary2};
+			break;
+		default:
+			st->loading_vehicles = {carrier, waiting, ordinary1, ordinary2};
+			expected = {carrier, ordinary1, ordinary2};
+			ordinaries = {ordinary1, ordinary2};
+			break;
+	}
+
+	LoadUnloadStation(st, false);
+
+	CHECK(st->loading_vehicles == expected);
+	CHECK(std::find(st->loading_vehicles.begin(), st->loading_vehicles.end(), waiting) == st->loading_vehicles.end());
+	CHECK((waiting->rv_transport_flags & RVTF_WAITING) == 0);
+	CHECK((waiting->rv_transport_flags & RVTF_TRANSPORTED) != 0);
+	CHECK(carrier->load_unload_ticks != 0);
+	for (const RoadVehicle *ord : ordinaries) {
+		CHECK(ord->load_unload_ticks != 0);
+	}
 }

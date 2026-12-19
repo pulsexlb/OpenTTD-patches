@@ -2729,17 +2729,20 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 	 * rotation, both before this loading round. Loading itself only checks tickets. */
 	PassengerBoarding boarding(st->index);
 
-	/* A RoRo detach inside LoadUnloadVehicle() can register another vehicle on this list
-	 * (PrepareUnload). Whether a push_back reallocates depends on unsaved capacity, so only
-	 * walk the vehicles that were queued when this round started. */
-	const size_t loading_count = st->loading_vehicles.size();
-	for (size_t i = 0; i < loading_count; i++) {
-		Vehicle *v = st->loading_vehicles[i];
-		if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) {
-			LoadUnloadVehicle(v, &boarding);
-			PassengerSeatInventory::InvalidateVehicle(v->index);
+	/* LoadUnloadVehicle() can change this list while we iterate it:
+	 * - A RoRo detach can register another vehicle on the list (PrepareUnload()).
+	 * - A RoRo carrier loading a waiting road vehicle removes that vehicle from the list.
+	 * Neither depends on the vector's capacity, so walk a snapshot of the vehicles queued
+	 * when this round started and skip any which were removed during the round. */
+	const std::vector<Vehicle *> loading_snapshot = st->loading_vehicles;
+	for (Vehicle *v : loading_snapshot) {
+		if (std::find(st->loading_vehicles.begin(), st->loading_vehicles.end(), v) != st->loading_vehicles.end()) {
+			if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) {
+				LoadUnloadVehicle(v, &boarding);
+				PassengerSeatInventory::InvalidateVehicle(v->index);
+			}
+			if (v == last_loading) break;
 		}
-		if (v == last_loading) break;
 	}
 
 	/* Call the production machinery of industries */
