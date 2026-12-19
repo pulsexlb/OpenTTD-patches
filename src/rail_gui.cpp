@@ -120,10 +120,10 @@ static Track _diagonal_station_drag_track = INVALID_TRACK;
 static StationPickerSelection _station_gui; ///< Settings of the station picker.
 static bool _build_bridge_platform = false;
 
-/** Bridge platforms always drag; only ordinary station placement uses the saved mode. */
+/** Ordinary station placement uses the saved drag mode; diagonal and bridge platforms handle dragging separately. */
 static bool IsStationDragDrop()
 {
-	return _build_bridge_platform || (!_station_gui.IsDiagonal() && _settings_client.gui.station_dragdrop);
+	return !_station_gui.IsDiagonal() && _settings_client.gui.station_dragdrop;
 }
 
 struct RailStationSize {
@@ -164,7 +164,7 @@ static RailStationSize GetFixedStationSize(const StationSpec *spec)
 static void SetRailStationSelectionSize()
 {
 	Dimension footprint{1, 1};
-	if (!_station_gui.IsDiagonal() && !IsStationDragDrop() && !_remove_button_clicked) {
+	if (!_build_bridge_platform && !_station_gui.IsDiagonal() && !IsStationDragDrop() && !_remove_button_clicked) {
 		const auto size = GetFixedStationSize(_station_gui.GetSpec());
 		if (size.tracks != 0 && size.length != 0) footprint = size.GetFootprint(_station_gui.axis);
 	}
@@ -686,7 +686,7 @@ static void BuildRailClick_Remove(Window *w)
 	/* Handle the station builder's preview when changing between build and remove. */
 	if (w->IsWidgetLowered(WID_RAT_BUILD_STATION)) {
 		SetRailStationSelectionSize();
-		if (IsStationDragDrop()) VpSetPlaceSizingLimit(_remove_button_clicked ? -1 : _settings_game.station.station_spread);
+		if (_build_bridge_platform || IsStationDragDrop()) VpSetPlaceSizingLimit(_remove_button_clicked ? -1 : _settings_game.station.station_spread);
 	}
 }
 
@@ -1995,8 +1995,8 @@ private:
 	void UpdatePlacementWidgets(const StationSpec *statspec)
 	{
 		const bool diagonal = _station_gui.IsDiagonal();
-		const bool dragdrop = IsStationDragDrop();
-		const bool fixed_size = !diagonal && !dragdrop;
+		const bool dragdrop = !_build_bridge_platform && IsStationDragDrop();
+		const bool fixed_size = !diagonal && !_build_bridge_platform && !dragdrop;
 		const auto size = GetFixedStationSize(statspec);
 		const uint8_t disallowed_tracks = statspec == nullptr ? 0 : statspec->disallowed_platforms;
 		const uint8_t disallowed_lengths = statspec == nullptr ? 0 : statspec->disallowed_lengths;
@@ -2004,15 +2004,14 @@ private:
 		this->SetWidgetLoweredState(WID_BRAS_BRIDGE_PLATFORM, _build_bridge_platform);
 		this->SetWidgetDisabledState(WID_BRAS_PLATFORM_DIAGONAL, !_station_gui.SupportsDiagonal());
 		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIAGONAL, diagonal);
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIR_X, !diagonal && _station_gui.axis == Axis::X);
-		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIR_Y, !diagonal && _station_gui.axis == Axis::Y);
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIR_X, !diagonal && !_build_bridge_platform && _station_gui.axis == Axis::X);
+		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DIR_Y, !diagonal && !_build_bridge_platform && _station_gui.axis == Axis::Y);
 		this->SetWidgetLoweredState(WID_BRAS_PLATFORM_DRAG_N_DROP, dragdrop);
-		this->SetWidgetDisabledState(WID_BRAS_PLATFORM_DRAG_N_DROP, _build_bridge_platform);
 		for (uint8_t n = 1; n <= MAX_FIXED_STATION_SIZE; ++n) {
 			this->SetWidgetLoweredState(WID_BRAS_PLATFORM_NUM_BEGIN + n, fixed_size && n == size.tracks);
 			this->SetWidgetLoweredState(WID_BRAS_PLATFORM_LEN_BEGIN + n, fixed_size && n == size.length);
-			this->SetWidgetDisabledState(WID_BRAS_PLATFORM_NUM_BEGIN + n, _build_bridge_platform || !IsFixedStationDimensionAllowed(n, disallowed_tracks));
-			this->SetWidgetDisabledState(WID_BRAS_PLATFORM_LEN_BEGIN + n, _build_bridge_platform || !IsFixedStationDimensionAllowed(n, disallowed_lengths));
+			this->SetWidgetDisabledState(WID_BRAS_PLATFORM_NUM_BEGIN + n, !IsFixedStationDimensionAllowed(n, disallowed_tracks));
+			this->SetWidgetDisabledState(WID_BRAS_PLATFORM_LEN_BEGIN + n, !IsFixedStationDimensionAllowed(n, disallowed_lengths));
 		}
 	}
 
@@ -2145,6 +2144,7 @@ public:
 			case WID_BRAS_PLATFORM_DIR_X:
 			case WID_BRAS_PLATFORM_DIR_Y:
 				_station_gui.diagonal = false;
+				_build_bridge_platform = false;
 				_station_gui.axis = static_cast<Axis>(widget - WID_BRAS_PLATFORM_DIR_X);
 				break;
 
@@ -2170,6 +2170,7 @@ public:
 				}
 				_settings_client.gui.station_dragdrop = false;
 				_station_gui.diagonal = false;
+				_build_bridge_platform = false;
 				break;
 
 			case WID_BRAS_BRIDGE_PLATFORM:
@@ -2178,9 +2179,9 @@ public:
 				break;
 
 			case WID_BRAS_PLATFORM_DRAG_N_DROP:
-				if (_build_bridge_platform) return;
 				_settings_client.gui.station_dragdrop = !IsStationDragDrop();
 				_station_gui.diagonal = false;
+				_build_bridge_platform = false;
 				break;
 
 			case WID_BRAS_HIGHLIGHT_OFF:
@@ -3015,6 +3016,7 @@ void InitializeRailGui()
 {
 	_build_depot_direction = DiagDirection::NW;
 	_station_gui.diagonal = false;
+	_build_bridge_platform = false;
 	_station_gui.sel_class = STAT_CLASS_DFLT;
 	_station_gui.sel_type = 0;
 	_waypoint_gui.sel_class = STAT_CLASS_WAYP;
