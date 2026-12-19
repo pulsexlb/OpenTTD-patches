@@ -2322,6 +2322,20 @@ static bool CanSearchUndergroundRailLabel(uint32_t label, const RailTypes *compa
 	return type != INVALID_RAILTYPE && (compatible == nullptr || compatible->Test(type));
 }
 
+RailType GetBuriedPortalRailType(TileIndex portal)
+{
+	const auto found = _unfinished_portals.find(portal);
+	if (found == _unfinished_portals.end()) return INVALID_RAILTYPE;
+	return GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(found->second));
+}
+
+bool BuriedRail90DegTurnDisallowed(Trackdir previous_direction, RailType previous_type, const BuriedTrack &next, bool forbid_90_deg)
+{
+	dbg_assert(IsValidTrackdir(previous_direction));
+	const RailType next_type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(next.label));
+	return Rail90DegTurnDisallowed(previous_type, next_type, forbid_90_deg);
+}
+
 static bool IsSearchPortalExit(TileIndex tile, int level, DiagDirection travel, Owner owner, const Train *train, const RailTypes *compatible)
 {
 	if (!IsValidTile(tile) || level != GetTileZ(tile) || GetInclinedSlopeDirection(GetTileSlope(tile)) != ReverseDiagDir(travel)) return false;
@@ -2370,7 +2384,8 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 		const bool allowed = train != nullptr ? IsInfraUsageAllowed(VehicleType::Train, train->owner, Owner{rail.owner}) : rail.owner == owner.base();
 		return allowed && (rail.label == label || CanSearchUndergroundRailLabel(rail.label, required_types));
 	};
-	using Position = std::tuple<TileIndex, int, DiagDirection, TraceRestrictPreviousSignal>;
+	const bool forbid_90_deg = _settings_game.pf.forbid_90_deg;
+	using Position = std::tuple<TileIndex, int, DiagDirection, TraceRestrictPreviousSignal, Trackdir, RailType>;
 	uint32_t entry_penalty = 0;
 	if (from == nullptr) {
 		const auto rail = _buried_tracks.find({GetTileZ(entrance), entrance});
@@ -2388,7 +2403,9 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 	} else if (train != nullptr && !follow_incoming && origin_rail != _buried_tracks.end() && HasBit(origin_rail->second.signals, from->direction)) {
 		first_signal = {from->tile, from->direction, origin_rail->second.level};
 	}
-	const Position first{AddTileIndexDiffCWrap(from == nullptr ? entrance : from->tile, TileIndexDiffCByDiagDir(dir)), from == nullptr ? GetTileZ(entrance) : int(from->exit_level), dir, first_signal};
+	const Trackdir entry_direction = forbid_90_deg ? (from == nullptr ? DiagDirToDiagTrackdir(dir) : from->direction) : INVALID_TRACKDIR;
+	const RailType entry_type = forbid_90_deg ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(label)) : INVALID_RAILTYPE;
+	const Position first{AddTileIndexDiffCWrap(from == nullptr ? entrance : from->tile, TileIndexDiffCByDiagDir(dir)), from == nullptr ? GetTileZ(entrance) : int(from->exit_level), dir, first_signal, entry_direction, entry_type};
 	/* A stable tie-break preserves track order on equal-cost routes. Keep physical
 	 * depth separate: a programmed penalty is not extra track or braking distance. */
 	struct Node {
@@ -2416,7 +2433,7 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 		const auto node = frontier.top();
 		frontier.pop();
 		if (node.cost >= best_facility_cost) break;
-		const auto &[tile, level, travel, previous_signal] = node.position;
+		const auto &[tile, level, travel, previous_signal, incoming_direction, incoming_type] = node.position;
 		const uint depth = node.depth;
 		if (!IsValidTile(tile) || best_cost.at(node.position) != node.cost) continue;
 		if (_unfinished_portals.contains(tile) && level == GetTileZ(tile)) {
@@ -2469,8 +2486,14 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 		/* A mixed-type route needs per-piece reservations even on a straight line. */
 		if (rail.owner == owner.base() ? rail.label != label : train != nullptr && IsInfrastructureSharingEnabled(VehicleType::Train)) result.has_junction = true;
 		if (!can_use_rail(rail)) continue;
-		const TrackBits bits = static_cast<TrackBits>(rail.bits & DiagdirReachesTracks(travel));
+		const RailType rail_type = forbid_90_deg ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) : INVALID_RAILTYPE;
+		TrackBits bits = static_cast<TrackBits>(rail.bits & DiagdirReachesTracks(travel));
 		if (bits == TRACK_BIT_NONE) continue;
+		if (forbid_90_deg && BuriedRail90DegTurnDisallowed(incoming_direction, incoming_type, rail, forbid_90_deg)) {
+			/* The same mask as the surface follower applies when entering a tile. */
+			bits &= TrackdirBitsToTrackBits(~TrackdirCrossesTrackdirs(incoming_direction));
+			if (bits == TRACK_BIT_NONE) continue;
+		}
 		for (Track piece : SetTrackBitIterator(bits)) {
 			const auto directed = TrackEnterdirToTrackdir(piece, travel);
 			const auto physical = GetBuriedRailStep(rail, level, directed);
@@ -2554,7 +2577,9 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 			if (!HasExactlyOneBit(bits) || !HasExactlyOneBit(rail.bits & DiagdirReachesTracks(ReverseDiagDir(exit)))) result.has_junction = true;
 			const auto next_signal = train != nullptr && !follow_incoming && HasBit(rail.signals, signal_direction) ?
 					TraceRestrictPreviousSignal{tile, signal_direction, rail.level} : previous_signal;
-			Position successor{next_tile, next_level, exit, next_signal};
+			Position successor{next_tile, next_level, exit, next_signal,
+					forbid_90_deg ? directed : INVALID_TRACKDIR,
+					forbid_90_deg ? rail_type : INVALID_RAILTYPE};
 			const uint distance = node.clearance_distance + (IsDiagonalTrackdir(directed) ? TILE_SIZE : TILE_SIZE / 2);
 			const auto [best, fresh] = best_cost.try_emplace(successor, cost);
 			const bool better = fresh || cost < best->second;

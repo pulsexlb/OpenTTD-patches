@@ -8,6 +8,7 @@
 #include <tuple>
 #include "tile_map.h"
 #include "direction_func.h"
+#include "rail_type.h"
 #include "track_type.h"
 #include "tunnel_base.h"
 
@@ -136,6 +137,10 @@ struct UndergroundRouteStep {
 std::optional<UndergroundRouteStep> GetBuriedRailPortal(TileIndex tile);
 /** The physical traversal of a buried piece from the given level and direction. */
 std::optional<UndergroundRouteStep> GetBuriedRailStep(const BuriedTrack &rail, int level, Trackdir direction);
+/** Rail type of the mouth rail associated with an unfinished portal, or INVALID_RAILTYPE. */
+RailType GetBuriedPortalRailType(TileIndex portal);
+/** Whether the 90 degree turn setting disallows continuing from the previous piece into this rail. */
+bool BuriedRail90DegTurnDisallowed(Trackdir previous_direction, RailType previous_type, const BuriedTrack &next, bool forbid_90_deg);
 
 struct Train;
 struct FindDepotData;

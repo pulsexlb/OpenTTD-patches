@@ -20,6 +20,7 @@
 #include "../infrastructure_func.h"
 #include "../air_map.h"
 #include "../air.h"
+#include "../settings_type.h"
 #include "../underground_rail.h"
 #include "pathfinder_func.h"
 
@@ -208,6 +209,13 @@ struct CFollowTrackT {
 		if (this->new_td_bits == TRACKDIR_BIT_NONE) {
 			this->err = ErrorCode::NoWay;
 			return false;
+		}
+		if (IsRailTT() && Rail90DegTurnDisallowed(GetBuriedPortalRailType(portal), GetTileRailTypeByEntryDir(this->new_tile, outward), _settings_game.pf.forbid_90_deg || !Allow90degTurns())) {
+			this->new_td_bits &= ~TrackdirCrossesTrackdirs(this->old_td);
+			if (this->new_td_bits == TRACKDIR_BIT_NONE) {
+				this->err = ErrorCode::SharpTurn;
+				return false;
+			}
 		}
 		this->is_station = IsRailTT() ? HasStationTileRail(this->new_tile) : IsStationRoadStopTile(this->new_tile);
 		return this->CanEnterNewTile();
