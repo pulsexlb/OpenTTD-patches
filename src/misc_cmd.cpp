@@ -25,6 +25,9 @@
 #include "cheat_type.h"
 #include "settings_cmd.h"
 #include "misc_cmd.h"
+#include "station_base.h"
+#include "order_base.h"
+#include "passenger_journey.h"
 #include "video/video_driver_base.hpp"
 
 #include "table/strings.h"
@@ -216,6 +219,29 @@ CommandCost CmdPause(DoCommandFlags flags, PauseMode mode, bool pause)
 
 		SetWindowDirty(WindowClass::Statusbar, 0);
 		SetWindowDirty(WindowClass::MainToolbar, 0);
+	}
+	return CommandCost();
+}
+
+/**
+ * Recompute the caches that are not saved and that a joining client rebuilds
+ * in AfterLoadGame, so that the server's snapshot and every peer's incremental
+ * state start from the same values at the same simulation frame before the
+ * joining client receives the map.
+ * @param flags operation to perform
+ * @return the cost of this operation or an error
+ */
+CommandCost CmdSyncJoinCaches(DoCommandFlags flags)
+{
+	/* Only the server may originate this reset. A client is allowed to run the copy
+	 * broadcast by the server through the network command queue, but is refused if it
+	 * tries to issue the command itself. */
+	if (_networking && !_network_server && !IsCommandExecutedFromNetworkQueue()) return CMD_ERROR;
+
+	if (flags.Test(DoCommandFlag::Execute)) {
+		Station::RecomputeCatchmentForAll();
+		for (OrderList *ol : OrderList::Iterate()) ol->RecalculateDerivedCounters();
+		PassengerServices::ClearTickTimetable(false);
 	}
 	return CommandCost();
 }

@@ -29,5 +29,6 @@ DEF_CMD_TUPLE_NT (Commands::DecreaseLoan,        CmdDecreaseLoan,      {},      
 DEF_CMD_TUPLE_NT (Commands::SetCompanyMaxLoan,   CmdSetCompanyMaxLoan, CMD_DEITY,                  CommandType::MoneyManagement, CmdDataT<CompanyID, Money>)
 DEF_CMD_TUPLE_NT (Commands::Pause,               CmdPause,             CMD_SERVER | CMD_NO_EST,    CommandType::ServerSetting,   CmdDataT<PauseMode, bool>)
 DEF_CMD_TUPLE_NT (Commands::DesyncCheck,         CmdDesyncCheck,       CMD_SERVER,                 CommandType::ServerSetting,   EmptyCmdData)
+DEF_CMD_TUPLE_NT (Commands::SyncJoinCaches,      CmdSyncJoinCaches,    CMD_SERVER | CMD_NO_EST,    CommandType::ServerSetting,   EmptyCmdData)
 
 #endif /* MISC_CMD_H */

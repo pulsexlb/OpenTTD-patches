@@ -153,6 +153,7 @@ struct Command :
 
 CommandCost DoCommandPScript(Commands cmd, TileIndex tile, const CommandPayloadBase &payload, CommandCallback callback, CallbackParameter callback_param, DoCommandIntlFlag intl_flags, bool estimate_only, bool asynchronous);
 CommandCost DoCommandPInternal(Commands cmd, TileIndex tile, const CommandPayloadBase &payload, StringID error_msg, CommandCallback callback, CallbackParameter callback_param, DoCommandIntlFlag intl_flags, bool estimate_only);
+bool IsCommandExecutedFromNetworkQueue();
 
 template <Commands Tcmd>
 void NetworkSendCommand(TileIndex tile, const CmdPayload<Tcmd> &payload, StringID error_msg, CommandCallback callback, CallbackParameter callback_param, CompanyID company)

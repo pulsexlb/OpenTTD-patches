@@ -97,6 +97,10 @@ public:
 	size_t receive_limit = 0;                     ///< Amount of bytes that we can receive at this moment
 	bool settings_authed = false;                 ///< Authorised to control all game settings
 	bool supports_zstd = false;                   ///< Client supports zstd compression
+	bool join_cache_sync_enqueued = false;        ///< Whether the cache-sync command was posted before the snapshot.
+	bool join_cache_sync_pending = false;         ///< Whether the snapshot is waiting for the cache-sync command to execute.
+	uint32_t join_cache_sync_target_frame = 0;    ///< Frame at which the posted cache-sync command executes.
+	uint32_t join_cache_sync_start_frame = 0;     ///< Frame at which the cache-sync command was posted.
 
 	std::shared_ptr<struct PacketWriter> savegame = nullptr; ///< Writer used to write the savegame.
 	NetworkAddress client_address{}; ///< IP-address of the client (so they can be banned)

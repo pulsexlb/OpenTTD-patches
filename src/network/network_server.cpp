@@ -54,6 +54,8 @@
 /** ACKs between the probes for a lower round-trip floor; a client ACKs once per 10 frames it simulates. */
 static constexpr uint8_t LAG_FLOOR_PROBE_INTERVAL = 64;
 
+/** Give up waiting for the join cache-sync command after this many frames and take the snapshot anyway. */
+static constexpr uint32_t JOIN_CACHE_SYNC_TIMEOUT_FRAMES = 1000;
 
 DECLARE_INCREMENT_DECREMENT_OPERATORS(ClientID)
 
@@ -803,6 +805,47 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendMap()
 	}
 
 	if (this->status == ClientStatus::Authorized) {
+		if (!this->join_cache_sync_enqueued) {
+			/* A joining client rebuilds every cache that is not saved in AfterLoadGame, while the
+			 * server and already-connected clients maintain them incrementally. Post a command that
+			 * rebuilds them on every peer at the same simulation frame before taking the snapshot,
+			 * exactly like CheckPauseOnJoin() posts Commands::Pause. The command is distributed in
+			 * the frame where _frame_counter >= _frame_counter_max and executes when _frame_counter
+			 * reaches _frame_counter_max + 1; send the map only after that frame has run. */
+			Command<Commands::SyncJoinCaches>::Post();
+			this->join_cache_sync_enqueued = true;
+			this->join_cache_sync_pending = true;
+			this->join_cache_sync_start_frame = _frame_counter;
+			this->join_cache_sync_target_frame = _frame_counter_max + 1;
+
+			/* Do not let the Authorized-state start-up timeout count the wait as a stall. */
+			this->last_frame = _frame_counter;
+			this->last_frame_server = _frame_counter;
+			return NetworkRecvStatus::Okay;
+		}
+
+		if (this->join_cache_sync_pending) {
+			if (_frame_counter >= this->join_cache_sync_target_frame) {
+				this->join_cache_sync_pending = false;
+			} else if (_frame_counter - this->join_cache_sync_start_frame > JOIN_CACHE_SYNC_TIMEOUT_FRAMES) {
+				Debug(net, 0, "[{}] Client #{}: cache sync command did not execute within {} frames, sending map anyway",
+						ServerNetworkGameSocketHandler::GetName(), this->client_id, JOIN_CACHE_SYNC_TIMEOUT_FRAMES);
+				this->join_cache_sync_pending = false;
+			} else {
+				this->last_frame = _frame_counter;
+				this->last_frame_server = _frame_counter;
+				return NetworkRecvStatus::Okay;
+			}
+		}
+
+		/* A deferred client can become ready while another client is already taking its snapshot. */
+		for (NetworkClientSocket *new_cs : NetworkClientSocket::Iterate()) {
+			if (new_cs != this && new_cs->status == ClientStatus::Map) {
+				this->status = ClientStatus::MapWait;
+				return this->SendWait();
+			}
+		}
+
 		WaitTillSaved();
 		this->savegame = std::make_shared<PacketWriter>(this);
 
@@ -2334,6 +2377,16 @@ void NetworkServer_Tick(bool send_frame)
 			case NetworkClientSocket::ClientStatus::Identify:
 			case NetworkClientSocket::ClientStatus::NewGRFsCheck:
 			case NetworkClientSocket::ClientStatus::Authorized:
+				if (cs->join_cache_sync_pending) {
+					/* Waiting for the cache-sync command before the snapshot: keep the start-up
+					 * timeout counters fresh, and resume once the command's frame has run. */
+					cs->last_frame = cs->last_frame_server = _frame_counter;
+					if (_frame_counter >= cs->join_cache_sync_target_frame ||
+							_frame_counter - cs->join_cache_sync_start_frame > JOIN_CACHE_SYNC_TIMEOUT_FRAMES) {
+						cs->SendMap();
+					}
+					break;
+				}
 				/* NewGRF check and authorized states should be handled almost instantly.
 				 * So give them some lee-way, likewise for the query with inactive. */
 				if (lag > _settings_client.network.max_init_time) {

@@ -253,6 +253,16 @@ bool IsCorrectCommandPayloadType(Commands cmd, const CommandPayloadBase &payload
 }
 
 static int _docommand_recursive = 0;
+static bool _command_from_network_queue = false;
+
+/**
+ * Whether the command currently being executed was received from the network command queue.
+ * @return true if the execution originates from NetworkExecuteLocalCommandQueue().
+ */
+bool IsCommandExecutedFromNetworkQueue()
+{
+	return _command_from_network_queue;
+}
 
 /**
  * This function executes a given command with the parameters from the command payload.
@@ -572,7 +582,10 @@ CommandCost DoCommandPInternal(Commands cmd, TileIndex tile, const CommandPayloa
 	/* Prevent recursion; it gives a mess over the network */
 	assert(_docommand_recursive == 0);
 	_docommand_recursive = 1;
-	auto guard = scope_guard([]() {
+	const bool prev_from_network_queue = _command_from_network_queue;
+	if (intl_flags & DCIF_NETWORK_COMMAND) _command_from_network_queue = true;
+	auto guard = scope_guard([prev_from_network_queue]() {
+		_command_from_network_queue = prev_from_network_queue;
 		_docommand_recursive = 0;
 	});
 
