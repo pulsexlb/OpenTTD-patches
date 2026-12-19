@@ -1500,8 +1500,13 @@ void NetworkGameLoop()
 		/* Make sure we are at the frame were the server is (quick-frames) */
 		if (_frame_counter_server > _frame_counter) {
 			/* Run a number of frames; when things go bad, get out. */
+			const auto catch_up_start = std::chrono::steady_clock::now();
 			while (_frame_counter_server > _frame_counter) {
 				if (!ClientNetworkGameSocketHandler::GameLoop()) return;
+				/* Catching up runs under game_state_mutex, which keeps the draw-thread
+				 * from drawing and this loop from reading packets. Cut the burst short
+				 * after one tick worth of time, so both get a go before we continue. */
+				if (std::chrono::steady_clock::now() - catch_up_start >= std::chrono::milliseconds(MILLISECONDS_PER_TICK)) break;
 			}
 		} else {
 			/* Else, keep on going till _frame_counter_max */
