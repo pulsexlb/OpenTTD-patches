@@ -8737,6 +8737,87 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried reverse waypoint runs and c
 	CHECK(moving->last_station_visited == station->index);
 }
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "Old underground workshop waypoints retain their depot identity and door", "[buried-depot-migration]")
+{
+	REQUIRE(_buried_tracks.empty());
+	REQUIRE(Depot::GetNumItems() == 0);
+	auto cleanup = scope_guard([] {
+		_station_pool.CleanPool();
+		_depot_pool.CleanPool();
+		_buried_tracks.clear();
+	});
+	const TileIndex tile = TileXY(25, 25);
+	auto *surface = Depot::Create(tile);
+	MakeRailDepot(tile, _current_company, surface->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetDepotReservation(tile, true);
+	auto add_workshop = [&](int16_t level, DiagDirection dir) {
+		auto *wp = Waypoint::Create(tile);
+		wp->owner = _current_company;
+		wp->buried_level = level;
+		wp->facilities.Set(StationFacility::Train);
+		wp->train_station = TileArea(tile, 1, 1);
+		auto &rail = _buried_tracks[{level, tile}];
+		rail = BuriedTrack{tile, level, FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL), static_cast<uint8_t>(TrackToTrackBits(DiagDirToDiagTrack(dir))), _current_company.base()};
+		rail.facility = wp->index.base();
+		rail.style = (to_underlying(dir) << 1) | 1;
+		auto *d = Depot::Create(tile);
+		d->buried_level = level;
+		return d;
+	};
+	const auto *upper = add_workshop(15, DiagDirection::SW);
+	const auto *lower = add_workshop(-1, DiagDirection::NE);
+	auto &rail = _buried_tracks.at({-1, tile});
+	const StationID marker{rail.facility};
+	slow->current_order.MakeGoToDepot(lower->index, {OrderDepotTypeFlag::PartOfOrders});
+	SECTION("both levels migrate once, without changing a depot order or surface protection") {
+		CHECK_FALSE(ValidateBuriedRailDepots());
+		REQUIRE(MigrateLegacyBuriedRailDepots());
+		REQUIRE(MigrateLegacyBuriedRailDepots());
+		CHECK(ValidateBuriedRailDepots());
+		CHECK(FindBuriedRailDepot(tile, 15) == upper);
+		CHECK(FindBuriedRailDepot(tile, -1) == lower);
+		CHECK(GetOrderedBuriedRailDepot(slow->current_order) == lower);
+		CHECK(_buried_tracks.at({15, tile}).depot_facing == DiagDirection::SW);
+		CHECK(rail.depot_facing == DiagDirection::NE);
+		CHECK_FALSE(Waypoint::IsValidID(marker));
+		CHECK(HasDepotReservation(tile));
+		CHECK(Depot::GetNumItems() == 3);
+	}
+	SECTION("legacy stop destinations and their explicit timetable survive in both order copies") {
+		auto &visit = slow->current_order;
+		visit.MakeGoToWaypoint(marker);
+		visit.SetWaypointFlags({OrderWaypointFlag::Stop});
+		visit.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		visit.SetWaitTime(1);
+		visit.SetWaitTimetabled(true);
+		visit.SetTravelTime(467);
+		visit.SetTravelTimetabled(true);
+		slow->orders = OrderList::Create(Order(visit), slow);
+		slow->primary_order = slow->orders->index;
+		auto release_orders = scope_guard([&] { DeleteVehicleOrders(slow); });
+		REQUIRE(MigrateLegacyBuriedRailDepots());
+		for (const auto *order : {&visit, slow->orders->GetOrderAt(0)}) {
+			REQUIRE(GetOrderedBuriedRailDepot(*order) == lower);
+			CHECK(order->GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders));
+			CHECK(order->GetDepotActionType() == ODATF_SERVICE_ONLY);
+			CHECK(order->GetTimetabledWait() == 1);
+			CHECK(order->GetTimetabledTravel() == 467);
+			CHECK(order->GetNonStopType() == ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		}
+	}
+	SECTION("ambiguous data must not partially convert the first level") {
+		SECTION("ordinary waypoint") { rail.style = 0; }
+		SECTION("wrong axis") { rail.bits = TRACK_BIT_Y; }
+		SECTION("wrong level") { Waypoint::Get(marker)->buried_level = 0; }
+		SECTION("duplicate depot") { Depot::Create(tile)->buried_level = -1; }
+		SECTION("waypoint still in use") { slow->current_order.MakeGoToWaypoint(marker); }
+		CHECK_FALSE(MigrateLegacyBuriedRailDepots());
+		CHECK_FALSE(_buried_tracks.at({15, tile}).IsDepot());
+		CHECK(Waypoint::IsValidID(marker));
+		CHECK(rail.facility == marker.base());
+	}
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "Native workshop identities are layer specific and survive reindexing", "[buried-depot-native]")
 {
 	REQUIRE(_buried_tracks.empty());
