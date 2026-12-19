@@ -2812,7 +2812,7 @@ std::vector<UndergroundRouteStep> UndergroundStationApproach(const Train *train,
 
 static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route,
 		const UndergroundRouteStep *from, int64_t *total_cost = nullptr, const std::function<bool(const UndergroundRouteStep &)> *allow_step = nullptr,
-		bool force_route = false);
+		bool force_route = false, bool surface_orders = false);
 
 /** Compare paths from the two physical ends of a stopped consist. The portal
  * stored in Vehicle::tile is not the location of either driving cab. */
@@ -3085,9 +3085,14 @@ bool ExtendUndergroundStationJourney(Train *train)
 	return appended;
 }
 
+/** Ticks between retries of a dropped suffix that cannot be planned yet, the
+ * same cadence as a surface train retrying its reservation. */
+static constexpr uint BURIED_SUFFIX_REPLAN_TICKS = 16;
+
 /** Plan a continuation from the booked boundary after its unbooked suffix
- * was dropped, so the train does not wait at the boundary forever. */
-bool ReplanBuriedSuffix(Train *train)
+ * was dropped, so the train does not wait at the boundary forever.
+ * @param immediate Try at once instead of at the retry interval. */
+bool ReplanBuriedSuffix(Train *train, bool immediate)
 {
 	if (train == nullptr) return false;
 	const auto found = _underground_reservations.Claims().find(train->index);
@@ -3098,7 +3103,22 @@ bool ReplanBuriedSuffix(Train *train)
 	 * transient order such as loading has no onward destination yet; it keeps
 	 * its flag and is replanned once the order advances. */
 	if (claim.end == 0 || claim.end != claim.route.size()) return false;
-	return ExtendUndergroundStationJourney(train);
+	const bool pending = claim.suffix_discarded;
+	if (pending && !immediate && train->tick_counter % BURIED_SUFFIX_REPLAN_TICKS != 0) return false;
+	if (ExtendUndergroundStationJourney(train)) return true;
+	/* Nothing more to do for a consist that is about to reverse, or for an order without any planner. */
+	if (!pending || train->reverse_distance > 0 || !train->current_order.IsBaseStationOrder()) return false;
+	/* A station or waypoint on the surface: leave through the outlet with the best onward route. */
+	const auto &current = _underground_reservations.Claims().at(train->index);
+	const auto from = current.route.back();
+	std::vector<UndergroundRouteStep> route;
+	const auto exit = PlanUndergroundExitFrom(train, train->GetMovingFront()->tile, route, &from, nullptr, nullptr, false, true);
+	if (exit == INVALID_TILE) return false;
+	if (route.empty() || route.back().tile != exit) {
+		const auto level = static_cast<int16_t>(GetTileZ(exit));
+		route.push_back({exit, DiagDirToDiagTrackdir(ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)))), level, level});
+	}
+	return _underground_reservations.Append(train->index, route);
 }
 
 bool UndergroundRouteStep::MatchesPosition(TileIndex physical_tile, int pixel_z) const
@@ -3321,7 +3341,7 @@ std::vector<TileIndex> PreferredUndergroundExits(const Train *train, TileIndex e
 /** Compare the actual onward station routes from the reachable portals. This is a read-only search. */
 static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route,
 		const UndergroundRouteStep *from, int64_t *total_cost, const std::function<bool(const UndergroundRouteStep &)> *allow_step,
-		bool force_route)
+		bool force_route, bool surface_orders)
 {
 	route.clear();
 	const auto portal = from == nullptr ? _unfinished_portals.find(entrance) :
@@ -3329,7 +3349,10 @@ static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance,
 	const bool depot = train->current_order.IsType(OT_GOTO_DEPOT) && GetOrderedBuriedRailDepot(train->current_order) == nullptr;
 	const bool unordered = train->current_order.IsType(OT_NOTHING) && train->GetNumOrders() == 0 &&
 			from != nullptr && GetBuriedRailDepot(from->tile, from->entry_level) != nullptr;
-	if (!unordered && !depot && !HasBuriedStationDestination(train->current_order)) return INVALID_TILE;
+	/* A station or waypoint on the surface has no underground facility to aim at;
+	 * it only needs the outlet with the best onward route when asked for one. */
+	if (!unordered && !depot && !HasBuriedStationDestination(train->current_order) &&
+			!(surface_orders && train->current_order.IsBaseStationOrder())) return INVALID_TILE;
 	uint32_t label;
 	if (portal != _unfinished_portals.end()) {
 		if (!IsInfraTileUsageAllowed(VehicleType::Train, train->owner, portal->first)) return INVALID_TILE;

@@ -2700,7 +2700,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 					_underground_reservations.ClearSuffixDiscarded(owner);
 					continue;
 				}
-				if (Train *train = Train::GetIfValid(owner); train != nullptr) ReplanBuriedSuffix(train);
+				if (Train *train = Train::GetIfValid(owner); train != nullptr) ReplanBuriedSuffix(train, true);
 			}
 			NotifyBuriedTrackLayoutChange();
 		}
