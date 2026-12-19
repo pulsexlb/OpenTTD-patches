@@ -4,5 +4,5 @@
 
 本章分为以下几节：
 
-- #link("./underground/view.html")[地下视图与高度]：打开方式、高度切换、切面与覆土
-- #link("./underground/build.html")[建设地下线路]：洞口、原版隧道设置、铺轨铺路、信号与车站
+- #link("./underground/view.html")[地下视图与高度]
+- #link("./underground/build.html")[建设地下线路]

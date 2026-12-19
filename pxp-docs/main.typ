@@ -152,6 +152,10 @@
           content: include "content-en/options/index.typ",
           children: (
             chapter(
+              "en/other-options/bridge-diagonal-station",
+              content: include "content-en/options/bridge-diagonal-station.typ",
+            ),
+            chapter(
               "en/other-options/enable-depot",
               content: include "content-en/options/enable-depot.typ",
             ),
@@ -316,6 +320,10 @@
           "zh/other-options",
           content: include "content-zh/options/index.typ",
           children: (
+            chapter(
+              "zh/other-options/bridge-diagonal-station",
+              content: include "content-zh/options/bridge-diagonal-station.typ",
+            ),
             chapter(
               "zh/other-options/enable-depot",
               content: include "content-zh/options/enable-depot.typ",
