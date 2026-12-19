@@ -140,6 +140,17 @@ void AfterLoadStations()
 		st->buried_levels.insert(rail.level);
 		rail_buried_stations.insert(st->index.base());
 	}
+	/* Buried road stops also live in buried_levels and determine whether the
+	 * station enters the layered catchment, so rebuild their levels here before
+	 * Station::RecomputeCatchmentForAll() runs; RebuildBuriedRoadFacilities()
+	 * later repeats this after repairing half-road records. */
+	for (const auto &[key, road] : _buried_roads) {
+		if (road.facility == UINT16_MAX) continue;
+		Station *st = Station::GetIfValid(StationID{road.facility});
+		if (st == nullptr) continue;
+		st->buried_road_levels.insert(road.level);
+		st->buried_levels.insert(road.level);
+	}
 	for (Waypoint *wp : Waypoint::Iterate()) {
 		if (wp->bridge_ramp == INVALID_TILE) continue;
 		if (!wp->IsInUse() && wp->bridge_waypoint_tiles.empty() && wp->bridge_waypoint_styles.empty()) continue;

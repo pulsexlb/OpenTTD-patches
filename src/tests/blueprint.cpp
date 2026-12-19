@@ -842,6 +842,54 @@ TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried road stops keep sou
 	}
 }
 
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Buried road stop removal refreshes catchment and layered membership", "[blueprint][underground]")
+{
+	const TileIndex tile = TileXY(10, 10);
+	REQUIRE(CmdBuriedRoadStation(DoCommandFlag::Execute, tile, tile, level, 1, ROADTYPE_ROAD,
+			to_underlying(RoadStopType::Bus), to_underlying(DiagDirection::NE), false,
+			ROADSTOP_CLASS_DFLT, 0, NEW_STATION).Succeeded());
+	const StationID id{_buried_roads.at({level, tile}).facility};
+	Station *st = Station::GetIfValid(id);
+	REQUIRE(st != nullptr);
+
+	auto covers = [&](TileIndex target) {
+		bool found = false;
+		ForAllStationsAroundTiles(TileArea(target, 1, 1), [&](Station *candidate, TileIndex) {
+			if (candidate->index != id) return false;
+			found = true;
+			return true;
+		});
+		return found;
+	};
+	auto catchment = [&]() {
+		std::vector<bool> bits;
+		for (TileIndex t(0); t != Map::Size(); ++t) bits.push_back(st->TileIsInCatchment(t));
+		return bits;
+	};
+
+	/* The station owns no surface tile, so only the layered membership and the
+	 * buried stop's rect make it visible to catchment queries. */
+	CHECK(st->buried_levels.contains(level));
+	CHECK(st->TileIsInCatchment(tile));
+	CHECK(covers(tile));
+
+	REQUIRE(CmdBuriedRoadStation(DoCommandFlag::Execute, tile, tile, level, 1, ROADTYPE_ROAD,
+			to_underlying(RoadStopType::Bus), to_underlying(DiagDirection::NE), true,
+			ROADSTOP_CLASS_DFLT, 0, StationID::Invalid()).Succeeded());
+
+	st = Station::GetIfValid(id);
+	REQUIRE(st != nullptr);
+	CHECK(st->rect.IsEmpty());
+	CHECK_FALSE(st->buried_levels.contains(level));
+	CHECK_FALSE(st->TileIsInCatchment(tile));
+	CHECK_FALSE(covers(tile));
+
+	const std::vector<bool> incremental = catchment();
+	st->RecomputeCatchment();
+	CHECK(incremental == catchment());
+	CHECK_FALSE(covers(tile));
+}
+
 TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - adjacent buried diagonal platforms join and undo beside an existing platform", "[blueprint][underground]")
 {
 	const RailPlatformPosition first{TileXY(10, 10), TRACKDIR_UPPER_E};

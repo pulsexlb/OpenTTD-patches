@@ -1096,12 +1096,9 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 				st->buried_levels.erase(z);
 			}
 			st->buried_level = st->buried_levels.empty() ? INT16_MIN : *st->buried_levels.begin();
-			if (!st->IsInUse()) st->delete_ctr = 0; // let StationHandleBigTick reap an empty station
 			ZoningMarkDirtyStationCoverageArea(st);
-			st->UpdateVirtCoord();
-			InvalidateWindowData(WindowClass::StationList, st->owner, 0);
-			SetWindowWidgetDirty(WindowClass::StationView, st->index, WID_SV_ROADVEHS);
-			DirtyCompanyInfrastructureWindows(st->owner);
+			st->AfterStationTileSetChange(false, is_truck ? StationType::Truck : StationType::Bus);
+			UpdateStationAcceptance(st, false);
 			MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, z);
 		}
 		return cost;
@@ -1442,9 +1439,9 @@ void ChangeOwnerOfBuriedRoads(Owner old_owner, Owner new_owner)
 			}
 		}
 		st->buried_level = st->buried_levels.empty() ? INT16_MIN : *st->buried_levels.begin();
-		if (!st->IsInUse()) st->delete_ctr = 0;
 		ZoningMarkDirtyStationCoverageArea(st);
-		st->UpdateVirtCoord();
+		st->AfterStationTileSetChange(false, StationType::Truck);
+		UpdateStationAcceptance(st, false);
 	}
 
 	if (changed) NotifyBuriedRoadLayoutChange();
