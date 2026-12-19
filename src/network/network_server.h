@@ -89,6 +89,9 @@ public:
 	uint8_t lag_test = 0;                         ///< Byte used for lag-testing the client
 	uint8_t last_token = 0;                       ///< The last random token we did send to verify the client is listening
 	uint32_t last_token_frame = 0;                ///< The last frame we received the right token
+	uint lag_floor = 0;                           ///< Lowest round-trip frame lag seen from this client, used to separate RTT from backlog.
+	bool lag_floor_valid = false;                 ///< Whether lag_floor has been initialised from a client ACK.
+	uint8_t lag_floor_age = 0;                    ///< ACKs since lag_floor was set, for the periodic probe of a lower delay.
 	ClientStatus status = ClientStatus::Inactive; ///< Status of this client
 	OutgoingCommandQueue outgoing_queue{};        ///< The command-queue awaiting delivery; conceptually more a bucket to gather commands in, after which the whole bucket is sent to the client.
 	size_t receive_limit = 0;                     ///< Amount of bytes that we can receive at this moment

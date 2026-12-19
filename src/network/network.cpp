@@ -94,6 +94,7 @@ uint32_t _frame_counter_server;                         ///< The frame_counter o
 uint32_t _frame_counter_max;                            ///< To where we may go with our clients
 uint32_t _frame_counter;                                ///< The current frame.
 double _network_server_speed = 1.0;                     ///< The current smoothed server speed factor.
+static double _server_speed_credit = 0.0;               ///< Fractional speed credit used to decide whether to run a frame while below full speed.
 uint32_t _last_sync_frame;                              ///< Used in the server to store the last time a sync packet was sent to clients.
 NetworkAddressList _broadcast_list;                     ///< List of broadcast addresses.
 uint32_t _sync_seed_1;                                  ///< Seed to compare during sync checks.
@@ -422,17 +423,19 @@ uint NetworkCalculateLag(const NetworkClientSocket *cs)
 }
 
 /**
- * Get the average frame-lag of all active clients.
- * @return The average number of frames the active clients are behind, or 0 if there are none. Clients
+ * Get the average frame-lag of all active clients above each client's round-trip floor.
+ * @return The average number of frames the active clients' simulations are behind, or 0
+ *         if there are none. Network round-trip delay (the floor) is excluded. Clients
  *         that haven't ACKed for a day count as being behind, so they keep pulling the speed down.
  */
-static double GetAverageClientLag()
+static double GetAverageExcessClientLag()
 {
 	double sum = 0.0;
 	uint count = 0;
 	for (NetworkClientSocket *cs : NetworkClientSocket::Iterate()) {
 		if (cs->status != NetworkClientSocket::ClientStatus::Active) continue;
-		sum += NetworkCalculateLag(cs);
+		const int excess = std::max(0, static_cast<int>(NetworkCalculateLag(cs)) - static_cast<int>(cs->lag_floor));
+		sum += excess;
 		count++;
 	}
 	return count > 0 ? sum / count : 0.0;
@@ -789,6 +792,9 @@ static void NetworkInitialize(bool close_admins = true)
 	_sync_frame = 0;
 	_network_first_time = true;
 
+	_network_server_speed = 1.0;
+	_server_speed_credit = 0.0;
+
 	_network_reconnect = 0;
 
 	_last_sync_date = EconTime::Date{0};
@@ -1086,6 +1092,8 @@ bool NetworkServerStart()
 	_frame_counter = 0;
 	_frame_counter_server = 0;
 	_frame_counter_max = 0;
+	_network_server_speed = 1.0;
+	_server_speed_credit = 0.0;
 	_last_sync_frame = 0;
 	_network_own_client_id = ClientID::Server;
 
@@ -1473,8 +1481,7 @@ void NetworkGameLoop()
 #endif /* DEBUG_DUMP_COMMANDS */
 
 		/* Decide whether to run a frame this tick. When adaptive speed is enabled,
-		 * the server skips frames to match the average speed of the active clients. */
-		static double speed_credit = 0.0;
+		 * the server skips frames to match the speed of the active clients. */
 		double target_speed = 1.0;
 		if (_settings_client.network.adaptive_speed && !_pause_mode.Any()) {
 			bool has_active_client = false;
@@ -1483,14 +1490,18 @@ void NetworkGameLoop()
 			}
 			if (has_active_client) {
 				/* A client can't run faster than the frames it is given, so its speed
-				 * can't be measured. Steer on the lag instead: bring it down to nothing.
-				 * Slow down quickly while the clients are behind, speed up slowly once
-				 * they aren't, so the speed doesn't swing back and forth. */
-				const double avg_lag = GetAverageClientLag();
+				 * can't be measured. Steer on its simulation backlog instead: the lag
+				 * above its round-trip floor (lag_floor), since the floor itself is
+				 * just network delay and does not shrink when the server slows down.
+				 * Slow down quickly while the clients are backed up, speed up slowly
+				 * once they aren't, so the speed doesn't swing back and forth. */
+				const double avg_excess_lag = GetAverageExcessClientLag();
 				target_speed = _network_server_speed;
-				if (avg_lag >= 3) {
-					target_speed -= std::clamp(avg_lag / DAY_TICKS, 0.01, 0.2);
-				} else if (avg_lag <= 1) {
+				if (avg_excess_lag >= 2) {
+					target_speed -= std::clamp(avg_excess_lag / DAY_TICKS, 0.01, 0.2);
+				} else {
+					/* Excess is at most 1, or in the narrow band below 2; speed up slowly
+					 * so the speed does not get stuck between the two thresholds. */
 					target_speed += 0.02;
 				}
 			}
@@ -1501,14 +1512,14 @@ void NetworkGameLoop()
 		_network_server_speed += 0.05 * (target_speed - _network_server_speed);
 		bool run_frame = true;
 		if (_network_server_speed < 0.999) {
-			speed_credit += _network_server_speed;
-			if (speed_credit < 1.0) {
+			_server_speed_credit += _network_server_speed;
+			if (_server_speed_credit < 1.0) {
 				run_frame = false;
 			} else {
-				speed_credit -= 1.0;
+				_server_speed_credit -= 1.0;
 			}
 		} else {
-			speed_credit = 0.0;
+			_server_speed_credit = 0.0;
 		}
 
 		bool send_frame = false;

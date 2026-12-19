@@ -51,6 +51,10 @@
 
 /* This file handles all the server-commands */
 
+/** ACKs between the probes for a lower round-trip floor; a client ACKs once per 10 frames it simulates. */
+static constexpr uint8_t LAG_FLOOR_PROBE_INTERVAL = 64;
+
+
 DECLARE_INCREMENT_DECREMENT_OPERATORS(ClientID)
 
 static NetworkDebugAccess _debug_access;
@@ -643,6 +647,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendAuthRequest()
 
 	/* Reset 'lag' counters */
 	this->last_frame = this->last_frame_server = _frame_counter;
+	this->lag_floor = 0;
+	this->lag_floor_valid = false;
 
 	if (this->authentication_handler == nullptr) {
 		this->authentication_handler = NetworkAuthenticationServerHandler::Create(&_password_provider, &_authorized_key_handler);
@@ -685,6 +691,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendNeedCompanyPassword()
 
 	/* Reset 'lag' counters */
 	this->last_frame = this->last_frame_server = _frame_counter;
+	this->lag_floor = 0;
+	this->lag_floor_valid = false;
 
 	auto p = std::make_unique<Packet>(this, PacketGameType::ServerNeedCompanyPassword, TCP_MTU);
 	p->Send_uint32(_settings_game.game_creation.generation_seed);
@@ -706,6 +714,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendWelcome()
 
 	/* Reset 'lag' counters */
 	this->last_frame = this->last_frame_server = _frame_counter;
+	this->lag_floor = 0;
+	this->lag_floor_valid = false;
 
 	_network_game_info.clients_on++;
 
@@ -806,15 +816,13 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendMap()
 		this->map_download_start_frame = _frame_counter;
 		this->last_frame = _frame_counter;
 		this->last_frame_server = _frame_counter;
+		this->lag_floor = 0;
+		this->lag_floor_valid = false;
 
-		/* A joining client rebuilds every cache that is not saved (AfterLoadGame), while the
-		 * server has maintained them incrementally. Reset ours to the same rebuilt state before
-		 * the snapshot, so both sides start from identical catchments, order durations and
-		 * passenger plans. Runs between frames on a paused server. passenger_misses is saved
-		 * state that clients already in the game keep, so it must survive like it does on load. */
-		Station::RecomputeCatchmentForAll();
-		for (OrderList *ol : OrderList::Iterate()) ol->RecalculateDerivedCounters();
-		PassengerServices::ClearTickTimetable(false);
+		/* The joining client does not exist yet, so it did not run Commands::SyncJoinCaches;
+		 * AfterLoadGame() performs the equivalent rebuild from the snapshot instead
+		 * (Station::RecomputeCatchmentForAll(), OrderList::RecalculateDerivedCounters(),
+		 * PassengerServices::ClearTickTimetable(false)). Every other peer already ran the command. */
 
 		/* Make a dump of the current game */
 		SaveModeFlags flags = SMF_NET_SERVER;
@@ -1265,6 +1273,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientAuthenticationRes
 
 	/* Reset 'lag' counters */
 	this->last_frame = this->last_frame_server = _frame_counter;
+	this->lag_floor = 0;
+	this->lag_floor_valid = false;
 
 	return NetworkRecvStatus::Okay;
 }
@@ -1370,6 +1380,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientMapOk(Packet &)
 		 *  we need it later on to make sure the client is not too slow */
 		this->last_frame = _frame_counter;
 		this->last_frame_server = _frame_counter;
+		this->lag_floor = 0;
+		this->lag_floor_valid = false;
 
 		for (NetworkClientSocket *new_cs : NetworkClientSocket::Iterate()) {
 			if (new_cs->status >= ClientStatus::Authorized) {
@@ -1644,6 +1656,8 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientAck(Packet &p)
 		/* Now it is! Unpause the game */
 		this->status = ClientStatus::Active;
 		this->last_token_frame = _frame_counter;
+		this->lag_floor = 0;
+		this->lag_floor_valid = false;
 
 		/* Execute script for, e.g. MOTD */
 		IConsoleCmdExec("exec scripts/on_server_connect.scr 0");
@@ -1669,6 +1683,25 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientAck(Packet &p)
 	this->last_frame = frame;
 	/* With those 2 values we can calculate the lag realtime */
 	this->last_frame_server = _frame_counter;
+
+	/* Track the round-trip floor separately from the backlog: a client has to
+	 * ACK at least once per 10 simulated frames, so the reported difference is
+	 * network delay plus how far its simulation is behind. Keep the lowest
+	 * value as the delay floor. A new minimum is followed at once; the floor
+	 * never rises, otherwise a client that stays a few frames behind would
+	 * have its backlog folded into the floor. If the delay drops later the
+	 * floor only finds out by trying one frame lower now and then. */
+	if (this->status == ClientStatus::Active) {
+		const uint lag = NetworkCalculateLag(this);
+		if (!this->lag_floor_valid || lag < this->lag_floor) {
+			this->lag_floor = lag;
+			this->lag_floor_valid = true;
+			this->lag_floor_age = 0;
+		} else if (++this->lag_floor_age >= LAG_FLOOR_PROBE_INTERVAL && this->lag_floor > 0) {
+			this->lag_floor--;
+			this->lag_floor_age = 0;
+		}
+	}
 	return NetworkRecvStatus::Okay;
 }
 
