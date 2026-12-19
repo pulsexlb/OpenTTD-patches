@@ -548,7 +548,7 @@ struct DepotWindow : Window {
 			if (d == nullptr) return {};
 			const auto title = d->town != nullptr || this->type != VehicleType::Train ?
 					GetString(STR_DEPOT_CAPTION, this->type, d->index) : GetString(STR_WAYPOINT_VIEW_CAPTION, d->index);
-			return title + " (Z=" + std::to_string(d->buried_level) + ")";
+			return title;
 		}
 		if (this->workshop == DepotID::Invalid() && widget == WID_D_RENAME && this->type == VehicleType::Train && Depot::GetByTile(this->depot_tile)->is_external_connection) return GetString(STR_EXTERNAL_CITY_TITLE);
 		if (widget == WID_D_CAPTION) return GetString(STR_DEPOT_CAPTION, this->type, this->GetDestinationIndex());
