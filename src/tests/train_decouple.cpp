@@ -4083,6 +4083,21 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - internal signal retri
 	ahead.flags.Set(TrainReservationLookAheadFlag::TunnelBridgeExitFree);
 	bool resume = false;
 	SECTION("clear only as far as the exit signal") { resume = true; }
+	SECTION("intermediate block can reopen before the last block") {
+		SetTunnelBridgeSignalSimulationSpacing(entrance, 2);
+		SetTunnelBridgeSignalSimulationSpacing(exit, 2);
+		slow->tunnel_bridge_signal_num = 1;
+		ahead.flags.Reset(TrainReservationLookAheadFlag::TunnelBridgeExitFree);
+		ahead.tunnel_bridge_reserved_tiles = 3;
+		ahead.reservation_end_position = ahead.lookahead_end_position = ahead.current_position - 1;
+		Place(fast, 12, 12);
+		fast->track = TRACK_BIT_WORMHOLE;
+		fast->x_pos = 19 * TILE_SIZE;
+		SECTION("the next signal is clear") { resume = true; }
+		SECTION("the tail still touches the following boundary") { fast->x_pos = 18 * TILE_SIZE; }
+		SECTION("a restriction still controls the wait") { slow->flags.Set(VehicleRailFlag::WaitingRestriction); }
+		SECTION("a different track direction cannot authorize movement") { ahead.reservation_end_trackdir = TRACKDIR_X_NE; }
+	}
 	SECTION("a closer train invalidates the cached clearance") {
 		Place(fast, 12, 12);
 		fast->track = TRACK_BIT_WORMHOLE;

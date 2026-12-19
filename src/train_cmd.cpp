@@ -15624,32 +15624,45 @@ static bool StillWaitingAtStructureSignal(Train *consist)
 	return IsTooCloseBehindTrain(front, gp.new_tile, TILE_SIZE * spacing, remaining == 0);
 }
 
-/** A retry at an internal signal may have cleared the last simulated block
- * without reserving beyond the exit. Let the normal movement checks run again
- * within that block only. This is not a successful path reservation. */
-static bool CanResumeInsideSimulatedBlock(const Train *consist)
+/** Recheck the next simulated block, without treating it as a reservation past the exit. */
+static bool CanResumeInsideSimulatedBlock(Train *consist)
 {
-	const Train *front = consist->GetMovingFront();
+	Train *front = consist->GetMovingFront();
 	const auto *ahead = consist->lookahead.get();
 	if (front->track != TRACK_BIT_WORMHOLE || front->tunnel_bridge_tile_ctr != 0 || !consist->UsingRealisticBraking() ||
 			consist->cur_speed != 0 || consist->force_proceed != TFP_NONE || !consist->flags.Test(VehicleRailFlag::Stuck) ||
 			consist->flags.Test(VehicleRailFlag::WaitingRestriction) || consist->flags.Test(VehicleRailFlag::Reversing) ||
 			consist->flags.Test(VehicleRailFlag::SameDirDecouplePending) || IsHoldingForCouple(consist)) return false;
 	const TileIndex entrance = front->tile;
-	if (ahead == nullptr || ahead->reservation_end_tile != entrance || !ahead->flags.Test(TrainReservationLookAheadFlag::TunnelBridgeExitFree) ||
-			ahead->reservation_end_position <= ahead->current_position || ahead->lookahead_end_position <= ahead->current_position ||
+	if (ahead == nullptr || ahead->reservation_end_tile != entrance ||
 			!IsTunnelBridgeSignalSimulationEntranceTile(entrance) || !IsTunnelBridgeSignalSimulationEntranceOnly(entrance) ||
 			ahead->reservation_end_trackdir != GetTunnelBridgeEntranceTrackdir(entrance) ||
 			front->GetMovingDirection() != DiagDirToDir(GetTunnelBridgeDirection(entrance))) return false;
 
 	const TileIndex exit = GetOtherTunnelBridgeEnd(entrance);
 	const TileIndex next = GetNewVehiclePos(front).new_tile;
-	if (next == exit || next == TileVirtXY(front->x_pos, front->y_pos) || HasAcrossTunnelBridgeReservation(exit)) return false;
+	if (next == exit || next == TileVirtXY(front->x_pos, front->y_pos)) return false;
 	const uint offset = DistanceManhattan(entrance, next);
 	const uint spacing = GetTunnelBridgeSignalSimulationSpacing(entrance);
-	return offset > 0 && spacing > 0 && offset % spacing == 0 && offset < DistanceManhattan(entrance, exit) &&
-			IsTunnelBridgeMiddleSignalPosition(entrance, offset) &&
-			GetAvailableFreeTilesInSignalledTunnelBridge(entrance, exit, next) == INT_MAX;
+	if (offset == 0 || spacing == 0 || offset % spacing != 0 || offset >= DistanceManhattan(entrance, exit) ||
+			!IsTunnelBridgeMiddleSignalPosition(entrance, offset)) return false;
+
+	if (ahead->flags.Test(TrainReservationLookAheadFlag::TunnelBridgeExitFree)) {
+		return ahead->reservation_end_position > ahead->current_position && ahead->lookahead_end_position > ahead->current_position &&
+				!HasAcrossTunnelBridgeReservation(exit) && GetAvailableFreeTilesInSignalledTunnelBridge(entrance, exit, next) == INT_MAX;
+	}
+
+	/* The PBS retry skips extension while the horizon is inside the structure.
+	 * Use the movement check to refresh it, including skipped platform signals.
+	 * Only an actual intermediate signal can bound this shorter movement. */
+	const uint distance = GetStructureSignalCheckDistance(front, next, spacing * TILE_SIZE);
+	const uint boundary = offset + distance / TILE_SIZE;
+	if (boundary >= DistanceManhattan(entrance, exit) || !IsTunnelBridgeMiddleSignalPosition(entrance, boundary) ||
+			!LookaheadWithinCurrentTunnelBridge(consist) || IsTooCloseBehindTrain(front, next, spacing * TILE_SIZE, true)) return false;
+	ahead = consist->lookahead.get();
+	return ahead != nullptr && ahead->reservation_end_tile == entrance &&
+			ahead->tunnel_bridge_reserved_tiles >= static_cast<int>(boundary - 1) &&
+			ahead->reservation_end_position > ahead->current_position && ahead->lookahead_end_position > ahead->current_position;
 }
 
 /** A stopped nose one movement step from the mouth must have an entry before accelerating. */
