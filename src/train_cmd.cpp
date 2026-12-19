@@ -13401,8 +13401,10 @@ bool UndergroundReservations::CanAppendTo(VehicleID owner, std::span<const Under
 
 	/* Positions must be unique while they can still be occupied. A
 	 * return trip may legitimately cross a tile cleared on the outward run.
-	 * A tail replanned after its suffix was dropped may revisit a tile the
-	 * initial plan already crossed; its blocks are checked when booked. */
+	 * While a dropped suffix is still pending, every append skips both
+	 * checks: the replacement tail may revisit a tile the initial plan
+	 * already crossed or that the tail itself crosses. Each block is
+	 * checked against the opposing reservations when it is booked. */
 	std::set<TileIndex> tiles;
 	if (!claim.suffix_discarded) {
 		for (const auto &step : retained) tiles.insert(step.tile);
