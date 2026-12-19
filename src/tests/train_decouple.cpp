@@ -4047,6 +4047,53 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reversing a stuck app
 	CHECK(GetTunnelBridgeEntranceSignalState(entrance) == SignalState::Red);
 }
 
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - internal signal retries only within a freshly cleared block")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12, 12), exit = TileXY(21, 12);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 21; ++x) SetBridgeMiddle(TileXY(x, 12), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeExitSignalState(exit, SignalState::Green);
+	Place(slow, 12, 12);
+	slow->track = TRACK_BIT_WORMHOLE;
+	slow->x_pos = 16 * TILE_SIZE - 1;
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->flags.Set(VehicleRailFlag::Stuck);
+	AutoRestoreBackup<bool> headless{_network_dedicated, true};
+	AutoRestoreBackup<uint8_t> backoff{_settings_game.pf.path_backoff_interval, 20};
+	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
+	slow->gcache.cached_weight = 100;
+	slow->wait_counter = _settings_game.pf.path_backoff_interval - 1;
+	slow->lookahead = std::make_unique<TrainReservationLookAhead>();
+	auto &ahead = *slow->lookahead;
+	AutoRestoreBackup expert(_settings_game.vehicle.realistic_braking_aspect_limited, uint8_t{TRBALM_ON});
+	slow->cur_speed = 0;
+	slow->tunnel_bridge_tile_ctr = 0;
+	slow->vehstatus.Reset(VehState::Stopped);
+	ahead.reservation_end_tile = entrance;
+	ahead.reservation_end_trackdir = TRACKDIR_X_SW;
+	ahead.reservation_end_position = 5 * TILE_SIZE - 1;
+	ahead.lookahead_end_position = ahead.reservation_end_position;
+	ahead.tunnel_bridge_reserved_tiles = 8;
+	ahead.flags.Set(TrainReservationLookAheadFlag::TunnelBridgeExitFree);
+	bool resume = false;
+	SECTION("clear only as far as the exit signal") { resume = true; }
+	SECTION("a closer train invalidates the cached clearance") {
+		Place(fast, 12, 12);
+		fast->track = TRACK_BIT_WORMHOLE;
+		fast->x_pos += 7 * TILE_SIZE;
+	}
+	SECTION("waiting for a restriction") { slow->flags.Set(VehicleRailFlag::WaitingRestriction); }
+	REQUIRE(slow->Tick());
+	CHECK(slow->flags.Test(VehicleRailFlag::Stuck) == !resume);
+	CHECK_FALSE(HasAcrossTunnelBridgeReservation(exit));
+}
+
 TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - stopped simulated block retries require a usable own exit")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});

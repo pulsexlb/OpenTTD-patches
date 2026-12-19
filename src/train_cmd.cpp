@@ -15624,6 +15624,34 @@ static bool StillWaitingAtStructureSignal(Train *consist)
 	return IsTooCloseBehindTrain(front, gp.new_tile, TILE_SIZE * spacing, remaining == 0);
 }
 
+/** A retry at an internal signal may have cleared the last simulated block
+ * without reserving beyond the exit. Let the normal movement checks run again
+ * within that block only. This is not a successful path reservation. */
+static bool CanResumeInsideSimulatedBlock(const Train *consist)
+{
+	const Train *front = consist->GetMovingFront();
+	const auto *ahead = consist->lookahead.get();
+	if (front->track != TRACK_BIT_WORMHOLE || front->tunnel_bridge_tile_ctr != 0 || !consist->UsingRealisticBraking() ||
+			consist->cur_speed != 0 || consist->force_proceed != TFP_NONE || !consist->flags.Test(VehicleRailFlag::Stuck) ||
+			consist->flags.Test(VehicleRailFlag::WaitingRestriction) || consist->flags.Test(VehicleRailFlag::Reversing) ||
+			consist->flags.Test(VehicleRailFlag::SameDirDecouplePending) || IsHoldingForCouple(consist)) return false;
+	const TileIndex entrance = front->tile;
+	if (ahead == nullptr || ahead->reservation_end_tile != entrance || !ahead->flags.Test(TrainReservationLookAheadFlag::TunnelBridgeExitFree) ||
+			ahead->reservation_end_position <= ahead->current_position || ahead->lookahead_end_position <= ahead->current_position ||
+			!IsTunnelBridgeSignalSimulationEntranceTile(entrance) || !IsTunnelBridgeSignalSimulationEntranceOnly(entrance) ||
+			ahead->reservation_end_trackdir != GetTunnelBridgeEntranceTrackdir(entrance) ||
+			front->GetMovingDirection() != DiagDirToDir(GetTunnelBridgeDirection(entrance))) return false;
+
+	const TileIndex exit = GetOtherTunnelBridgeEnd(entrance);
+	const TileIndex next = GetNewVehiclePos(front).new_tile;
+	if (next == exit || next == TileVirtXY(front->x_pos, front->y_pos) || HasAcrossTunnelBridgeReservation(exit)) return false;
+	const uint offset = DistanceManhattan(entrance, next);
+	const uint spacing = GetTunnelBridgeSignalSimulationSpacing(entrance);
+	return offset > 0 && spacing > 0 && offset % spacing == 0 && offset < DistanceManhattan(entrance, exit) &&
+			IsTunnelBridgeMiddleSignalPosition(entrance, offset) &&
+			GetAvailableFreeTilesInSignalledTunnelBridge(entrance, exit, next) == INT_MAX;
+}
+
 /** A stopped nose one movement step from the mouth must have an entry before accelerating. */
 static bool StillWaitingAtBuriedEntrance(Train *consist)
 {
@@ -16216,7 +16244,11 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 
 		if (!turn_around && consist->wait_counter % _settings_game.pf.path_backoff_interval != 0 && consist->force_proceed == TFP_NONE) return true;
 		TryPathReserveResultFlags path_result = TryPathReserveWithResultFlags(consist);
-		if ((path_result & TPRRF_RESERVATION_OK) == 0) {
+		if (path_result == TPRRF_NONE && CanResumeInsideSimulatedBlock(consist)) {
+			consist->wait_counter = 0;
+			consist->flags.Reset(VehicleRailFlag::Stuck);
+			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+		} else if ((path_result & TPRRF_RESERVATION_OK) == 0) {
 			/* Still stuck. */
 			if (turn_around || (path_result & TPRRF_REVERSE_AT_SIGNAL)) ReverseTrainDirection(consist);
 
