@@ -16260,8 +16260,10 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	/* A hold on buried rail is a blocked path like a red signal, so it is
 	 * "stuck" in the same way. The retry block above then reports it and
 	 * drops the flag again once the reservation succeeds. Force proceeding
-	 * is not offered here: that block would drop and this would re-set the
-	 * flag on every retry. */
+	 * is not handled here: except for the structure-signal check these
+	 * holds ignore force_proceed, so the train stays put; the flag is not
+	 * re-set while force_proceed is active because the handler clears
+	 * Stuck for it above. */
 	const bool buried_wait = CheckBuriedTrainContact(consist->GetMovingFront()) || WaitAtBuriedSignal(consist) ||
 			StillWaitingAtStructureSignal(consist) || StillWaitingAtBuriedEntrance(consist);
 	if (buried_wait) {
