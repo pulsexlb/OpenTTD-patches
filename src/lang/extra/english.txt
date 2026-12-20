@@ -3041,6 +3041,16 @@ STR_PXP_DEBUG_COUNTS :{BLACK}Trains   {BLUE}{NUM}   {BLACK}Events   {BLUE}{NUM}
 STR_PXP_DEBUG_TOOL_ACTIVE :{BLACK}Local tool   {DKGREEN}Connected in the last 5 seconds
 STR_PXP_DEBUG_TOOL_IDLE :{BLACK}Local tool   No recent connection
 STR_PXP_DEBUG_FOLDER :Open recording folder
+STR_TQ_ROLL :Next {NUM} hours
+STR_TQ_TODAY :Today
+STR_TQ_TOMORROW :Tomorrow
+STR_TQ_NEXTDAY :Day after tomorrow
+STR_TQ_DAY :In {NUM} days
+STR_TQ_OTHER :Other dates · next departure per service ({NUM})
+STR_TQ_UNKNOWN :Unconfirmed schedules ({NUM})
+STR_TQ_PREV :Previous day
+STR_TQ_NEXT :Next day
+STR_TQ_PENDING :Seats unconfirmed
 
 ##after STR_CONFIG_SETTING_LINKGRAPH_RECALC_TIME_HELPTEXT
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :Fixed final destination
