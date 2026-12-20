@@ -22,6 +22,7 @@
 #include "../company_gui.h"
 #include "../core/random_func.hpp"
 #include "../date_func.h"
+#include "../derived_state_digest.h"
 #include "../gfx_func.h"
 #include "../map_func.h"
 #include "../error.h"
@@ -349,6 +350,7 @@ void ClientNetworkGameSocketHandler::ClientError(NetworkRecvStatus res)
 				_last_sync_date_fract = EconTime::CurDateFract();
 				_last_sync_tick_skip_counter = TickSkipCounter();
 				_last_sync_frame_counter = _sync_frame;
+				_network_sync_missed_checks = 0;
 				_network_sync_records.clear();
 				_network_sync_record_counts.clear();
 
@@ -362,7 +364,8 @@ void ClientNetworkGameSocketHandler::ClientError(NetworkRecvStatus res)
 
 				_sync_frame = 0;
 			} else if (_sync_frame < _frame_counter) {
-				Debug(net, 1, "Missed frame for sync-test: {} / {}", _sync_frame, _frame_counter);
+				++_network_sync_missed_checks;
+				Debug(net, 1, "Missed frame for sync-test: {} / {} ({} missed since last sync)", _sync_frame, _frame_counter, _network_sync_missed_checks);
 				_sync_frame = 0;
 			}
 		}
@@ -386,7 +389,7 @@ void ClientNetworkGameSocketHandler::ClientError(NetworkRecvStatus res)
 
 	if (!check_sync()) return false;
 
-	if (_network_sync_record_counts.size() >= 128) {
+	if (_network_sync_record_counts.size() >= SYNC_CLIENT_HISTORY_FRAMES) {
 		/* Remove records from start of queue */
 		_network_sync_records.erase(_network_sync_records.begin(), _network_sync_records.begin() + _network_sync_record_counts[0]);
 		_network_sync_record_counts.pop_front();
@@ -603,6 +606,10 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::SendMapOk()
 	my_client->status = ServerStatus::Active;
 
 	auto p = std::make_unique<Packet>(my_client, PacketGameType::ClientMapOk, TCP_MTU);
+	/* Send the derived-state digest of the freshly loaded snapshot so the server
+	 * can compare it against the digest it took when writing the map. Older
+	 * servers ignore the extra fields; older clients simply omit them. */
+	for (uint64_t value : ComputeDerivedStateDigest().ToArray()) p->Send_uint64(value);
 	my_client->SendPacket(std::move(p));
 	return NetworkRecvStatus::Okay;
 }

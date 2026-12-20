@@ -9,6 +9,8 @@
 
 #include "../stdafx.h"
 #include "../pbs_air.h"
+#include "../cargopacket.h"
+#include "../order_base.h"
 #include "../passenger_journey.h"
 #include "../void_map.h"
 #include "../signs_base.h"
@@ -5163,6 +5165,10 @@ bool AfterLoadGame()
 		}
 	}
 	PassengerServices::ClearTickTimetable(false);
+	/* Rebuild the derived indices which the server resets for all peers in
+	 * CmdSyncJoinCaches(), so a freshly loaded client starts from the same state. */
+	CargoPacket::InvalidateWaitingTicketIndex();
+	IntialiseOrderDestinationRefcountMap();
 
 	InitializeRailGUI(); // Needs to be after AfterLoadCompanyStats
 	/* The first portal prototype did not save a depot role. Migrate only

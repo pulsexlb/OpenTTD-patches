@@ -13,6 +13,7 @@
 #include "network_internal.h"
 #include "core/tcp_listen.h"
 #include "../core/pool_type.hpp"
+#include "../derived_state_digest.h"
 #include <optional>
 
 class ServerNetworkGameSocketHandler;
@@ -107,6 +108,8 @@ public:
 
 	std::string desync_log;
 	std::string desync_frame_info;
+	DerivedStateDigest join_state_digest{}; ///< Derived-state digest at the moment the map snapshot was taken.
+	bool join_state_digest_valid = false;   ///< Whether join_state_digest was recorded for the current map.
 
 	uint rcon_auth_failures = 0;
 	uint settings_auth_failures = 0;

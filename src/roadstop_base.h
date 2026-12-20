@@ -181,6 +181,8 @@ struct RoadStop : RoadStopPool::PoolItem<&_roadstop_pool> {
 	/** The tile that carries the road this stop serves; a deck stop has no road on its own tile. */
 	TileIndex RoadTile() const { return this->IsDeckStop() ? this->deck_ramp : this->xy; }
 	bool IsDriveThroughStop() const { return this->IsBuried() ? this->buried_drive_through : this->IsDeckStop() || IsDriveThroughStopTile(this->xy); }
+	/** Whether the drive-through entry caches have been allocated. */
+	bool HasEntries() const { return this->entries != nullptr; }
 	void ChangeDriveThroughDisallowedRoadDirections(DisallowedRoadDirections drd);
 
 	void Leave(RoadVehicle *rv);

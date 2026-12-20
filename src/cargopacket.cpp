@@ -61,15 +61,19 @@ static constexpr uint PASSENGER_SALE_BATCH = 32;
 static std::map<VehicleID, btree::btree_set<CargoPacketID>> _waiting_tickets;
 static bool _waiting_tickets_ready = false;
 
+static void EnsureWaitingTicketIndex()
+{
+	if (_waiting_tickets_ready) return;
+	_waiting_tickets.clear();
+	for (const CargoPacket *p : CargoPacket::Iterate()) {
+		if (p->ticket.train != VehicleID::Invalid()) _waiting_tickets[p->ticket.train].insert(p->index);
+	}
+	_waiting_tickets_ready = true;
+}
+
 std::vector<const CargoPacket *> CargoPacket::TicketsForTrain(VehicleID train)
 {
-	if (!_waiting_tickets_ready) {
-		_waiting_tickets.clear();
-		for (const CargoPacket *p : CargoPacket::Iterate()) {
-			if (p->ticket.train != VehicleID::Invalid()) _waiting_tickets[p->ticket.train].insert(p->index);
-		}
-		_waiting_tickets_ready = true;
-	}
+	EnsureWaitingTicketIndex();
 	std::vector<const CargoPacket *> result;
 	auto it = _waiting_tickets.find(train);
 	if (it != _waiting_tickets.end()) {
@@ -77,6 +81,48 @@ std::vector<const CargoPacket *> CargoPacket::TicketsForTrain(VehicleID train)
 		for (CargoPacketID id : it->second) result.push_back(CargoPacket::Get(id));
 	}
 	return result;
+}
+
+void CargoPacket::InvalidateWaitingTicketIndex()
+{
+	/* Only the derived index is dropped. _cargo_packet_deferred_payments is
+	 * authoritative saved state and must not be cleared here. */
+	_waiting_tickets.clear();
+	_waiting_tickets_ready = false;
+}
+
+static uint64_t DigestMix(uint64_t hash, uint64_t value)
+{
+	hash ^= value;
+	hash *= 1099511628211ULL;
+	return hash;
+}
+
+uint64_t CargoPacket::GetWaitingTicketDigest()
+{
+	/* Deliberately compare the actual index representation, not a canonical
+	 * rebuild from packets: a stale incremental index is exactly what the
+	 * join-time digest is meant to detect. */
+	EnsureWaitingTicketIndex();
+	uint64_t hash = 14695981039346656037ULL;
+	hash = DigestMix(hash, _waiting_tickets.size());
+	for (const auto &[train, tickets] : _waiting_tickets) {
+		hash = DigestMix(hash, train.base());
+		hash = DigestMix(hash, tickets.size());
+		for (CargoPacketID id : tickets) hash = DigestMix(hash, id.base());
+	}
+	return hash;
+}
+
+uint64_t CargoPacket::GetDeferredPaymentDigest()
+{
+	uint64_t hash = 14695981039346656037ULL;
+	hash = DigestMix(hash, _cargo_packet_deferred_payments.size());
+	for (const auto &[key, payment] : _cargo_packet_deferred_payments) {
+		hash = DigestMix(hash, key);
+		hash = DigestMix(hash, static_cast<uint64_t>(static_cast<int64_t>(payment)));
+	}
+	return hash;
 }
 
 void CargoPacket::SetPassengerTicket(PassengerTicket replacement)
@@ -1640,11 +1686,20 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 	uint moved = 0;
 	uint loop = 0;
 	bool do_count = cargo_per_source != nullptr;
+	/* Packet boundaries are an internal representation detail. Consume a fixed
+	 * amount of the global RNG stream (one draw) and make all per-packet choices
+	 * with a local randomizer, so peers with equivalent cargo but different
+	 * packet layouts do not diverge in their global RNG state. */
+	const bool randomised = prev_count > max_move;
+	Randomizer local_random;
+	if (randomised) {
+		local_random.SetSeed(SimpleHash32(Random() ^ SimpleHash32(prev_count) ^ SimpleHash32(max_move)));
+	}
 	/* The cache may have drifted from the list; never loop on an empty list. */
 	while (max_move > moved && !this->packets.empty()) {
 		for (Iterator it(this->packets.begin()); it != this->packets.end();) {
 			CargoPacket *cp = *it;
-			if (prev_count > max_move && RandomRange(prev_count) < prev_count - max_move) {
+			if (randomised && local_random.Next(prev_count) < prev_count - max_move) {
 				if (do_count && loop == 0) {
 					(*cargo_per_source)[cp->first_station] += cp->count;
 				}

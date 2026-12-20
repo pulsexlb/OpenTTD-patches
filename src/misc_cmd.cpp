@@ -27,6 +27,9 @@
 #include "misc_cmd.h"
 #include "station_base.h"
 #include "order_base.h"
+#include "newgrf_station.h"
+#include "newgrf_roadstop.h"
+#include "cargopacket.h"
 #include "passenger_journey.h"
 #include "video/video_driver_base.hpp"
 
@@ -239,8 +242,19 @@ CommandCost CmdSyncJoinCaches(DoCommandFlags flags)
 	if (_networking && !_network_server && !IsCommandExecutedFromNetworkQueue()) return CMD_ERROR;
 
 	if (flags.Test(DoCommandFlag::Execute)) {
+		/* Trigger caches are rebuilt from the saved station/road-stop spec lists by
+		 * AfterLoadStations() on the joining client. Rebuild them on every peer too so
+		 * the server and already-connected clients do not rely on incremental updates
+		 * having matched the spec lists. */
+		for (BaseStation *bst : BaseStation::Iterate()) {
+			StationUpdateCachedTriggers(bst);
+			StationUpdateRoadStopCachedTriggers(bst);
+		}
 		Station::RecomputeCatchmentForAll();
 		for (OrderList *ol : OrderList::Iterate()) ol->RecalculateDerivedCounters();
+		IntialiseOrderDestinationRefcountMap();
+		/* Derived from the saved cargo packets; the joining client rebuilds it lazily. */
+		CargoPacket::InvalidateWaitingTicketIndex();
 		PassengerServices::ClearTickTimetable(false);
 	}
 	return CommandCost();

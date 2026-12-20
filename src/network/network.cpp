@@ -110,6 +110,7 @@ CompanyMask _network_company_passworded;                ///< Bitmask of the pass
 jgr::ring_buffer<NetworkSyncRecord> _network_sync_records;
 jgr::ring_buffer<uint> _network_sync_record_counts;
 bool _record_sync_records = false;
+uint32_t _network_sync_missed_checks = 0;
 
 /** The amount of clients connected */
 uint8_t _network_clients_connected = 0;
@@ -1557,7 +1558,7 @@ void NetworkGameLoop()
 			_network_sync_records.push_back({ NSRE_FRAME_DONE, _random.state[0], _state_checksum.state });
 			_network_sync_record_counts.push_back((uint)(_network_sync_records.size() - total_sync_records));
 			_record_sync_records = false;
-			if (_network_sync_record_counts.size() >= 256) {
+			if (_network_sync_record_counts.size() >= SYNC_SERVER_HISTORY_FRAMES) {
 				/* Remove records from start of queue */
 				_network_sync_records.erase(_network_sync_records.begin(), _network_sync_records.begin() + _network_sync_record_counts[0]);
 				_network_sync_record_counts.pop_front();

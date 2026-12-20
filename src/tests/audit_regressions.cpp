@@ -7,18 +7,22 @@
 #include "../3rdparty/catch2/catch.hpp"
 
 #include "../blueprint_cmd.h"
+#include "../cargopacket.h"
 #include "../command_func.h"
 #include "../cargotype.h"
 #include "../company_base.h"
 #include "../company_func.h"
 #include "../core/backup_type.hpp"
 #include "../core/pool_func.hpp"
+#include "../core/random_func.hpp"
 #include "../debug_desync.h"
+#include "../derived_state_digest.h"
 #include "../economy_func.h"
 #include "../engine_base.h"
 #include "../landscape_cmd.h"
 #include "../linkgraph/mcf_incremental.h"
 #include "../map_func.h"
+#include "../misc_cmd.h"
 #include "../network/network.h"
 #include "../newgrf_roadstop.h"
 #include "../newgrf_station.h"
@@ -480,4 +484,95 @@ TEST_CASE_METHOD(AuditRegressionFixture, "LoadUnloadStation handles a waiting ro
 	for (const RoadVehicle *ord : ordinaries) {
 		CHECK(ord->load_unload_ticks != 0);
 	}
+}
+
+TEST_CASE("DerivedStateDigest round trips and names differing fields")
+{
+	DerivedStateDigest first;
+	first.triggers = 1;
+	first.stations = 2;
+	first.roadstops = 3;
+	first.orders = 4;
+	first.cargo = 5;
+	first.vehicles = 6;
+	first.passengers = 7;
+	const DerivedStateDigest copy = DerivedStateDigest::FromArray(first.ToArray());
+	CHECK(copy == first);
+	CHECK(copy.DifferenceSummary(first) == "none");
+
+	DerivedStateDigest second = first;
+	second.triggers ^= 1;
+	second.cargo ^= 1;
+	CHECK(second != first);
+	CHECK(first.DifferenceSummary(second) == "triggers, cargo");
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "SyncJoinCaches rebuilds station trigger caches", "[audit][sync]")
+{
+	Station *st = Station::Create(TileXY(10, 10));
+	st->facilities.Set(StationFacility::Train);
+	st->owner = _current_company;
+
+	REQUIRE(CmdSyncJoinCaches(DoCommandFlag::Execute).Succeeded());
+	const DerivedStateDigest baseline = ComputeDerivedStateDigest();
+	REQUIRE(CmdSyncJoinCaches(DoCommandFlag::Execute).Succeeded());
+	CHECK(ComputeDerivedStateDigest() == baseline);
+
+	/* Poison every derived trigger mask; the join reset must rebuild them from
+	 * the (empty) spec lists on all peers. */
+	st->cached_anim_triggers.Set(StationAnimationTrigger::AcceptanceTick);
+	st->cached_cargo_triggers = ALL_CARGOTYPES;
+	st->cached_roadstop_anim_triggers.Set(StationAnimationTrigger::AcceptanceTick);
+	st->cached_roadstop_cargo_triggers = ALL_CARGOTYPES;
+	const DerivedStateDigest poisoned = ComputeDerivedStateDigest();
+	REQUIRE(poisoned != baseline);
+	CHECK(poisoned.DifferenceSummary(baseline) == "triggers");
+
+	REQUIRE(CmdSyncJoinCaches(DoCommandFlag::Execute).Succeeded());
+	CHECK(ComputeDerivedStateDigest() == baseline);
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Waiting ticket index can be rebuilt after invalidation", "[audit][cargo]")
+{
+	auto cleanup = scope_guard([] { _cargopacket_pool.CleanPool(); });
+
+	CargoPacket *packet = CargoPacket::Create(uint16_t{2}, uint16_t{0}, StationID::Invalid(), TileXY(10, 10), Money{0});
+	PassengerTicket ticket;
+	ticket.train = VehicleID{5};
+	packet->SetPassengerTicket(ticket);
+
+	CHECK(CargoPacket::TicketsForTrain(VehicleID{5}).size() == 1);
+	CargoPacket::InvalidateWaitingTicketIndex();
+	CHECK(CargoPacket::TicketsForTrain(VehicleID{5}).size() == 1);
+	CHECK(CargoPacket::TicketsForTrain(VehicleID{6}).empty());
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Station cargo truncation consumes fixed global RNG independent of packet layout", "[audit][cargo]")
+{
+	auto cleanup = scope_guard([] { _cargopacket_pool.CleanPool(); });
+
+	auto run = [](uint packet_count, uint32_t seed) {
+		_random.SetSeed(seed);
+		StationCargoList list;
+		for (uint i = 0; i < packet_count; ++i) {
+			CargoPacket *packet = CargoPacket::Create(static_cast<uint16_t>(120 / packet_count), uint16_t{0}, StationID::Invalid(), TileXY(10, 10), Money{0});
+			list.Append(packet, StationID{1});
+		}
+		const uint moved = list.Truncate(30);
+		const uint32_t state = _random.state[0];
+		list.Truncate();
+		return std::pair<uint, uint32_t>{moved, state};
+	};
+
+	SavedRandomSeeds saved;
+	SaveRandomSeeds(&saved);
+	const auto two_packets = run(2, 12345);
+	const auto four_packets = run(4, 12345);
+	RestoreRandomSeeds(saved);
+
+	CHECK(two_packets.first == 30);
+	CHECK(four_packets.first == 30);
+	/* Packet boundaries are an internal representation detail; the global RNG
+	 * stream must not depend on how the same cargo total is split into packets. */
+	CHECK(two_packets.second == four_packets.second);
 }

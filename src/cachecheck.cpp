@@ -9,6 +9,8 @@
 
 #include "stdafx.h"
 #include "aircraft.h"
+#include "bitmap_type.h"
+#include "cargopacket.h"
 #include "command_func.h"
 #include "company_base.h"
 #include "crashlog.h"
@@ -16,9 +18,11 @@
 #include "debug.h"
 #include "debug_desync.h"
 #include "debug_settings.h"
+#include "derived_state_digest.h"
 #include "depot_base.h"
 #include "industry.h"
 #include "object_base.h"
+#include "order_base.h"
 #include "roadstop_base.h"
 #include "roadveh.h"
 #include "scope_info.h"
@@ -742,4 +746,343 @@ CommandCost CmdDesyncCheck(DoCommandFlags flags)
 	}
 
 	return CommandCost();
+}
+
+namespace {
+
+struct DigestAccumulator {
+	uint64_t state;
+
+	explicit DigestAccumulator(uint64_t seed) : state(seed) {}
+
+	void Add(uint64_t value)
+	{
+		this->state ^= value + 0x9e3779b97f4a7c15ULL + (this->state << 6) + (this->state >> 2);
+	}
+
+	void Add(TileIndex tile) { this->Add(static_cast<uint64_t>(tile.base())); }
+
+	void AddSigned(int64_t value) { this->Add(static_cast<uint64_t>(value)); }
+
+	void AddCargoTypes(const CargoTypes &value)
+	{
+		const auto base = value.base();
+		this->Add(base.lo);
+		this->Add(base.hi);
+	}
+
+	uint64_t Finish() const
+	{
+		uint64_t value = this->state;
+		value ^= value >> 30;
+		value *= 0xbf58476d1ce4e5b9ULL;
+		value ^= value >> 27;
+		value *= 0x94d049bb133111ebULL;
+		value ^= value >> 31;
+		return value;
+	}
+};
+
+void AddTileArea(DigestAccumulator &digest, const TileArea &area)
+{
+	digest.Add(area.tile);
+	digest.Add(area.w);
+	digest.Add(area.h);
+}
+
+void AddBitmap(DigestAccumulator &digest, const BitmapTileArea &bitmap)
+{
+	digest.Add(bitmap.tile);
+	digest.Add(bitmap.w);
+	digest.Add(bitmap.h);
+	if (bitmap.w == 0 || bitmap.h == 0) return;
+	uint32_t count = 0;
+	BitmapTileIterator it(bitmap);
+	for (TileIndex tile = it; tile != INVALID_TILE; tile = ++it) {
+		digest.Add(tile);
+		++count;
+	}
+	digest.Add(count);
+}
+
+void AddCargoPacketList(DigestAccumulator &digest, const CargoPacketList &packets)
+{
+	digest.Add(packets.size());
+	for (const CargoPacket *packet : packets) {
+		digest.Add(packet->index.base());
+		digest.Add(packet->Count());
+		digest.Add(packet->GetPeriodsInTransit());
+	}
+}
+
+void AddStationCargo(DigestAccumulator &digest, const StationCargoList &cargo)
+{
+	digest.Add(cargo.TotalCount());
+	digest.Add(cargo.CargoPeriodsInTransit());
+	digest.Add(cargo.ReservedCount());
+	const StationCargoPacketMap *packets = cargo.Packets();
+	digest.Add(packets->MapSize());
+	for (const auto &[via, bucket] : *packets) {
+		digest.Add(via.base());
+		AddCargoPacketList(digest, bucket);
+	}
+}
+
+void AddGoodsEntry(DigestAccumulator &digest, const GoodsEntry &ge)
+{
+	digest.Add(ge.status.base());
+	digest.Add(ge.time_since_pickup);
+	digest.Add(ge.rating);
+	digest.Add(ge.last_speed);
+	digest.Add(ge.last_age);
+	digest.Add(ge.amount_fract);
+	digest.Add(ge.max_waiting_cargo);
+	digest.Add(static_cast<uint64_t>(to_underlying(ge.last_vehicle_type)));
+	digest.Add(ge.CargoAvailableCount());
+	digest.Add(ge.CargoReservedCount());
+	digest.Add(ge.CargoTotalCount());
+	if (ge.data == nullptr) {
+		digest.Add(0);
+	} else {
+		digest.Add(1);
+		AddStationCargo(digest, ge.data->cargo);
+	}
+}
+
+} // namespace
+
+std::array<uint64_t, DerivedStateDigest::FIELD_COUNT> DerivedStateDigest::ToArray() const
+{
+	return { this->triggers, this->stations, this->roadstops, this->orders, this->cargo, this->vehicles, this->passengers };
+}
+
+DerivedStateDigest DerivedStateDigest::FromArray(const std::array<uint64_t, FIELD_COUNT> &values)
+{
+	DerivedStateDigest digest;
+	digest.triggers = values[0];
+	digest.stations = values[1];
+	digest.roadstops = values[2];
+	digest.orders = values[3];
+	digest.cargo = values[4];
+	digest.vehicles = values[5];
+	digest.passengers = values[6];
+	return digest;
+}
+
+std::string DerivedStateDigest::DifferenceSummary(const DerivedStateDigest &other) const
+{
+	std::string result;
+	auto add = [&result](const char *name, bool differs) {
+		if (!differs) return;
+		if (!result.empty()) result += ", ";
+		result += name;
+	};
+	add("triggers", this->triggers != other.triggers);
+	add("stations", this->stations != other.stations);
+	add("roadstops", this->roadstops != other.roadstops);
+	add("orders", this->orders != other.orders);
+	add("cargo", this->cargo != other.cargo);
+	add("vehicles", this->vehicles != other.vehicles);
+	add("passengers", this->passengers != other.passengers);
+	return result.empty() ? "none" : result;
+}
+
+DerivedStateDigest ComputeDerivedStateDigest()
+{
+	DigestAccumulator triggers(0x9e3779b97f4a7c15ULL);
+	DigestAccumulator stations(0x243f6a8885a308d3ULL);
+	DigestAccumulator roadstops(0x13198a2e03707344ULL);
+	DigestAccumulator orders(0xa4093822299f31d0ULL);
+	DigestAccumulator cargo(0x082efa98ec4e6c89ULL);
+	DigestAccumulator vehicles(0x452821e638d01377ULL);
+	DigestAccumulator passengers(0xbe5466cf34e90c6cULL);
+
+	for (BaseStation *bst : BaseStation::Iterate()) {
+		const bool is_station = Station::IsExpected(bst);
+		const Station *st = is_station ? Station::From(bst) : nullptr;
+
+		/* Trigger-related state. */
+		triggers.Add(bst->index.base());
+		triggers.Add(bst->random_bits);
+		triggers.Add(bst->waiting_random_triggers.base());
+		triggers.Add(bst->cached_anim_triggers.base());
+		triggers.Add(bst->cached_roadstop_anim_triggers.base());
+		triggers.AddCargoTypes(bst->cached_cargo_triggers);
+		triggers.AddCargoTypes(bst->cached_roadstop_cargo_triggers);
+		triggers.Add(bst->tile_waiting_random_triggers.size());
+		for (const auto &[tile, trigger] : bst->tile_waiting_random_triggers) {
+			triggers.Add(tile);
+			triggers.Add(trigger.base());
+		}
+		triggers.Add(bst->speclist.size());
+		for (const auto &spec : bst->speclist) {
+			triggers.Add(spec.localidx);
+			triggers.Add(spec.spec != nullptr);
+		}
+		triggers.Add(bst->roadstop_speclist.size());
+		for (const auto &spec : bst->roadstop_speclist) {
+			triggers.Add(spec.localidx);
+			triggers.Add(spec.spec != nullptr);
+		}
+
+		/* Station layout and derived spatial caches. */
+		stations.Add(bst->index.base());
+		stations.Add(bst->xy);
+		stations.Add(bst->owner.base());
+		stations.Add(bst->facilities.base());
+		stations.Add(bst->buried_level);
+		stations.Add(bst->buried_levels.size());
+		for (int16_t level : bst->buried_levels) stations.AddSigned(level);
+		stations.Add(bst->buried_road_levels.size());
+		for (int16_t level : bst->buried_road_levels) stations.AddSigned(level);
+		AddTileArea(stations, bst->train_station);
+		for (const RoadStopTileData &data : bst->custom_roadstop_tile_data) {
+			stations.Add(data.tile);
+			stations.Add(data.random_bits);
+			stations.Add(data.animation_frame);
+		}
+		if (st == nullptr) continue;
+
+		stations.Add(st->rect.left);
+		stations.Add(st->rect.top);
+		stations.Add(st->rect.right);
+		stations.Add(st->rect.bottom);
+		stations.Add(st->platform_bridge);
+		stations.Add(st->station_tiles);
+		AddBitmap(stations, st->catchment_tiles);
+		stations.Add(st->bridge_platform_tiles.size());
+		for (TileIndex tile : st->bridge_platform_tiles) stations.Add(tile);
+		stations.Add(st->bridge_platform_styles.size());
+		for (uint16_t style : st->bridge_platform_styles) stations.Add(style);
+		stations.Add(st->bridge_road_stop_tiles.size());
+		for (TileIndex tile : st->bridge_road_stop_tiles) stations.Add(tile);
+		stations.Add(st->bridge_road_stop_styles.size());
+		for (uint16_t style : st->bridge_road_stop_styles) stations.Add(style);
+		AddTileArea(stations, st->bus_station);
+		AddTileArea(stations, st->truck_station);
+		AddTileArea(stations, st->airport);
+		stations.Add(st->airport.flags);
+		stations.Add(st->airport.type);
+		stations.Add(st->airport.layout);
+		stations.Add(static_cast<uint64_t>(to_underlying(st->airport.rotation)));
+
+		for (CargoType cargo_type : EnumRange(NUM_CARGO)) {
+			cargo.Add(st->index.base());
+			cargo.Add(static_cast<uint64_t>(to_underlying(cargo_type)));
+			AddGoodsEntry(cargo, st->goods[cargo_type]);
+		}
+
+		passengers.Add(st->index.base());
+		passengers.Add(st->passenger_routes.size());
+		for (const auto &[destination, hint] : st->passenger_routes) {
+			passengers.Add(destination.base());
+			passengers.Add(hint.tick);
+			passengers.Add(hint.legs);
+			for (size_t i = 0; i < std::size(hint.vehicle); ++i) {
+				passengers.Add(hint.vehicle[i].base());
+				passengers.Add(hint.schedule[i].base());
+				passengers.Add(hint.cursor[i]);
+				passengers.Add(hint.board[i]);
+				passengers.Add(hint.leave[i]);
+			}
+		}
+		passengers.Add(st->passenger_misses.size());
+		for (const auto &[key, miss] : st->passenger_misses) {
+			passengers.Add(key.first.base());
+			passengers.Add(key.second);
+			passengers.Add(miss.tick);
+			passengers.Add(miss.ticket.train.base());
+			passengers.Add(miss.ticket.schedule.base());
+			passengers.Add(miss.ticket.call);
+			passengers.Add(miss.ticket.visit);
+			passengers.Add(miss.ticket.alight.base());
+		}
+		passengers.Add(st->next_passenger_sale);
+		passengers.Add(st->passenger_sale_requested);
+	}
+
+	for (RoadStop *rs : RoadStop::Iterate()) {
+		roadstops.Add(rs->index.base());
+		roadstops.Add(rs->xy);
+		roadstops.AddSigned(rs->level);
+		roadstops.Add(rs->deck_ramp);
+		roadstops.Add(rs->deck_stop_type);
+		roadstops.Add(rs->buried_drive_through);
+		roadstops.Add(rs->IsDriveThroughStop());
+		roadstops.Add(rs->IsBuried());
+		roadstops.Add(rs->IsDeckStop());
+		roadstops.Add(rs->HasFreeBay());
+		roadstops.Add(rs->IsFreeBay(0));
+		roadstops.Add(rs->IsFreeBay(1));
+		roadstops.Add(rs->IsEntranceBusy());
+		roadstops.Add(rs->HasEntries());
+		if (rs->HasEntries()) {
+			const RoadStop::Entry &east = rs->GetEntry(DiagDirection::NE);
+			const RoadStop::Entry &west = rs->GetEntry(DiagDirection::NW);
+			roadstops.Add(east.GetLength());
+			roadstops.Add(east.GetOccupied());
+			roadstops.Add(west.GetLength());
+			roadstops.Add(west.GetOccupied());
+		}
+	}
+
+	/* The destination refcount map is derived from orders; ensure it is built
+	 * before hashing so both peers compare the same representation. */
+	IntialiseOrderDestinationRefcountMap();
+	for (const OrderList *ol : OrderList::Iterate()) {
+		orders.Add(ol->index.base());
+		orders.Add(ol->GetNumOrders());
+		orders.Add(ol->GetNumManualOrders());
+		orders.Add(ol->GetNumVehicles());
+		orders.AddSigned(ol->GetTimetableDurationIncomplete());
+		orders.AddSigned(ol->GetTotalDuration());
+		const Vehicle *first = ol->GetFirstSharedVehicle();
+		orders.Add(first != nullptr ? first->index.base() : UINT32_MAX);
+		for (const Order &order : ol->GetOrderVector()) {
+			orders.Add(static_cast<uint64_t>(to_underlying(order.GetType())));
+		}
+	}
+	orders.Add(_order_destination_refcount_map.size());
+	for (const auto &[key, count] : _order_destination_refcount_map) {
+		orders.Add(key);
+		orders.Add(count);
+	}
+
+	for (const Vehicle *v : Vehicle::Iterate()) {
+		vehicles.Add(v->index.base());
+		vehicles.Add(static_cast<uint64_t>(to_underlying(v->type)));
+		vehicles.Add(v->tile);
+		vehicles.AddSigned(v->x_pos);
+		vehicles.AddSigned(v->y_pos);
+		vehicles.Add(static_cast<uint64_t>(to_underlying(v->direction)));
+		vehicles.Add(v->cur_speed);
+		vehicles.Add(v->subspeed);
+		vehicles.Add(v->vehstatus.base());
+		vehicles.Add(v->cargo_type);
+		vehicles.Add(v->cargo_cap);
+
+		cargo.Add(v->index.base());
+		cargo.Add(v->cargo.TotalCount());
+		cargo.Add(v->cargo.CargoPeriodsInTransit());
+		cargo.Add(v->cargo.StoredCount());
+		cargo.Add(v->cargo.ReservedCount());
+		cargo.Add(v->cargo.UnloadCount());
+		cargo.Add(v->cargo.RemainingCount());
+		cargo.AddSigned(static_cast<int64_t>(v->cargo.GetFeederShare()));
+		AddCargoPacketList(cargo, *v->cargo.Packets());
+	}
+
+	cargo.Add(CargoPacket::GetNumItems());
+	cargo.Add(CargoPacket::GetWaitingTicketDigest());
+	cargo.Add(CargoPacket::GetDeferredPaymentDigest());
+
+	DerivedStateDigest digest;
+	digest.triggers = triggers.Finish();
+	digest.stations = stations.Finish();
+	digest.roadstops = roadstops.Finish();
+	digest.orders = orders.Finish();
+	digest.cargo = cargo.Finish();
+	digest.vehicles = vehicles.Finish();
+	digest.passengers = passengers.Finish();
+	return digest;
 }

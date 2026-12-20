@@ -182,6 +182,12 @@ public:
 	~CargoPacket();
 	void SetPassengerTicket(PassengerTicket replacement);
 	static std::vector<const CargoPacket *> TicketsForTrain(VehicleID train);
+	/** Drop the derived train -> waiting-ticket index; the next query rebuilds it from packets. */
+	static void InvalidateWaitingTicketIndex();
+	/** Hash of the derived train -> waiting-ticket index (builds it if needed). */
+	static uint64_t GetWaitingTicketDigest();
+	/** Hash of the saved deferred-payment map. */
+	static uint64_t GetDeferredPaymentDigest();
 
 	CargoPacket *Split(uint new_size);
 	void Merge(CargoPacket *cp);

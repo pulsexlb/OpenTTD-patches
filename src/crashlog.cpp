@@ -589,6 +589,9 @@ char *CrashLog::FillCrashLog(char *buffer, const char *last, bool have_game_lock
 				}
 				buffer.format("Last sync record type: {}\n\n", GetSyncRecordEventName(event));
 			}
+			if (_network_sync_missed_checks != 0) {
+				buffer.format("Sync checks missed since last successful sync: {}\n\n", _network_sync_missed_checks);
+			}
 		});
 	}
 

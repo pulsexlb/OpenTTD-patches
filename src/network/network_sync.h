@@ -21,6 +21,12 @@ struct NetworkSyncRecord {
 extern jgr::ring_buffer<NetworkSyncRecord> _network_sync_records;
 extern jgr::ring_buffer<uint> _network_sync_record_counts;
 extern bool _record_sync_records;
+/** Frames retained by a client for desync reporting; must be <= the server's window. */
+inline constexpr size_t SYNC_CLIENT_HISTORY_FRAMES = 1024;
+/** Frames retained by the server so it can compare all records sent by a client. */
+inline constexpr size_t SYNC_SERVER_HISTORY_FRAMES = 2048;
+/** Sync checks missed because the client had not reached the announced sync frame yet. */
+extern uint32_t _network_sync_missed_checks;
 
 enum NetworkSyncRecordEvents : uint32_t {
 	NSRE_BEGIN,

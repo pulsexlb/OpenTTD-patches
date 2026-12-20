@@ -10,6 +10,7 @@
 #include "../stdafx.h"
 #include "../strings_func.h"
 #include "../date_func.h"
+#include "../derived_state_digest.h"
 #include "core/network_game_info.h"
 #include "network_admin.h"
 #include "network_server.h"
@@ -864,12 +865,18 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendMap()
 
 		/* The joining client does not exist yet, so it did not run Commands::SyncJoinCaches;
 		 * AfterLoadGame() performs the equivalent rebuild from the snapshot instead
-		 * (Station::RecomputeCatchmentForAll(), OrderList::RecalculateDerivedCounters(),
-		 * PassengerServices::ClearTickTimetable(false)). Every other peer already ran the command. */
+		 * (trigger masks, catchment, order counters, waiting-ticket index and passenger
+		 * tick caches). Every other peer already ran the command. The derived-state
+		 * digest recorded below is compared when the client returns ClientMapOk. */
 
 		/* Make a dump of the current game */
 		SaveModeFlags flags = SMF_NET_SERVER;
 		if (this->supports_zstd) flags |= SMF_ZSTD_OK;
+		/* Record derived-state digests of the exact snapshot state. The client
+		 * computes the same digest immediately after loading and returns it
+		 * with ClientMapOk, so join-time cache divergence is reported at once. */
+		this->join_state_digest = ComputeDerivedStateDigest();
+		this->join_state_digest_valid = true;
 		if (SaveWithFilter(this->savegame, true, flags) != SaveLoadResult::Ok) UserError("network savedump failed");
 	}
 
@@ -1400,10 +1407,26 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientGetMap(Packet &p)
 	return this->SendMap();
 }
 
-NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientMapOk(Packet &)
+NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientMapOk(Packet &p)
 {
 	/* Client has the map, now start syncing */
 	if (this->status == ClientStatus::DoneMap && !this->HasClientQuit()) {
+		/* Newer clients append a derived-state digest to ClientMapOk. */
+		if (this->join_state_digest_valid && p.CanDeserialiseBytes(DerivedStateDigest::FIELD_COUNT * sizeof(uint64_t), false)) {
+			std::array<uint64_t, DerivedStateDigest::FIELD_COUNT> values;
+			for (uint64_t &value : values) value = p.Recv_uint64();
+			const DerivedStateDigest client_digest = DerivedStateDigest::FromArray(values);
+			if (client_digest != this->join_state_digest) {
+				const std::string diff = this->join_state_digest.DifferenceSummary(client_digest);
+				Debug(desync, 1, "Client #{} join state digest mismatch: {}", this->client_id, diff);
+				extern void LogRemoteDesyncMsg(EconTime::Date date, EconTime::DateFract date_fract, uint8_t tick_skip_counter, ClientID src_id, std::string msg);
+				LogRemoteDesyncMsg(EconTime::CurDate(), EconTime::CurDateFract(), TickSkipCounter(), this->client_id,
+						fmt::format("join state digest mismatch: {}", diff));
+			} else {
+				Debug(net, 3, "[{}] Client #{} join state digest matches", ServerNetworkGameSocketHandler::GetName(), this->client_id);
+			}
+		}
+
 		std::string client_name = this->GetClientName();
 
 		NetworkTextMessage(NetworkAction::ClientJoin, CC_DEFAULT, false, client_name, {}, this->client_id);
@@ -1596,6 +1619,10 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDesyncMessage(Pac
 	std::string msg;
 	p.Recv_string(msg);
 	Debug(desync, 0, "Client-id {} desync msg: {}", this->client_id, msg);
+	/* The VENC load-time cached_max_range notices are emitted for every joining
+	 * client and would otherwise fill the server's remote message log. Keep them
+	 * local to the client; they are corrected immediately by SlProcessVENC(). */
+	if (msg.starts_with("[load]: vehicle cache mismatch: cached_max_range")) return NetworkRecvStatus::Okay;
 	extern void LogRemoteDesyncMsg(EconTime::Date date, EconTime::DateFract date_fract, uint8_t tick_skip_counter, ClientID src_id, std::string msg);
 	LogRemoteDesyncMsg(date, date_fract, tick_skip_counter, this->client_id, std::move(msg));
 	return NetworkRecvStatus::Okay;
