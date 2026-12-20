@@ -8178,24 +8178,34 @@ public:
 				}
 			}
 		} else if (this->goto_type == OPOS_COUPLE_STATION || this->goto_type == OPOS_WAIT_COUPLE_STATION) {
-			if (IsTileType(tile, TileType::Station) || IsTileType(tile, TileType::Industry)) {
-				const Station *st = nullptr;
+			const Station *st = nullptr;
 
-				if (IsTileType(tile, TileType::Station)) {
+			if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+				/* In the cut view the surface tile says nothing about the buried station. */
+				auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+				if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
+					const StationID id{it->second.facility};
+					if (Station::IsValidID(id)) st = Station::Get(id);
+				}
+			} else {
+				/* A platform on a bridge deck is not a station tile, so look it up before the tile. */
+				st = GetBridgePlatform(tile);
+				if (st == nullptr) st = GetBridgePlatformByRamp(tile);
+				if (st == nullptr && IsTileType(tile, TileType::Station)) {
 					/* Waypoints and buoys are station tiles but not stations: resolving them with
 					 * Station::GetByTile would pick whatever station has the same index. */
 					if (!IsRailWaypointTile(tile) && !IsRoadWaypointTile(tile) && !IsBuoyTile(tile)) st = Station::GetByTile(tile);
-				} else {
+				} else if (st == nullptr && IsTileType(tile, TileType::Industry)) {
 					const Industry *in = Industry::GetByTile(tile);
 					st = in->neutral_station;
 				}
-				/* A train can only travel to, or couple at, a station it can actually reach on rails. */
-				if (st != nullptr && st->train_station.tile != INVALID_TILE && (this->HasVehicle() ? IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner) : true)) {
-					/* Encoded as station ID + 1; 0 clears the entry. */
-					const ModifyOrderFlags mof = this->goto_type == OPOS_WAIT_COUPLE_STATION ? MOF_WAIT_COUPLE_STATION : MOF_COUPLE_STATION;
-					if (this->ModifyOrder(this->OrderGetSel(), mof, st->index.base() + 1)) {
-						ResetObjectToPlace();
-					}
+			}
+			/* A train can only travel to, or couple at, a station it can actually reach on rails. */
+			if (st != nullptr && st->train_station.tile != INVALID_TILE && (this->HasVehicle() ? IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner) : true)) {
+				/* Encoded as station ID + 1; 0 clears the entry. */
+				const ModifyOrderFlags mof = this->goto_type == OPOS_WAIT_COUPLE_STATION ? MOF_WAIT_COUPLE_STATION : MOF_COUPLE_STATION;
+				if (this->ModifyOrder(this->OrderGetSel(), mof, st->index.base() + 1)) {
+					ResetObjectToPlace();
 				}
 			}
 		} else if (this->goto_type == OPOS_DEPARTURE_VIA) {
