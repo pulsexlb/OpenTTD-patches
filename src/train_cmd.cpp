@@ -15598,8 +15598,11 @@ Money Train::CalculateCurrentOverallValue() const
  * @return \c true if we want the train to keep existing, \c False if we want to delete it (it has been crashed).
  */
 /** A simulated block signal can stop a train between two tiles. Do not start
- * accelerating again while the very same movement is still blocked. */
-static bool StillWaitingAtStructureSignal(Train *consist)
+ * accelerating again while the very same movement is still blocked.
+ * @param layered_hold Set when the hold is a surface step blocked by a buried
+ *        claim rather than a native structure signal.
+ * @return Whether the train is currently held by one of those checks. */
+static bool StillWaitingAtStructureSignal(Train *consist, bool *layered_hold = nullptr)
 {
 	if (consist->cur_speed != 0 || !consist->UsingRealisticBraking() || consist->force_proceed != TFP_NONE) return false;
 	Train *front = consist->GetMovingFront();
@@ -15607,7 +15610,10 @@ static bool StillWaitingAtStructureSignal(Train *consist)
 	const auto gp = GetNewVehiclePos(front);
 	if (gp.new_tile == TileVirtXY(front->x_pos, front->y_pos)) return false;
 	if (front->track != TRACK_BIT_WORMHOLE) {
-		if (!_underground_reservations.Claims().empty() && AllLayeredSurfaceStepsBlocked(consist, gp.old_tile, gp.new_tile)) return true;
+		if (!_underground_reservations.Claims().empty() && AllLayeredSurfaceStepsBlocked(consist, gp.old_tile, gp.new_tile)) {
+			if (layered_hold != nullptr) *layered_hold = true;
+			return true;
+		}
 		if (!IsTunnelBridgeSignalSimulationEntranceTile(gp.new_tile)) return false;
 		/* A custom head may also carry an independent side track. */
 		const auto dir = DiagdirBetweenTiles(gp.old_tile, gp.new_tile);
@@ -15625,6 +15631,29 @@ static bool StillWaitingAtStructureSignal(Train *consist)
 	const uint remaining = front->tunnel_bridge_tile_ctr;
 	const uint spacing = remaining == 0 ? GetTunnelBridgeSignalSimulationSpacing(front->tile) : remaining;
 	return IsTooCloseBehindTrain(front, gp.new_tile, TILE_SIZE * spacing, remaining == 0);
+}
+
+/**
+ * Whether a stopped train is waiting at or inside a native tunnel/bridge with
+ * simulated signals. Those structures hold the train themselves; the Stuck
+ * retry must not lock it there, because TryPathReserve cannot reserve from
+ * inside a wormhole and would keep returning no reservation.
+ */
+static bool IsNativeStructureSignalWait(const Train *consist)
+{
+	if (consist->cur_speed != 0) return false;
+	const Train *front = consist->GetMovingFront();
+	if (front->track == TRACK_BIT_DEPOT || IsTrainOnBuriedRail(front)) return false;
+	if (front->track == TRACK_BIT_WORMHOLE) {
+		return IsRailTunnelBridgeTile(front->tile) && IsTunnelBridgeWithSignalSimulation(front->tile);
+	}
+	if (!consist->UsingRealisticBraking()) return false;
+	const auto gp = GetNewVehiclePos(front);
+	if (gp.new_tile == TileVirtXY(front->x_pos, front->y_pos) || !IsTunnelBridgeSignalSimulationEntranceTile(gp.new_tile)) return false;
+	const auto dir = DiagdirBetweenTiles(gp.old_tile, gp.new_tile);
+	const auto bits = TrackdirBitsToTrackBits(GetTileTrackdirBits(gp.new_tile, TransportType::Rail, 0) & DiagdirReachesTrackdirs(dir));
+	return bits != TRACK_BIT_NONE && (bits & ~GetAcrossTunnelBridgeTrackBits(gp.new_tile)) == 0 &&
+			dir == GetTunnelBridgeDirection(gp.new_tile) && IsBridgeEntranceRedForTrain(consist, gp.new_tile);
 }
 
 /** A stopped nose one movement step from the mouth must have an entry before accelerating. */
@@ -16212,29 +16241,39 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	 * used to reserve ahead; merely rejecting that retry would instead keep a
 	 * previously stuck train from ever reaching the departure handler below. */
 	if (!mode && consist->flags.Test(VehicleRailFlag::Stuck) && !consist->current_order.IsType(OT_LEAVESTATION)) {
-		++consist->wait_counter;
-
-		/* Should we try reversing this tick if still stuck? */
-		bool turn_around = consist->wait_counter % (_settings_game.pf.wait_for_pbs_path * DAY_TICKS) == 0 && _settings_game.pf.reverse_at_signals;
-
-		if (!turn_around && consist->wait_counter % _settings_game.pf.path_backoff_interval != 0 && consist->force_proceed == TFP_NONE) return true;
-		TryPathReserveResultFlags path_result = TryPathReserveWithResultFlags(consist);
-		if ((path_result & TPRRF_RESERVATION_OK) == 0) {
-			/* Still stuck. */
-			if (turn_around || (path_result & TPRRF_REVERSE_AT_SIGNAL)) ReverseTrainDirection(consist);
-
-			if (consist->flags.Test(VehicleRailFlag::Stuck) && consist->wait_counter > 2 * _settings_game.pf.wait_for_pbs_path * DAY_TICKS) {
-				/* Show message to player. */
-				if (consist->owner == _local_company && (consist->flags.Test(VehicleRailFlag::WaitingRestriction) ? _settings_client.gui.restriction_wait_vehicle_warn : _settings_client.gui.lost_vehicle_warn)) {
-					AddVehicleAdviceNewsItem(AdviceType::TrainStuck, GetEncodedString(STR_NEWS_TRAIN_IS_STUCK, consist->index), consist->index);
-				}
-				consist->wait_counter = 0;
-			}
-			/* Exit if force proceed not pressed, else reset stuck flag anyway. */
-			if (consist->force_proceed == TFP_NONE) return true;
-			consist->flags.Reset(VehicleRailFlag::Stuck);
+		if (IsNativeStructureSignalWait(consist)) {
+			/* A native structure signal is an ordinary wait, not a failed PBS
+			 * reservation. Leave the hold to the normal structure signal logic;
+			 * otherwise the retry below would never be able to clear Stuck while
+			 * the train is inside the wormhole. */
+			consist->flags.Reset({VehicleRailFlag::Stuck, VehicleRailFlag::WaitingRestriction});
 			consist->wait_counter = 0;
 			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+		} else {
+			++consist->wait_counter;
+
+			/* Should we try reversing this tick if still stuck? */
+			bool turn_around = consist->wait_counter % (_settings_game.pf.wait_for_pbs_path * DAY_TICKS) == 0 && _settings_game.pf.reverse_at_signals;
+
+			if (!turn_around && consist->wait_counter % _settings_game.pf.path_backoff_interval != 0 && consist->force_proceed == TFP_NONE) return true;
+			TryPathReserveResultFlags path_result = TryPathReserveWithResultFlags(consist);
+			if ((path_result & TPRRF_RESERVATION_OK) == 0) {
+				/* Still stuck. */
+				if (turn_around || (path_result & TPRRF_REVERSE_AT_SIGNAL)) ReverseTrainDirection(consist);
+
+				if (consist->flags.Test(VehicleRailFlag::Stuck) && consist->wait_counter > 2 * _settings_game.pf.wait_for_pbs_path * DAY_TICKS) {
+					/* Show message to player. */
+					if (consist->owner == _local_company && (consist->flags.Test(VehicleRailFlag::WaitingRestriction) ? _settings_client.gui.restriction_wait_vehicle_warn : _settings_client.gui.lost_vehicle_warn)) {
+						AddVehicleAdviceNewsItem(AdviceType::TrainStuck, GetEncodedString(STR_NEWS_TRAIN_IS_STUCK, consist->index), consist->index);
+					}
+					consist->wait_counter = 0;
+				}
+				/* Exit if force proceed not pressed, else reset stuck flag anyway. */
+				if (consist->force_proceed == TFP_NONE) return true;
+				consist->flags.Reset(VehicleRailFlag::Stuck);
+				consist->wait_counter = 0;
+				SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+			}
 		}
 	}
 
@@ -16311,15 +16350,22 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	}
 	/* A hold on buried rail is a blocked path like a red signal, so it is
 	 * "stuck" in the same way. The retry block above then reports it and
-	 * drops the flag again once the reservation succeeds. Force proceeding
-	 * is not handled here: except for the structure-signal check these
-	 * holds ignore force_proceed, so the train stays put; the flag is not
-	 * re-set while force_proceed is active because the handler clears
-	 * Stuck for it above. */
-	const bool buried_wait = CheckBuriedTrainContact(consist->GetMovingFront()) || WaitAtBuriedSignal(consist) ||
-			StillWaitingAtStructureSignal(consist) || StillWaitingAtBuriedEntrance(consist);
-	if (buried_wait) {
-		if (consist->force_proceed == TFP_NONE && !consist->current_order.IsType(OT_NOTHING)) MarkTrainAsStuck(consist);
+	 * drops the flag again once the reservation succeeds. Native tunnel/bridge
+	 * signal waits are not marked: they are ordinary structure signal waits,
+	 * and marking them Stuck would deadlock the train inside the wormhole. */
+	bool layered_structure_hold = false;
+	bool buried_wait = CheckBuriedTrainContact(consist->GetMovingFront()) || WaitAtBuriedSignal(consist);
+	bool structure_wait = false;
+	if (!buried_wait) {
+		structure_wait = StillWaitingAtStructureSignal(consist, &layered_structure_hold);
+		if (layered_structure_hold) {
+			buried_wait = true;
+		} else if (!structure_wait) {
+			buried_wait = StillWaitingAtBuriedEntrance(consist);
+		}
+	}
+	if (buried_wait || structure_wait) {
+		if (buried_wait && consist->force_proceed == TFP_NONE && !consist->current_order.IsType(OT_NOTHING)) MarkTrainAsStuck(consist);
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
 		consist->SetLastSpeed();

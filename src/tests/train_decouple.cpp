@@ -9558,3 +9558,45 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop takes each vehicle at i
 	CHECK(slow->breakdown_chance == 0);
 	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
 }
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Train stuck - a native structure signal wait does not lock a train inside the tunnel")
+{
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup<uint8_t> pbs_wait(_settings_game.pf.wait_for_pbs_path, 20);
+	AutoRestoreBackup<bool> headless(_network_dedicated, true);
+
+	const TileIndex entrance = TileXY(13, 10), exit = TileXY(15, 10);
+	REQUIRE(Tunnel::CanAllocateItem());
+	const auto *tunnel = Tunnel::Create(entrance, exit, 0, false);
+	auto cleanup = scope_guard([] { _tunnel_pool.CleanPool(); });
+	MakeRailTunnel(entrance, _current_company, tunnel->index, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(exit, _current_company, tunnel->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+
+	Train *train = MakeTrain();
+	train->SetFrontEngine();
+	train->owner = _current_company;
+	train->compatible_railtypes.Set(RAILTYPE_RAIL);
+	train->railtypes.Set(RAILTYPE_RAIL);
+	train->vcache.cached_max_speed = 120;
+	train->gcache.cached_total_length = VEHICLE_LENGTH;
+	train->gcache.cached_weight = 100;
+	train->gcache.cached_power = 1000;
+	train->gcache.cached_max_track_speed = 120;
+	train->acceleration = 8;
+	train->current_order.Free();
+	train->tile = entrance;
+	train->x_pos = TileX(entrance) * TILE_SIZE + 8;
+	train->y_pos = TileY(entrance) * TILE_SIZE + 8;
+	train->z_pos = 0;
+	train->track = TRACK_BIT_WORMHOLE;
+	train->direction = Direction::SW;
+	train->vehstatus.Set(VehState::Hidden);
+	train->cur_speed = 0;
+	train->flags.Set(VehicleRailFlag::Stuck);
+	UpdateVehicleTileHash(train, false);
+
+	REQUIRE(train->Tick());
+	CHECK_FALSE(train->flags.Test(VehicleRailFlag::Stuck));
+}
