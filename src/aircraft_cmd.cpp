@@ -2107,6 +2107,19 @@ static void AbortAircraftApproach(Aircraft *v)
 	AssignLandingTile(v, FindClosestLandingTile(v));
 }
 
+/**
+ * Maximum descent available from the start of the final approach to the end
+ * of the runway. The final approach starts 3.5 tiles before the threshold and
+ * may descend 2 px per moved px; the landing roll descends 1 px per px.
+ */
+static int AircraftLandingDescentBudget(TileIndex start)
+{
+	if (!IsValidTile(start) || !IsAirportTile(start) || !IsRunwayExtreme(start)) return 0;
+	const uint runway_len = GetAircraftRunwayLength(start);
+	const int approach_descent = 2 * (4 * TILE_SIZE - TILE_SIZE / 2);
+	return approach_descent + static_cast<int>((runway_len > 0 ? runway_len - 1 : 0) * TILE_SIZE);
+}
+
 static bool IsAircraftApproachTargetValid(const Aircraft *v)
 {
 	const Station *st = GetTargetAirportIfValid(v);
@@ -2191,7 +2204,18 @@ void HandleAircraftFlying(Aircraft *v)
 					AbortAircraftApproach(v);
 					break;
 				}
-				v->state = TryReserveAircraftRunway(v, landing) ? AS_DESCENDING : AS_ON_HOLD_WAITING;
+				const TileIndex end = GetAircraftRunwayEnd(landing);
+				if (!IsValidTile(end)) {
+					AbortAircraftApproach(v);
+					break;
+				}
+				const int budget = AircraftLandingDescentBudget(landing);
+				const int d_end = v->z_pos - (GetTileMaxPixelZ(end) + 1);
+				if (budget == 0 || d_end <= budget) {
+					v->state = TryReserveAircraftRunway(v, landing) ? AS_DESCENDING : AS_ON_HOLD_WAITING;
+				}
+				/* Otherwise keep holding: the aircraft is still too high for this
+				 * runway and will come around again at a lower altitude. */
 			}
 			v->UpdateNextTile(v->GetNextTile());
 			break;
