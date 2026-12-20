@@ -1968,12 +1968,15 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 		bool arrival_offer = false;
 		if (front->type == VehicleType::Road) {
 			/* Buses can price a new leg on arrival. Direct service to the final
-			 * destination is an offer even if the assigned hop differs. */
+			 * destination is an offer even if the assigned hop differs. A planned
+			 * bus leg can also differ from the CargoDist hop. Validate its direction
+			 * and transfer stop with CanBoardPassengerBus below. */
 			arrival_offer = !packet->ticket.reviewed;
 			if (packet->ticket.train == VehicleID::Invalid()) {
 				if (std::ranges::find(next, packet->passenger_destination) != next.end()) {
 					arrival_offer = true;
-				} else if (it.GetKey() != StationID::Invalid() && std::ranges::find(next, it.GetKey()) == next.end()) {
+				} else if (packet->ticket.rebooking != PassengerRebooking::Bus &&
+						it.GetKey() != StationID::Invalid() && std::ranges::find(next, it.GetKey()) == next.end()) {
 					++it;
 					continue;
 				}

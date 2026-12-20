@@ -24,6 +24,7 @@
 #include "../core/pool_func.hpp"
 #include "../core/backup_type.hpp"
 #include "../train.h"
+#include "../roadveh.h"
 #include "../schedule_group_gui.h"
 #include "../depot_base.h"
 #include "../linkgraph/linkgraph.h"
@@ -187,6 +188,79 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger loading - consecutive coaches 
 	CHECK(wrong_hop->Count() == 1);
 	CHECK(reserved->ticket.train == booked.train);
 	CHECK(transfer->ticket.rebooking == pending.rebooking);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger loading - planned bus transfers use the actual bus route")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AutoRestoreBackup tickets(_settings_game.linkgraph.passenger_ticketing, true);
+	AutoRestoreBackup distribution(_settings_game.linkgraph.distribution_per_cargo[pax], DistributionType::Symmetric);
+	AutoRestoreBackup fares(_settings_game.linkgraph.passenger_through_fares, false);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		PassengerServices::ClearTickTimetable();
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		_cargopacket_pool.CleanPool();
+		DeallocateMap();
+	});
+	Station *station = Station::Create(TileXY(10, 10));
+	station->facilities.Set(StationFacility::BusStop);
+	station->owner = owner;
+	const StationID via = Station::Create(TileXY(12, 10))->index;
+	const StationID to = Station::Create(TileXY(15, 10))->index;
+	const StationID destination = Station::Create(TileXY(20, 10))->index;
+	OrderList *plan = Create("Connecting bus", OrderListID::Invalid(), false);
+	for (StationID stop : {station->index, via, to}) {
+		Order order;
+		order.MakeGoToStation(stop);
+		plan->GetOrderVector().push_back(order);
+	}
+	plan->RecalculateDerivedCounters();
+	RoadVehicle *bus = RoadVehicle::Create();
+	bus->SetFrontEngine();
+	bus->owner = owner;
+	bus->orders = plan;
+	plan->AssignVehicle(bus);
+	bus->cargo_type = pax;
+	bus->cargo_cap = 3;
+	bus->cur_real_order_index = 0;
+	bus->current_order.MakeLoading(true);
+	bus->last_station_visited = station->index;
+
+	PassengerTicket ticket;
+	ticket.reviewed = true;
+	ticket.rebooking = PassengerRebooking::Bus;
+	ticket.bus_via = via;
+	ticket.alight = to;
+	bool eligible = false;
+	SECTION("Transfer despite a different distribution hop") { eligible = true; }
+	SECTION("Opposite direction") { ticket.bus_via = to; }
+	SECTION("Unserved transfer stop") { ticket.alight = destination; }
+	SECTION("No alighting") { plan->GetOrderVector()[2].SetUnloadType(OrderUnloadType::NoUnload); }
+	SECTION("No boarding") { plan->GetOrderVector()[0].SetLoadType(OrderLoadType::NoLoad); }
+	SECTION("No confirmed bus plan") { ticket.rebooking = PassengerRebooking::Connection; }
+
+	auto &queue = station->goods[pax].CreateData().cargo;
+	auto *packet = CargoPacket::Create(uint16_t{5}, uint16_t{0}, station->index, station->xy, Money{0});
+	packet->passenger_destination = destination;
+	packet->SetPassengerTicket(ticket);
+	queue.Append(packet, destination);
+	const std::array<StationID, 1> next{via};
+	PassengerBoarding boarding(station->index);
+	if (ticket.rebooking == PassengerRebooking::Bus) CHECK(CanBoardPassengerBus(*bus, ticket, pax, ticket.alight == destination) == eligible);
+	const uint expected = eligible ? 3 : 0;
+	CHECK(queue.Load(bus->cargo_cap, &bus->cargo, next, station->xy, bus, &boarding) == expected);
+	CHECK(bus->cargo.StoredCount() == expected);
+	CHECK(queue.AvailableCount() == 5 - expected);
+	CHECK(queue.ReservedCount() == 0);
+	if (bus->cargo.StoredCount() != 0) {
+		const CargoPacket *aboard = bus->cargo.Packets()->front();
+		CHECK(aboard->passenger_destination == destination);
+		CHECK(aboard->passenger_alight == to);
+	}
 }
 
 TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - shared plans distinguish repeated stops with capacity only in the rear")
