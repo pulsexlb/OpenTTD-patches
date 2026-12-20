@@ -2770,7 +2770,12 @@ bool WaitForBuriedWaypointRoute(const Train *train)
 		const auto tr = FindBuriedTile(pc.entry_level, pc.tile);
 		return tr != _buried_tracks.end() && tr->second.facility == target.station.base();
 	})) return false;
-	if ((train->tick_counter & 15) != 0) return true;
+	/* Stuck trains are re-examined from the 20-tick PBS retry; its phase may
+	 * never hit this 16-tick modulo, so allow the retry tick through. */
+	const bool stuck_retry = train->flags.Test(VehicleRailFlag::Stuck) && train->wait_counter != 0 &&
+			_settings_game.pf.path_backoff_interval != 0 &&
+			train->wait_counter % _settings_game.pf.path_backoff_interval == 0;
+	if ((train->tick_counter & 15) != 0 && !stuck_retry) return true;
 	const auto pivot = std::next(head) == end ? head : std::next(head);
 	std::vector<UndergroundRouteStep> route;
 	FindBuriedFacilityRoute(train, front->tile, target, &*pivot, route);
@@ -3008,7 +3013,17 @@ static std::vector<UndergroundRouteStep> FindBuriedContinuation(const Train *tra
 		}
 	}
 	if (!route.empty()) return route;
-	const auto exit = PlanUndergroundExitFrom(train, entrance, route, &from, nullptr, allow_step);
+	/* Prefer an exit route that does not run through another train's
+	 * reservation when the layout offers a free alternative (for example a
+	 * passing loop around an occupied platform). Fall back to the ordinary
+	 * search when every exit is blocked, so a following train can still
+	 * approach its boundary and wait. */
+	const std::function<bool(const UndergroundRouteStep &)> free_or_allowed = [train, allow_step](const UndergroundRouteStep &step) {
+		return _underground_reservations.IsFreeFor(train->index, step) &&
+				(allow_step == nullptr || (*allow_step)(step));
+	};
+	TileIndex exit = PlanUndergroundExitFrom(train, entrance, route, &from, nullptr, &free_or_allowed);
+	if (exit == INVALID_TILE) exit = PlanUndergroundExitFrom(train, entrance, route, &from, nullptr, allow_step);
 	if (exit != INVALID_TILE) {
 		const auto level = static_cast<int16_t>(GetTileZ(exit));
 		route.push_back({exit, DiagDirToDiagTrackdir(ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)))), level, level});
@@ -3526,7 +3541,7 @@ bool ReplanBlockedUndergroundSignal(const Train *train)
 	 * platforms, so running it again can pick a free one. */
 	const auto target = GetBuriedRouteTarget(train->current_order);
 	const bool occupied = can_detour && (target.depot != DepotID::Invalid() || BaseStation::GetIfValid(target.station) != nullptr) &&
-			!_underground_reservations.IsFreeFor(train->index, pending.front());
+			std::ranges::any_of(pending, [train](const auto &step) { return !_underground_reservations.IsFreeFor(train->index, step); });
 	if (!opposing && !wrong_way && !occupied) {
 		const auto &blocked = claim.route[claim.end];
 		const auto rail = FindBuriedTile(std::min(blocked.entry_level, blocked.exit_level), blocked.tile);

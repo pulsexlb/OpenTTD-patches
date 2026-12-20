@@ -1991,7 +1991,13 @@ static bool WaitAtBuriedSignal(Train *train)
 		if (can_extend) TryLongReserveChooseTrainTrackFromReservationEnd(train, true);
 	}
 	if (!claims.contains(train->index)) return true;
-	if ((train->tick_counter % RESERVATION_RETRY_TICKS) == 0) {
+	/* A stuck train is normally only re-examined from the 20-tick PBS retry,
+	 * whose phase can never reach the 16-tick modulo below. Run the periodic
+	 * work on the retry itself as well, instead of depending on absolute phase. */
+	const bool stuck_retry = train->flags.Test(VehicleRailFlag::Stuck) && train->wait_counter != 0 &&
+			_settings_game.pf.path_backoff_interval != 0 &&
+			train->wait_counter % _settings_game.pf.path_backoff_interval == 0;
+	if ((train->tick_counter % RESERVATION_RETRY_TICKS) == 0 || stuck_retry) {
 		bool needs_following_block = false;
 		bool found_front = false;
 		{
@@ -12533,7 +12539,7 @@ static std::optional<int> GetBuriedContactDistance(const Train *front, const Und
 
 /** Buried trains are hashed at the mouth, not their actual location. Check the
  * claimed end directly, and fence a shared track even if the order/claim lapses. */
-static bool CheckBuriedTrainContact(Train *front)
+static bool CheckBuriedTrainContact(Train *front, bool *contact_with_waiting_sibling = nullptr)
 {
 	if (!IsTrainOnBuriedRail(front)) return false;
 	Train *train = front->Primary();
@@ -12545,7 +12551,7 @@ static bool CheckBuriedTrainContact(Train *front)
 	const auto from = GetTrainBuriedPosition(front);
 	if (!from.has_value()) return false;
 
-	const auto contact = [&](Train *part) {
+	const auto contact = [&](Train *part, int share_step, int share_contact_stop) {
 		if (part->Primary() == train) return false;
 		const auto distance = GetBuriedContactDistance(front, *from, part);
 		const int separation = CoupleJointOffset(front->gcache.cached_veh_length, part->gcache.cached_veh_length, front->IsDrivingBackwards());
@@ -12555,8 +12561,14 @@ static bool CheckBuriedTrainContact(Train *front)
 		train->cur_speed = 0;
 		train->subspeed = 0;
 		train->progress = 0;
+		Train *waiting = part->Primary();
+		if (contact_with_waiting_sibling != nullptr && share_step >= 0 && share_contact_stop != 0 &&
+				waiting->current_order.IsType(OT_WAIT_COUPLE) && waiting->decouple_part != 0 &&
+				train->decouple_part != 0 && !train->current_order.IsType(OT_WAIT_COUPLE) &&
+				!train->current_order.IsType(OT_GOTO_COUPLE)) {
+			*contact_with_waiting_sibling = true;
+		}
 		if (retry) {
-			Train *waiting = part->Primary();
 			const bool ready = part == target && waiting->cur_speed == 0 &&
 					(part == waiting->First() || part == waiting->Last()) && GetClaimedCoupleTarget(train) == part;
 			if (SampleBuriedWait(train)) {
@@ -12568,12 +12580,12 @@ static bool CheckBuriedTrainContact(Train *front)
 		}
 		return true;
 	};
-	if (target != nullptr && contact(target)) return true;
+	if (target != nullptr && contact(target, -1, -1)) return true;
 	for (const auto &share : _underground_reservations.GetSavedShares(train->index)) {
 		Train *other = Train::GetIfValid(share.peer);
 		if (other == nullptr) continue;
 		for (Train *part = other->First(); part != nullptr; part = part->Next()) {
-			if (part != target && contact(part)) return true;
+			if (part != target && contact(part, static_cast<int>(share.step), share.contact_stop ? 1 : 0)) return true;
 		}
 	}
 	return false;
@@ -16354,7 +16366,9 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	 * signal waits are not marked: they are ordinary structure signal waits,
 	 * and marking them Stuck would deadlock the train inside the wormhole. */
 	bool layered_structure_hold = false;
-	bool buried_wait = CheckBuriedTrainContact(consist->GetMovingFront()) || WaitAtBuriedSignal(consist);
+	bool contact_waiting_sibling = false;
+	bool contact_wait = CheckBuriedTrainContact(consist->GetMovingFront(), &contact_waiting_sibling);
+	bool buried_wait = contact_wait || WaitAtBuriedSignal(consist);
 	bool structure_wait = false;
 	if (!buried_wait) {
 		structure_wait = StillWaitingAtStructureSignal(consist, &layered_structure_hold);
@@ -16365,6 +16379,20 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		}
 	}
 	if (buried_wait || structure_wait) {
+		/* A decoupled part that still faces its waiting sibling is blocked at
+		 * the cut: it cannot drive forward through the sibling, and the
+		 * JustDecoupled flag forbids reversing until it leaves the platform.
+		 * If the departure direction was never reversed (or the stale contact
+		 * grant survived), reverse the blocked part in place so it faces away
+		 * from the waiting sibling and can leave. */
+		if (contact_wait && contact_waiting_sibling && consist->flags.Test(VehicleRailFlag::JustDecoupled) &&
+				consist->decouple_part != 0 && !consist->current_order.IsType(OT_WAIT_COUPLE) &&
+				!consist->current_order.IsType(OT_GOTO_COUPLE) && consist->cur_speed == 0 &&
+				consist->reverse_distance == 0 && !consist->flags.Test(VehicleRailFlag::Reversing)) {
+			const bool was_reversed = consist->flags.Test(VehicleRailFlag::Reversed);
+			ReverseTrainDirection(consist);
+			if (consist->flags.Test(VehicleRailFlag::Reversed) != was_reversed) return true;
+		}
 		if (buried_wait && consist->force_proceed == TFP_NONE && !consist->current_order.IsType(OT_NOTHING)) MarkTrainAsStuck(consist);
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
