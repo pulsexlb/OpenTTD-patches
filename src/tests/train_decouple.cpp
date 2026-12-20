@@ -48,6 +48,8 @@
 #include "../newgrf_station.h"
 #include "../newgrf_newsignals.h"
 #include "../newgrf_spritegroup.h"
+#include "../bridge_map.h"
+#include "../town.h"
 #include "../settings_type.h"
 #include "../core/random_func.hpp"
 #include "../core/backup_type.hpp"
@@ -9599,4 +9601,126 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Train stuck - a native structure
 
 	REQUIRE(train->Tick());
 	CHECK_FALSE(train->flags.Test(VehicleRailFlag::Stuck));
+}
+
+class BridgeDeckTrainFixture : public TrainDecoupleFixture {
+protected:
+	AutoRestoreBackup<CompanyID> current{_current_company, AutoRestoreBackupNoNewValueTag{}};
+	AutoRestoreBackup<bool> headless{_network_dedicated, true};
+	AutoRestoreBackup<bool> slopes{_settings_game.construction.build_on_slopes, true};
+	AutoRestoreBackup<uint8_t> max_height{_settings_game.construction.max_bridge_height, uint8_t{16}};
+	AutoRestoreBackup<uint16_t> max_length{_settings_game.construction.max_bridge_length, uint16_t{16}};
+	AutoRestoreBackup<uint8_t> spread{_settings_game.station.station_spread, uint8_t{16}};
+	AutoRestoreBackup<BridgeSpec> bridge_spec{_bridge[0], AutoRestoreBackupNoNewValueTag{}};
+
+	TileIndex north{}, south{}, deck{};
+	StationID station;
+
+	BridgeDeckTrainFixture()
+	{
+		REQUIRE(Company::GetNumItems() == 0);
+		REQUIRE(Station::GetNumItems() == 0);
+		ResetVehicleHash();
+		AllocateMap(64, 64);
+		north = TileXY(10, 10);
+		south = TileXY(17, 10);
+		deck = TileXY(12, 10);
+		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
+		if (StationClass::GetClassCount() == 0) StationClass::Reset();
+		Company *company = Company::Create();
+		_current_company = _local_company = company->index;
+		company->money = 1000000;
+		company->clear_limit = 64U << 16;
+		company->avail_railtypes.Set(RAILTYPE_RAIL);
+		Town::Create(TileXY(32, 32));
+		RebuildTownKdtree();
+		RebuildStationKdtree();
+
+		_bridge[0].avail_year = CalTime::MIN_YEAR;
+		_bridge[0].min_length = 1;
+		_bridge[0].max_length = 16;
+		ClrBit(_bridge[0].ctrl_flags, BSCF_INVALID_PILLAR_FLAGS);
+		std::ranges::fill(_bridge[0].pillar_flags, BPPF_ALL_CORNERS);
+		for (TileIndex end : {north, south}) {
+			for (TileIndex corner : TileArea(end, 2, 2)) SetTileHeight(corner, 1);
+		}
+
+		auto result = Command<Commands::BuildBridge>::Do(DoCommandFlag::Execute, south, north, TransportType::Rail, 0, RAILTYPE_RAIL, BuildBridgeFlags::None);
+		CAPTURE(result.GetErrorMessage().base());
+		REQUIRE(result.Succeeded());
+		result = Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, deck, 4, false, NEW_STATION, true, STAT_CLASS_DFLT, 0, 1);
+		CAPTURE(result.GetErrorMessage().base());
+		REQUIRE(result.Succeeded());
+		const Station *platform = GetBridgePlatform(deck);
+		REQUIRE(platform != nullptr);
+		station = platform->index;
+	}
+
+	~BridgeDeckTrainFixture()
+	{
+		ClearBlueprintUndoStack();
+		_vehicle_pool.CleanPool();
+		ResetVehicleHash();
+		_station_pool.CleanPool();
+		_town_pool.CleanPool();
+		RebuildStationKdtree();
+		RebuildTownKdtree();
+		_company_pool.CleanPool();
+		ClearOrderDestinationRefcountMap();
+		DeallocateMap();
+	}
+
+	Train *MakeBridgeCar(uint x)
+	{
+		Train *car = MakeTrain();
+		car->SetFrontEngine();
+		car->owner = _current_company;
+		car->tile = north;
+		car->track = TRACK_BIT_WORMHOLE;
+		car->direction = Direction::E;
+		car->x_pos = x * TILE_SIZE + 8;
+		car->y_pos = TileY(deck) * TILE_SIZE + 8;
+		car->z_pos = TILE_HEIGHT;
+		return car;
+	}
+};
+
+TEST_CASE_METHOD(BridgeDeckTrainFixture, "Train fit - a consist wholly on a bridge platform fits and reports the deck station")
+{
+	Train *head = MakeBridgeCar(12), *middle = MakeBridgeCar(13), *tail = MakeBridgeCar(14);
+	head->SetNext(middle);
+	middle->SetNext(tail);
+
+	CHECK(TrainFitStation(head));
+	CHECK(GetTrainCouplingStation(head) == station);
+}
+
+TEST_CASE_METHOD(BridgeDeckTrainFixture, "Train fit - a car beyond the bridge platform end does not fit")
+{
+	Train *head = MakeBridgeCar(12), *tail = MakeBridgeCar(16);
+	head->SetNext(tail);
+
+	CHECK_FALSE(TrainFitStation(head));
+	CHECK(GetTrainCouplingStation(head) != station);
+}
+
+TEST_CASE_METHOD(BridgeDeckTrainFixture, "Train fit - a car outside the bridge wormhole does not fit")
+{
+	Train *head = MakeBridgeCar(12), *tail = MakeBridgeCar(13);
+	tail->track = TRACK_BIT_X;
+	head->SetNext(tail);
+
+	CHECK_FALSE(TrainFitStation(head));
+}
+
+TEST_CASE_METHOD(BridgeDeckTrainFixture, "Train fit - a consist on the bridge ramp does not fit the deck station")
+{
+	Train *head = MakeBridgeCar(12), *tail = MakeBridgeCar(13);
+	for (Train *car : {head, tail}) {
+		car->x_pos = TileX(north) * TILE_SIZE + 8;
+		car->y_pos = TileY(north) * TILE_SIZE + 8;
+	}
+	head->SetNext(tail);
+
+	CHECK_FALSE(TrainFitStation(head));
 }

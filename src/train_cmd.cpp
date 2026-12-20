@@ -7278,7 +7278,8 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 		}
 
 		/* Station, depot or waypoint are a possible target. */
-		bool target_seen = ft.is_station || (IsTileType(ft.new_tile, TileType::Railway) && !IsPlainRail(ft.new_tile));
+		bool target_seen = ft.is_station || (IsTileType(ft.new_tile, TileType::Railway) && !IsPlainRail(ft.new_tile)) ||
+				(ft.is_bridge && (GetBridgePlatformByRamp(ft.old_tile) != nullptr || GetBridgeWaypointByRamp(ft.old_tile) != nullptr));
 		if (target_seen || KillFirstBit(ft.new_td_bits) != TRACKDIR_BIT_NONE) {
 			/* Choice found or possible target encountered.
 			 * On finding a possible target, we need to stop and let the pathfinder handle the
@@ -8480,6 +8481,43 @@ static bool IsCouplePartnerOf(const Train *consist, const Train *other)
 	return false;
 }
 
+/** The bridge-deck platform under a train part's real position, if it is inside a wormhole. */
+static const Station *GetTrainBridgePlatform(const Train *part)
+{
+	if ((part->track & TRACK_BIT_WORMHOLE) == 0 || !IsRailBridgeHeadTile(part->tile)) return nullptr;
+	return GetBridgePlatform(TileVirtXY(part->x_pos, part->y_pos));
+}
+
+/** Northern end of a train's bridge, from either its ramp or a deck tile. */
+static TileIndex GetTrainBridgeNorthEnd(const Train *part)
+{
+	return std::min(part->tile, GetOtherBridgeEnd(part->tile));
+}
+
+/** Station of a train part's actual platform, without treating bridge ramps as station tiles. */
+static StationID GetTrainPlatformStation(const Train *part)
+{
+	if (IsRailStationTile(part->tile)) return GetStationIndex(part->tile);
+	if (const Station *bridge = GetTrainBridgePlatform(part); bridge != nullptr) return bridge->index;
+	return StationID::Invalid();
+}
+
+/**
+ * Visit every car of a consist that is physically on a particular bridge platform strip.
+ * Cars inside a bridge are hashed at a ramp, so deck tiles themselves have no vehicle list.
+ */
+template <typename F>
+static void ForEachTrainOnBridgePlatform(const Station *station, const TileArea &area, TileIndex north, TileIndex south, F &&func)
+{
+	for (TileIndex ramp : {north, south}) {
+		for (const Train *part : VehiclesOnTile<VehicleType::Train>(ramp)) {
+			const TileIndex virtual_tile = TileVirtXY(part->x_pos, part->y_pos);
+			if (GetTrainBridgePlatform(part) != station || !area.Contains(virtual_tile)) continue;
+			func(part, virtual_tile);
+		}
+	}
+}
+
 /** A cut can leave the departing head and the waiting split part on one tile.
  * The waiting part can already have cleared JustDecoupled while retaining its
  * same-direction departure obligation. Only exclude a whole vehicle strictly
@@ -8490,10 +8528,21 @@ bool IsDecoupledPartBehindDeparture(const Train *consist, const Train *part)
 	const Train *front = consist->GetMovingFront();
 	if (!consist->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending}) ||
 			!part->Primary()->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending}) ||
-			front->tile != part->tile ||
-			front->track != part->track || front->z_pos != part->z_pos ||
-			!IsRailStationTile(front->tile) || !RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform()) return false;
-	const TileIndexDiffC delta = TileIndexDiffCByDir(front->GetMovingDirection());
+			front->tile != part->tile || front->track != part->track ||
+			front->z_pos != part->z_pos) return false;
+	const Station *bridge = GetTrainBridgePlatform(front);
+	if (bridge != nullptr) {
+		const TileArea area = GetBridgePlatformArea(TileVirtXY(front->x_pos, front->y_pos), bridge);
+		if (area.IsEmpty() || GetTrainBridgePlatform(part) != bridge ||
+				!area.Contains(TileVirtXY(part->x_pos, part->y_pos)) ||
+				!IsRailBridgeHeadTile(part->tile) ||
+				GetTrainBridgeNorthEnd(part) != GetTrainBridgeNorthEnd(front)) return false;
+	} else if (!IsRailStationTile(front->tile) ||
+			!RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform()) {
+		return false;
+	}
+	const Direction direction = front->GetMovingDirection();
+	const TileIndexDiffC delta = TileIndexDiffCByDir(direction);
 	const int dx = part->x_pos - front->x_pos, dy = part->y_pos - front->y_pos;
 	const int along = dx * delta.x + dy * delta.y;
 	const int across = dx * delta.y - dy * delta.x;
@@ -8525,8 +8574,24 @@ bool IsDecoupledPartBehindDeparture(const Train *consist, const Train *part)
 static bool IsPlatformAheadOccupied(const Train *consist)
 {
 	const Train *moving_front = consist->GetMovingFront();
-	if (!IsRailStationTile(moving_front->tile) || consist->cur_speed != 0) return false;
+	if (GetTrainPlatformStation(moving_front) == StationID::Invalid() || consist->cur_speed != 0) return false;
 	if (consist->current_order.IsAnyLoadingType() || IsHoldingForCouple(consist)) return false;
+
+	if (const Station *bridge = GetTrainBridgePlatform(moving_front); bridge != nullptr) {
+		const TileArea area = GetBridgePlatformArea(TileVirtXY(moving_front->x_pos, moving_front->y_pos), bridge);
+		if (area.IsEmpty()) return false;
+		if (!IsRailBridgeHeadTile(moving_front->tile)) return false;
+		const TileIndex north = GetTrainBridgeNorthEnd(moving_front), south = GetOtherBridgeEnd(north);
+		const TileIndexDiffC step = TileIndexDiffCByDir(moving_front->GetMovingDirection());
+		bool found = false;
+		ForEachTrainOnBridgePlatform(bridge, area, north, south, [&](const Train *part, TileIndex) {
+			if (found || part->Primary() == consist->Primary() || IsCouplePartnerOf(consist, part) ||
+					IsDecoupledPartBehindDeparture(consist, part)) return;
+			const int dx = part->x_pos - moving_front->x_pos, dy = part->y_pos - moving_front->y_pos;
+			if (dx * step.x + dy * step.y > 0 && dx * step.y - dy * step.x == 0) found = true;
+		});
+		return found;
+	}
 
 	const RailPlatformPosition origin{moving_front->tile, moving_front->GetVehicleTrackdir()};
 	if (!origin.IsPlatform()) return false;
@@ -8574,6 +8639,16 @@ static bool IsOtherConsistOnSplitPlatform(const Train *consist)
 			}
 		}
 		return false;
+	}
+	if (const Station *bridge = GetTrainBridgePlatform(front); bridge != nullptr) {
+		const TileArea area = GetBridgePlatformArea(TileVirtXY(front->x_pos, front->y_pos), bridge);
+		if (area.IsEmpty() || !IsRailBridgeHeadTile(front->tile)) return false;
+		const TileIndex north = GetTrainBridgeNorthEnd(front), south = GetOtherBridgeEnd(north);
+		bool found = false;
+		ForEachTrainOnBridgePlatform(bridge, area, north, south, [&](const Train *part, TileIndex) {
+			if (part->Primary() != consist->Primary()) found = true;
+		});
+		return found;
 	}
 	if (!IsRailStationTile(front->tile)) return false;
 	const RailPlatformPosition origin{front->tile, front->GetVehicleTrackdir()};
@@ -9045,10 +9120,30 @@ static bool TrainFitBuriedStation(const Train *v)
 	return false;
 }
 
+/** Strict fit test for a consist wholly inside one continuous bridge-deck platform strip. */
+static bool TrainFitBridgeStation(const Train *v)
+{
+	if ((v->track & TRACK_BIT_WORMHOLE) == 0 || !IsRailBridgeHeadTile(v->tile)) return false;
+	const TileIndex head_tile = TileVirtXY(v->x_pos, v->y_pos);
+	const Station *station = GetBridgePlatform(head_tile);
+	if (station == nullptr) return false;
+	const TileArea area = GetBridgePlatformArea(head_tile, station);
+	if (area.IsEmpty()) return false;
+	const TileIndex north = GetTrainBridgeNorthEnd(v);
+	for (const Train *part = v; part != nullptr; part = part->Next()) {
+		if ((part->track & TRACK_BIT_WORMHOLE) == 0 || !IsRailBridgeHeadTile(part->tile)) return false;
+		const TileIndex virtual_tile = TileVirtXY(part->x_pos, part->y_pos);
+		if (!area.Contains(virtual_tile) || GetBridgePlatform(virtual_tile) != station ||
+				GetTrainBridgeNorthEnd(part) != north) return false;
+	}
+	return true;
+}
+
 /** Check the actual tracks occupied by the consist, in physical chain order. */
 bool TrainFitStation(const Train *v)
 {
 	if (IsTrainOnBuriedRail(v)) return TrainFitBuriedStation(v);
+	if (TrainFitBridgeStation(v)) return true;
 
 	if (!IsRailStationTile(v->tile) || !IsRailStationTile(v->Last()->tile) ||
 			GetStationIndex(v->tile) != GetStationIndex(v->Last()->tile)) return false;
@@ -9078,7 +9173,7 @@ StationID GetTrainCouplingStation(const Train *v)
 	if (IsTrainOnBuriedRail(v)) {
 		return facility != UINT16_MAX && TrainFitBuriedStation(v) ? StationID{facility} : StationID::Invalid();
 	}
-	if (TrainFitStation(v)) return GetStationIndex(v->tile);
+	if (TrainFitStation(v)) return GetTrainPlatformStation(v);
 	/* Coupling can leave the first engine just beyond the platform. Require
 	 * every remaining part on one station, with the engine on the adjacent
 	 * rail tile. Do not accept an unrelated train standing outside a station. */
@@ -15973,7 +16068,8 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	if (consist->flags.Test(VehicleRailFlag::JustDecoupled)) {
 		const Train *front = consist->GetMovingFront();
 		int level = 0;
-		const bool at_platform = IsTrainOnBuriedRail(front) ? GetBuriedPlatformFacility(front, level) != UINT16_MAX : IsRailStationTile(consist->tile);
+		const bool at_platform = IsTrainOnBuriedRail(front) ? GetBuriedPlatformFacility(front, level) != UINT16_MAX :
+				(IsRailStationTile(consist->tile) || GetTrainBridgePlatform(consist) != nullptr);
 		if (!at_platform) consist->flags.Reset(VehicleRailFlag::JustDecoupled);
 	}
 
@@ -16034,12 +16130,12 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			&& !(consist->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)) {
 		/* The platform may be a buried one, which is not in the tile map. */
 		StationID station = StationID::Invalid();
-		if (!IsTrainOnBuriedRail(consist->First()) && IsRailStationTile(consist->First()->tile)) {
-			station = GetStationIndex(consist->First()->tile);
-		} else {
+		if (IsTrainOnBuriedRail(consist->First())) {
 			int buried_level = 0;
 			const uint16_t facility = GetBuriedPlatformFacility(consist->First(), buried_level);
 			if (facility != UINT16_MAX) station = StationID{facility};
+		} else {
+			station = GetTrainPlatformStation(consist->First());
 		}
 		if (station != StationID::Invalid() && consist->current_order.GetDestination().ToStationID() == station &&
 				TrainFitStation(consist->First())) {
@@ -16301,6 +16397,9 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 
 		Train *moving_front = consist->GetMovingFront();
 		bool on_departure_platform = IsRailStationTile(moving_front->tile) && GetStationIndex(moving_front->tile) == station_id;
+		if (GetTrainBridgePlatform(moving_front) != nullptr) {
+			on_departure_platform = GetTrainPlatformStation(moving_front) == station_id;
+		}
 		if (IsTrainOnBuriedRail(moving_front)) {
 			on_departure_platform = GetBuriedPlatformPosition(moving_front, station_id.base()).has_value();
 			if (on_departure_platform && consist->current_order.IsType(OT_GOTO_STATION) && consist->current_order.GetDestination() == station_id) consist->last_station_visited = station_id;
