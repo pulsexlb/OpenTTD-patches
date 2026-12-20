@@ -88,6 +88,7 @@ static Train *GetClaimedCoupleTarget(const Train *moving);
 
 #include "buried_rail_depot.h"
 #include "underground_reservation.h"
+#include "underground_rail.h"
 #include "debug_port/train_data.h"
 #include "underground_detector.h"
 #include "safeguards.h"
@@ -1538,9 +1539,23 @@ static int64_t BuriedReservationRetryDistance(const Train *train, int front_z, i
 	return braking_distance + ReservationRetryMargin(train);
 }
 
-static bool HasBuriedRailStationOrder(const Order &order)
+static Train *GetValidCoupleClaimant(const Train *carrier);
+
+static bool HasBuriedRailStationOrder(const Order &order, const Train *train)
 {
-	return order.IsBaseStationOrder() || (order.IsType(OT_WAIT_COUPLE) && order.HasWaitCoupleStation());
+	if (order.IsBaseStationOrder() || (order.IsType(OT_WAIT_COUPLE) && order.HasWaitCoupleStation())) return true;
+	if (train == nullptr || !order.IsType(OT_GOTO_COUPLE)) return false;
+	const Train *primary = train->Primary();
+	const Train *target = Train::GetIfValid(primary->couple_target);
+	if (target == nullptr) return false;
+	const Train *end = target->Primary()->First();
+	return (IsTrainOnBuriedRail(end) || IsTrainOnBuriedRail(primary->GetMovingFront())) &&
+			GetValidCoupleClaimant(const_cast<Train *>(target->Primary())) == primary;
+}
+
+static bool HasBuriedRailStationOrder(const Train *train)
+{
+	return HasBuriedRailStationOrder(train->current_order, train);
 }
 
 /** A stored train does not occupy the surface depot door. Keep blocking
@@ -1559,7 +1574,7 @@ static bool HasBuriedExitConflict(const Train *train, TileIndex tile, Track trac
 static bool ReserveBuriedExitAhead(Train *train, const UndergroundRouteStep *here, const UndergroundRouteStep *mouth, bool required = false, std::optional<int> surface_distance = {})
 {
 	if ((!required && !train->UsingRealisticBraking()) || train->lookahead || train->reverse_distance != 0 ||
-			train->flags.Test(VehicleRailFlag::Reversing) || (!required && !HasBuriedRailStationOrder(train->current_order) && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
+			train->flags.Test(VehicleRailFlag::Reversing) || (!required && !HasBuriedRailStationOrder(train) && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
 	const TileIndex mouth_tile = mouth->tile;
 	const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(mouth->tile)));
 	if (TrackdirToExitdir(mouth->direction) != outward) return false;
@@ -2037,7 +2052,7 @@ static bool WaitAtBuriedSignal(Train *train)
 		if (found_front) {
 			const bool depot = train->current_order.IsType(OT_GOTO_DEPOT);
 			const bool couple = train->current_order.IsType(OT_GOTO_COUPLE);
-			const bool base_order = HasBuriedRailStationOrder(train->current_order);
+			const bool base_order = HasBuriedRailStationOrder(train);
 			const bool unassigned = train->current_order.IsType(OT_NOTHING) && train->GetNumOrders() == 0;
 			const auto &prior = claims.at(train->index);
 			const auto last = prior.route.back();
@@ -2201,7 +2216,7 @@ static std::optional<int> LayeredStationStopDistance(const Train *front)
 {
 	if (front->track != TRACK_BIT_WORMHOLE && !front->vehstatus.Test(VehState::Hidden)) return {};
 	const Train *train = front->Primary();
-	if (!HasBuriedRailStationOrder(train->current_order)) return {};
+	if (train->current_order.IsType(OT_GOTO_COUPLE) || !HasBuriedRailStationOrder(train)) return {};
 	if (IsTrainOnBuriedRail(front) && train->current_order.IsType(OT_GOTO_WAYPOINT) &&
 			train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return {};
 	const BaseStation *st = BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID());
@@ -2333,7 +2348,7 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 				length += BuriedTrackLength(route[i]);
 			}
 			if (needed == 0) {
-				if (train->lookahead == nullptr || !IsBuriedPortalExit(route.back()) || (!HasBuriedRailStationOrder(train->current_order) && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
+				if (train->lookahead == nullptr || !IsBuriedPortalExit(route.back()) || (!HasBuriedRailStationOrder(train) && !train->current_order.IsType(OT_GOTO_DEPOT))) return false;
 				if (!from_previous_outlet && HasReservationBrakingRoom(train, ReservationRetryMargin(train))) return false;
 				if (std::ranges::any_of(route, [&](const auto &piece) {
 					const auto rail = FindBuriedTile(std::min(piece.entry_level, piece.exit_level), piece.tile);
@@ -2360,6 +2375,17 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 
 	TraceRestrictSlotReservation slots(train->index);
 	const auto owned = _underground_reservations.Claims().find(train->index);
+	bool cancel_couple_contact = false;
+	if (train->current_order.IsType(OT_GOTO_COUPLE) && IsCoupleTargetBuried(train)) {
+		Train *target = Train::GetIfValid(train->Primary()->couple_target);
+		if (target == nullptr) return false;
+		const VehicleID moving = train->index;
+		if (!_underground_reservations.AuthorizeCoupleContact(moving, target->Primary()->index, route.back())) return false;
+		cancel_couple_contact = true;
+	}
+	const auto cancel_contact = scope_guard([&]() {
+		if (cancel_couple_contact) _underground_reservations.CancelCoupleContact(train->index);
+	});
 	const bool reserved = owned == _underground_reservations.Claims().end() ?
 			_underground_reservations.TryReserve(train->index, route) :
 			IsBuriedPortalExit(owned->second.route.back()) && _underground_reservations.TryReserveFollowingPortal(train->index, route);
@@ -2387,6 +2413,7 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 		slots.Commit(train);
 	}
 	if (reserved && reaches_order) train->HandlePathfindingResult(true);
+	if (reserved) cancel_couple_contact = false;
 	return reserved;
 }
 
@@ -2434,7 +2461,7 @@ static void ExtendBuriedEntryLookAhead(Train *train)
 		const auto &ahead = *train->lookahead;
 		const auto td = ahead.reservation_end_trackdir;
 		const auto tile = ahead.reservation_end_tile;
-		if ((!HasBuriedRailStationOrder(train->current_order) && !train->current_order.IsType(OT_GOTO_DEPOT)) || !IsValidTrackdir(td) ||
+		if ((!HasBuriedRailStationOrder(train) && !train->current_order.IsType(OT_GOTO_DEPOT)) || !IsValidTrackdir(td) ||
 				GetUndergroundApproach(tile, td) == INVALID_TILE ||
 				!HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(td)))) return;
 		/* Keep a nearer ordered stop ahead of the portal on the native
@@ -2493,7 +2520,7 @@ static void ExtendBuriedEntryLookAhead(Train *train)
 		if (BuriedProgramFacing(path.route[path.end]) == nullptr && ExtendBuriedAutoYieldReservation(train) &&
 				path.end == path.route.size() && path.HasJoinedExit(path.route.back().tile)) FillTrainReservationLookAhead(train);
 	} else if (IsBuriedPortalExit(path.route.back()) && !path.HasJoinedExit(path.route.back().tile) &&
-			(HasBuriedRailStationOrder(train->current_order) || train->current_order.IsType(OT_GOTO_DEPOT)) && (train->tick_counter % RESERVATION_RETRY_TICKS) == 0) {
+			(HasBuriedRailStationOrder(train) || train->current_order.IsType(OT_GOTO_DEPOT)) && (train->tick_counter % RESERVATION_RETRY_TICKS) == 0) {
 		/* A straight tunnel can already be booked to its outlet. In normal
 		 * braking mode, ordinary signals inside this owned block do not
 		 * prevent requesting the next surface block. Leave programmed
@@ -2572,7 +2599,8 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 		return true;
 	}
 	int lowest_z = front->z_pos;
-	const BaseStation *station = HasBuriedRailStationOrder(train->current_order) ? BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID()) : nullptr;
+	const BaseStation *station = train->current_order.IsType(OT_GOTO_COUPLE) ? nullptr :
+			(HasBuriedRailStationOrder(train) ? BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID()) : nullptr);
 	if (station != nullptr && ((train->current_order.IsType(OT_GOTO_WAYPOINT) && train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) ||
 			!train->current_order.ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
 			LayeredStationStopDistance(front).has_value())) station = nullptr;
@@ -10482,16 +10510,27 @@ static CoupleCandidateResult GetCoupleVolatileConditionResult(const Train *movin
 std::vector<const Train *> GetBuriedCoupleContactEnds(const Train *moving)
 {
 	if (!moving->current_order.IsType(OT_GOTO_COUPLE)) return {};
-	if (const Train *claimed = GetClaimedCoupleTarget(moving); claimed != nullptr && GetTrainBuriedPosition(claimed).has_value()) return {claimed};
+	if (const Train *claimed = GetClaimedCoupleTarget(moving); claimed != nullptr) return {claimed};
 	std::vector<const Train *> ends;
 	for (Train *carrier : GetCoupleSearchTrains()) {
 		if (carrier == moving || !IsHoldingForCouple(carrier) || CoupleClaimBlocks(carrier, moving, UINT32_MAX)) continue;
 		Train *first = carrier->First();
-		const auto piece = GetTrainBuriedPosition(first);
-		if (!piece.has_value() || GetCoupleVolatileConditionResult(moving, moving->current_order, first, piece->tile) != CoupleCandidateResult::Valid ||
-				!IsCoupleArrangementValid(moving->First(), first)) continue;
-		ends.push_back(first);
-		if (const Train *last = carrier->Last(); last != first && GetTrainBuriedPosition(last).has_value()) ends.push_back(last);
+		if (carrier->owner != moving->owner && !IsTrainCouplingAllowed(moving->owner, carrier->owner)) continue;
+		if (!IsCoupleArrangementValid(moving->First(), first)) continue;
+		std::set<const Train *> visited;
+		for (Train *end : {first, carrier->Last()}) {
+			if (!visited.insert(end).second) continue;
+			TileIndex contact_tile = end->tile;
+			if (IsTrainOnBuriedRail(end)) {
+				const auto piece = GetTrainBuriedPosition(end);
+				if (!piece.has_value()) continue;
+				contact_tile = piece->tile;
+			} else if ((end->track & TRACK_BIT_WORMHOLE) != 0) {
+				contact_tile = TileVirtXY(end->x_pos, end->y_pos);
+			}
+			if (GetCoupleVolatileConditionResult(moving, moving->current_order, first, contact_tile) != CoupleCandidateResult::Valid) continue;
+			ends.push_back(end);
+		}
 	}
 	return ends;
 }
@@ -10869,6 +10908,121 @@ Train *ResolveCoupleTargetStation(const Train *moving, TileIndex tile, Trackdir 
 		}
 	}
 	return best;
+}
+
+/** Check this moving consist can reach an occupied buried track piece from a portal. */
+static bool BuriedCoupleEndReachable(const Train *moving, const UndergroundRouteStep &portal,
+		const UndergroundRouteStep &goal)
+{
+	const auto same = [](const UndergroundRouteStep &a, const UndergroundRouteStep &b) {
+		return a.tile == b.tile && a.direction == b.direction &&
+				a.entry_level == b.entry_level && a.exit_level == b.exit_level;
+	};
+	if (same(portal, goal)) return true;
+	const UndergroundRouteStep reverse{goal.tile, ReverseTrackdir(goal.direction), goal.exit_level, goal.entry_level};
+	if (same(portal, reverse)) return true;
+	const auto allow_step = [](const UndergroundRouteStep &) { return true; };
+	uint64_t cost = 0;
+	size_t forward_budget = std::max(1u, _settings_game.pf.yapf.max_search_nodes);
+	if (!PlanBuriedRailToStep(moving, portal, goal, forward_budget, allow_step, &cost).empty()) return true;
+	size_t reverse_budget = std::max(1u, _settings_game.pf.yapf.max_search_nodes);
+	return !PlanBuriedRailToStep(moving, portal, reverse, reverse_budget, allow_step, &cost).empty();
+}
+
+/**
+ * Resolve a waiting consist contactable through a buried portal.
+ * @param moving the approaching consist.
+ * @param entrance the surface portal tile used for the approach.
+ * @return contact-end vehicle of a waiting train, or nullptr.
+ */
+Train *ResolveCoupleTargetBuried(const Train *moving, TileIndex entrance, bool respect_claim,
+		uint32_t claim_cost, const Order *criteria, const Train *only_target)
+{
+	const Order &order = criteria != nullptr ? *criteria : moving->Primary()->current_order;
+	if (!order.IsType(OT_GOTO_COUPLE)) return nullptr;
+	const auto portal = GetBuriedRailPortal(entrance);
+	if (!portal.has_value()) return nullptr;
+
+	Train *best = nullptr;
+	std::set<const Train *> visited;
+	std::tuple<uint64_t, uint, uint32_t, uint32_t> best_key{};
+	for (Train *carrier : GetCoupleSearchTrains()) {
+		if (carrier == moving || (only_target != nullptr && carrier != only_target->Primary())) continue;
+		if (!IsHoldingForCouple(carrier) || !WaitCoupleSlotReady(carrier)) continue;
+		if (!IsTrainCouplingAllowed(moving->owner, carrier->owner)) continue;
+		if (respect_claim && CoupleClaimBlocks(carrier, moving, claim_cost)) continue;
+
+		Train *first = carrier->First();
+		for (Train *end : {first, carrier->Last()}) {
+			if (!visited.insert(end).second) continue;
+			const auto piece = GetTrainBuriedPosition(end);
+			if (!piece.has_value() || !BuriedCoupleEndReachable(moving, *portal, *piece)) continue;
+			if (GetCoupleCandidateResult(moving, order, first, piece->tile, respect_claim, claim_cost) != CoupleCandidateResult::Valid) continue;
+			const uint penalty = GetCoupleSpeedPreferencePenalty(moving, end, criteria);
+			const auto key = std::make_tuple(uint64_t(DistanceManhattan(piece->tile, entrance)) + penalty,
+					penalty, carrier->index.base(), end->index.base());
+			if (best == nullptr || key < best_key) {
+				best = end;
+				best_key = key;
+			}
+		}
+	}
+	return best;
+}
+
+/**
+ * Resolve a waiting consist physically standing on a bridge-deck platform.
+ * @param moving the approaching consist.
+ * @param tile a bridge ramp or deck tile.
+ * @param td trackdir of arrival.
+ * @return contact-end vehicle of a waiting train, or nullptr.
+ */
+Train *ResolveCoupleTargetBridge(const Train *moving, TileIndex tile, Trackdir td,
+		bool respect_claim, uint32_t claim_cost, const Order *criteria, const Train *only_target)
+{
+	const Order &order = criteria != nullptr ? *criteria : moving->Primary()->current_order;
+	if (!order.IsType(OT_GOTO_COUPLE) || !IsValidTrackdir(td)) return nullptr;
+	const Station *station = GetBridgePlatformByRamp(tile);
+	if (station == nullptr && IsRailBridgeHeadTile(tile)) station = GetBridgePlatform(tile);
+	if (station == nullptr) return nullptr;
+	const TileArea area = GetBridgePlatformArea(tile, station);
+	if (area.IsEmpty()) return nullptr;
+	const TileIndex north = IsRailBridgeHeadTile(tile) ? std::min(tile, GetOtherBridgeEnd(tile)) : GetNorthernBridgeEnd(tile);
+	const TileIndex south = GetOtherBridgeEnd(north);
+
+	Train *best = nullptr;
+	std::set<const Train *> visited;
+	std::tuple<uint64_t, uint, uint32_t, uint32_t> best_key{};
+	ForEachTrainOnBridgePlatform(station, area, north, south, [&](const Train *part, TileIndex contact_tile) {
+		Train *carrier = part->Primary();
+		if (carrier == moving->Primary() || !visited.insert(carrier).second) return;
+		if (only_target != nullptr && carrier != only_target->Primary()) return;
+		if (!IsHoldingForCouple(carrier) || !WaitCoupleSlotReady(carrier)) return;
+		if (!IsTrainCouplingAllowed(moving->owner, carrier->owner)) return;
+		if (respect_claim && CoupleClaimBlocks(carrier, moving, claim_cost)) return;
+
+		Train *rep = carrier->First();
+		if (GetCoupleCandidateResult(moving, order, rep, contact_tile, respect_claim, claim_cost) != CoupleCandidateResult::Valid) return;
+		Train *end = ValidateCoupleCandidate(moving, rep, contact_tile, respect_claim, claim_cost, criteria);
+		if (end == nullptr) return;
+		const uint penalty = GetCoupleSpeedPreferencePenalty(moving, end, criteria);
+		const auto key = std::make_tuple(uint64_t(DistanceManhattan(contact_tile, tile)) + penalty,
+				penalty, carrier->index.base(), end->index.base());
+		if (best == nullptr || key < best_key) {
+			best = end;
+			best_key = key;
+		}
+	});
+	return best;
+}
+
+bool IsCoupleTargetBuried(const Train *moving)
+{
+	const Train *primary = moving->Primary();
+	if (!primary->current_order.IsType(OT_GOTO_COUPLE)) return false;
+	const Train *target = Train::GetIfValid(primary->couple_target);
+	if (target == nullptr) return false;
+	return IsTrainOnBuriedRail(target->Primary()->First());
 }
 
 /**
@@ -13873,7 +14027,8 @@ bool UndergroundReservations::TryReserveInitial(VehicleID owner, const std::vect
 		}
 	}
 	const bool deferred = plan->requires_surface && required_outlet != nullptr;
-	if (!this->Restore(owner, route, 0, plan->end + deferred)) return false;
+	const auto contact = plan->end == route.size() && plan->end > 0 ? this->GetContactOccupant(owner, route.back()) : std::nullopt;
+	if (!this->Restore(owner, route, 0, plan->end + deferred, contact ? &*contact : nullptr)) return false;
 	if (depot_departure && IsBuriedPortalExit(route[1])) {
 		/* With no intermediate rail, book native PBS before exposing the
 		 * first vehicle. A refused join must leave the entire train in depot. */

@@ -169,6 +169,11 @@ Train *ValidateCoupleCandidate(const Train *moving, Train *waiting_first, TileIn
 		bool respect_claim = true, uint32_t claim_cost = 0, const Order *criteria = nullptr);
 Train *ResolveCoupleTargetStation(const Train *moving, TileIndex tile, Trackdir td,
 		bool respect_claim = true, uint32_t claim_cost = 0, const Order *criteria = nullptr, const Train *only_target = nullptr);
+Train *ResolveCoupleTargetBuried(const Train *moving, TileIndex entrance, bool respect_claim = true,
+		uint32_t claim_cost = 0, const Order *criteria = nullptr, const Train *only_target = nullptr);
+Train *ResolveCoupleTargetBridge(const Train *moving, TileIndex tile, Trackdir td, bool respect_claim = true,
+		uint32_t claim_cost = 0, const Order *criteria = nullptr, const Train *only_target = nullptr);
+bool IsCoupleTargetBuried(const Train *moving);
 void ClaimCoupleTarget(Train *moving, Train *carrier, uint32_t claim_cost);
 const Train *GetCoupleClaimant(const Train *carrier);
 Train *GetDecoupleVehicleForCount(Train *v, uint num_keep);

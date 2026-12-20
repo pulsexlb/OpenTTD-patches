@@ -375,12 +375,30 @@ public:
 
 	/** The cleared prefix remains part of the driven route but may already be
 	 * reserved by a following train. Ordinary claims are always exclusive. */
-	bool Restore(VehicleID owner, const std::vector<UndergroundRouteStep> &route, size_t first, size_t end = SIZE_MAX)
+	bool Restore(VehicleID owner, const std::vector<UndergroundRouteStep> &route, size_t first, size_t end = SIZE_MAX,
+			const Occupant *contact = nullptr)
 	{
 		if (end == SIZE_MAX) end = route.size();
-		if (owner == VehicleID::Invalid() || first >= end || end > route.size() || this->claims.contains(owner) || !this->Free(route, first, end)) return false;
+		if (owner == VehicleID::Invalid() || first >= end || end > route.size() || this->claims.contains(owner)) return false;
+		const bool shared_contact = contact != nullptr && end == route.size() && first < end &&
+				contact->owner != VehicleID::Invalid() && contact->owner != owner && this->claims.contains(contact->owner) &&
+				[&] {
+					const auto &other = this->claims.at(contact->owner);
+					return contact->step >= other.first && contact->step < other.end;
+				}() && GetPhysicalPiece(route.back()) == GetPhysicalPiece(this->GetStep(*contact));
+		if (contact != nullptr && !shared_contact) return false;
+		bool usable_contact = false;
+		const bool free = this->Free(route, first, end, [&](size_t i, const Occupant &other) {
+			if (!shared_contact || i + 1 != end) return false;
+			if (other.owner != contact->owner || other.step != contact->step) return false;
+			usable_contact = true;
+			return true;
+		});
+		if (!free || (shared_contact && !usable_contact)) return false;
 		const auto claim = this->claims.emplace(owner, Claim{route, first, end}).first;
+		if (usable_contact) this->SharePiece(owner, contact->owner, route.back(), true);
 		this->AddOccupancy(owner, claim->second);
+		if (usable_contact) this->couple_contacts.erase(owner);
 		return true;
 	}
 
@@ -440,11 +458,13 @@ public:
 	bool AuthorizeCoupleContact(VehicleID moving, VehicleID waiting, const UndergroundRouteStep &goal)
 	{
 		const auto claim = this->claims.find(moving);
-		if (moving == waiting || claim == this->claims.end() || !IsValidTrackdir(goal.direction) ||
+		if (moving == waiting || !IsValidTrackdir(goal.direction) ||
 				goal.tile >= Map::Size() || IsBuriedPortal(goal)) return false;
 		const auto key = GetPhysicalPiece(goal);
-		for (const auto &[piece, share] : claim->second.shared) {
-			if (share.peer == waiting) return piece == key;
+		if (claim != this->claims.end()) {
+			for (const auto &[piece, share] : claim->second.shared) {
+				if (share.peer == waiting) return piece == key;
+			}
 		}
 		if (!this->FindContactOccupant(waiting, goal)) return false;
 		this->couple_contacts.insert_or_assign(moving, CoupleContact{waiting, goal});

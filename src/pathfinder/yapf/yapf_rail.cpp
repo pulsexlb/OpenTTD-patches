@@ -691,6 +691,8 @@ protected:
 	}
 
 public:
+	bool CanExpandUnderground() const { return !_unfinished_portals.empty(); }
+
 	/**
 	 * Called by YAPF to move from the given node to the next tile. For each
 	 *  reachable trackdir on the new tile creates new node, initializes it
@@ -701,6 +703,8 @@ public:
 		TrackFollower F(Yapf().GetVehicle(), Yapf().GetCompatibleRailTypes());
 		if (F.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
 			Yapf().AddMultipleNodes(&old_node, F);
+		} else if (this->CanExpandUnderground()) {
+			ExpandUndergroundRailEdges(Yapf(), old_node, true);
 		}
 	}
 
@@ -782,7 +786,7 @@ public:
 
 		/* A path is not a successful probe unless its final node resolves to a
 		 * concrete partner under the same criteria, claim cost and restriction. */
-		this->couple_target_found = Yapf().GetCoupleDestination(pNode->GetLastTile(), pNode->GetLastTrackdir(), this->couple_cost_found);
+		this->couple_target_found = Yapf().GetCoupleDestination(*pNode, this->couple_cost_found);
 		if (this->couple_target_found == nullptr) return INVALID_TRACKDIR;
 
 		/* Walk through the path back to the origin. */
@@ -1105,7 +1109,8 @@ public:
 	bool CanExpandUnderground()
 	{
 		const Train *v = Yapf().GetVehicle();
-		return !_unfinished_portals.empty() && (v->current_order.IsBaseStationOrder() || v->current_order.IsType(OT_GOTO_DEPOT));
+		return !_unfinished_portals.empty() && (v->current_order.IsBaseStationOrder() || v->current_order.IsType(OT_GOTO_DEPOT) ||
+				(v->current_order.IsType(OT_GOTO_COUPLE) && IsCoupleTargetBuried(v)));
 	}
 
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
@@ -1565,14 +1570,17 @@ static YapfRailRoute YapfBuildRailRoute(const Train *v, Tpf &pf, bool found, uin
 template <class Tpf>
 static YapfRailRoute YapfPlanRailRoute(const Train *v, TileIndex origin, Trackdir td, uint max_nodes,
 		const YapfRailRouteFilter &filter, TileIndex exact_target, Trackdir exact_td, uint max_path_steps,
-		std::optional<std::pair<TileIndex, Trackdir>> required_point, const YapfRailRouteFilter &export_end)
+		std::optional<std::pair<TileIndex, Trackdir>> required_point, const YapfRailRouteFilter &export_end,
+		StationID station_override)
 {
 	YapfRailRoute result;
 	Tpf pf;
 	if (required_point) pf.SetRailRouteRequiredPoint(required_point->first, required_point->second);
 	pf.SetOrigin(origin, td, INVALID_TILE, INVALID_TRACKDIR, 1);
 	pf.SetTreatFirstRedTwoWaySignalAsEOL(true);
-	if (exact_target != INVALID_TILE) {
+	if (station_override != StationID::Invalid()) {
+		pf.SetDestinationStation(v, station_override, origin, StationType::Rail);
+	} else if (exact_target != INVALID_TILE) {
 		pf.SetDestinationTile(v, exact_target, exact_td);
 		pf.SetRailRouteTarget(exact_target, exact_td);
 	} else {
@@ -1606,14 +1614,19 @@ static YapfRailRoute YapfPlanRailRoute(const Train *v, TileIndex origin, Trackdi
 
 YapfRailRoute YapfTrainPlanRoute(const Train *v, TileIndex origin, Trackdir td, uint max_nodes,
 		const YapfRailRouteFilter &filter, TileIndex exact_target, Trackdir exact_td, uint max_path_steps,
-		std::optional<std::pair<TileIndex, Trackdir>> required_point, const YapfRailRouteFilter &export_end)
+		std::optional<std::pair<TileIndex, Trackdir>> required_point, const YapfRailRouteFilter &export_end,
+		StationID station_override)
 {
 	YapfRailRoute result;
 	if (v == nullptr || max_nodes == 0 || max_nodes > uint(std::numeric_limits<int>::max()) || max_path_steps == 0 ||
 			!IsValidTile(origin) || !IsValidTrackdir(td) || !HasTrackdir(GetTileTrackdirBits(origin, TransportType::Rail, 0), td)) return result;
+	if (station_override != StationID::Invalid() && !Station::IsValidID(station_override)) return result;
 	if (required_point && (!IsValidTile(required_point->first) || !IsValidTrackdir(required_point->second) ||
 			!HasTrackdir(GetTileTrackdirBits(required_point->first, TransportType::Rail, 0), required_point->second))) return result;
-	if (exact_target != INVALID_TILE) {
+	if (station_override != StationID::Invalid()) {
+		/* The override supplies the entire destination; exact_target belongs to a
+		 * different query mode and is not silently combined with it. */
+	} else if (exact_target != INVALID_TILE) {
 		if (!IsValidTile(exact_target) || (exact_td != INVALID_TRACKDIR &&
 				(!IsValidTrackdir(exact_td) || !HasTrackdir(GetTileTrackdirBits(exact_target, TransportType::Rail, 0), exact_td)))) return result;
 		if (HasStationTileRail(exact_target)) {
@@ -1642,12 +1655,12 @@ YapfRailRoute YapfTrainPlanRoute(const Train *v, TileIndex origin, Trackdir td, 
 	}
 	if (required_point) {
 		return _settings_game.pf.forbid_90_deg
-				? YapfPlanRailRoute<CYapfRailRequiredPointNo90>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, required_point, export_end)
-				: YapfPlanRailRoute<CYapfRailRequiredPoint>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, required_point, export_end);
+				? YapfPlanRailRoute<CYapfRailRequiredPointNo90>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, required_point, export_end, station_override)
+				: YapfPlanRailRoute<CYapfRailRequiredPoint>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, required_point, export_end, station_override);
 	}
 	return _settings_game.pf.forbid_90_deg
-		? YapfPlanRailRoute<CYapfRailNo90>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, std::nullopt, export_end)
-		: YapfPlanRailRoute<CYapfRail>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, std::nullopt, export_end);
+		? YapfPlanRailRoute<CYapfRailNo90>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, std::nullopt, export_end, station_override)
+		: YapfPlanRailRoute<CYapfRail>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, std::nullopt, export_end, station_override);
 }
 
 

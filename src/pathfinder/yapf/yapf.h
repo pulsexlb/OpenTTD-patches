@@ -178,6 +178,8 @@ using YapfRailRouteFilter = std::function<bool(TileIndex, Trackdir)>;
  * A filter may reject directed track resources, never add path penalties.
  * An optional exact target replaces the current-order destination, without
  * modifying the order. Exact platform targets must be their directed far end.
+ * An optional station override replaces the current-order station destination
+ * for the search only, including bridge and buried station layers.
  * An optional required point must be traversed in its directed track state
  * before reaching the target; its search uses a separate two-phase node list.
  * Does not reserve, advance orders, acquire slots, or return partial paths.
@@ -191,7 +193,7 @@ YapfRailRoute YapfTrainPlanRoute(const Train *v, TileIndex origin, Trackdir td, 
 		const YapfRailRouteFilter &filter = {}, TileIndex exact_target = INVALID_TILE,
 		Trackdir exact_td = INVALID_TRACKDIR, uint max_path_steps = 16384,
 		std::optional<std::pair<TileIndex, Trackdir>> required_point = std::nullopt,
-		const YapfRailRouteFilter &export_end = {});
+		const YapfRailRouteFilter &export_end = {}, StationID station_override = StationID::Invalid());
 
 #endif /* YAPF_H */
 
