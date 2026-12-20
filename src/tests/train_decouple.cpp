@@ -7375,6 +7375,75 @@ protected:
 	}
 };
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - native tunnel interior waits resume without booking the exit")
+{
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup<uint8_t> pbs_wait(_settings_game.pf.wait_for_pbs_path, 20);
+	AutoRestoreBackup<bool> headless(_network_dedicated, true);
+
+	const TileIndex entrance = TileXY(13, 10), exit = TileXY(22, 10);
+	REQUIRE(Tunnel::CanAllocateItem());
+	const auto *tunnel = Tunnel::Create(entrance, exit, 0, false);
+	auto cleanup = scope_guard([] { _tunnel_pool.CleanPool(); });
+	MakeRailTunnel(entrance, _current_company, tunnel->index, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(exit, _current_company, tunnel->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeExitSignalState(exit, SignalState::Red);
+	AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
+	Train *train = MakeTrain();
+	train->SetFrontEngine();
+	train->owner = _current_company;
+	train->compatible_railtypes.Set(RAILTYPE_RAIL);
+	train->railtypes.Set(RAILTYPE_RAIL);
+	train->vcache.cached_max_speed = 120;
+	train->gcache.cached_total_length = VEHICLE_LENGTH;
+	train->gcache.cached_weight = 100;
+	train->gcache.cached_power = 1000;
+	train->gcache.cached_max_track_speed = 120;
+	train->acceleration = 8;
+	train->tcache.cached_deceleration = 4;
+	train->tcache.cached_uncapped_decel = 4;
+	train->current_order.Free();
+	train->tile = entrance;
+	train->x_pos = (TileX(entrance) + 1) * TILE_SIZE + 8;
+	train->y_pos = TileY(entrance) * TILE_SIZE + 8;
+	train->z_pos = 0;
+	train->track = TRACK_BIT_WORMHOLE;
+	train->direction = Direction::SW;
+	train->vehstatus.Set(VehState::Hidden);
+	train->cur_speed = 0;
+	train->flags.Set(VehicleRailFlag::Stuck);
+	UpdateVehicleTileHash(train, false);
+
+	train->tcache.cached_tflags |= TCF_RL_BRAKING;
+	train->wait_counter = 0;
+	train->tunnel_bridge_tile_ctr = 2;
+	const auto x = train->x_pos;
+
+	SECTION("route restriction still applies") {
+		train->flags.Set(VehicleRailFlag::WaitingRestriction);
+		REQUIRE(train->Tick());
+		CHECK(train->flags.Test(VehicleRailFlag::Stuck));
+		CHECK(train->flags.Test(VehicleRailFlag::WaitingRestriction));
+		CHECK(train->x_pos == x);
+	}
+	SECTION("a stale path wait cannot trap the train inside a clear block") {
+		REQUIRE(train->Tick());
+		CHECK_FALSE(train->flags.Test(VehicleRailFlag::Stuck));
+		CHECK(train->wait_counter == 0);
+		for (uint i = 1; i < 40 && train->x_pos == x; ++i) REQUIRE(train->Tick());
+		CHECK(train->cur_speed > 0);
+		for (uint i = 40; i < 160 && train->x_pos == x; ++i) REQUIRE(train->Tick());
+		CHECK(train->x_pos > x);
+		CHECK(train->tile == entrance);
+	}
+	CHECK_FALSE(HasAcrossTunnelBridgeReservation(exit));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Train movement - a follower brakes on the platform when its predecessor has passed the end")
 {
 	const bool overhang = GENERATE(false, true);

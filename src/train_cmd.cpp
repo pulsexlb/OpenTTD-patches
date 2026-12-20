@@ -15624,6 +15624,20 @@ static bool StillWaitingAtStructureSignal(Train *consist)
 	return IsTooCloseBehindTrain(front, gp.new_tile, TILE_SIZE * spacing, remaining == 0);
 }
 
+/** A stale PBS wait inside a native span must not prevent the movement
+ * handler from reaching its next signal. Never clear a wait at a tile
+ * boundary here: that step needs the normal occupancy and PBS checks. */
+static bool IsStoppedInsideSimulatedTile(const Train *consist)
+{
+	const Train *front = consist->GetMovingFront();
+	if (front->track != TRACK_BIT_WORMHOLE || consist->cur_speed != 0 || consist->force_proceed != TFP_NONE ||
+			consist->flags.Any({VehicleRailFlag::WaitingRestriction, VehicleRailFlag::Reversing, VehicleRailFlag::SameDirDecouplePending}) ||
+			IsHoldingForCouple(consist) || IsTrainOnBuriedRail(front)) return false;
+	if (!IsRailTunnelBridgeTile(front->tile) || !IsTunnelBridgeSignalSimulationEntranceTile(front->tile) ||
+			front->GetMovingDirection() != DiagDirToDir(GetTunnelBridgeDirection(front->tile))) return false;
+	return GetNewVehiclePos(front).new_tile == TileVirtXY(front->x_pos, front->y_pos);
+}
+
 /** Recheck the next simulated block, without treating it as a reservation past the exit. */
 static bool CanResumeInsideSimulatedBlock(Train *consist)
 {
@@ -16249,7 +16263,12 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	 * and reversal decision are still pending. Retrying the old direction here
 	 * used to reserve ahead; merely rejecting that retry would instead keep a
 	 * previously stuck train from ever reaching the departure handler below. */
-	if (!mode && consist->flags.Test(VehicleRailFlag::Stuck) && !consist->current_order.IsType(OT_LEAVESTATION)) {
+	const bool retry_stuck = !mode && consist->flags.Test(VehicleRailFlag::Stuck) && !consist->current_order.IsType(OT_LEAVESTATION);
+	if (retry_stuck && IsStoppedInsideSimulatedTile(consist)) {
+		consist->flags.Reset(VehicleRailFlag::Stuck);
+		consist->wait_counter = 0;
+		SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+	} else if (retry_stuck) {
 		++consist->wait_counter;
 
 		/* Should we try reversing this tick if still stuck? */
