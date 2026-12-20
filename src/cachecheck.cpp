@@ -841,7 +841,11 @@ void AddGoodsEntry(DigestAccumulator &digest, const GoodsEntry &ge)
 	digest.Add(ge.CargoAvailableCount());
 	digest.Add(ge.CargoReservedCount());
 	digest.Add(ge.CargoTotalCount());
-	if (ge.data == nullptr) {
+	/* An empty GoodsEntryData is dropped while loading (MayBeRemoved()) but may
+	 * still linger on a running server until the next linkgraph job. Treat both
+	 * representations as absent so this representation detail is not reported
+	 * as a cargo divergence. */
+	if (ge.data == nullptr || ge.data->MayBeRemoved()) {
 		digest.Add(0);
 	} else {
 		digest.Add(1);

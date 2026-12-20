@@ -24,6 +24,7 @@
 #include "../map_func.h"
 #include "../misc_cmd.h"
 #include "../network/network.h"
+#include "../network/network_sync.h"
 #include "../newgrf_roadstop.h"
 #include "../newgrf_station.h"
 #include "../newgrf_object.h"
@@ -575,4 +576,36 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Station cargo truncation consumes fixe
 	/* Packet boundaries are an internal representation detail; the global RNG
 	 * stream must not depend on how the same cargo total is split into packets. */
 	CHECK(two_packets.second == four_packets.second);
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "DerivedStateDigest ignores empty goods data representation", "[audit][sync]")
+{
+	Station *st = Station::Create(TileXY(11, 11));
+	st->facilities.Set(StationFacility::Train);
+	st->owner = _current_company;
+
+	/* The loader drops an empty GoodsEntryData while the server may keep the
+	 * allocated object until its next linkgraph job; both mean "no goods data". */
+	const DerivedStateDigest absent = ComputeDerivedStateDigest();
+	st->goods[static_cast<CargoType>(0)].CreateData();
+	CHECK(ComputeDerivedStateDigest() == absent);
+}
+
+TEST_CASE("Sync history selection keeps newest frames within packet budget")
+{
+	jgr::ring_buffer<uint> counts;
+	counts.push_back(2);
+	counts.push_back(5);
+	counts.push_back(3);
+
+	const size_t frame_2 = SyncHistoryFrameBytes(2);
+	const size_t frame_5 = SyncHistoryFrameBytes(5);
+	const size_t frame_3 = SyncHistoryFrameBytes(3);
+	const size_t all = frame_2 + frame_5 + frame_3;
+
+	CHECK(SyncHistoryFramesThatFit(counts, all) == 3);
+	CHECK(SyncHistoryFramesThatFit(counts, all - 1) == 2);
+	CHECK(SyncHistoryFramesThatFit(counts, frame_3 + frame_5) == 2);
+	CHECK(SyncHistoryFramesThatFit(counts, frame_3) == 1);
+	CHECK(SyncHistoryFramesThatFit(counts, frame_3 - 1) == 0);
 }

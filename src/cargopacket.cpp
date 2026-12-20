@@ -1690,7 +1690,7 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 	 * amount of the global RNG stream (one draw) and make all per-packet choices
 	 * with a local randomizer, so peers with equivalent cargo but different
 	 * packet layouts do not diverge in their global RNG state. */
-	const bool randomised = prev_count > max_move;
+	const bool randomised = max_move > 0 && prev_count > max_move;
 	Randomizer local_random;
 	if (randomised) {
 		local_random.SetSeed(SimpleHash32(Random() ^ SimpleHash32(prev_count) ^ SimpleHash32(max_move)));

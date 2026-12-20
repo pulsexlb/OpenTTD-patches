@@ -723,15 +723,37 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::SendDesyncSyncData()
 	}
 
 	auto p = std::make_unique<Packet>(my_client, PacketGameType::ClientDesyncSyncData, TCP_MTU);
-	p->Send_uint32((uint32_t)_network_sync_record_counts.size());
+	/* The history ring can hold more frames than one TCP_MTU packet can carry.
+	 * Sending all of them would overrun Packet's limit (asserting in debug builds)
+	 * or produce an oversized/truncated packet that the server rejects. Send the
+	 * newest whole frames that fit; the server's larger ring still locates them. */
+	const size_t packet_budget = p->GetSerialisationLimit() - p->GetSerialisationBuffer().size();
+	if (packet_budget <= sizeof(uint32_t)) {
+		Debug(net, 0, "Network sync record error: packet has no room for sync history");
+		return NetworkRecvStatus::Okay;
+	}
+	const size_t frames_to_send = SyncHistoryFramesThatFit(_network_sync_record_counts, packet_budget - sizeof(uint32_t));
+	if (frames_to_send == 0) {
+		Debug(net, 0, "Network sync record error: newest sync frame is too large for one packet");
+		return NetworkRecvStatus::Okay;
+	}
+	const size_t first_frame = _network_sync_record_counts.size() - frames_to_send;
+	if (first_frame != 0) {
+		Debug(net, 2, "Sending the newest {} of {} sync history frames to fit the packet", frames_to_send, _network_sync_record_counts.size());
+	}
+
+	p->Send_uint32(static_cast<uint32_t>(frames_to_send));
 	uint32_t offset = 0;
-	for (uint32_t count : _network_sync_record_counts) {
-		p->Send_uint32(count);
-		for (uint i = 0; i < count; i++) {
-			const NetworkSyncRecord &record = _network_sync_records[offset + i];
-			p->Send_uint32(record.frame);
-			p->Send_uint32(record.seed_1);
-			p->Send_uint64(record.state_checksum);
+	for (size_t i = 0; i < _network_sync_record_counts.size(); ++i) {
+		const uint32_t count = _network_sync_record_counts[i];
+		if (i >= first_frame) {
+			p->Send_uint32(count);
+			for (uint j = 0; j < count; j++) {
+				const NetworkSyncRecord &record = _network_sync_records[offset + j];
+				p->Send_uint32(record.frame);
+				p->Send_uint32(record.seed_1);
+				p->Send_uint64(record.state_checksum);
+			}
 		}
 		offset += count;
 	}

@@ -1647,13 +1647,15 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDesyncSyncData(Pa
 		for (uint j = 0; j < item_count; j++) {
 			if (j == 0) {
 				frame = p.Recv_uint32();
-				while (_network_sync_records[record_offset].frame != frame) {
-					if (record_count_offset == _network_sync_record_counts.size()) {
-						return NetworkRecvStatus::Okay;
-					}
+				/* The client may only have sent a suffix of its history, or the
+				 * frame may already have been trimmed from the server's ring.
+				 * Check the offset before indexing so a stale frame cannot read
+				 * past the end of the record buffer. */
+				while (record_count_offset < _network_sync_record_counts.size() && _network_sync_records[record_offset].frame != frame) {
 					record_offset += _network_sync_record_counts[record_count_offset];
 					record_count_offset++;
 				}
+				if (record_count_offset == _network_sync_record_counts.size()) return NetworkRecvStatus::Okay;
 				local_item_count = _network_sync_record_counts[record_count_offset];
 			} else {
 				event = (NetworkSyncRecordEvents)p.Recv_uint32();
