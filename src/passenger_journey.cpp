@@ -2854,12 +2854,15 @@ static bool RequiresReturn(PassengerBoarding &sale, StationID from, StationID vi
 	return !alternative;
 }
 
-/** For an untimed arrival only rely on a recurring local connection. The
- * saved route supplies order IDs, never timings, permissions or free seats.
- * As in FindConnection, verify the next occurrence rather than assuming the
- * passenger can catch the vehicle currently at the stop. No onward seat is booked. */
-static bool HasLocalConnection(PassengerBoarding &sale, StationID from, StationID destination, const PassengerTicket &incoming, uint count)
+/** A hint identifies orders, not available seats or a guaranteed connection.
+ * Check the next occurrence for an untimed feeder. For a timed feeder, carry
+ * forward the transfer margins used by FindConnection. No onward seat is sold. */
+static bool HasLocalConnection(PassengerBoarding &sale, const PassengerForecastCall &stop, StationID destination, const PassengerTicket &incoming, uint count)
 {
+	StationID from = stop.station;
+	const int64_t margin = 10 * std::max<uint16_t>(1, _settings_game.game_time.ticks_per_minute);
+	if (!incoming.untimed && (!stop.timed || stop.arrival < 0)) return false;
+	int64_t ready = stop.arrival + margin;
 	const auto &routes = Station::Get(from)->passenger_routes;
 	auto it = routes.find(destination);
 	if (it == routes.end()) return false;
@@ -2876,10 +2879,12 @@ static bool HasLocalConnection(PassengerBoarding &sale, StationID from, StationI
 		const auto &calls = sale.replays.Calls(*service, !sale.station_sale);
 		auto board = std::ranges::find(calls, hint.board[i], &PassengerForecastCall::order);
 		if (board == calls.end() || board->station != from || !board->board) return false;
-		board = std::find_if(std::next(board), calls.end(), [&](const auto &call) {
-			return call.order == hint.board[i] && call.station == from;
-		});
-		if (board == calls.end() || !board->board) return false;
+		if (incoming.untimed || !board->timed || board->departure < ready) {
+			board = std::find_if(std::next(board), calls.end(), [&](const auto &call) {
+				return call.order == hint.board[i] && call.station == from;
+			});
+			if (board == calls.end() || !board->board) return false;
+		}
 		auto end = std::next(board);
 		for (; end != calls.end(); ++end) {
 			if (!seen.insert(end->station).second || board->ride_epoch != end->ride_epoch) return false;
@@ -2888,6 +2893,21 @@ static bool HasLocalConnection(PassengerBoarding &sale, StationID from, StationI
 		}
 		if (end == calls.end() || !end->alight || (i + 1 == hint.legs && !end->deliver) ||
 				sale.inventory.SectionRoom(service->index, board->section, end->section) < count) return false;
+		if (!incoming.untimed) {
+			if (!board->timed || !end->timed || end->arrival < board->departure) return false;
+			int64_t delay = 0;
+			if (board->departure < ready) {
+				/* A long feeder may outlast the local selling window. Project
+				 * only a full cycle verified by the forecast kernel. The repeat's
+				 * room above is an estimate, never a future reservation. */
+				if (board->visit != 1) return false;
+				const auto forecast = ForecastPassengerVehicle(*service, GetCargoTypeByLabel(CT_PASSENGERS));
+				if (!forecast || forecast->period <= 0) return false;
+				delay = (1 + (ready - board->departure - 1) / forecast->period) * forecast->period;
+			}
+			const int64_t wait = std::max<int64_t>(0, ready + board->headway / 2 - (board->departure + delay));
+			ready = end->arrival + delay + wait + margin + board->headway / 4;
+		}
 		from = end->station;
 	}
 	return from == destination;
@@ -2896,7 +2916,7 @@ static bool HasLocalConnection(PassengerBoarding &sale, StationID from, StationI
 StationID PassengerBoarding::EarlierInterchange(const PassengerTicket &ticket, StationID origin, StationID destination, uint count)
 {
 	const Vehicle *train = Vehicle::GetIfValid(ticket.train);
-	if (!ticket.untimed || !train || train->type != VehicleType::Train || !train->orders || train->cur_real_order_index >= train->GetNumOrders() ||
+	if (!train || train->type != VehicleType::Train || !train->orders || train->cur_real_order_index >= train->GetNumOrders() ||
 			train->orders->index != ticket.schedule || ticket.call >= train->GetNumOrders() ||
 			!Station::IsValidID(ticket.alight) || ticket.alight == destination) return ticket.alight;
 
@@ -2912,7 +2932,7 @@ StationID PassengerBoarding::EarlierInterchange(const PassengerTicket &ticket, S
 		if (last->alight && last->deliver && last->station == destination) return destination;
 		if (last->must_leave || Station::Get(last->station)->IsExternalMarket()) return ticket.alight;
 	}
-	if (last == calls.end() || !last->alight) return ticket.alight;
+	if (last == calls.end() || !last->alight || (!ticket.untimed && (!board->timed || !last->timed))) return ticket.alight;
 
 	/* Don't displace a potential alternative from the original interchange. */
 	const Station &far = *Station::Get(ticket.alight);
@@ -2922,7 +2942,7 @@ StationID PassengerBoarding::EarlierInterchange(const PassengerTicket &ticket, S
 		if (!stop->alight || stop->station == origin || !Station::Get(stop->station)->passenger_routes.contains(destination)) continue;
 		if (PassengerFareDistance(*Station::Get(stop->station), dest) >= PassengerFareDistance(far, dest)) continue;
 		if (RequiresReturn(*this, ticket.alight, stop->station, destination) &&
-				HasLocalConnection(*this, stop->station, destination, ticket, count)) return stop->station;
+				HasLocalConnection(*this, *stop, destination, ticket, count)) return stop->station;
 	}
 	return ticket.alight;
 }
