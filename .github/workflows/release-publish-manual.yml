@@ -1,0 +1,142 @@
+name: Release (Publish, manual)
+
+# Manually publish the artifacts of an existing "Release" workflow run to the
+# GitHub Release of that run's tag, without rebuilding anything.
+#
+# This is a recovery path for a Release run that is stuck (for example a
+# platform job queued for a long time) or that failed/cancelled before its own
+# "Publish to GitHub Release" job could run. The source run is given by its
+# run ID; the target tag is the tag that triggered that run.
+#
+# Notes:
+# - This workflow only runs on demand (workflow_dispatch); it never triggers
+#   automatically.
+# - Artifacts have a 5-day retention period, so the source run must not be
+#   older than that.
+# - Artifacts are downloaded as they exist right now. A platform that has not
+#   uploaded its artifact yet is simply not part of this publish; if the
+#   original Release workflow later completes successfully, its own publish
+#   job uploads the full set to the same release (same-named assets are
+#   overwritten).
+# - If the source Release workflow is still running and its publish job starts
+#   while this workflow is uploading, the two publishers can race on the same
+#   release assets. Prefer running this after the source run has finished if
+#   it is no longer stuck.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Run ID of the Release workflow run whose artifacts should be published (from the run URL: /actions/runs/<run_id>)'
+        required: true
+        type: string
+
+concurrency:
+  group: release-publish-manual
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish existing artifacts
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+    - name: Resolve release tag from run
+      id: metadata
+      uses: actions/github-script@v7
+      env:
+        RUN_ID: ${{ inputs.run_id }}
+      with:
+        script: |
+          const runId = Number(process.env.RUN_ID);
+          if (!Number.isSafeInteger(runId) || runId <= 0) {
+            core.setFailed(`Invalid run_id: ${process.env.RUN_ID}`);
+            return;
+          }
+
+          const { owner, repo } = context.repo;
+          const { data: run } = await github.rest.actions.getWorkflowRun({
+            owner,
+            repo,
+            run_id: runId,
+          });
+
+          if (run.path !== '.github/workflows/release.yml') {
+            core.setFailed(`Run ${runId} is not a Release workflow run (path: ${run.path}).`);
+            return;
+          }
+          if (run.event !== 'push') {
+            core.setFailed(`Run ${runId} was not triggered by a tag push (event: ${run.event}).`);
+            return;
+          }
+
+          const tag = run.head_branch;
+          let ref;
+          try {
+            ({ data: ref } = await github.rest.git.getRef({
+              owner,
+              repo,
+              ref: `tags/${tag}`,
+            }));
+          } catch (error) {
+            core.setFailed(`Tag ${tag} from run ${runId} does not exist: ${error.message}`);
+            return;
+          }
+
+          let tagCommit = ref.object.sha;
+          if (ref.object.type === 'tag') {
+            const { data: tagObject } = await github.rest.git.getTag({
+              owner,
+              repo,
+              tag_sha: tagCommit,
+            });
+            tagCommit = tagObject.object.sha;
+          }
+          if (tagCommit !== run.head_sha) {
+            core.setFailed(`Tag ${tag} points to ${tagCommit}, but run ${runId} built ${run.head_sha}.`);
+            return;
+          }
+
+          if (run.status !== 'completed') {
+            core.warning(`Run ${runId} is still ${run.status}. Only artifacts already uploaded at download time will be published.`);
+          } else if (run.conclusion === 'success') {
+            core.warning(`Run ${runId} already completed successfully; its publish job normally published these artifacts. Publishing will overwrite same-named assets.`);
+          }
+
+          core.setOutput('tag', tag);
+          core.info(`Publishing artifacts from run ${runId} to release ${tag}`);
+          core.info(`Source run URL: ${run.html_url}`);
+
+    - name: Download release artifacts from run
+      uses: actions/download-artifact@v8
+      with:
+        pattern: openttd-*
+        merge-multiple: true
+        path: dist
+        run-id: ${{ inputs.run_id }}
+        repository: ${{ github.repository }}
+        github-token: ${{ github.token }}
+
+    - name: Verify downloaded assets
+      run: |
+        shopt -s nullglob
+        assets=(dist/openttd-*)
+        if (( ${#assets[@]} == 0 )); then
+          echo "::error::No openttd-* release assets found in run ${{ inputs.run_id }}. The artifacts may have expired or not been uploaded yet."
+          exit 1
+        fi
+        echo "Found ${#assets[@]} assets:"
+        printf '  %s\n' "${assets[@]}"
+
+    - name: Publish release
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ steps.metadata.outputs.tag }}
+        name: ${{ steps.metadata.outputs.tag }}
+        files: dist/openttd-*
+        fail_on_unmatched_files: true
