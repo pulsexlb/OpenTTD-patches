@@ -2911,11 +2911,50 @@ static bool HasOccupiedPlatformBeyondShortPortal(const Train *v, TileIndex tile,
 	return false;
 }
 
-/** Would a departing consist waiting behind an occupied simulated block
- * leave its tail on the approach points? */
+/** A departure can be retried at the first signal with the rest of the train
+ * still on the platform. Do not extend this rule past a junction or to an
+ * unrelated approach alongside a station. */
+static bool IsPlatformDepartureApproach(const Train *front)
+{
+	if (IsRailStationTile(front->tile)) return true;
+	if (!IsPlainRailTile(front->tile) || !HasExactlyOneBit(GetTrackBits(front->tile))) return false;
+	const Trackdir td = front->GetVehicleTrackdir();
+	if (td == INVALID_TRACKDIR || !IsDiagonalTrackdir(td) || !HasSignalOnTrackdir(front->tile, td)) return false;
+	const DiagDirection dir = TrackdirToExitdir(td);
+	const TileIndex behind = TileAddByDiagDir(front->tile, ReverseDiagDir(dir));
+	if (!IsRailStationTile(behind) || IsDiagonalRailStationTile(behind) || GetRailStationAxis(behind) != DiagDirToAxis(dir)) return false;
+	const Train *part = front->GetMovingNext();
+	while (part != nullptr && part->tile == front->tile) part = part->GetMovingNext();
+	return part != nullptr && part->tile == behind;
+}
+
+/** A straight approach can also be held at a facing signal before the first
+ * conflict. Do not strand trains already beyond it or on a different route. */
+static bool CanWaitBeforeApproachPoints(const Train *front, TileIndex points, Trackdir td)
+{
+	if (!IsPlainRailTile(front->tile) || !IsDiagonalTrackdir(td) || front->GetVehicleTrackdir() != td) return false;
+	const DiagDirection dir = TrackdirToExitdir(td);
+	const uint distance = DistanceManhattan(front->tile, points);
+	if (distance < 2 || front->tile + TileOffsByDiagDir(dir) * distance != points) return false;
+
+	bool signal = false;
+	TileIndex tile = front->tile;
+	for (uint i = 1; i < distance; ++i) {
+		tile = TileAddByDiagDir(tile, dir);
+		/* A facing signal can protect a ladder of adjacent switches. Require
+		 * the straight track through every one, and no switch before the stop. */
+		if (!IsPlainRailTile(tile) || !HasBit(GetTrackBits(tile), TrackdirToTrack(td))) return false;
+		if (!signal && !HasExactlyOneBit(GetTrackBits(tile))) return false;
+		if (HasSignalOnTrackdir(tile, td)) signal = true;
+	}
+	return signal;
+}
+
+/** Would a consist waiting behind an occupied simulated block leave its tail
+ * on points that it could still wait in front of? */
 static bool WouldFoulPointsAtOccupiedEntrance(const Train *v, TileIndex entrance, Trackdir td)
 {
-	if (!TrackdirEntersTunnelBridge(entrance, td) || !IsRailStationTile(v->GetMovingFront()->tile)) return false;
+	if (!TrackdirEntersTunnelBridge(entrance, td)) return false;
 	const int gap = GetAvailableFreeTilesInSignalledTunnelBridge(entrance, GetOtherTunnelBridgeEnd(entrance), entrance);
 	if (gap == INT_MAX) return false;
 	const int spacing = GetTunnelBridgeSignalSimulationSpacing(entrance);
@@ -2923,17 +2962,30 @@ static bool WouldFoulPointsAtOccupiedEntrance(const Train *v, TileIndex entrance
 	 * With the first block occupied the stopping point is before the mouth. */
 	uint room = GetTunnelBridgeEntranceSignalState(entrance) == SignalState::Green ?
 			std::max(0, gap - 1) / spacing * spacing * TILE_SIZE : 0;
+	const Train *front = v->GetMovingFront();
+	const bool departure = IsPlatformDepartureApproach(front);
+	if (!departure && (!IsPlainRailTile(front->tile) || front->GetVehicleTrackdir() != td)) return false;
 	CFollowTrackRail ft(v);
 	TileIndex tile = entrance;
 	Trackdir reverse = ReverseTrackdir(td);
 	while (room < v->gcache.cached_total_length && ft.Follow(tile, reverse)) {
 		tile = ft.new_tile;
+		/* A road crossing carries one straight rail tile. It is not the end
+		 * of the approach and cannot hide the points immediately behind it. */
+		if (IsLevelCrossingTile(tile)) {
+			room += TILE_SIZE;
+			continue;
+		}
 		if (!IsPlainRailTile(tile)) break;
-		if (!HasExactlyOneBit(ft.new_td_bits)) return ft.new_td_bits != TRACKDIR_BIT_NONE;
+		if (!HasExactlyOneBit(ft.new_td_bits)) {
+			return ft.new_td_bits != TRACKDIR_BIT_NONE && (departure || CanWaitBeforeApproachPoints(front, tile, td));
+		}
 		reverse = FindFirstTrackdir(ft.new_td_bits);
 		const Track track = TrackdirToTrack(reverse);
 		for (Track other : SetTrackBitIterator(GetTrackBits(tile))) {
-			if (other != track && TracksOverlap(TrackToTrackBits(other) | TrackToTrackBits(track))) return true;
+			if (other != track && TracksOverlap(TrackToTrackBits(other) | TrackToTrackBits(track))) {
+				return departure || CanWaitBeforeApproachPoints(front, tile, td);
+			}
 		}
 		room += IsDiagonalTrackdir(reverse) ? TILE_SIZE : TILE_SIZE / 2;
 	}

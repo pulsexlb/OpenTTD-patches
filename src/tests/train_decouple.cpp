@@ -7375,6 +7375,102 @@ protected:
 	}
 };
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - departure signal just past the platform must not bypass the points clearance check")
+{
+	const TileIndex gate = TileXY(13, 10), points = TileXY(14, 10);
+	const TileIndex entrance = TileXY(18, 10), exit = TileXY(35, 10);
+	for (uint x = 13; x < 18; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(points, _current_company, TRACK_BIT_X | TRACK_BIT_Y, RAILTYPE_RAIL);
+	SB(_m[gate].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(gate, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(gate, TRACK_X, SignalType::Path);
+	REQUIRE(Tunnel::CanAllocateItem());
+	const auto *tunnel = Tunnel::Create(entrance, exit, 0, false);
+	auto cleanup = scope_guard([] { _tunnel_pool.CleanPool(); });
+	MakeRailTunnel(entrance, _current_company, tunnel->index, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(exit, _current_company, tunnel->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 9);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 9);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Red);
+	Place(waiting, 18);
+	waiting->track = TRACK_BIT_WORMHOLE;
+	waiting->vehstatus.Set(VehState::Hidden);
+	waiting->x_pos += 8 * TILE_SIZE;
+	moving->current_order.Free();
+	Place(moving, 12);
+	moving->gcache.cached_total_length = 3 * TILE_SIZE + 1;
+	REQUIRE_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+
+	SECTION("plain approach with a signal before the points and a road crossing at the mouth") {
+		MakeRailNormal(station->xy, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		SetSignalType(gate, TRACK_X, SignalType::Block);
+		MakeRoadCrossing(TileXY(17, 10), _current_company, OWNER_NONE, _current_company, Axis::Y,
+				RAILTYPE_RAIL, ROADTYPE_ROAD, INVALID_ROADTYPE, TownID::Invalid());
+		CHECK_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		CHECK(GetReservedTrackbits(points) == TRACK_BIT_NONE);
+		SECTION("the signal protects two adjacent switches on the same straight route") {
+			Place(moving, 11);
+			MakeRailNormal(gate, _current_company, TRACK_BIT_X | TRACK_BIT_Y, RAILTYPE_RAIL);
+			SB(_m[station->xy].m5, 6, 2, to_underlying(RailTileType::Signals));
+			SetPresentSignals(station->xy, SignalAlongTrackdir(TRACKDIR_X_SW));
+			SetSignalType(station->xy, TRACK_X, SignalType::Block);
+			CHECK_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+			MakeRailNormal(gate, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		SECTION("short train fits on the approach") {
+			moving->gcache.cached_total_length = 3 * TILE_SIZE;
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		SECTION("the signal faces the other way") {
+			SetPresentSignals(gate, SignalAlongTrackdir(TRACKDIR_X_NE));
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		SECTION("already past the protecting signal") {
+			Place(moving, 15);
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		SECTION("no space restriction after the tunnel clears") {
+			Place(waiting, 36);
+			waiting->track = TRACK_BIT_X;
+			SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		return;
+	}
+
+	Place(moving, 13);
+	Train *rear = MakeTrain();
+	rear->owner = moving->owner;
+	rear->direction = moving->direction;
+	Place(rear, 12);
+	moving->SetNext(rear);
+	REQUIRE(TryReserveRailTrack(gate, TRACK_X));
+	CHECK_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	CHECK(GetReservedTrackbits(points) == TRACK_BIT_NONE);
+	CHECK(GetReservedTrackbits(gate) == TRACK_BIT_X);
+	SECTION("exact fit") {
+		moving->gcache.cached_total_length = 3 * TILE_SIZE;
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+	SECTION("clear tunnel") {
+		Place(waiting, 36);
+		waiting->track = TRACK_BIT_X;
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+	SECTION("no conflicting points") {
+		MakeRailNormal(points, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+	SECTION("no platform behind this signal") {
+		MakeRailNormal(station->xy, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - native tunnel interior waits resume without booking the exit")
 {
 	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
