@@ -94,6 +94,7 @@
 
 #include "table/strings.h"
 
+#include "pxp_relief.h"
 #include "safeguards.h"
 
 /* scriptfile handling */
@@ -5334,6 +5335,7 @@ void IConsoleStdLibRegister()
 	IConsole::CmdRegister("load_scenario",           ConLoadScenario);
 	IConsole::CmdRegister("load_heightmap",          ConLoadHeightmap);
 	IConsole::CmdRegister("rm",                      ConRemove);
+	IConsole::CmdRegister("pxp_relief",              RailRelief::Preview, ConHookNoNetwork);
 	IConsole::CmdRegister("save",                    ConSave);
 	IConsole::CmdRegister("saveconfig",              ConSaveConfig);
 	IConsole::CmdRegister("ls",                      ConListFiles);

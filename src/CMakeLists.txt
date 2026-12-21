@@ -441,6 +441,8 @@ add_files(
     pbs.cpp
     pbs_air.cpp
     pbs.h
+    pxp_relief.cpp
+    pxp_relief.h
     picker_func.h
     picker_gui.cpp
     picker_gui.h

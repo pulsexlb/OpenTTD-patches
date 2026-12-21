@@ -2977,6 +2977,21 @@ STR_TQ_PREV :前一天
 STR_TQ_NEXT :后一天
 STR_TQ_PENDING :余票待确认
 
+STR_PXP_RELIEF_HELP :pxp_relief 检查单机中的隧道互占。确认前不会调动车辆。
+STR_PXP_RELIEF_UNAVAILABLE :仅支持单机，请以所属公司玩家身份操作。
+STR_PXP_RELIEF_BUSY :正在检查或调车，请勿重复操作。
+STR_PXP_RELIEF_SCAN :将观察停车状态 512 刻。若游戏暂停，请恢复运行。
+STR_PXP_RELIEF_NONE :无法确定唯一适用的互占或安全退让区，未发令。
+STR_PXP_RELIEF_OWNER :{NUM} 号和 {NUM} 号属于第 {NUM} 公司，当前玩家无权调度，未发令。
+STR_PXP_RELIEF_TITLE :疑似隧道互占
+STR_PXP_RELIEF_ASK :第 {NUM} 公司，洞口 ({NUM}, {NUM})。{}暂停 {NUM} 号，让 {NUM} 号退让。等 {NUM} 号整列出清，再依次恢复。{}执行前将另存备份，中断时需重读备份。确认调车吗？
+STR_PXP_RELIEF_CANCEL :已取消，未发出调车命令。
+STR_PXP_RELIEF_STALE :方案已过期或现场发生变化，未发令。
+STR_PXP_RELIEF_FAILED :未能创建独立备份，未发令。
+STR_PXP_RELIEF_RUN :已备份到 {STRING}。调车期间请勿改线、修改订单或操作车辆。
+STR_PXP_RELIEF_ABORT :调车中断，车辆可能仍停驶或方向已改变。请重读 {STRING}。
+STR_PXP_RELIEF_DONE :冲突区已出清，两车已解除手动停车，仍需按信号行车。备份文件为 {STRING}
+
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :按最终目的站分配
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_TITLE           :按最终目的站分配：{STRING}
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_HELPTEXT        :每组旅客出发时确定最终目的站，分批上车或换乘后继续前往同一站。

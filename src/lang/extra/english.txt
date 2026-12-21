@@ -3052,6 +3052,21 @@ STR_TQ_PREV :Previous day
 STR_TQ_NEXT :Next day
 STR_TQ_PENDING :Seats unconfirmed
 
+STR_PXP_RELIEF_HELP :pxp_relief checks a possible tunnel blockage in single player. No train commands before confirmation.
+STR_PXP_RELIEF_UNAVAILABLE :Requires an offline game and your own company.
+STR_PXP_RELIEF_BUSY :An inspection or manoeuvre is already in progress.
+STR_PXP_RELIEF_SCAN :Watching stopped trains for 512 ticks. Resume the game to continue.
+STR_PXP_RELIEF_NONE :No unique supported blockage or safe retreat was found. No commands sent.
+STR_PXP_RELIEF_OWNER :Trains {NUM} and {NUM} belong to company {NUM}. No commands sent.
+STR_PXP_RELIEF_TITLE :Possible tunnel blockage
+STR_PXP_RELIEF_ASK :Company {NUM}, tunnel ({NUM}, {NUM}).{}Hold train {NUM} and reverse train {NUM}. Wait for train {NUM} to clear, then resume both trains.{}A backup will be saved first. If interrupted, reload it. Proceed?
+STR_PXP_RELIEF_CANCEL :Cancelled. No train commands sent.
+STR_PXP_RELIEF_STALE :Plan expired or conditions changed. No commands sent.
+STR_PXP_RELIEF_FAILED :Could not create a separate backup. No commands sent.
+STR_PXP_RELIEF_RUN :Backup saved as {RAW_STRING}. Do not change tracks, orders or trains during the manoeuvre.
+STR_PXP_RELIEF_ABORT :Manoeuvre interrupted. Trains may still be stopped or reversed. Reload {RAW_STRING}.
+STR_PXP_RELIEF_DONE :Conflict area cleared. Both trains are back under signal control and may still be waiting. Backup: {RAW_STRING}
+
 ##after STR_CONFIG_SETTING_LINKGRAPH_RECALC_TIME_HELPTEXT
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :Fixed final destination
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_TITLE           :Fixed final destination: {STRING2}
