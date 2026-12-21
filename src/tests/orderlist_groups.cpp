@@ -190,6 +190,122 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger loading - consecutive coaches 
 	CHECK(transfer->ticket.rebooking == pending.rebooking);
 }
 
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - graph fallback avoids a proven return on the same departure")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const bool station_sale = GENERATE(false, true);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		PassengerServices::ClearTickTimetable();
+		InvalidatePassengerForecastPlans();
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		LinkGraphSchedule::Clear();
+		_link_graph_pool.CleanPool();
+		DeallocateMap();
+	});
+	LinkGraph *graph = LinkGraph::Create(pax);
+	auto make_station = [&](uint x) {
+		Station *st = Station::Create(TileXY(x, 10));
+		st->owner = owner;
+		st->facilities.Set(StationFacility::BusStop);
+		st->goods[pax].link_graph = graph->index;
+		st->goods[pax].node = graph->AddNode(st);
+		return st;
+	};
+	Station *from = make_station(10), *nearby = make_station(20), *far = make_station(40), *dest = make_station(21);
+	auto connect = [&](Station *a, Station *b) {
+		graph->UpdateEdge(a->goods[pax].node, b->goods[pax].node, 100, 0, 80, {EdgeUpdateMode::Increase, EdgeUpdateMode::Unrestricted});
+	};
+	connect(from, far);
+	connect(far, nearby);
+	connect(nearby, dest);
+
+	auto make_plan = [&](const char *name, std::initializer_list<Station *> stops) {
+		auto *plan = Create(name, OrderListID::Invalid(), false);
+		for (auto *stop : stops) {
+			Order order;
+			order.MakeGoToStation(stop->index);
+			plan->GetOrderVector().push_back(order);
+		}
+		plan->RecalculateDerivedCounters();
+		return plan;
+	};
+	auto *plan = make_plan("Main", {from, nearby, far});
+	auto *train = AttachTrain(plan);
+	train->cargo_type = pax;
+	train->cargo_cap = 20;
+	train->vehstatus.Reset(VehState::Stopped);
+	train->cur_real_order_index = 0;
+
+	auto *local = make_plan("Local", {nearby, dest});
+	auto *bus = RoadVehicle::Create();
+	bus->SetFrontEngine();
+	bus->owner = owner;
+	bus->orders = local;
+	local->AssignVehicle(bus);
+	bus->cargo_type = pax;
+	bus->cargo_cap = 2;
+	bus->vehstatus.Reset(VehState::Stopped);
+	bus->cur_real_order_index = 0;
+	auto &hint = nearby->passenger_routes[dest->index];
+	hint.destination = dest->index;
+	hint.legs = 1;
+	hint.vehicle[0] = bus->index;
+	hint.schedule[0] = local->index;
+	hint.board[0] = 0;
+	hint.leave[0] = 1;
+
+	PassengerTicket ticket;
+	ticket.train = train->index;
+	ticket.schedule = plan->index;
+	ticket.call = 0;
+	ticket.alight = far->index;
+	ticket.untimed = true;
+	StationID expected = far->index;
+	uint count = 2;
+	SECTION("Recurring rail service with room") {
+		auto *rail = AttachTrain(local);
+		rail->cargo_type = pax;
+		rail->cargo_cap = 5;
+		rail->vehstatus.Reset(VehState::Stopped);
+		rail->cur_real_order_index = 0;
+		hint.vehicle[0] = rail->index;
+		expected = nearby->index;
+	}
+	SECTION("Recurring bus with room") { expected = nearby->index; }
+	SECTION("Next train circuit") { ticket.visit = 1; expected = nearby->index; }
+	SECTION("Known time") { ticket.untimed = false; }
+	SECTION("Prohibited alighting") { plan->GetOrderVector()[1].SetUnloadType(OrderUnloadType::NoUnload); }
+	SECTION("No local service") { bus->vehstatus.Set(VehState::Stopped); }
+	SECTION("Cannot board") { local->GetOrderVector()[0].SetLoadType(OrderLoadType::NoLoad); }
+	SECTION("Insufficient room") { count = 3; }
+	SECTION("Full on the next occurrence") {
+		PassengerSeatInventory::ForTick().Use(bus->index, 0, 1, dest->index, 2);
+	}
+	SECTION("Same train cannot provide its own onward connection") {
+		hint.vehicle[0] = train->index;
+		hint.schedule[0] = plan->index;
+		hint.board[0] = 1;
+		hint.leave[0] = 2;
+	}
+	SECTION("Stale service") { hint.schedule[0] = plan->index; }
+	SECTION("Wrong direction") { hint.board[0] = 1; hint.leave[0] = 0; }
+	SECTION("Other shortest path") {
+		auto *other = make_station(30);
+		connect(far, other);
+		connect(other, dest);
+	}
+	SECTION("Direct from original interchange") { connect(far, dest); }
+	SECTION("Potential timed alternative") { far->passenger_routes[dest->index] = hint; }
+	PassengerBoarding boarding(from->index, station_sale);
+	CHECK(boarding.EarlierInterchange(ticket, StationID::Invalid(), dest->index, count) == expected);
+	CHECK(boarding.EarlierInterchange(ticket, nearby->index, dest->index, count) == far->index);
+	CHECK(ticket.alight == far->index);
+}
+
 TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger loading - planned bus transfers use the actual bus route")
 {
 	SetupCargoForClimate(LandscapeType::Temperate);

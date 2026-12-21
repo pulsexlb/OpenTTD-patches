@@ -241,6 +241,7 @@ public:
 		const Service &GetService(const Vehicle &v, bool refresh = false);
 	public:
 		explicit ReplayCache(bool isolated = true) : isolated(isolated) {}
+		const std::vector<Call> &Calls(const Vehicle &v, bool refresh) { return this->GetService(v, refresh).calls; }
 		std::string_view BookedNumber(const PassengerTicket &ticket, StationID station);
 		PassengerJourney Choose(const PassengerRouteHint &hint, StationID from, PassengerSeatInventory &seats, std::string &number, bool station_sale, bool held = false);
 	};
@@ -269,6 +270,7 @@ struct PassengerBoarding {
 	std::map<StationID, OnwardSearch> onward_distances;
 	uint OnwardDistance(StationID from, StationID to, uint max_hops);
 	LaterStop BetterInterchange(const PassengerTicket &ticket, StationID destination, uint &start);
+	StationID EarlierInterchange(const PassengerTicket &ticket, StationID origin, StationID destination, uint count);
 	PassengerTicket extended_ticket;
 	const PassengerTicket &FallbackTicket(StationID stop, StationID destination);
 	robin_hood::unordered_flat_map<uint64_t, bool> valid_rides;

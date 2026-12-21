@@ -2835,6 +2835,98 @@ const PassengerTicket &PassengerBoarding::FallbackTicket(StationID stop, Station
 	return this->extended_ticket;
 }
 
+/** Only shorten a graph fallback when its unique shortest continuation would
+ * take the passenger straight back to a stop on this very departure. */
+static bool RequiresReturn(PassengerBoarding &sale, StationID from, StationID via, StationID destination)
+{
+	if (sale.OnwardDistance(from, via, 1) != 1) return false;
+	const uint hops = sale.OnwardDistance(from, destination, UINT_MAX);
+	if (hops == UINT_MAX || hops < 2 || sale.OnwardDistance(via, destination, hops - 1) != hops - 1) return false;
+
+	const auto &goods = Station::Get(from)->goods[GetCargoTypeByLabel(CT_PASSENGERS)];
+	const LinkGraph &graph = *LinkGraph::Get(goods.link_graph);
+	bool alternative = false;
+	graph.IterateEdgesFromNode(goods.node, [&](NodeID, NodeID next, LinkGraph::ConstEdge edge) {
+		if (alternative || edge.Capacity() == 0 || edge.LastUnrestrictedUpdate() == EconTime::INVALID_DATE) return;
+		const StationID other = graph[next].Station();
+		if (other != via && sale.OnwardDistance(other, destination, hops - 1) < hops) alternative = true;
+	});
+	return !alternative;
+}
+
+/** For an untimed arrival only rely on a recurring local connection. The
+ * saved route supplies order IDs, never timings, permissions or free seats.
+ * As in FindConnection, verify the next occurrence rather than assuming the
+ * passenger can catch the vehicle currently at the stop. No onward seat is booked. */
+static bool HasLocalConnection(PassengerBoarding &sale, StationID from, StationID destination, const PassengerTicket &incoming, uint count)
+{
+	const auto &routes = Station::Get(from)->passenger_routes;
+	auto it = routes.find(destination);
+	if (it == routes.end()) return false;
+	const PassengerRouteHint &hint = it->second;
+	if (hint.destination != destination || hint.legs == 0 || hint.legs > std::size(hint.vehicle)) return false;
+	std::set<StationID> seen{sale.station, incoming.alight, from};
+	for (uint i = 0; i < hint.legs; ++i) {
+		/* A boarding-time refresh would also invalidate the incoming calls
+		 * while the caller is inspecting them. Never transfer to that same vehicle. */
+		if (hint.vehicle[i] == incoming.train) return false;
+		const Vehicle *service = Vehicle::GetIfValid(hint.vehicle[i]);
+		if (!service || (service->type != VehicleType::Road && service->type != VehicleType::Train) ||
+				!IsPassengerCarrier(*service) || service->orders->index != hint.schedule[i]) return false;
+		const auto &calls = sale.replays.Calls(*service, !sale.station_sale);
+		auto board = std::ranges::find(calls, hint.board[i], &PassengerForecastCall::order);
+		if (board == calls.end() || board->station != from || !board->board) return false;
+		board = std::find_if(std::next(board), calls.end(), [&](const auto &call) {
+			return call.order == hint.board[i] && call.station == from;
+		});
+		if (board == calls.end() || !board->board) return false;
+		auto end = std::next(board);
+		for (; end != calls.end(); ++end) {
+			if (!seen.insert(end->station).second || board->ride_epoch != end->ride_epoch) return false;
+			if (end->order == hint.leave[i]) break;
+			if (end->must_leave) return false;
+		}
+		if (end == calls.end() || !end->alight || (i + 1 == hint.legs && !end->deliver) ||
+				sale.inventory.SectionRoom(service->index, board->section, end->section) < count) return false;
+		from = end->station;
+	}
+	return from == destination;
+}
+
+StationID PassengerBoarding::EarlierInterchange(const PassengerTicket &ticket, StationID origin, StationID destination, uint count)
+{
+	const Vehicle *train = Vehicle::GetIfValid(ticket.train);
+	if (!ticket.untimed || !train || train->type != VehicleType::Train || !train->orders || train->cur_real_order_index >= train->GetNumOrders() ||
+			train->orders->index != ticket.schedule || ticket.call >= train->GetNumOrders() ||
+			!Station::IsValidID(ticket.alight) || ticket.alight == destination) return ticket.alight;
+
+	const auto &calls = this->replays.Calls(*train, !this->station_sale);
+	auto board = std::ranges::find(calls, BoardSection(*train, ticket.call, ticket.visit), &PassengerForecastCall::section);
+	if (board == calls.end() || !board->board || board->order != ticket.call || board->station != this->station) return ticket.alight;
+	std::set<StationID> visited{this->station};
+	auto last = std::next(board);
+	for (; last != calls.end(); ++last) {
+		if (!visited.insert(last->station).second || last->ride_epoch != board->ride_epoch ||
+				last->jumps != board->jumps || last->section >= board->section + train->GetNumOrders()) return ticket.alight;
+		if (last->station == ticket.alight) break;
+		if (last->alight && last->deliver && last->station == destination) return destination;
+		if (last->must_leave || Station::Get(last->station)->IsExternalMarket()) return ticket.alight;
+	}
+	if (last == calls.end() || !last->alight) return ticket.alight;
+
+	/* Don't displace a potential alternative from the original interchange. */
+	const Station &far = *Station::Get(ticket.alight);
+	if (far.passenger_routes.contains(destination)) return ticket.alight;
+	const Station &dest = *Station::Get(destination);
+	for (auto stop = std::next(board); stop != last; ++stop) {
+		if (!stop->alight || stop->station == origin || !Station::Get(stop->station)->passenger_routes.contains(destination)) continue;
+		if (PassengerFareDistance(*Station::Get(stop->station), dest) >= PassengerFareDistance(far, dest)) continue;
+		if (RequiresReturn(*this, ticket.alight, stop->station, destination) &&
+				HasLocalConnection(*this, stop->station, destination, ticket, count)) return stop->station;
+	}
+	return ticket.alight;
+}
+
 const PassengerTicket &PassengerBoarding::NextLeg(const CargoPacket &packet)
 {
 	const StationID dest = packet.passenger_destination;
@@ -2844,7 +2936,15 @@ const PassengerTicket &PassengerBoarding::NextLeg(const CargoPacket &packet)
 		if (change != StationID::Invalid() && change != dest) return this->FallbackTicket(change, dest);
 		if (packet.GetFirstStation() != this->station && (packet.ticket.rebooking != PassengerRebooking::None || packet.through_fare >= 0)) {
 			const StationID next = this->FindOnwardHop(dest);
-			if (next != StationID::Invalid() && next != dest && next != packet.GetFirstStation()) return this->FallbackTicket(next, dest);
+			if (next != StationID::Invalid() && next != dest && next != packet.GetFirstStation()) {
+				const auto &fallback = this->FallbackTicket(next, dest);
+				if (fallback.alight != next || packet.through_fare < 0) return fallback;
+				const auto earlier = this->EarlierInterchange(fallback, packet.GetFirstStation(), dest, packet.Count());
+				if (earlier == next) return fallback;
+				this->extended_ticket = fallback;
+				this->extended_ticket.alight = earlier;
+				return this->extended_ticket;
+			}
 		}
 	}
 	return leg;
