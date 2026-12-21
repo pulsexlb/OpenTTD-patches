@@ -374,6 +374,18 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger loading - consecutive coaches 
 	CHECK(transfer->ticket.rebooking == pending.rebooking);
 }
 
+TEST_CASE("Passenger tickets - compare timed journeys inside a transfer tier")
+{
+	auto rank = [](int64_t time, uint64_t length, int64_t risk = 0) {
+		return PassengerRouteCost{time, length, risk}.Score(1, 100);
+	};
+	CHECK(rank(60, 101) < rank(62, 100));
+	CHECK(rank(60, 200) > rank(62, 100));
+	CHECK(rank(60, 100, 5) > rank(63, 100));
+	CHECK(rank(60, 5000) == 70);
+	CHECK(rank(60, 90) == 60);
+}
+
 TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - graph fallback avoids a proven return on the same departure")
 {
 	SetupCargoForClimate(LandscapeType::Temperate);
@@ -568,6 +580,11 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - graph fallback avoid
 	PassengerBoarding boarding(from->index, station_sale);
 	CHECK(boarding.EarlierInterchange(ticket, StationID::Invalid(), dest->index, count) == expected);
 	CHECK(boarding.EarlierInterchange(ticket, nearby->index, dest->index, count) == far->index);
+	if (expected == nearby->index) {
+		CHECK(boarding.EarlierInterchange(ticket, StationID::Invalid(), dest->index, 30) == far->index);
+		CHECK(boarding.EarlierInterchange(ticket, StationID::Invalid(), dest->index, count) == nearby->index);
+		if (station_sale) CHECK(boarding.feeder_stops.size() == 1);
+	}
 	CHECK(ticket.alight == far->index);
 }
 

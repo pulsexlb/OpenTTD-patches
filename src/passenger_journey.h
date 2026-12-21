@@ -21,6 +21,16 @@
 #include <map>
 #include <memory>
 
+/** Compare close, timed alternatives within the existing transfer and
+ * arrival budgets. Waiting is already included in the arrival forecast. */
+struct PassengerRouteCost {
+	int64_t arrival;
+	uint64_t distance;
+	int64_t connection_risk;
+
+	int64_t Score(int64_t minute, uint64_t reference) const;
+};
+
 struct PassengerJourney {
 	VehicleID train = VehicleID::Invalid();
 	StationID alight = StationID::Invalid();
@@ -261,6 +271,10 @@ struct PassengerBoarding {
 	/** For each passenger origin, the first rail leg on an unrestricted flow path to each destination. */
 	std::map<StationID, robin_hood::unordered_flat_map<StationID, StationID>> interchange_by_origin;
 	std::vector<StationID> onward_hops;
+	/** Forecast indices only, scoped to this station's single sale pass.
+	 * Never store seat availability, prices or a group's final choice here. */
+	using FeederKey = std::tuple<VehicleID, VehicleOrderID, uint8_t, StationID, StationID, bool>;
+	std::map<FeederKey, std::vector<size_t>> feeder_stops;
 	struct LaterStop { StationID station; uint offset; bool deliver; };
 	std::map<std::tuple<VehicleID, VehicleOrderID, StationID>, std::vector<LaterStop>> later_stops;
 	struct OnwardSearch {
