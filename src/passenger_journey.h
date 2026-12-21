@@ -70,6 +70,7 @@ class PassengerSeatInventory {
 		/** Drop held seats the packet no longer covers after it lost cargo. */
 		static void ReleaseRetained(CargoPacket &packet);
 	bool Cancel(const CargoPacket &packet, bool station_sale);
+	void ShortenReservation(CargoPacket &packet, StationID stop);
 	CargoPacket *ExtendReservation(CargoPacket &packet, StationID stop, uint start, uint end);
 };
 

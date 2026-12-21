@@ -795,6 +795,31 @@ void PassengerSeatInventory::ReleaseRetained(CargoPacket &packet)
 	++_tick_seat_inventory.revision;
 }
 
+/** A retained feeder keeps its seat until the earlier stop. Only a shortfall
+ * can promote other bookings and require a fresh priority allocation. */
+void PassengerSeatInventory::ShortenReservation(CargoPacket &packet, StationID stop)
+{
+	auto &ticket = packet.ticket;
+	auto &seats = this->Get(ticket.train);
+	const Vehicle &train = *Vehicle::Get(ticket.train);
+	const auto held = seats.retained.find(packet.retain_serial);
+	if (!seats.has_shortfall && held != seats.retained.end() && held->second == packet.Count() &&
+			ticket.call < train.GetNumOrders() && ticket.visit <= 1) {
+		const uint start = BoardSection(train, ticket.call, ticket.visit);
+		const uint first = SeatSections(train, start, stop, false).second;
+		const uint end = SeatSections(train, start, ticket.alight, false).second;
+		if (first > start && first < end && end <= seats.remaining.size()) {
+			for (uint i = first; i < end; ++i) seats.remaining[i] += packet.Count();
+			ticket.alight = stop;
+			++this->revision;
+			return;
+		}
+	}
+	ticket.alight = stop;
+	this->trains.erase(ticket.train);
+	++this->revision;
+}
+
 /** Keep the original reservation on the shared prefix, taking seats only on
  * the extra sections. A group that cannot all continue keeps its shorter tickets. */
 CargoPacket *PassengerSeatInventory::ExtendReservation(CargoPacket &packet, StationID stop, uint start, uint end)
@@ -2952,20 +2977,19 @@ const PassengerTicket &PassengerBoarding::NextLeg(const CargoPacket &packet)
 	const StationID dest = packet.passenger_destination;
 	const auto &leg = this->TicketFor(dest, false, packet.through_fare >= 0);
 	if (leg.train == VehicleID::Invalid() && leg.rebooking != PassengerRebooking::Full && leg.rebooking != PassengerRebooking::Bus) {
-		const StationID change = this->FindInterchange(packet.GetFirstStation(), dest);
-		if (change != StationID::Invalid() && change != dest) return this->FallbackTicket(change, dest);
-		if (packet.GetFirstStation() != this->station && (packet.ticket.rebooking != PassengerRebooking::None || packet.through_fare >= 0)) {
-			const StationID next = this->FindOnwardHop(dest);
-			if (next != StationID::Invalid() && next != dest && next != packet.GetFirstStation()) {
-				const auto &fallback = this->FallbackTicket(next, dest);
-				if (fallback.alight != next || packet.through_fare < 0) return fallback;
-				const auto earlier = this->EarlierInterchange(fallback, packet.GetFirstStation(), dest, packet.Count());
-				if (earlier == next) return fallback;
-				this->extended_ticket = fallback;
-				this->extended_ticket.alight = earlier;
-				return this->extended_ticket;
-			}
+		StationID change = this->FindInterchange(packet.GetFirstStation(), dest);
+		if (change == StationID::Invalid() || change == dest) {
+			if (packet.GetFirstStation() == this->station || (packet.ticket.rebooking == PassengerRebooking::None && packet.through_fare < 0)) return leg;
+			change = this->FindOnwardHop(dest);
+			if (change == StationID::Invalid() || change == dest || change == packet.GetFirstStation()) return leg;
 		}
+		const auto &fallback = this->FallbackTicket(change, dest);
+		if (fallback.alight != change || packet.through_fare < 0) return fallback;
+		const auto earlier = this->EarlierInterchange(fallback, packet.GetFirstStation(), dest, packet.Count());
+		if (earlier == change) return fallback;
+		this->extended_ticket = fallback;
+		this->extended_ticket.alight = earlier;
+		return this->extended_ticket;
 	}
 	return leg;
 }
@@ -2990,6 +3014,23 @@ CargoPacket *PassengerBoarding::CheckTicket(CargoPacket &packet, bool review_onl
 			const uint retained = this->inventory.Retained(packet);
 			if (retained == packet.Count()) {
 				packet.ticket.capacity = capacity;
+				/* Reviewed feeder tickets can predate a usable connection. Keep the
+				 * booked departure and fare. Only release the redundant suffix when
+				 * the passenger would otherwise have to return to an earlier stop. */
+				if (this->station_sale && packet.HasThroughFare() && packet.ticket.quoted_fare < 0 &&
+						packet.ticket.alight != dest && packet.GetFirstStation() != this->station) {
+					const StationID earlier = this->EarlierInterchange(packet.ticket, packet.GetFirstStation(), dest, packet.Count());
+					if (earlier != packet.ticket.alight) {
+						if (!this->services) this->services.emplace();
+						if (!this->services->HasItinerary(this->station, dest)) {
+							this->inventory.ShortenReservation(packet, earlier);
+							packet.ticket.reviewed = true;
+							if (this->limited) this->limited->ClearConnections();
+							this->InvalidateSeatChoices(true);
+							return nullptr;
+						}
+					}
+				}
 				/* Old saves have unreviewed rail tickets. Keep a confirmed connecting
 				 * itinerary and its fare. Only extend an incomplete transfer booking. */
 				if (this->station_sale && !packet.ticket.reviewed) {

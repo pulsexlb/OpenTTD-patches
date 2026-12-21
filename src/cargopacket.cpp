@@ -1630,6 +1630,12 @@ uint StationCargoList::AvailableViaCount(StationID next) const
 	return count;
 }
 
+/** A through journey remains valid between alighting and booking the next train. */
+static bool HasProtectedJourney(const CargoPacket &packet)
+{
+	return packet.ticket.train != VehicleID::Invalid() || packet.HasThroughFare();
+}
+
 /**
  * Truncates where each destination loses roughly the same percentage of its
  * cargo. This is done by randomizing the selection of packets to be removed.
@@ -1646,13 +1652,13 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 	uint loop = 0;
 	bool do_count = cargo_per_source != nullptr;
 	/* Station rating updates request per-source counts. Unlike clearing a
-	 * station, they must not remove passengers holding a booked departure.
+	 * station, they must not remove passengers with a booking or a through fare.
 	 * Bound the random draw and the removal budget to eligible cargo. */
 	if (do_count && max_move != 0) {
 		uint eligible = 0;
 		for (const auto &[via, list] : this->packets) {
 			for (const CargoPacket *cp : list) {
-				if (cp->ticket.train == VehicleID::Invalid()) {
+				if (!HasProtectedJourney(*cp)) {
 					eligible += cp->Count();
 				} else {
 					(*cargo_per_source)[cp->first_station] += cp->Count();
@@ -1667,7 +1673,7 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 	while (max_move > moved && !this->packets.empty()) {
 		for (Iterator it(this->packets.begin()); it != this->packets.end();) {
 			CargoPacket *cp = *it;
-			if (do_count && cp->ticket.train != VehicleID::Invalid()) {
+			if (do_count && HasProtectedJourney(*cp)) {
 				++it;
 				continue;
 			}
@@ -1726,7 +1732,7 @@ uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 	std::vector<Candidate> candidates;
 	for (auto &[via, list] : this->packets) {
 		for (CargoPacket *cp : list) {
-			if (!only_unticketed || cp->ticket.train == VehicleID::Invalid()) candidates.push_back({cp->periods_in_transit, cp->index.base(), cp});
+			if (!only_unticketed || !HasProtectedJourney(*cp)) candidates.push_back({cp->periods_in_transit, cp->index.base(), cp});
 		}
 	}
 	uint available = 0;
@@ -1741,12 +1747,13 @@ uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 	 * by waiting time first, then look them up wherever they sit. The last one
 	 * picked may be left partly in place. */
 	std::sort(candidates.begin(), candidates.end());
-	std::vector<CargoPacket *> chosen;
+	/* Packets are freed while scanning buckets. Keep the search keys alive. */
+	std::vector<uint32_t> chosen;
 	CargoPacket *partial = nullptr;
 	uint partial_count = 0;
 	for (const Candidate &c : candidates) {
 		if (leave == 0) break;
-		chosen.push_back(c.packet);
+		chosen.push_back(c.id);
 		if (c.packet->count > leave) {
 			partial = c.packet;
 			partial_count = leave;
@@ -1755,15 +1762,12 @@ uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 			leave -= c.packet->count;
 		}
 	}
-	const auto by_index = [](const CargoPacket *a, const CargoPacket *b) {
-		return a->index.base() < b->index.base();
-	};
-	std::sort(chosen.begin(), chosen.end(), by_index);
+	std::sort(chosen.begin(), chosen.end());
 
 	for (auto &[via, list] : this->packets) {
 		for (size_t i = 0; i < list.size();) {
 			CargoPacket *cp = list[i];
-			if (!std::binary_search(chosen.begin(), chosen.end(), cp, by_index)) {
+			if (!std::binary_search(chosen.begin(), chosen.end(), cp->index.base())) {
 				++i;
 				continue;
 			}

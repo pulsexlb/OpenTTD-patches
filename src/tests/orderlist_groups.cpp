@@ -243,6 +243,19 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger sales - station rating loss pr
 	SECTION("A full queue of sold seats cannot be partially reduced") {
 		REQUIRE(queue.Truncate(1, &remaining) == 0);
 	}
+	SECTION("Through passengers between trains survive rating loss and unticketed departures") {
+		ticket = PassengerTicket{};
+		booked->SetPassengerTicket(ticket);
+		REQUIRE(booked->HasThroughFare());
+		queue.Append(CargoPacket::Create(uint16_t{3}, uint16_t{0}, from->index, from->xy, Money{0}), station->index);
+		CHECK(queue.Abandon(UINT_MAX, true) == 3);
+		REQUIRE(queue.Truncate(1, &remaining) == 0);
+	}
+	SECTION("Rating loss does not remove a through passenger awaiting a connection") {
+		ticket = PassengerTicket{};
+		booked->SetPassengerTicket(ticket);
+		REQUIRE(queue.Truncate(UINT_MAX, &remaining) == 0);
+	}
 	SECTION("Removing the station still clears the entire queue") {
 		CHECK(queue.Truncate() == 7);
 		CHECK(queue.AvailableCount() == 0);
@@ -411,6 +424,9 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - graph fallback avoid
 	train->vehstatus.Reset(VehState::Stopped);
 	train->cur_real_order_index = 0;
 
+	/* A local service can be visible to the live replay before it appears
+	 * in the station's cached itinerary search. */
+	PassengerServices feeder_only(nullptr, true);
 	auto *local = make_plan("Local", {nearby, dest});
 	auto *bus = RoadVehicle::Create();
 	bus->SetFrontEngine();
@@ -504,6 +520,51 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - graph fallback avoid
 	}
 	SECTION("Direct from original interchange") { connect(far, dest); }
 	SECTION("Potential timed alternative") { far->passenger_routes[dest->index] = hint; }
+	SECTION("Recheck a retained feeder without selling another seat") {
+		if (!station_sale) return;
+		auto clear_packets = scope_guard([] {
+			_cargopacket_pool.CleanPool();
+			ClearCargoPacketDeferredPayments();
+		});
+		auto *source = make_station(7);
+		auto *packet = CargoPacket::Create(uint16_t{2}, uint16_t{0}, source->index, source->xy, Money{0});
+		packet->passenger_destination = dest->index;
+		packet->through_fare = 1234;
+		ticket.capacity = 20;
+		ticket.reviewed = true;
+		expected = nearby->index;
+		bool complete = false;
+		SECTION("Shorten a proven return") {}
+		SECTION("Keep a complete itinerary") { complete = true; expected = far->index; }
+		SECTION("Do not change a quoted journey") { ticket.quoted_fare = 1234; expected = far->index; }
+		SECTION("No connecting seats") { bus->cargo_cap = 1; expected = far->index; }
+		packet->SetPassengerTicket(ticket);
+		PassengerBoarding sale(from->index, true);
+		REQUIRE(sale.IsTicketValid(ticket, dest->index));
+		if (complete) {
+			sale.services.emplace();
+		} else {
+			sale.services.emplace(std::move(feeder_only));
+		}
+		REQUIRE(sale.services->HasItinerary(from->index, dest->index) == complete);
+		REQUIRE(sale.EarlierInterchange(ticket, source->index, dest->index, 2) == (bus->cargo_cap < 2 ? far->index : nearby->index));
+		REQUIRE(sale.CheckTicket(*packet, true) == nullptr);
+		CHECK(packet->ticket.alight == expected);
+		CHECK(packet->ticket.train == ticket.train);
+		CHECK(packet->ticket.visit == ticket.visit);
+		CHECK(packet->through_fare == 1234);
+		CHECK(packet->Count() == 2);
+		CHECK(sale.inventory.Room(train->index, 0, 0, nearby->index) == 18);
+		CHECK(sale.inventory.Room(train->index, 1, 0, far->index) == (expected == nearby->index ? 20 : 18));
+		CHECK(sale.inventory.Retained(*packet) == 2);
+		const auto revision = sale.inventory.Revision();
+		REQUIRE(sale.CheckTicket(*packet, true) == nullptr);
+		CHECK(sale.inventory.Revision() == revision);
+		PassengerSeatInventory rebuilt;
+		CHECK(rebuilt.Room(train->index, 0, 0, nearby->index) == sale.inventory.Room(train->index, 0, 0, nearby->index));
+		CHECK(rebuilt.Room(train->index, 1, 0, far->index) == sale.inventory.Room(train->index, 1, 0, far->index));
+		return;
+	}
 	PassengerBoarding boarding(from->index, station_sale);
 	CHECK(boarding.EarlierInterchange(ticket, StationID::Invalid(), dest->index, count) == expected);
 	CHECK(boarding.EarlierInterchange(ticket, nearby->index, dest->index, count) == far->index);
