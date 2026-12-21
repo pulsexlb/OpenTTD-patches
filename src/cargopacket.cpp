@@ -1682,14 +1682,18 @@ uint StationCargoList::AvailableViaCount(StationID next) const
 uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_source)
 {
 	max_move = std::min(max_move, this->count);
+	/* Normalize the packet layout first. CompactPackets only merges packets
+	 * that are actually mergable, so equal cargo with different boundaries
+	 * reaches the random selection in the same form. */
+	this->CompactPackets();
 	uint prev_count = this->count;
 	uint moved = 0;
 	uint loop = 0;
 	bool do_count = cargo_per_source != nullptr;
-	/* Packet boundaries are an internal representation detail. Consume a fixed
-	 * amount of the global RNG stream (one draw) and make all per-packet choices
-	 * with a local randomizer, so peers with equivalent cargo but different
-	 * packet layouts do not diverge in their global RNG state. */
+	/* Consume a fixed amount of the global RNG stream (one draw) and make all
+	 * per-packet choices with a local randomizer; together with CompactPackets
+	 * this keeps both the global RNG state and retained cargo identical for
+	 * peers with equivalent cargo but different packet layouts. */
 	const bool randomised = max_move > 0 && prev_count > max_move;
 	Randomizer local_random;
 	if (randomised) {

@@ -194,6 +194,18 @@ Station *GetBridgePlatformByRamp(TileIndex ramp)
 	return ramp < platforms.begin()->first ? platforms.begin()->second : platforms.rbegin()->second;
 }
 
+/** All distinct rail stations with a deck platform behind this ramp, in deck-tile order. */
+std::vector<Station *> GetBridgePlatformsByRamp(TileIndex ramp)
+{
+	std::vector<Station *> stations;
+	auto it = _bridge_platform_ramps.find(ramp);
+	if (it == _bridge_platform_ramps.end()) return stations;
+	for (const auto &[tile, station] : it->second) {
+		if (std::find(stations.begin(), stations.end(), station) == stations.end()) stations.push_back(station);
+	}
+	return stations;
+}
+
 static std::map<TileIndex, TileArea> _bridge_platform_areas;
 
 TileArea GetBridgePlatformArea(TileIndex tile, const Station *st)

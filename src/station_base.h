@@ -821,6 +821,7 @@ struct PassengerSaleMiss {
 /** Station data structure */
 Station *GetBridgePlatform(TileIndex tile);
 Station *GetBridgePlatformByRamp(TileIndex ramp);
+std::vector<Station *> GetBridgePlatformsByRamp(TileIndex ramp);
 TileArea GetBridgePlatformArea(TileIndex tile, const Station *st);
 void RemoveRailBridgePlatform(Station *st, const TileArea &area);
 

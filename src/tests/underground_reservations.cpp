@@ -219,6 +219,46 @@ TEST_CASE("Underground batch restore rejects undeclared or malformed overlaps", 
 	CHECK(reservations.HasSharedPieces());
 }
 
+TEST_CASE("Underground coupling contact survives a batch restore", "[underground-reservations]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] { DeallocateMap(); });
+	UndergroundReservations reservations;
+	const VehicleID moving{1}, waiting{2};
+	const auto start = StraightPiece(10), goal = StraightPiece(11);
+	auto opposing = goal;
+	opposing.direction = ReverseTrackdir(goal.direction);
+	REQUIRE(reservations.Restore(moving, {start}, 0));
+	REQUIRE(reservations.Restore(waiting, {opposing}, 0));
+	REQUIRE(reservations.AuthorizeCoupleContact(moving, waiting, goal));
+
+	UndergroundReservations::SavedCoupleContact contact{};
+	REQUIRE(reservations.GetSavedCoupleContact(moving, contact));
+	CHECK(reservations.HasPendingCoupleContacts());
+	CHECK(contact.waiting == waiting);
+	CHECK_FALSE(reservations.IsCoupleContactGoal(waiting, goal));
+	CHECK(reservations.IsCoupleContactGoal(moving, goal));
+	CHECK_FALSE(reservations.IsCoupleContactGoal(moving, StraightPiece(12)));
+
+	std::vector<UndergroundReservations::SavedClaim> records{
+		{moving, {start, goal}, 0, 1, INVALID_TILE, {}, {}, {}, false, contact},
+		{waiting, {opposing}, 0, 1},
+	};
+	UndergroundReservations saved;
+	REQUIRE(saved.RestoreBatch(records));
+	CHECK(saved.IsCoupleContactGoal(moving, goal));
+	CHECK_FALSE(saved.HasSharedPieces());
+	REQUIRE(saved.RedirectAhead(moving, 0, {goal}));
+	CHECK(saved.HasSharedPieces());
+	CHECK_FALSE(saved.HasPendingCoupleContacts());
+
+	/* A stale goal that the approach has not planned is not a valid contact. */
+	auto stale = records;
+	stale.front().couple_contact->goal = StraightPiece(12);
+	UndergroundReservations rejected;
+	CHECK_FALSE(rejected.RestoreBatch(stale));
+}
+
 struct PortalSignalFixture {
 	AutoRestoreBackup<BuriedTrackMap> rails{_buried_tracks, BuriedTrackMap{}};
 	AutoRestoreBackup<std::map<TileIndex, uint32_t>> portals{_unfinished_portals, std::map<TileIndex, uint32_t>{}};

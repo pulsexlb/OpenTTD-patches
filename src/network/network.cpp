@@ -780,6 +780,7 @@ void NetworkClose(bool close_admins)
 	_network_sync_records.shrink_to_fit();
 	_network_sync_record_counts.clear();
 	_network_sync_record_counts.shrink_to_fit();
+	_network_sync_missed_checks = 0;
 }
 
 /**
@@ -1100,6 +1101,7 @@ bool NetworkServerStart()
 
 	_network_sync_records.clear();
 	_network_sync_record_counts.clear();
+	_network_sync_missed_checks = 0;
 	_record_sync_records = false;
 
 	_network_clients_connected = 0;

@@ -552,6 +552,13 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Station cargo truncation consumes fixe
 {
 	auto cleanup = scope_guard([] { _cargopacket_pool.CleanPool(); });
 
+	struct TruncateResult {
+		uint moved;
+		uint32_t state;
+		uint remaining_count;
+		std::vector<std::pair<uint16_t, uint>> remaining;
+	};
+
 	auto run = [](uint packet_count, uint32_t seed) {
 		_random.SetSeed(seed);
 		StationCargoList list;
@@ -561,8 +568,17 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Station cargo truncation consumes fixe
 		}
 		const uint moved = list.Truncate(30);
 		const uint32_t state = _random.state[0];
+		/* Normalize the remainder before comparing: packet boundaries are an
+		 * internal representation detail, but the retained cargo is not. */
+		list.CompactPackets();
+		std::vector<std::pair<uint16_t, uint>> remaining;
+		for (const auto &[via, bucket] : *list.Packets()) {
+			for (const CargoPacket *packet : bucket) remaining.push_back({via.base(), packet->Count()});
+		}
+		std::sort(remaining.begin(), remaining.end());
+		const uint remaining_count = list.AvailableCount();
 		list.Truncate();
-		return std::pair<uint, uint32_t>{moved, state};
+		return TruncateResult{moved, state, remaining_count, remaining};
 	};
 
 	SavedRandomSeeds saved;
@@ -571,11 +587,16 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Station cargo truncation consumes fixe
 	const auto four_packets = run(4, 12345);
 	RestoreRandomSeeds(saved);
 
-	CHECK(two_packets.first == 30);
-	CHECK(four_packets.first == 30);
+	CHECK(two_packets.moved == 30);
+	CHECK(four_packets.moved == 30);
 	/* Packet boundaries are an internal representation detail; the global RNG
 	 * stream must not depend on how the same cargo total is split into packets. */
-	CHECK(two_packets.second == four_packets.second);
+	CHECK(two_packets.state == four_packets.state);
+	CHECK(two_packets.remaining_count == four_packets.remaining_count);
+	CHECK(two_packets.remaining_count == 90);
+	/* The same RNG stream must also leave the same cargo in the same packet
+	 * layout after compaction, not just the same total amount. */
+	CHECK(two_packets.remaining == four_packets.remaining);
 }
 
 TEST_CASE_METHOD(AuditRegressionFixture, "DerivedStateDigest ignores empty goods data representation", "[audit][sync]")

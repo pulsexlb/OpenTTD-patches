@@ -829,9 +829,9 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::SendMap()
 			if (_frame_counter >= this->join_cache_sync_target_frame) {
 				this->join_cache_sync_pending = false;
 			} else if (_frame_counter - this->join_cache_sync_start_frame > JOIN_CACHE_SYNC_TIMEOUT_FRAMES) {
-				Debug(net, 0, "[{}] Client #{}: cache sync command did not execute within {} frames, sending map anyway",
+				Debug(net, 0, "[{}] Client #{}: cache sync command did not execute within {} frames, aborting join",
 						ServerNetworkGameSocketHandler::GetName(), this->client_id, JOIN_CACHE_SYNC_TIMEOUT_FRAMES);
-				this->join_cache_sync_pending = false;
+				return this->SendError(NetworkErrorCode::TimeoutJoin);
 			} else {
 				this->last_frame = _frame_counter;
 				this->last_frame_server = _frame_counter;
@@ -1422,6 +1422,9 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientMapOk(Packet &p)
 				extern void LogRemoteDesyncMsg(EconTime::Date date, EconTime::DateFract date_fract, uint8_t tick_skip_counter, ClientID src_id, std::string msg);
 				LogRemoteDesyncMsg(EconTime::CurDate(), EconTime::CurDateFract(), TickSkipCounter(), this->client_id,
 						fmt::format("join state digest mismatch: {}", diff));
+				/* A mismatched cache is already known to be inconsistent; do not let
+				 * this client enter the simulation after merely logging the issue. */
+				return this->SendError(NetworkErrorCode::Desync);
 			} else {
 				Debug(net, 3, "[{}] Client #{} join state digest matches", ServerNetworkGameSocketHandler::GetName(), this->client_id);
 			}

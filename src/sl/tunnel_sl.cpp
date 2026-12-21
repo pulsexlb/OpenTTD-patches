@@ -204,6 +204,12 @@ struct SavedUndergroundPath {
 	std::vector<uint32_t> shared_peers;
 	std::vector<uint8_t> shared_contact_stops;
 	uint8_t suffix_discarded = 0;
+	uint8_t has_couple_contact = 0;
+	uint32_t couple_waiting = 0;
+	uint32_t couple_goal_tile = 0;
+	uint8_t couple_goal_direction = 0;
+	int16_t couple_goal_entry_level = 0;
+	int16_t couple_goal_exit_level = 0;
 };
 static const NamedSaveLoad _underground_path_desc[] = {
 	NSL("announced_entries", SLE_CONDVARVEC_X(SavedUndergroundPath, announced_entries, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 17))),
@@ -219,6 +225,12 @@ static const NamedSaveLoad _underground_path_desc[] = {
 	NSL("shared_peers", SLE_CONDVARVEC_X(SavedUndergroundPath, shared_peers, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 22))),
 	NSL("shared_contact_stops", SLE_CONDVARVEC_X(SavedUndergroundPath, shared_contact_stops, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 22))),
 	NSL("suffix_discarded", SLE_CONDVAR_X(SavedUndergroundPath, suffix_discarded, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 24))),
+	NSL("has_couple_contact", SLE_CONDVAR_X(SavedUndergroundPath, has_couple_contact, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_waiting", SLE_CONDVAR_X(SavedUndergroundPath, couple_waiting, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_goal_tile", SLE_CONDVAR_X(SavedUndergroundPath, couple_goal_tile, SLE_UINT32, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_goal_direction", SLE_CONDVAR_X(SavedUndergroundPath, couple_goal_direction, SLE_UINT8, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_goal_entry_level", SLE_CONDVAR_X(SavedUndergroundPath, couple_goal_entry_level, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
+	NSL("couple_goal_exit_level", SLE_CONDVAR_X(SavedUndergroundPath, couple_goal_exit_level, SLE_INT16, SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_UNDERGROUND_RAIL, 25))),
 };
 
 /** The geometry and vehicles need not precede this chunk in the file. */
@@ -235,6 +247,15 @@ static void Save_UGRS()
 		record.earlier_exits = claim.earlier_exits;
 		record.announced_entries = claim.announced_entries;
 		record.suffix_discarded = claim.suffix_discarded ? 1 : 0;
+		UndergroundReservations::SavedCoupleContact contact{};
+		if (SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 25) && _underground_reservations.GetSavedCoupleContact(owner, contact)) {
+			record.has_couple_contact = 1;
+			record.couple_waiting = contact.waiting.base();
+			record.couple_goal_tile = contact.goal.tile.base();
+			record.couple_goal_direction = contact.goal.direction;
+			record.couple_goal_entry_level = contact.goal.entry_level;
+			record.couple_goal_exit_level = contact.goal.exit_level;
+		}
 		record.levels.push_back(claim.route.front().entry_level);
 		for (const auto &piece : claim.route) {
 			record.tiles.push_back(piece.tile);
@@ -291,6 +312,21 @@ static void Load_UGRS()
 		}
 		if (record.suffix_discarded > 1) SlErrorCorrupt("Invalid underground suffix flag");
 		path.suffix_discarded = record.suffix_discarded != 0;
+		if (SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 25)) {
+			if (record.has_couple_contact > 1) SlErrorCorrupt("Invalid underground coupling contact flag");
+			if (record.has_couple_contact != 0) {
+				const auto td = static_cast<Trackdir>(record.couple_goal_direction);
+				if (!IsValidTrackdir(td) || record.couple_goal_tile >= Map::Size() ||
+						std::min(record.couple_goal_entry_level, record.couple_goal_exit_level) < -16 ||
+						std::max(record.couple_goal_entry_level, record.couple_goal_exit_level) > 255 ||
+						std::abs(record.couple_goal_exit_level - record.couple_goal_entry_level) > 1) {
+					SlErrorCorrupt("Invalid underground coupling contact goal");
+				}
+				path.couple_contact = UndergroundReservations::SavedCoupleContact{
+						VehicleID(record.couple_waiting),
+						UndergroundRouteStep{TileIndex{record.couple_goal_tile}, td, record.couple_goal_entry_level, record.couple_goal_exit_level}};
+			}
+		}
 		paths.push_back(std::move(path));
 	}
 	_loaded_underground_paths = std::move(paths);

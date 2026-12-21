@@ -263,6 +263,11 @@ public:
 		bool contact_stop;
 	};
 
+	struct SavedCoupleContact {
+		VehicleID waiting;
+		UndergroundRouteStep goal;
+	};
+
 	struct SavedClaim {
 		VehicleID owner;
 		std::vector<UndergroundRouteStep> route;
@@ -273,9 +278,28 @@ public:
 		std::vector<TileIndex> announced_entries{};
 		std::vector<SavedShare> shared{};
 		bool suffix_discarded = false;
+		std::optional<SavedCoupleContact> couple_contact{};
 	};
 
 	const auto &Claims() const { return this->claims; }
+
+	bool HasPendingCoupleContacts() const { return !this->couple_contacts.empty(); }
+
+	bool GetSavedCoupleContact(VehicleID owner, SavedCoupleContact &out) const
+	{
+		const auto contact = this->couple_contacts.find(owner);
+		if (contact == this->couple_contacts.end()) return false;
+		out = SavedCoupleContact{contact->second.waiting, contact->second.goal};
+		return true;
+	}
+
+	/** Whether the step is this train's pending coupling contact goal. It is
+	 * occupied by the waiting train, so it is not a conflicting platform. */
+	bool IsCoupleContactGoal(VehicleID owner, const UndergroundRouteStep &step) const
+	{
+		const auto contact = this->couple_contacts.find(owner);
+		return contact != this->couple_contacts.end() && SameStep(contact->second.goal, step);
+	}
 
 	bool HasSharedPieces() const
 	{
@@ -448,6 +472,22 @@ public:
 				if (matched_peer) ++confirmed_shares;
 			}
 			if (confirmed_shares != claim.shared.size()) return false;
+		}
+		for (const auto &record : records) {
+			if (!record.couple_contact.has_value()) continue;
+			const auto &contact = *record.couple_contact;
+			const auto claim = staged.claims.find(record.owner);
+			if (claim == staged.claims.end() || contact.waiting == VehicleID::Invalid() ||
+					contact.waiting == record.owner || !staged.claims.contains(contact.waiting) ||
+					!IsValidTrackdir(contact.goal.direction) || contact.goal.tile >= Map::Size() ||
+					IsBuriedPortal(contact.goal)) return false;
+			/* A contact is an approach authorisation: the waiting train must
+			 * still hold the exact piece, and the approach must not own it. */
+			if (!staged.FindContactOccupant(contact.waiting, contact.goal)) return false;
+			const auto &waiting_claim = staged.claims.at(contact.waiting);
+			const auto stored = waiting_claim.shared.find(GetPhysicalPiece(contact.goal));
+			if (stored != waiting_claim.shared.end() && stored->second.peer == record.owner) return false;
+			staged.couple_contacts.emplace(record.owner, CoupleContact{contact.waiting, contact.goal});
 		}
 		*this = std::move(staged);
 		return true;

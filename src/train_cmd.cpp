@@ -1548,8 +1548,7 @@ static bool HasBuriedRailStationOrder(const Order &order, const Train *train)
 	const Train *primary = train->Primary();
 	const Train *target = Train::GetIfValid(primary->couple_target);
 	if (target == nullptr) return false;
-	const Train *end = target->Primary()->First();
-	return (IsTrainOnBuriedRail(end) || IsTrainOnBuriedRail(primary->GetMovingFront())) &&
+	return (IsTrainOnBuriedRail(target) || IsTrainOnBuriedRail(primary->GetMovingFront())) &&
 			GetValidCoupleClaimant(const_cast<Train *>(target->Primary())) == primary;
 }
 
@@ -10982,37 +10981,47 @@ Train *ResolveCoupleTargetBridge(const Train *moving, TileIndex tile, Trackdir t
 {
 	const Order &order = criteria != nullptr ? *criteria : moving->Primary()->current_order;
 	if (!order.IsType(OT_GOTO_COUPLE) || !IsValidTrackdir(td)) return nullptr;
-	const Station *station = GetBridgePlatformByRamp(tile);
-	if (station == nullptr && IsRailBridgeHeadTile(tile)) station = GetBridgePlatform(tile);
-	if (station == nullptr) return nullptr;
-	const TileArea area = GetBridgePlatformArea(tile, station);
-	if (area.IsEmpty()) return nullptr;
-	const TileIndex north = IsRailBridgeHeadTile(tile) ? std::min(tile, GetOtherBridgeEnd(tile)) : GetNorthernBridgeEnd(tile);
-	const TileIndex south = GetOtherBridgeEnd(north);
+	std::vector<Station *> stations;
+	if (Station *station = GetBridgePlatform(tile); station != nullptr) {
+		/* The caller is already on the deck platform. */
+		stations.push_back(station);
+	} else if (IsRailBridgeHeadTile(tile)) {
+		/* Several stations can carry platforms on the same bridge. */
+		stations = GetBridgePlatformsByRamp(tile);
+	}
+	if (stations.empty()) return nullptr;
 
 	Train *best = nullptr;
 	std::set<const Train *> visited;
 	std::tuple<uint64_t, uint, uint32_t, uint32_t> best_key{};
-	ForEachTrainOnBridgePlatform(station, area, north, south, [&](const Train *part, TileIndex contact_tile) {
-		Train *carrier = part->Primary();
-		if (carrier == moving->Primary() || !visited.insert(carrier).second) return;
-		if (only_target != nullptr && carrier != only_target->Primary()) return;
-		if (!IsHoldingForCouple(carrier) || !WaitCoupleSlotReady(carrier)) return;
-		if (!IsTrainCouplingAllowed(moving->owner, carrier->owner)) return;
-		if (respect_claim && CoupleClaimBlocks(carrier, moving, claim_cost)) return;
+	for (const Station *station : stations) {
+		const TileIndex north = IsRailBridgeHeadTile(tile) ? std::min(tile, GetOtherBridgeEnd(tile)) : GetNorthernBridgeEnd(tile);
+		const TileIndex south = GetOtherBridgeEnd(north);
+		const TileArea area = GetBridgePlatformArea(tile, station);
+		if (area.IsEmpty()) continue;
+		ForEachTrainOnBridgePlatform(station, area, north, south, [&](const Train *part, TileIndex) {
+			Train *carrier = part->Primary();
+			if (carrier == moving->Primary() || !visited.insert(carrier).second) return;
+			if (only_target != nullptr && carrier != only_target->Primary()) return;
+			if (!IsHoldingForCouple(carrier) || !WaitCoupleSlotReady(carrier)) return;
+			if (!IsTrainCouplingAllowed(moving->owner, carrier->owner)) return;
+			if (respect_claim && CoupleClaimBlocks(carrier, moving, claim_cost)) return;
 
-		Train *rep = carrier->First();
-		if (GetCoupleCandidateResult(moving, order, rep, contact_tile, respect_claim, claim_cost) != CoupleCandidateResult::Valid) return;
-		Train *end = ValidateCoupleCandidate(moving, rep, contact_tile, respect_claim, claim_cost, criteria);
-		if (end == nullptr) return;
-		const uint penalty = GetCoupleSpeedPreferencePenalty(moving, end, criteria);
-		const auto key = std::make_tuple(uint64_t(DistanceManhattan(contact_tile, tile)) + penalty,
-				penalty, carrier->index.base(), end->index.base());
-		if (best == nullptr || key < best_key) {
-			best = end;
-			best_key = key;
-		}
-	});
+			Train *rep = carrier->First();
+			for (Train *end : {rep, carrier->Last()}) {
+				const TileIndex end_tile = (end->track & TRACK_BIT_WORMHOLE) != 0 ?
+						TileVirtXY(end->x_pos, end->y_pos) : end->tile;
+				if (GetCoupleCandidateResult(moving, order, rep, end_tile, respect_claim, claim_cost) != CoupleCandidateResult::Valid) continue;
+				const uint penalty = GetCoupleSpeedPreferencePenalty(moving, end, criteria);
+				const auto key = std::make_tuple(uint64_t(DistanceManhattan(end_tile, tile)) + penalty,
+						penalty, carrier->index.base(), end->index.base());
+				if (best == nullptr || key < best_key) {
+					best = end;
+					best_key = key;
+				}
+			}
+		});
+	}
 	return best;
 }
 
@@ -11022,7 +11031,7 @@ bool IsCoupleTargetBuried(const Train *moving)
 	if (!primary->current_order.IsType(OT_GOTO_COUPLE)) return false;
 	const Train *target = Train::GetIfValid(primary->couple_target);
 	if (target == nullptr) return false;
-	return IsTrainOnBuriedRail(target->Primary()->First());
+	return IsTrainOnBuriedRail(target);
 }
 
 /**
@@ -15907,11 +15916,14 @@ static bool IsNativeStructureSignalWait(const Train *consist)
 	const Train *front = consist->GetMovingFront();
 	if (front->track == TRACK_BIT_DEPOT || IsTrainOnBuriedRail(front)) return false;
 	if (front->track == TRACK_BIT_WORMHOLE) {
+		const TileIndex virtual_tile = TileVirtXY(front->x_pos, front->y_pos);
+		if (GetBridgePlatform(virtual_tile) != nullptr || GetBridgeWaypoint(virtual_tile) != nullptr) return false;
 		return IsRailTunnelBridgeTile(front->tile) && IsTunnelBridgeWithSignalSimulation(front->tile);
 	}
 	if (!consist->UsingRealisticBraking()) return false;
 	const auto gp = GetNewVehiclePos(front);
 	if (gp.new_tile == TileVirtXY(front->x_pos, front->y_pos) || !IsTunnelBridgeSignalSimulationEntranceTile(gp.new_tile)) return false;
+	if (GetBridgePlatformByRamp(gp.new_tile) != nullptr || GetBridgeWaypointByRamp(gp.new_tile) != nullptr) return false;
 	const auto dir = DiagdirBetweenTiles(gp.old_tile, gp.new_tile);
 	const auto bits = TrackdirBitsToTrackBits(GetTileTrackdirBits(gp.new_tile, TransportType::Rail, 0) & DiagdirReachesTrackdirs(dir));
 	return bits != TRACK_BIT_NONE && (bits & ~GetAcrossTunnelBridgeTrackBits(gp.new_tile)) == 0 &&

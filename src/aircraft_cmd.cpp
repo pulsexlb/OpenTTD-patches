@@ -2318,6 +2318,11 @@ void HandleAircraftLanding(Aircraft *v)
 		}
 
 		case AS_FLYING_LANDING:
+			/* Keep this crash as the last-resort invariant: if the landing roll
+			 * reaches the runway end while the aircraft is still airborne, the
+			 * approach has violated its descent contract. AS_DESCENDING now
+			 * checks the actual remaining roll distance so a too-high approach
+			 * goes around before entering this state. */
 			Debug(misc, 0, "Aircraft reached landed runway end still flying. Error of controller. Crashing aircraft unitnumber {} on air", v->unitnumber);
 			v->state = AS_LANDED;
 			CrashAircraft(v);
@@ -2329,6 +2334,16 @@ void HandleAircraftLanding(Aircraft *v)
 			} else {
 				const TileIndex end = GetAircraftRunwayEnd(v->GetNextTile());
 				if (!IsValidTile(end)) {
+					AbortAircraftApproach(v);
+					break;
+				}
+				/* The landing roll descends 1 px per moved px. If the height
+				 * above the far-end touchdown level exceeds the remaining
+				 * tile distance in pixels, the static descent budget was an
+				 * overestimate: go around now instead of crashing at the end. */
+				const int roll_pixels = static_cast<int>(DistanceManhattan(TileVirtXY(v->x_pos, v->y_pos), end) * TILE_SIZE);
+				const int d_end = v->z_pos - (GetTileMaxPixelZ(end) + 1);
+				if (d_end > roll_pixels) {
 					AbortAircraftApproach(v);
 					break;
 				}

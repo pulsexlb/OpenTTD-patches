@@ -3585,11 +3585,13 @@ std::vector<UndergroundRouteStep> PlanBuriedRailDepotDeparture(const Train &trai
 	if (IsBuriedPortal(start) || !EvaluateUndergroundPathSignal(rail, start.direction, &train, {})) return {};
 	std::vector<UndergroundRouteStep> route;
 	uint64_t estimated_cost = 0;
+	const bool couple_target = train.current_order.IsType(OT_GOTO_COUPLE) &&
+			(IsCoupleTargetBuried(&train) || train.current_order.HasCoupleCheckPoint());
 	if (train.current_order.IsType(OT_NOTHING) && train.GetNumOrders() == 0) {
 		FindUnassignedWorkshopRoute(&train, tile, &start, route);
 		estimated_cost = uint64_t(route.size()) * YAPF_TILE_LENGTH;
 	} else if (train.current_order.IsBaseStationOrder() || GetOrderedBuriedRailDepot(train.current_order) != nullptr ||
-			(train.current_order.IsType(OT_GOTO_COUPLE) && GetBuriedRouteTarget(&train).station != StationID::Invalid())) {
+			couple_target) {
 		const auto target = GetBuriedRouteTarget(&train);
 		if (target.depot != DepotID::Invalid()) {
 			FindBuriedFacilityRoute(&train, tile, target, &start, route);
@@ -3642,7 +3644,10 @@ bool ReplanBlockedUndergroundSignal(const Train *train)
 	 * platforms, so running it again can pick a free one. */
 	const auto target = GetBuriedRouteTarget(train);
 	const bool occupied = can_detour && (target.depot != DepotID::Invalid() || BaseStation::GetIfValid(target.station) != nullptr) &&
-			std::ranges::any_of(pending, [train](const auto &step) { return !_underground_reservations.IsFreeFor(train->index, step); });
+			std::ranges::any_of(pending, [train](const auto &step) {
+				return !_underground_reservations.IsFreeFor(train->index, step) &&
+						!_underground_reservations.IsCoupleContactGoal(train->index, step);
+			});
 	if (!opposing && !wrong_way && !occupied) {
 		const auto &blocked = claim.route[claim.end];
 		const auto rail = FindBuriedTile(std::min(blocked.entry_level, blocked.exit_level), blocked.tile);
