@@ -3066,6 +3066,7 @@ STR_PXP_RELIEF_FAILED :Could not create a separate backup. No commands sent.
 STR_PXP_RELIEF_RUN :Backup saved as {RAW_STRING}. Do not change tracks, orders or trains during the manoeuvre.
 STR_PXP_RELIEF_ABORT :Manoeuvre interrupted. Trains may still be stopped or reversed. Reload {RAW_STRING}.
 STR_PXP_RELIEF_DONE :Conflict area cleared. Both trains are back under signal control and may still be waiting. Backup: {RAW_STRING}
+STR_PXP_JOIN_OUTSIDE_LOCAL_CONTEXT :Cannot switch companies during simulation updates. Run join from the game console instead.
 
 ##after STR_CONFIG_SETTING_LINKGRAPH_RECALC_TIME_HELPTEXT
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :Fixed final destination

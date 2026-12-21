@@ -2991,6 +2991,7 @@ STR_PXP_RELIEF_FAILED :未能创建独立备份，未发令。
 STR_PXP_RELIEF_RUN :已备份到 {STRING}。调车期间请勿改线、修改订单或操作车辆。
 STR_PXP_RELIEF_ABORT :调车中断，车辆可能仍停驶或方向已改变。请重读 {STRING}。
 STR_PXP_RELIEF_DONE :冲突区已出清，两车已解除手动停车，仍需按信号行车。备份文件为 {STRING}
+STR_PXP_JOIN_OUTSIDE_LOCAL_CONTEXT :模拟更新期间无法切换公司。请在游戏控制台中执行 join。
 
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS                 :按最终目的站分配
 STR_CONFIG_SETTING_FIXED_PASSENGER_DESTINATIONS_TITLE           :按最终目的站分配：{STRING}

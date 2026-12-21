@@ -1236,6 +1236,13 @@ static bool ConJoinCompany(std::span<std::string_view> argv)
 			return true;
 		}
 
+		/* Date scripts can run under OWNER_NONE. Switching there would
+		 * invalidate the company restored at the end of the game tick. */
+		if (!IsLocalCompany()) {
+			IConsolePrint(CC_ERROR, GetString(STR_PXP_JOIN_OUTSIDE_LOCAL_CONTEXT));
+			return true;
+		}
+
 		OrderBackup::Reset();
 		SetLocalCompany(*company_id);
 		_cheats.switch_company.been_used = true;
