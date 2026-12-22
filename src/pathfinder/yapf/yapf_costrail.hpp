@@ -780,6 +780,25 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 
 			/* All other tile costs will be calculated here. */
 			if (cur.on_bridge_junction) {
+				if (HasBridgeSignal(cur.tile)) {
+					if (HasBridgeOnewaySignalBlockingTrackdir(cur.tile, cur.td)) {
+						/* One-way PBS bridge deck signal facing against us blocks traversal. */
+						end_segment_reason.Set(EndSegmentReason::DeadEnd);
+						break;
+					}
+					segment_cost += YAPF_TILE_LENGTH * (follower->tiles_skipped + 1);
+					if (HasBridgeSignalOnTrackdir(cur.tile, cur.td)) {
+						if (GetBridgeSignalStateByTrackdir(cur.tile, cur.td) == SignalState::Red) {
+							segment_cost += Yapf().PfGetSettings().rail_pbs_signal_back_penalty;
+						}
+						n.num_signals_passed++;
+						if (TrackFollower::DoTrackMasking()) {
+							end_segment_reason.Set(EndSegmentReason::SafeTile);
+						}
+					}
+					end_segment_reason.Set(EndSegmentReason::ChoiceFollows);
+					break;
+				}
 				segment_cost += IsDiagonalTrackdir(cur.td) ? YAPF_TILE_LENGTH : YAPF_TILE_CORNER_LENGTH;
 				segment_cost += YAPF_TILE_LENGTH * follower->tiles_skipped;
 				/* Never compress a floating bridge junction into a cached ground-tile segment. */
@@ -1096,7 +1115,7 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			&& (n.parent->num_signals_passed >= this->sig_look_ahead_costs.size())
 			&& !n.flags_u.flags_s.reverse_pending && n.underground_entrance == INVALID_TILE
 			&& !n.flags_u.flags_s.on_bridge_junction && !n.parent->flags_u.flags_s.on_bridge_junction
-			&& !HasBridgeJunction(n.GetTile())
+			&& !HasBridgeJunction(n.GetTile()) && !HasBridgeSignal(n.GetTile())
 			&& (_unfinished_portals.empty() || GetUndergroundApproach(n.GetTile(), n.GetTrackdir()) == INVALID_TILE);
 	}
 

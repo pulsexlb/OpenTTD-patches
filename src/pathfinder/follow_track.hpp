@@ -17,6 +17,7 @@
 #include "../tunnelbridge.h"
 #include "../tunnelbridge_map.h"
 #include "../bridge_junction.h"
+#include "../bridge_signal.h"
 #include "../depot_map.h"
 #include "../infrastructure_func.h"
 #include "../air_map.h"
@@ -140,7 +141,7 @@ struct CFollowTrackT {
 		this->old_tile = old_tile;
 		this->old_td = old_td;
 		this->err = ErrorCode::None;
-		this->from_bridge_junction = IsRailTT() && on_bridge_junction && HasBridgeJunction(old_tile);
+		this->from_bridge_junction = IsRailTT() && on_bridge_junction && (HasBridgeJunction(old_tile) || HasBridgeSignal(old_tile));
 		this->is_bridge_junction = false;
 		if constexpr (Ttr_type_ == TransportType::Rail) {
 			if (!this->from_bridge_junction && IsTileType(old_tile, TileType::Object) && this->veh != nullptr && this->veh->Primary()->lookahead &&
@@ -151,7 +152,12 @@ struct CFollowTrackT {
 		}
 
 		dbg_assert_tile([&]() {
-			if (this->from_bridge_junction) return (GetBridgeJunctionTrackBits(this->old_tile) & TrackToTrackBits(TrackdirToTrack(this->old_td))) != TRACK_BIT_NONE;
+			if (this->from_bridge_junction) {
+				if (const auto *s = GetBridgeSignalConst(this->old_tile); s != nullptr) {
+					return TrackdirToTrack(this->old_td) == AxisToTrack(s->axis);
+				}
+				return (GetBridgeJunctionTrackBits(this->old_tile) & TrackToTrackBits(TrackdirToTrack(this->old_td))) != TRACK_BIT_NONE;
+			}
 			if (this->IsTram() && GetSingleTramBit(this->old_tile) != DiagDirection::Invalid) return true; // Skip the check for single tram bits
 			const uint sub_mode = (IsRoadTT() && this->veh != nullptr) ? to_underlying(this->IsTram() ? RoadTramType::Tram : RoadTramType::Road) : 0;
 			const TrackdirBits old_tile_valid_dirs = GetTileTrackdirBits(this->old_tile, TT(), sub_mode);
@@ -300,13 +306,24 @@ protected:
 		this->is_bridge_junction = false;
 		this->tiles_skipped = 0;
 
-		/* Floating mid-bridge rail junction exit: either along a bridge segment or laterally to an adjacent junction. */
+		/* Floating mid-bridge rail deck node exit (junction or physical signal). */
 		if (IsRailTT() && this->from_bridge_junction) {
+			if (const auto *s = GetBridgeSignalConst(this->old_tile); s != nullptr) {
+				if (DiagDirToAxis(this->exitdir) == s->axis) {
+					this->is_bridge = true;
+					this->new_tile = GetBridgeRailSegmentEnd(this->old_tile, this->exitdir);
+					this->is_bridge_junction = IsValidTile(this->new_tile) && (HasBridgeJunction(this->new_tile) || HasBridgeSignal(this->new_tile));
+					this->tiles_skipped = IsValidTile(this->new_tile) ? GetTunnelBridgeLength(this->new_tile, this->old_tile) : 0;
+				} else {
+					this->new_tile = INVALID_TILE;
+				}
+				return;
+			}
 			const auto *j = GetBridgeJunctionConst(this->old_tile);
 			if (j != nullptr && DiagDirToAxis(this->exitdir) == j->axis) {
 				this->is_bridge = true;
 				this->new_tile = GetBridgeRailSegmentEnd(this->old_tile, this->exitdir);
-				this->is_bridge_junction = IsValidTile(this->new_tile) && HasBridgeJunction(this->new_tile);
+				this->is_bridge_junction = IsValidTile(this->new_tile) && (HasBridgeJunction(this->new_tile) || HasBridgeSignal(this->new_tile));
 				this->tiles_skipped = IsValidTile(this->new_tile) ? GetTunnelBridgeLength(this->new_tile, this->old_tile) : 0;
 				return;
 			}
@@ -330,7 +347,7 @@ protected:
 				} else { // IsBridge(old_tile)
 					this->is_bridge = true;
 					this->new_tile = IsRailTT() ? GetBridgeRailSegmentEnd(this->old_tile, enterdir) : GetOtherBridgeEnd(this->old_tile);
-					this->is_bridge_junction = IsRailTT() && IsValidTile(this->new_tile) && HasBridgeJunction(this->new_tile);
+					this->is_bridge_junction = IsRailTT() && IsValidTile(this->new_tile) && (HasBridgeJunction(this->new_tile) || HasBridgeSignal(this->new_tile));
 				}
 				this->tiles_skipped = GetTunnelBridgeLength(this->new_tile, this->old_tile);
 				return;
@@ -364,6 +381,10 @@ protected:
 			return this->new_td_bits != TRACKDIR_BIT_NONE;
 		}
 		if (IsRailTT() && this->is_bridge_junction) {
+			if (const auto *s = GetBridgeSignalConst(this->new_tile); s != nullptr) {
+				this->new_td_bits = TrackBitsToTrackdirBits(AxisToTrackBits(s->axis));
+				return (this->new_td_bits != TRACKDIR_BIT_NONE);
+			}
 			this->new_td_bits = TrackBitsToTrackdirBits(GetBridgeJunctionTrackBits(this->new_tile));
 			return (this->new_td_bits != TRACKDIR_BIT_NONE);
 		}

@@ -84,6 +84,97 @@ void SetBridgeSignalSegmentReserved(TileIndex from, DiagDirection dir, bool rese
 	}
 }
 
+bool TryReserveBridgeSignalApproach(TileIndex tile, Trackdir td)
+{
+	auto *s = GetBridgeSignal(tile);
+	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return false;
+	const DiagDirection enter_edge = ReverseDiagDir(TrackdirToExitdir(td));
+	if (HasBit(s->seg_reserved, to_underlying(enter_edge))) return false;
+	SetBridgeSignalSegmentReserved(tile, enter_edge, true);
+	return true;
+}
+
+void UnreserveBridgeSignalApproach(TileIndex tile, Trackdir td)
+{
+	auto *s = GetBridgeSignal(tile);
+	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return;
+	const DiagDirection enter_edge = ReverseDiagDir(TrackdirToExitdir(td));
+	SetBridgeSignalSegmentReserved(tile, enter_edge, false);
+}
+
+bool TryReserveBridgeSignalExit(TileIndex tile, Trackdir td)
+{
+	auto *s = GetBridgeSignal(tile);
+	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return false;
+	const DiagDirection exit_edge = TrackdirToExitdir(td);
+	if (HasBit(s->seg_reserved, to_underlying(exit_edge))) return false;
+	SetBridgeSignalSegmentReserved(tile, exit_edge, true);
+	if (HasBridgeSignalOnTrackdir(tile, td)) {
+		SetBridgeSignalStateByTrackdir(tile, td, SignalState::Green);
+	}
+	return true;
+}
+
+void UnreserveBridgeSignalExit(TileIndex tile, Trackdir td)
+{
+	auto *s = GetBridgeSignal(tile);
+	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return;
+	const DiagDirection exit_edge = TrackdirToExitdir(td);
+	SetBridgeSignalSegmentReserved(tile, exit_edge, false);
+	if (HasBridgeSignalOnTrackdir(tile, td)) {
+		SetBridgeSignalStateByTrackdir(tile, td, SignalState::Red);
+	}
+}
+
+bool TryReserveBridgeSignalProceed(const Train *v, TileIndex sig_tile, Trackdir td)
+{
+	auto *s = GetBridgeSignal(sig_tile);
+	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return false;
+	if (HasBridgeOnewaySignalBlockingTrackdir(sig_tile, td)) return false;
+
+	const DiagDirection exit_dir = TrackdirToExitdir(td);
+	if (HasBit(s->seg_reserved, to_underlying(exit_dir))) return false;
+
+	const TileIndex next_end = GetBridgeRailSegmentEnd(sig_tile, exit_dir);
+	if (!IsValidTile(next_end)) return false;
+	if (!IsBridgeRailSegmentFree(sig_tile, next_end)) return false;
+
+	const DiagDirection rev_dir = ReverseDiagDir(exit_dir);
+	if (IsRailBridgeHeadTile(next_end)) {
+		if (HasAcrossBridgeReservation(next_end)) return false;
+		if (!TryReserveRailBridgeHead(next_end, TrackdirToTrack(td))) return false;
+		SetBridgeSignalSegmentReserved(sig_tile, exit_dir, true);
+		if (HasBridgeSignalOnTrackdir(sig_tile, td)) {
+			SetBridgeSignalStateByTrackdir(sig_tile, td, SignalState::Green);
+		}
+		if (_settings_client.gui.show_track_reservation) {
+			MarkBridgeDirty(GetNorthernBridgeEnd(sig_tile), GetSouthernBridgeEnd(sig_tile), VMDF_NOT_MAP_MODE);
+		}
+		return true;
+	}
+	if (HasBridgeSignal(next_end)) {
+		if (IsBridgeSignalSegmentReserved(next_end, rev_dir) || HasTrainOnBridgeTile(next_end, s->height)) return false;
+		SetBridgeSignalSegmentReserved(sig_tile, exit_dir, true);
+		SetBridgeSignalSegmentReserved(next_end, rev_dir, true);
+		if (HasBridgeSignalOnTrackdir(sig_tile, td)) {
+			SetBridgeSignalStateByTrackdir(sig_tile, td, SignalState::Green);
+		}
+		return true;
+	}
+	if (HasBridgeJunction(next_end)) {
+		if (IsBridgeJunctionSegmentReserved(next_end, rev_dir) || HasTrainOnBridgeTile(next_end, s->height)) return false;
+		const Trackdir j_td = ChooseBridgeJunctionTrackdir(v, next_end, exit_dir);
+		if (j_td == INVALID_TRACKDIR) return false;
+		if (!TryReserveBridgeJunctionTrack(next_end, TrackdirToTrack(j_td))) return false;
+		SetBridgeSignalSegmentReserved(sig_tile, exit_dir, true);
+		if (HasBridgeSignalOnTrackdir(sig_tile, td)) {
+			SetBridgeSignalStateByTrackdir(sig_tile, td, SignalState::Green);
+		}
+		return true;
+	}
+	return false;
+}
+
 bool BridgeHasSignals(TileIndex ramp_n, TileIndex ramp_s)
 {
 	if (_bridge_signals.empty()) return false;

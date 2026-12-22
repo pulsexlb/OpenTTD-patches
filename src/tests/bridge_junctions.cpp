@@ -839,3 +839,94 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "BRSG load validation accepts valid reco
 	bad.tile = TileXY(10, 14); // ramp tile, not bridge middle
 	CHECK(InsertLoadedBridgeSignal(bad) != nullptr);
 }
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Physical bridge deck PBS signal enforces multi-train spacing, red-light stop, and sub-segment release", "[bridge-signal][bridge-junction]")
+{
+	/* Build an X-axis rail bridge from x=10 to x=22 at y=10 with approach & exit rails. */
+	this->BuildRailBridgeX(10, 22, 10);
+	const TileIndex rn = TileXY(10, 10);
+	const TileIndex rs = TileXY(22, 10);
+	const TileIndex approach = TileXY(9, 10);
+	const TileIndex exit_tile = TileXY(23, 10);
+	const TileIndex sig = TileXY(16, 10);
+	MakeRailNormal(approach, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(exit_tile, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	REQUIRE(HasBridgeSignalOnTrackdir(sig, TRACKDIR_X_SW));
+
+	/* Create two single-engine trains on the same bridge. */
+	auto make_train = [&](int x_px, TileIndex tile_idx, TrackBits trk) -> Train * {
+		Train *t = Train::Create();
+		t->SetFrontEngine();
+		t->SetEngine();
+		t->owner = this->company->index;
+		t->railtypes = {RAILTYPE_RAIL};
+		t->compatible_railtypes = {RAILTYPE_RAIL};
+		t->gcache.cached_veh_length = VEHICLE_LENGTH;
+		t->gcache.cached_total_length = VEHICLE_LENGTH;
+		t->cur_speed = 64;
+		t->tile = tile_idx;
+		t->x_pos = x_px;
+		t->y_pos = 10 * TILE_SIZE + TILE_SIZE / 2;
+		t->z_pos = GetBridgePixelHeight(rn);
+		t->direction = Direction::SW;
+		t->track = trk;
+		return t;
+	};
+
+	/* Train 1 already passed sig and occupies the second sub-segment (sig -> rs) at x=19. */
+	Train *t1 = make_train(19 * TILE_SIZE + TILE_SIZE / 2, rn, TRACK_BIT_WORMHOLE);
+	REQUIRE(TryReserveBridgeSignalExit(sig, TRACKDIR_X_SW));
+	SetBridgeSignalStateByTrackdir(sig, TRACKDIR_X_SW, SignalState::Red);
+	REQUIRE(TryReserveRailTrack(rs, TRACK_X));
+
+	/* Train 2 approaches sig on the first sub-segment (rn -> sig) at x=14. */
+	Train *t2 = make_train(14 * TILE_SIZE + TILE_SIZE / 2, rn, TRACK_BIT_WORMHOLE);
+	REQUIRE(TryReserveRailTrack(rn, TRACK_X));
+	REQUIRE(TryReserveBridgeSignalApproach(sig, TRACKDIR_X_SW));
+
+	/* Verify IsSafeWaitingPosition & FollowReservation stop at sig when exit is not ours. */
+	CHECK(IsSafeWaitingPosition(t2, sig, TRACKDIR_X_SW, true));
+	CHECK_FALSE(TryReserveBridgeSignalProceed(t2, sig, TRACKDIR_X_SW));
+
+	/* Step Train 2 forward: it must stop right before sig (x=15) and never enter sig (x=16) while Train 1 holds sig->rs! */
+	for (int step = 0; step < 60; ++step) {
+		TrainController(t2, nullptr, false);
+	}
+	CHECK(TileX(TileVirtXY(t2->x_pos, t2->y_pos)) == 15);
+	CHECK(t2->cur_speed == 0);
+	CHECK(t2->wait_counter > 0);
+
+	/* Now clear Train 1 off the bridge and release sig->rs. */
+	t1->vehstatus.Set(VehState::Hidden);
+	REQUIRE(TryClearUnsignalledRailTunnelBridgeReservation(rs, t1));
+	CHECK_FALSE(HasAcrossBridgeReservation(rs));
+	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+
+	/* Train 2 can now proceed past sig, release rn & sig approach behind its tail, and exit onto exit_tile! */
+	t2->cur_speed = 64;
+	bool passed_sig = false;
+	bool exited_bridge = false;
+	for (int step = 0; step < 220; ++step) {
+		TrainController(t2, nullptr, false);
+		const TileIndex cur = TileVirtXY(t2->x_pos, t2->y_pos);
+		if (TileX(cur) >= 17) {
+			passed_sig = true;
+			/* Tail has left sig: incoming sub-segment rn->sig must already be released! */
+			CHECK_FALSE(HasAcrossBridgeReservation(rn));
+			CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+		}
+		if (t2->tile == exit_tile && t2->track == TRACK_BIT_X) {
+			exited_bridge = true;
+			break;
+		}
+	}
+	CHECK(passed_sig);
+	CHECK(exited_bridge);
+	/* All bridge & signal reservations cleared cleanly after Train 2 exits. */
+	CHECK_FALSE(HasAcrossBridgeReservation(rn));
+	CHECK_FALSE(HasAcrossBridgeReservation(rs));
+	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+}

@@ -104,7 +104,14 @@ private:
 
 	bool FindSafePositionProc(TileIndex tile, Trackdir td)
 	{
-		if (this->res_on_bridge_junction) return true;
+		if (this->res_on_bridge_junction) {
+			if (HasBridgeSignalOnTrackdir(tile, td)) {
+				this->res_dest_tile = tile;
+				this->res_dest_td = td;
+				return false;
+			}
+			return true;
+		}
 		if (IsSafeWaitingPosition(Yapf().GetVehicle(), tile, td, true, !TrackFollower::Allow90degTurns())) {
 			this->res_dest_tile = tile;
 			this->res_dest_td = td;
@@ -270,6 +277,23 @@ private:
 	{
 		const Train *v = Yapf().GetVehicle();
 		if (this->res_on_bridge_junction) {
+			if (HasBridgeSignal(tile)) {
+				if (!TryReserveBridgeSignalApproach(tile, td)) {
+					this->res_fail_tile = tile;
+					this->res_fail_td = td;
+					return false;
+				}
+				if (tile == this->res_dest_tile && td == this->res_dest_td) {
+					return false;
+				}
+				if (!TryReserveBridgeSignalExit(tile, td)) {
+					UnreserveBridgeSignalApproach(tile, td);
+					this->res_fail_tile = tile;
+					this->res_fail_td = td;
+					return false;
+				}
+				return true;
+			}
 			if (!TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td))) {
 				this->res_fail_tile = tile;
 				this->res_fail_td = td;
@@ -315,6 +339,15 @@ private:
 	bool UnreserveSingleTrack(TileIndex tile, Trackdir td)
 	{
 		if (this->res_on_bridge_junction) {
+			if (HasBridgeSignal(tile)) {
+				if (tile != this->res_fail_tile || td != this->res_fail_td) {
+					UnreserveBridgeSignalApproach(tile, td);
+					if (tile != this->res_dest_tile || td != this->res_dest_td) {
+						UnreserveBridgeSignalExit(tile, td);
+					}
+				}
+				return (tile != this->res_dest_tile || td != this->res_dest_td) && (tile != this->res_fail_tile || td != this->res_fail_td);
+			}
 			if (tile != this->res_fail_tile || td != this->res_fail_td) {
 				UnreserveBridgeJunctionTrack(tile, TrackdirToTrack(td));
 			}

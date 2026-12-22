@@ -70,6 +70,14 @@ void SetBridgeSignalStateByTrackdir(TileIndex tile, Trackdir td, SignalState sta
 bool IsBridgeSignalSegmentReserved(TileIndex from, DiagDirection dir);
 void SetBridgeSignalSegmentReserved(TileIndex from, DiagDirection dir, bool reserved);
 
+/** Reserve/unreserve the approach or exit side of a physical bridge deck PBS signal. */
+bool TryReserveBridgeSignalApproach(TileIndex tile, Trackdir td);
+void UnreserveBridgeSignalApproach(TileIndex tile, Trackdir td);
+bool TryReserveBridgeSignalExit(TileIndex tile, Trackdir td);
+void UnreserveBridgeSignalExit(TileIndex tile, Trackdir td);
+/** Try to reserve the onward bridge sub-segment past a red bridge deck signal for a waiting train. */
+bool TryReserveBridgeSignalProceed(const struct Train *v, TileIndex sig_tile, Trackdir td);
+
 /** True if any physical bridge deck signal exists strictly between `ramp_n` and `ramp_s`. */
 bool BridgeHasSignals(TileIndex ramp_n, TileIndex ramp_s);
 /** Clear all bridge deck signals on the span between `ramp_n` and `ramp_s` (updating infrastructure counts). */
