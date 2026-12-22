@@ -46,8 +46,20 @@ struct Refused { const char *reason; };
 
 static bool Waiting(const Train *v)
 {
-	return v->IsPrimaryVehicle() && !v->vehstatus.Test(VehState::Stopped) && !v->vehstatus.Test(VehState::Crashed) &&
-			v->cur_speed == 0 && v->flags.Test(VehicleRailFlag::Stuck) && v->force_proceed == TFP_NONE && !v->IsInDepot();
+	if (!v->IsPrimaryVehicle() || v->vehstatus.Test(VehState::Stopped) || v->vehstatus.Test(VehState::Crashed) ||
+			v->cur_speed != 0 || v->force_proceed != TFP_NONE || v->IsInDepot()) return false;
+	if (v->flags.Test(VehicleRailFlag::Stuck)) return true;
+
+	/* Realistic braking can hold a train at its tunnel reservation limit
+	 * without setting Stuck. Find and Advance still require the full cycle. */
+	if (!v->lookahead || v->current_order.IsAnyLoadingType() || v->flags.Test(VehicleRailFlag::WaitingRestriction)) return false;
+	const auto &la = *v->lookahead;
+	if (la.current_position < la.reservation_end_position || !IsValidTile(la.reservation_end_tile) ||
+			!IsRailTunnelTile(la.reservation_end_tile)) return false;
+	const Train *head = v->GetMovingFront();
+	if (head->track == TRACK_BIT_WORMHOLE) return head->tile == la.reservation_end_tile;
+	const auto dir = GetTunnelBridgeDirection(la.reservation_end_tile);
+	return head->GetMovingDirection() == DiagDirToDir(dir) && TileAddByDiagDir(head->tile, dir) == la.reservation_end_tile;
 }
 
 static bool Contains(const Train *v, TileIndex t, bool tunnel)
