@@ -2453,12 +2453,30 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 			ReserveBuriedExitAhead(train, &claim.route[end - route.size()], &claim.route[end - 1], true, distance);
 			train->lookahead = std::move(approach);
 		}
-		if (claim.end < end || (needs_outlet && !claim.HasJoinedExit(route.back().tile))) {
+		/* At the mouth the ordinary entry command can already book a clear
+		 * crossing independently of its outlet. Use that same owned block
+		 * for braking on approach, without granting any surface authority.
+		 * Keep short or controlled crossings atomic. */
+		const bool pending_exit = needs_outlet && !claim.HasJoinedExit(route.back().tile);
+		const auto can_wait_inside = [&]() {
+			if (!train->lookahead || HasReservationBrakingRoom(train, ReservationRetryMargin(train)) ||
+					!LookAheadJoinsBuriedEntry(*train->lookahead, route.front())) return false;
+			int length = 0;
+			int lowest_z = train->GetMovingFront()->z_pos;
+			for (const auto &piece : route) {
+				if (BuriedSignalStyle(piece) || BuriedProgramFacing(piece) != nullptr) return false;
+				if (!IsBuriedPortal(piece)) length += BuriedTrackLength(piece);
+				lowest_z = std::min(lowest_z, std::min(piece.entry_level, piece.exit_level) * int(TILE_HEIGHT));
+			}
+			return length >= train->gcache.cached_total_length &&
+					length >= BuriedReservationRetryDistance(train, train->GetMovingFront()->z_pos, lowest_z);
+		};
+		if (claim.end < end || (pending_exit && !can_wait_inside())) {
 			if (owned == _underground_reservations.Claims().end()) _underground_reservations.ReleaseThrough(train->index, route.size());
 			else _underground_reservations.RollbackFollowingPortal(train->index, route.size());
 			return false;
 		}
-		if (needs_outlet) FillTrainReservationLookAhead(train);
+		if (needs_outlet && !pending_exit) FillTrainReservationLookAhead(train);
 	}
 	if (reserved) {
 		AnnounceBuriedPortalReservation(train, route.front());
