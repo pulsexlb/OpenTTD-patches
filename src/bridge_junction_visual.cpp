@@ -11,6 +11,7 @@
 #include "bridge.h"
 #include "bridge_junction.h"
 #include "bridge_map.h"
+#include "bridge_signal.h"
 #include "clear_map.h"
 #include "command_func.h"
 #include "company_base.h"
@@ -273,7 +274,6 @@ bool RunBridgeJunctionVisualTest(std::string_view out_dir_sv, std::string &error
 	/* Verify partial-bridge reservation darkening: reserve rn1 -> j1n (TRACK_RIGHT) -> j1s (TRACK_LEFT) -> rs2. */
 	SetRailBridgeDeckBuildMode(false);
 	ResetObjectToPlace();
-	const TileIndex rs1 = GetOtherBridgeEnd(rn1);
 	const TileIndex rs2 = GetOtherBridgeEnd(rn2);
 	TryReserveRailTrack(rn1, TRACK_X);
 	TryReserveBridgeJunctionTrack(j1n, TRACK_RIGHT);
@@ -285,6 +285,23 @@ bool RunBridgeJunctionVisualTest(std::string_view out_dir_sv, std::string &error
 	}
 	UnreserveRailTrack(rn1, TRACK_X);
 	UnreserveRailTrack(rs2, TRACK_X);
+	UnreserveBridgeJunctionTrack(j1n, TRACK_RIGHT);
+	UnreserveBridgeJunctionTrack(j1s, TRACK_LEFT);
+
+	/* Place physical PBS signals along bridge 1 & bridge 2 (skipping junctions) and capture rendered sprites. */
+	const TileIndex sig_start = rn1 + TileOffsByAxis(Axis::X);
+	const TileIndex sig_end = GetOtherBridgeEnd(rn1) - TileOffsByAxis(Axis::X);
+	const TileIndex sig_b2 = rn2 + TileOffsByAxis(Axis::X) * 2;
+	Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, sig_start, sig_end, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, uint8_t{2});
+	Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_b2, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false);
+	SetBridgeSignalStateByTrackdir(sig_start, TRACKDIR_X_SW, SignalState::Green);
+	if (!RenderAndSave(out_dir / "05c_bridge_signals.png")) {
+		error = "Failed to save 05c_bridge_signals.png";
+		return false;
+	}
+	ClearBridgeSignals();
+	TryReserveBridgeJunctionTrack(j1n, TRACK_RIGHT);
+	TryReserveBridgeJunctionTrack(j1s, TRACK_LEFT);
 	/* Keep j1n & j1s reserved for the TrainController crossover motion frames below. */
 	Train *v = Train::Create();
 	v->SetFrontEngine();

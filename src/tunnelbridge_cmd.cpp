@@ -4570,6 +4570,35 @@ static void GetBridgeSignalXY(TileIndex tile, DiagDirection bridge_direction, bo
 	y = TileY(tile) * TILE_SIZE + SignalPositions[side][position].y;
 }
 
+static void DrawPhysicalBridgeDeckSignal(const TileInfo *ti, const BridgeSignal &s, TileIndex rampnorth, int bridge_z)
+{
+	const RailTypeInfo *rti = GetRailTypeInfo(GetRailType(rampnorth));
+	const DiagDirection south = AxisToDiagDir(s.axis);
+	const DiagDirection north = ReverseDiagDir(south);
+	const bool transparent = IsTransparencySet(TransparencyOption::Bridges);
+
+	for (DiagDirection dir : {south, north}) {
+		const Trackdir td = DiagDirToDiagTrackdir(dir);
+		if (!HasBridgeSignalOnTrackdir(ti->tile, td)) continue;
+		const bool is_green = GetBridgeSignalStateByTrackdir(ti->tile, td) == SignalState::Green;
+
+		uint position, sx, sy;
+		GetBridgeSignalXY(ti->tile, dir, HasBit(_signal_style_masks.signal_opposite_side, s.style), position, sx, sy);
+
+		CustomSignalSpriteContext ctx = { CSSC_BRIDGE_MIDDLE };
+		const uint8_t aspect = is_green ? 1 : 0;
+		const CustomSignalSpriteResult result = GetCustomSignalSprite(rti, ti->tile, s.type, s.variant, aspect, ctx, s.style, nullptr, bridge_z);
+		PalSpriteID sprite = result.sprite;
+		if (sprite.sprite != 0) {
+			sprite.sprite += position;
+		} else {
+			sprite = { SPR_SIGNALS_BASE + ((to_underlying(s.type) - 1) * 16 + to_underlying(s.variant) * 64 + (position << 1) + is_green) + (IsSignalSpritePBS(s.type) ? 64 : 0), PAL_NONE };
+			if (_settings_client.gui.show_all_signal_default == SSDM_ON) sprite.sprite += SPR_DUP_SIGNALS_BASE - SPR_SIGNALS_BASE;
+		}
+		AddSortableSpriteToDraw(sprite.sprite, sprite.pal, sx, sy, bridge_z, {{0, 0, BB_Z_SEPARATOR}, {1, 1, TILE_HEIGHT}, {0, 0, -BB_Z_SEPARATOR}}, transparent);
+	}
+}
+
 /* Draws a signal on tunnel / bridge entrance tile. */
 static void DrawBridgeSignalOnMiddlePart(const TileInfo *ti, TileIndex bridge_start_tile, TileIndex bridge_end_tile, uint z)
 {
@@ -5358,6 +5387,10 @@ void DrawBridgeMiddle(const TileInfo *ti)
 		}
 
 		EndSpriteCombine();
+
+		if (const BridgeSignal *sig = GetBridgeSignalConst(ti->tile); sig != nullptr && !IsInvisibilitySet(TransparencyOption::Bridges)) {
+			DrawPhysicalBridgeDeckSignal(ti, *sig, rampnorth, bridge_z);
+		}
 
 		if (IsRailBridgeDeckBuildMode() && !IsInvisibilitySet(TransparencyOption::Bridges) &&
 				GetRailBridgeDeckEditHeight() == static_cast<int>(GetBridgeHeight(rampnorth)) &&

@@ -1123,6 +1123,20 @@ BridgeDeckHit GetBridgeDeckPointBelowCursor(TransportType transport_type, bool a
 	return {};
 }
 
+Point GetPointAtHeightBelowCursor(int height)
+{
+	if (height < 0) return {-1, -1};
+	Window *window = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
+	if (window == nullptr) return {-1, -1};
+	const Viewport *vp = IsPtInWindowViewport(window, _cursor.pos.x, _cursor.pos.y);
+	if (vp == nullptr || vp->zoom >= ZoomLevel::DrawMap) return {-1, -1};
+	const int sx = ScaleByZoom(_cursor.pos.x - vp->left, vp->zoom) + vp->virtual_left;
+	const int sy = ScaleByZoom(_cursor.pos.y - vp->top, vp->zoom) + vp->virtual_top;
+	const auto p = InverseRemapCoords(sx, sy + height * int(TILE_HEIGHT * ZOOM_BASE));
+	if (!IsInsideMM(p.x, 0, Map::MaxX() * TILE_SIZE) || !IsInsideMM(p.y, 0, Map::MaxY() * TILE_SIZE)) return {-1, -1};
+	return p;
+}
+
 BridgeDeckHit GetBridgeDeckPointAtHeightBelowCursor(TransportType transport_type, int height)
 {
 	if (height <= 0 || _underground_rail_view || IsInvisibilitySet(TransparencyOption::Bridges)) return {};
@@ -2035,8 +2049,21 @@ static void DrawTileSelection(const TileInfo *ti)
 					if (_thd.bridge_selection == INVALID_TILE) {
 						DrawTileSelectionRect(ti, _thd.square_palette);
 					} else if (IsBridgeAbove(ti->tile) && GetNorthernBridgeEnd(ti->tile) == _thd.bridge_selection) {
-						AddSortableSpriteToDraw(SPR_SELECT_TILE, _thd.square_palette, ti->x, ti->y,
-								GetBridgePixelHeight(_thd.bridge_selection) + 1, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
+						PaletteID pal = _thd.square_palette;
+						if (IsRailBridgeDeckBuildMode() && IsRailBridgeDeckSignalToolActive()) {
+							const TileIndex ramp_n = _thd.bridge_selection;
+							const TileIndex ramp_s = GetSouthernBridgeEnd(ti->tile);
+							const bool invalid = (pal == PALETTE_SEL_TILE_RED) ||
+									!IsRailBridgeDeckSelectedSignalValid() ||
+									HasBridgeJunction(ti->tile) ||
+									GetBridgePlatform(ti->tile) != nullptr ||
+									GetBridgeWaypoint(ti->tile) != nullptr ||
+									IsTunnelBridgeWithSignalSimulation(ramp_n) ||
+									IsTunnelBridgeWithSignalSimulation(ramp_s);
+							pal = invalid ? PALETTE_SEL_TILE_RED : PALETTE_SEL_TILE_BLUE;
+						}
+						AddSortableSpriteToDraw(SPR_SELECT_TILE, pal, ti->x, ti->y,
+								GetBridgePixelHeight(_thd.bridge_selection) + 7, {{0, 0, 44}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, -44}});
 					}
 				} else if (_thd.outersize.x > 0 && (tht == TileHighlightType::None || tht == TileHighlightType::Red) &&
 						/* Check if it's inside the outer area? */
@@ -2084,7 +2111,29 @@ static void DrawTileSelection(const TileInfo *ti)
 			HighLightStyle type = GetPartOfAutoLine(ti->x, ti->y, _thd.selstart, _thd.selend, _thd.drawstyle & HT_DIR_MASK);
 			if (type < HT_DIR_END) {
 				if (_thd.bridge_selection != INVALID_TILE && IsRailBridgeHeadTile(_thd.bridge_selection)) {
-					DrawAutorailSelection(ti, type, -1, GetBridgePixelHeight(_thd.bridge_selection));
+					if (IsRailBridgeDeckBuildMode() && IsRailBridgeDeckSignalToolActive()) {
+						const int target_h = GetRailBridgeDeckEditHeight();
+						if (IsBridgeAbove(ti->tile) && static_cast<int>(GetBridgeHeight(GetNorthernBridgeEnd(ti->tile))) == target_h) {
+							const TileIndex ramp_n = GetNorthernBridgeEnd(ti->tile);
+							const TileIndex ramp_s = GetSouthernBridgeEnd(ti->tile);
+							const bool invalid = (_thd.square_palette == PALETTE_SEL_TILE_RED) ||
+									!IsRailBridgeDeckSelectedSignalValid() ||
+									HasBridgeJunction(ti->tile) ||
+									GetBridgePlatform(ti->tile) != nullptr ||
+									GetBridgeWaypoint(ti->tile) != nullptr ||
+									IsTunnelBridgeWithSignalSimulation(ramp_n) ||
+									IsTunnelBridgeWithSignalSimulation(ramp_s);
+							AddSortableSpriteToDraw(SPR_SELECT_TILE, invalid ? PALETTE_SEL_TILE_RED : PALETTE_SEL_TILE_BLUE,
+									ti->x, ti->y, GetBridgePixelHeight(ramp_n) + 7, {{0, 0, 44}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, -44}});
+						}
+					} else {
+						const int target_h = GetRailBridgeDeckEditHeight();
+						if (IsBridgeAbove(ti->tile) && (target_h < 0 || static_cast<int>(GetBridgeHeight(GetNorthernBridgeEnd(ti->tile))) == target_h)) {
+							DrawAutorailSelection(ti, type, -1, GetBridgePixelHeight(GetNorthernBridgeEnd(ti->tile)));
+						} else {
+							DrawAutorailSelection(ti, type, PALETTE_SEL_TILE_RED, GetBridgePixelHeight(_thd.bridge_selection));
+						}
+					}
 				} else {
 					const bool removing_platforms = _thd.select_proc == DDSP_DIAGONAL_STATION && _thd.square_palette == PALETTE_SEL_TILE_RED;
 					if (removing_platforms && !HasBit(GetRailStationPlatformBits(ti->tile), static_cast<Track>(type))) {
@@ -6503,7 +6552,23 @@ void UpdateTileSelection()
 	} else if ((_thd.place_mode & HT_DRAG_MASK) != HT_NONE) {
 		Point pt = GetTileBelowCursor();
 		bool deck_ramp_pick = false;
-		if (_thd.prefer_bridge_deck && (_thd.place_mode & HT_DRAG_MASK) == HT_RECT) {
+		if (_thd.prefer_bridge_deck && IsRailBridgeDeckBuildMode() && (_thd.place_mode & HT_DRAG_MASK) == HT_RECT && IsRailBridgeDeckSignalToolActive()) {
+			const TileIndex ground_tile = (pt.x >= 0 && pt.y >= 0) ? TileVirtXY(pt.x, pt.y) : INVALID_TILE;
+			if (IsValidTile(ground_tile) && IsRailBridgeHeadTile(ground_tile)) {
+				deck_ramp_pick = true;
+				pt = {int(TileX(ground_tile) * TILE_SIZE), int(TileY(ground_tile) * TILE_SIZE)};
+			} else if (const int target_h = GetRailBridgeDeckEditHeight(); target_h >= 0) {
+				const BridgeDeckHit hit = GetBridgeDeckPointAtHeightBelowCursor(TransportType::Rail, target_h);
+				if (hit.tile != INVALID_TILE) {
+					new_bridge = GetNorthernBridgeEnd(hit.tile);
+					pt = {int(TileX(hit.tile) * TILE_SIZE), int(TileY(hit.tile) * TILE_SIZE)};
+				} else {
+					pt = {-1, -1};
+				}
+			} else {
+				pt = {-1, -1};
+			}
+		} else if (_thd.prefer_bridge_deck && (_thd.place_mode & HT_DRAG_MASK) == HT_RECT) {
 			/* Road stop tools must still find a surface bridge deck while the
 			 * underground layer is shown; rail keeps the old slice behaviour. */
 			const TileIndex tile = GetBridgeDeckBelowCursor(_thd.bridge_deck_type, _thd.bridge_deck_type == TransportType::Road);

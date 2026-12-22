@@ -38,6 +38,7 @@
 #include "dropdown_func.h"
 #include "tunnelbridge.h"
 #include "tunnelbridge_cmd.h"
+#include "bridge_signal.h"
 #include "tilehighlight_func.h"
 #include "core/geometry_func.hpp"
 #include "hotkeys.h"
@@ -140,6 +141,20 @@ bool IsRailBridgeDeckFlashPhase()
 	return _bridge_deck_flash_ticks > 0 && ((_bridge_deck_flash_ticks / 6) % 2) == 1;
 }
 
+bool IsRailBridgeDeckSignalToolActive()
+{
+	const Window *tb = FindWindowById(WindowClass::BuildToolbar, TransportType::Rail);
+	return tb != nullptr && tb->IsWidgetLowered(WID_RAT_BUILD_SIGNALS);
+}
+
+bool IsRailBridgeDeckSelectedSignalValid()
+{
+	if (_remove_button_clicked) return true;
+	const bool picker = FindWindowById(WindowClass::BuildSignal, 0) != nullptr;
+	const SignalType sigtype = picker ? _cur_signal_type : SignalType::Path;
+	return IsBridgeDeckSignalTypeAllowed(sigtype);
+}
+
 void SetRailBridgeDeckEditHeight(int height)
 {
 	_bridge_deck_edit_height = height;
@@ -171,9 +186,14 @@ void SetRailBridgeDeckBuildMode(bool enabled)
 	UpdateTileSelection();
 }
 
-static bool IsRailDeckToolWidget(WidgetID widget)
+static bool IsRailDeckTrackWidget(WidgetID widget)
 {
 	return widget >= WID_RAT_BUILD_NS && widget <= WID_RAT_AUTORAIL;
+}
+
+static bool IsRailDeckToolWidget(WidgetID widget)
+{
+	return IsRailDeckTrackWidget(widget) || widget == WID_RAT_BUILD_SIGNALS;
 }
 
 static Track GetBridgeDeckTrackFromHit(const BridgeDeckHit &hit)
@@ -811,7 +831,16 @@ static void HandleAutodirPlacement()
 		}
 	} else if (_build_rail_on_bridge_deck) {
 		/* Explicit bridge-deck mode never falls back to ground rail underneath. */
-		PlaceRailOnBridgeDeck();
+		if (_bridge_deck_edit_height < 0) return;
+		if (_thd.drawstyle & HT_RAIL) start_tile = end_tile;
+		if (start_tile == end_tile) {
+			PlaceRailOnBridgeDeck();
+		} else {
+			Command<Commands::BridgeJunctionTrackDrag>::Post(
+					_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_RAILROAD_TRACK : STR_ERROR_CAN_T_BUILD_RAILROAD_TRACK,
+					CommandCallback::PlaySound_CONSTRUCTION_RAIL,
+					start_tile, end_tile, _cur_railtype, track, _remove_button_clicked);
+		}
 		return;
 	}
 	RailTrackCommandContainer cmd = (_thd.drawstyle & HT_RAIL) ?
@@ -841,6 +870,33 @@ static void HandleAutodirPlacement()
  */
 static void HandleAutoSignalPlacement()
 {
+	if (!_underground_rail_view && _build_rail_on_bridge_deck) {
+		if (_bridge_deck_edit_height < 0) return;
+		const TileIndex start = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
+		const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
+		const bool picker = FindWindowById(WindowClass::BuildSignal, 0) != nullptr;
+		const SignalType sigtype = picker ? _cur_signal_type : SignalType::Path;
+		const SignalVariant sigvar = picker ? _cur_signal_variant : SignalVariant::Electric;
+		const uint8_t sigstyle = picker ? _cur_signal_style : 0;
+		const bool convert = picker && _convert_signal_button;
+		if (!_remove_button_clicked && !IsBridgeDeckSignalTypeAllowed(sigtype)) {
+			ShowErrorMessage(GetEncodedString(STR_ERROR_UNSUITABLE_SIGNAL_TYPE), {}, WarningLevel::Error);
+			return;
+		}
+		if (start == end) {
+			Command<Commands::BridgeSignal>::Post(
+					_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_SIGNALS_FROM : STR_ERROR_CAN_T_BUILD_SIGNALS_HERE,
+					CommandCallback::PlaySound_CONSTRUCTION_RAIL,
+					start, sigtype, sigvar, sigstyle, _remove_button_clicked, convert);
+		} else {
+			Command<Commands::BridgeSignalDrag>::Post(
+					_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_SIGNALS_FROM : STR_ERROR_CAN_T_BUILD_SIGNALS_HERE,
+					CommandCallback::PlaySound_CONSTRUCTION_RAIL,
+					start, end, sigtype, sigvar, sigstyle, _remove_button_clicked, _settings_client.gui.drag_signals_density);
+		}
+		return;
+	}
+
 	Track track = (Track)GB(_thd.drawstyle, 0, 3); // 0..5
 
 	const TileIndex selection = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
@@ -1319,7 +1375,31 @@ struct BuildRailToolbarWindow : Window {
 				SetRailBridgeDeckEditHeight(GetBridgeHeight(tile));
 				return;
 			}
-			PlaceRailOnBridgeDeck();
+			if (_bridge_deck_edit_height < 0) return;
+			const BridgeDeckHit hit = GetBridgeDeckPointAtHeightBelowCursor(TransportType::Rail, _bridge_deck_edit_height);
+			if (hit.tile == INVALID_TILE || !IsBridgeAbove(hit.tile)) return;
+			if (this->last_user_action == WID_RAT_BUILD_SIGNALS) {
+				VpStartPlaceSizing(hit.tile, VPM_SIGNALDIRS, DDSP_BUILD_SIGNALS);
+				return;
+			}
+			switch (this->last_user_action) {
+				case WID_RAT_BUILD_NS:
+					VpStartPlaceSizing(hit.tile, VPM_FIX_VERTICAL | VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					break;
+				case WID_RAT_BUILD_X:
+					VpStartPlaceSizing(hit.tile, VPM_FIX_Y | VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					break;
+				case WID_RAT_BUILD_EW:
+					VpStartPlaceSizing(hit.tile, VPM_FIX_HORIZONTAL | VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					break;
+				case WID_RAT_BUILD_Y:
+					VpStartPlaceSizing(hit.tile, VPM_FIX_X | VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					break;
+				case WID_RAT_AUTORAIL:
+				default:
+					VpStartPlaceSizing(hit.tile, VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					break;
+			}
 			return;
 		}
 		switch (this->last_user_action) {
@@ -1403,6 +1483,14 @@ struct BuildRailToolbarWindow : Window {
 
 	void OnPlaceDrag(ViewportPlaceMethod select_method, [[maybe_unused]] ViewportDragDropSelectionProcess select_proc, [[maybe_unused]] Point pt) override
 	{
+		if (!_underground_rail_view && _build_rail_on_bridge_deck && _bridge_deck_edit_height >= 0 &&
+				(select_proc == DDSP_PLACE_RAIL || select_proc == DDSP_BUILD_SIGNALS)) {
+			const Point deck_pt = GetPointAtHeightBelowCursor(_bridge_deck_edit_height);
+			if (deck_pt.x != -1) {
+				VpSelectTilesWithMethod(deck_pt.x, deck_pt.y, select_method);
+			}
+			return;
+		}
 		/* no dragging if you have pressed the convert button */
 		if (FindWindowById(WindowClass::BuildSignal, 0) != nullptr && _convert_signal_button && this->IsWidgetLowered(WID_RAT_BUILD_SIGNALS)) return;
 
