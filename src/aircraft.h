@@ -305,7 +305,8 @@ struct Aircraft final : public SpecializedVehicle<Aircraft, VehicleType::Aircraf
 	uint8_t turn_counter;             ///< Ticks between each turn to prevent > 45 degree turns.
 	uint8_t flags = 0;                ///< Aircraft flags. @see AirVehicleFlags
 
-	AircraftCache acache;
+	/* VENC also serializes shadows and rotors, which never compute a flight range. */
+	AircraftCache acache{};
 
 	/** We don't want GCC to zero our struct! It already is zeroed and has an index! */
 	Aircraft(VehicleID index) : SpecializedVehicleBase(index) {}
