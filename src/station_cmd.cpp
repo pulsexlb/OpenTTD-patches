@@ -18,6 +18,7 @@
 #include "core/checksum_func.hpp"
 #include "bridge_map.h"
 #include "bridge_junction.h"
+#include "bridge_signal.h"
 #include "viewport_func.h"
 #include "viewport_kdtree.h"
 #include "command_func.h"
@@ -2899,6 +2900,7 @@ static CommandCost BuildOrRemoveBridgeWaypoint(DoCommandFlags flags, TileIndex r
 		} else {
 			if (GetBridgePlatform(part) != nullptr) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
 			if (HasBridgeJunction(part)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+			if (HasBridgeSignal(part)) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
 			if (wp == nullptr) {
 				++changed;
 				continue;
@@ -3057,6 +3059,7 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 		for (TileIndex part : area) {
 			if (GetBridgeWaypoint(part) != nullptr) return CMD_ERROR;
 			if (HasBridgeJunction(part)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+			if (HasBridgeSignal(part)) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
 			const Station *platform = GetBridgePlatform(part);
 			if (platform == nullptr) {
 				++added;

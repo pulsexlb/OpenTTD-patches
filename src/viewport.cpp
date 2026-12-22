@@ -106,6 +106,7 @@
 #include "town_kdtree.h"
 #include "viewport_sprite_sorter.h"
 #include "bridge_junction.h"
+#include "bridge_signal.h"
 #include "bridge_map.h"
 #include "company_base.h"
 #include "command_func.h"
@@ -1725,6 +1726,7 @@ static PaletteID GetRailBridgeDeckHoverPalette(TileIndex tile, Track track)
 	const TileIndex ramp_s = GetSouthernBridgeEnd(tile);
 	if (GetTunnelBridgeTransportType(ramp_n) != TransportType::Rail) return PALETTE_SEL_TILE_RED;
 	if (GetBridgePlatform(tile) != nullptr || GetBridgeWaypoint(tile) != nullptr) return PALETTE_SEL_TILE_RED;
+	if (HasBridgeSignal(tile)) return PALETTE_SEL_TILE_RED;
 	if (IsTunnelBridgeWithSignalSimulation(ramp_n) || IsTunnelBridgeWithSignalSimulation(ramp_s)) return PALETTE_SEL_TILE_RED;
 	const BridgeJunction *j = GetBridgeJunctionConst(tile);
 	if (j != nullptr ? HasTrack(j->tracks, track) : track == AxisToTrack(GetBridgeAxis(tile))) return PALETTE_SEL_TILE_RED;

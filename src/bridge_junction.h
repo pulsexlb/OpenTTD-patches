@@ -116,5 +116,7 @@ BridgeJunctionCatenaryLayout ComputeBridgeJunctionCatenaryLayout(const BridgeJun
 
 /** Build or remove a switch/crossover track on a rail bridge middle tile. */
 CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailType railtype, Track track, bool remove);
+/** Build or remove continuous deck tracks across parallel rail bridges at the same elevation. */
+CommandCost CmdBridgeJunctionTrackDrag(DoCommandFlags flags, TileIndex start_tile, TileIndex end_tile, RailType railtype, Track track, bool remove);
 
 #endif /* BRIDGE_JUNCTION_H */

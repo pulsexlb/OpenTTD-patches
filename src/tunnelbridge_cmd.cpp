@@ -28,6 +28,7 @@
 #include "tunnelbridge_map.h"
 #include "tunnelbridge_cmd.h"
 #include "bridge_junction.h"
+#include "bridge_signal.h"
 #include "bridge_signal_map.h"
 #include "tunnel_base.h"
 #include "strings_func.h"
@@ -3919,7 +3920,11 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 	ret = TunnelBridgeIsFree(tile, endtile);
 	if (ret.Failed()) return ret;
 	if (GetTunnelBridgeTransportType(tile) == TransportType::Rail) {
-		ret = EnsureBridgeJunctionsFreeForDemolish(std::min(tile, endtile), std::max(tile, endtile));
+		const TileIndex rn = std::min(tile, endtile);
+		const TileIndex rs = std::max(tile, endtile);
+		ret = EnsureBridgeJunctionsFreeForDemolish(rn, rs);
+		if (ret.Failed()) return ret;
+		ret = EnsureBridgeSignalsFreeForDemolish(rn, rs);
 		if (ret.Failed()) return ret;
 	}
 
@@ -4015,7 +4020,10 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 
 		/* Update company infrastructure counts. */
 		if (rail) {
-			ClearBridgeJunctionsOnSpan(std::min(tile, endtile), std::max(tile, endtile));
+			const TileIndex rn = std::min(tile, endtile);
+			const TileIndex rs = std::max(tile, endtile);
+			ClearBridgeJunctionsOnSpan(rn, rs);
+			ClearBridgeSignalsOnSpan(rn, rs);
 			SubtractRailTunnelBridgeInfrastructure(tile, endtile);
 			if (IsTunnelBridgeWithSignalSimulation(tile)) {
 				TraceRestrictNotifySignalRemoval(tile, FindFirstTrack(GetAcrossTunnelBridgeTrackBits(tile)));

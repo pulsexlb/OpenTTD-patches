@@ -101,6 +101,8 @@ add_files(
     bridge_gui.cpp
     bridge_junction.cpp
     bridge_junction.h
+    bridge_signal.cpp
+    bridge_signal.h
     bridge_junction_visual.cpp
     bridge_junction_visual.h
     bridge_map.cpp

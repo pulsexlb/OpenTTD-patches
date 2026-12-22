@@ -805,6 +805,9 @@ enum class Commands : uint16_t {
 	BridgePlatform,                         ///< Build or remove a platform on an existing railway bridge.
 	BridgeRoadStop,                         ///< Build or remove a drive-through road stop on an existing road bridge.
 	BridgeJunctionTrack,                    ///< Build or remove a switch/crossover track on a railway bridge middle tile.
+	BridgeJunctionTrackDrag,                ///< Build or remove continuous deck tracks across parallel railway bridges.
+	BridgeSignal,                           ///< Build, flip, convert, or remove a physical PBS signal on a railway bridge middle tile.
+	BridgeSignalDrag,                       ///< Drag-fill or drag-remove physical PBS signals along a railway bridge middle span.
 	UndergroundRail,                        ///< Build a railway underneath the surface.
 	BuriedTrack,                            ///< Lay or remove track on a selected underground level.
 	UndergroundGrade,                       ///< Shape a tile between two neighbouring underground levels.

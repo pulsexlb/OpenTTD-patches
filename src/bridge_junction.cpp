@@ -6,6 +6,7 @@
 #include "bridge_junction.h"
 
 #include "bridge_map.h"
+#include "bridge_signal.h"
 #include "command_func.h"
 #include "company_base.h"
 #include "company_func.h"
@@ -140,7 +141,7 @@ TileIndex GetBridgeRailSegmentEnd(TileIndex from, DiagDirection dir)
 	do {
 		tile += delta;
 		if (!IsValidTile(tile)) return INVALID_TILE;
-		if (HasBridgeJunction(tile)) return tile;
+		if (HasBridgeJunction(tile) || HasBridgeSignal(tile)) return tile;
 	} while (!IsBridgeTile(tile) || GetTunnelBridgeDirection(tile) != rev);
 	return tile;
 }
@@ -297,12 +298,15 @@ static bool IsBridgeEndpointReservedToward(TileIndex endpoint, DiagDirection tow
 	if (const auto *j = GetBridgeJunctionConst(endpoint); j != nullptr) {
 		return HasBit(j->seg_reserved, to_underlying(toward_tile));
 	}
+	if (const auto *s = GetBridgeSignalConst(endpoint); s != nullptr) {
+		return HasBit(s->seg_reserved, to_underlying(toward_tile));
+	}
 	return false;
 }
 
 bool IsBridgeRailMiddleTileReserved(TileIndex tile, TileIndex ramp_n, TileIndex ramp_s)
 {
-	if (!BridgeHasJunctions(ramp_n, ramp_s)) {
+	if (!BridgeHasJunctions(ramp_n, ramp_s) && !BridgeHasSignals(ramp_n, ramp_s)) {
 		return HasAcrossBridgeReservation(ramp_n) || HasAcrossBridgeReservation(ramp_s);
 	}
 	const Axis axis = GetBridgeAxis(tile);
@@ -371,9 +375,12 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 	CommandCost ret = CheckTileOwnership(ramp_n);
 	if (ret.Failed()) return ret;
 
-	/* Stay clear of platform or waypoint tiles on the deck (coexistence on other tiles of the same bridge is allowed). */
+	/* Stay clear of platform, waypoint, or physical signal tiles on the deck. */
 	if (GetBridgePlatform(tile) != nullptr || GetBridgeWaypoint(tile) != nullptr) {
 		return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+	}
+	if (HasBridgeSignal(tile)) {
+		return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
 	}
 	/* Stay clear of bridges with JGRPP simulated signals (mirrors CustomBridgeHead restriction). */
 	if (IsTunnelBridgeWithSignalSimulation(ramp_n) || IsTunnelBridgeWithSignalSimulation(ramp_s)) {
@@ -463,4 +470,104 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 		MarkBridgeJunctionAreaDirty(tile, ramp_n, ramp_s, axis);
 	}
 	return cost;
+}
+
+/**
+ * Build or remove a continuous line of bridge deck tracks across parallel rail bridges
+ * at the same absolute elevation (mirrors CmdBuildRailroadTrack line stepping).
+ */
+CommandCost CmdBridgeJunctionTrackDrag(DoCommandFlags flags, TileIndex start_tile, TileIndex end_tile, RailType railtype, Track track, bool remove)
+{
+	if (!IsValidTile(start_tile) || !IsValidTile(end_tile) || !IsValidTrack(track)) return CMD_ERROR;
+	if (!IsBridgeAbove(start_tile)) return CMD_ERROR;
+	const TileIndex start_ramp = GetNorthernBridgeEnd(start_tile);
+	if (GetTunnelBridgeTransportType(start_ramp) != TransportType::Rail) return CMD_ERROR;
+	const uint8_t target_height = GetBridgeHeight(start_ramp);
+
+	int x = TileX(start_tile);
+	int y = TileY(start_tile);
+	const int ex = TileX(end_tile);
+	const int ey = TileY(end_tile);
+
+	/* Compute track-aligned stepping matching OpenTTD's CmdBuildRailroadTrack. */
+	int dx = ex - x;
+	int dy = ey - y;
+	Track cur_track = track;
+	auto step_next = [&](int &cx, int &cy, Track &tr) -> bool {
+		if (cx == ex && cy == ey) return false;
+		if (tr == TRACK_X) {
+			cx += (dx > 0) ? 1 : -1;
+			return true;
+		}
+		if (tr == TRACK_Y) {
+			cy += (dy > 0) ? 1 : -1;
+			return true;
+		}
+		/* Diagonal track alternates paired tracks across neighbouring tiles:
+		 * LEFT (NE<->SE) <-> RIGHT (NW<->SW): net step (+1,+1) or (-1,-1)
+		 * UPPER (NE<->NW) <-> LOWER (SW<->SE): net step (+1,-1) or (-1,+1) */
+		const bool lr_pos = (dx > 0 || dy > 0);
+		const bool ul_x_pos = (dx > 0 || dy < 0);
+		if (tr == TRACK_RIGHT) {
+			if (lr_pos) { ++cx; } else { --cy; }
+			tr = TRACK_LEFT;
+			return true;
+		}
+		if (tr == TRACK_LEFT) {
+			if (lr_pos) { ++cy; } else { --cx; }
+			tr = TRACK_RIGHT;
+			return true;
+		}
+		if (tr == TRACK_LOWER) {
+			if (ul_x_pos) { ++cx; } else { ++cy; }
+			tr = TRACK_UPPER;
+			return true;
+		}
+		if (tr == TRACK_UPPER) {
+			if (ul_x_pos) { --cy; } else { --cx; }
+			tr = TRACK_LOWER;
+			return true;
+		}
+		return false;
+	};
+
+	struct Step {
+		TileIndex tile;
+		Track track;
+	};
+	std::vector<Step> targets;
+	CommandCost total_cost(ExpensesType::Construction);
+	CommandCost last_error;
+	DoCommandFlags test_flags = flags;
+	test_flags.Reset(DoCommandFlag::Execute);
+
+	const int max_steps = static_cast<int>(DistanceManhattan(start_tile, end_tile)) + 2;
+	for (int iter = 0; iter < max_steps; ++iter) {
+		if (x < 0 || y < 0 || static_cast<uint>(x) >= Map::SizeX() || static_cast<uint>(y) >= Map::SizeY()) break;
+		const TileIndex t = TileXY(x, y);
+		if (IsBridgeAbove(t)) {
+			const TileIndex rn = GetNorthernBridgeEnd(t);
+			if (GetTunnelBridgeTransportType(rn) == TransportType::Rail && GetBridgeHeight(rn) == target_height) {
+				const CommandCost c = CmdBridgeJunctionTrack(test_flags, t, railtype, cur_track, remove);
+				if (c.Succeeded()) {
+					total_cost.AddCost(c.GetCost());
+					targets.push_back({t, cur_track});
+				} else {
+					last_error = c;
+				}
+			}
+		}
+		if (!step_next(x, y, cur_track)) break;
+	}
+
+	if (targets.empty()) {
+		return last_error.Failed() ? last_error : CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
+	}
+
+	if (flags.Test(DoCommandFlag::Execute)) {
+		for (const auto &s : targets) {
+			CmdBridgeJunctionTrack(flags, s.tile, railtype, s.track, remove);
+		}
+	}
+	return total_cost;
 }

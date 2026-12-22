@@ -302,6 +302,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_BRIDGE_ROAD_STOP, XSCF_NULL, 2, 2, "bridge_road_stop", nullptr, nullptr, nullptr },
 	{ XSLFI_BURIED_DEPOT_SHELTER, XSCF_NULL, 1, 1, "pxp_buried_depot_shelter", nullptr, nullptr, nullptr },
 	{ XSLFI_BRIDGE_JUNCTIONS, XSCF_NULL, 1, 1, "bridge_junctions", nullptr, nullptr, "BRJN" },
+	{ XSLFI_BRIDGE_SIGNALS, XSCF_NULL, 1, 1, "bridge_signals", nullptr, nullptr, "BRSG" },
 };
 
 /**
@@ -459,6 +460,8 @@ void SlXvSetCurrentState()
 	}
 	extern bool HasAnyBridgeJunctions();
 	_sl_xv_feature_versions[XSLFI_BRIDGE_JUNCTIONS] = HasAnyBridgeJunctions() ? 1 : 0;
+	extern bool HasAnyBridgeSignals();
+	_sl_xv_feature_versions[XSLFI_BRIDGE_SIGNALS] = HasAnyBridgeSignals() ? 1 : 0;
 	if (Map::SizeX() > 8192 || Map::SizeY() > 8192) {
 		_sl_xv_feature_versions[XSLFI_EXTRA_LARGE_MAP] = 1;
 	}

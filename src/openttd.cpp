@@ -432,6 +432,8 @@ static void ShutdownGame()
 	ClearBridgeSignalStyleMapping();
 	extern void ClearBridgeJunctions();
 	ClearBridgeJunctions();
+	extern void ClearBridgeSignals();
+	ClearBridgeSignals();
 	ClearCargoPacketDeferredPayments();
 	ClearTemplateReplacements();
 	PoolBase::Clean(PT_ALL);

@@ -25,6 +25,7 @@
 #include "water.h"
 #include "tunnelbridge_map.h"
 #include "bridge_junction.h"
+#include "bridge_signal.h"
 #include "bridge_signal_map.h"
 #include "vehicle_func.h"
 #include "sound_func.h"
@@ -2015,6 +2016,12 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 		signal_spacing = Clamp<uint8_t>(signal_spacing, 1, 16);
 
 		const TileIndex tile_exit = GetOtherTunnelBridgeEnd(tile);
+		if (IsBridge(tile)) {
+			const TileIndex rn = std::min(tile, tile_exit);
+			const TileIndex rs = std::max(tile, tile_exit);
+			if (BridgeHasJunctions(rn, rs)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+			if (BridgeHasSignals(rn, rs)) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
+		}
 
 		const uint spacing = IsTunnelBridgeWithSignalSimulation(tile) ? GetTunnelBridgeSignalSimulationSpacing(tile) :
 				GetBestTunnelBridgeSignalSimulationSpacing(tile, tile_exit, signal_spacing);

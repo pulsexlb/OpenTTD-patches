@@ -6,6 +6,7 @@
 #include "../bridge.h"
 #include "../bridge_junction.h"
 #include "../bridge_map.h"
+#include "../bridge_signal.h"
 #include "../command_func.h"
 #include "../command_type.h"
 #include "../company_base.h"
@@ -49,6 +50,8 @@ protected:
 	AutoRestoreBackup<Money> clear_rail_price{_price[Price::ClearRail], Money{40}};
 	AutoRestoreBackup<Money> build_bridge_price{_price[Price::BuildBridge], Money{200}};
 	AutoRestoreBackup<Money> clear_bridge_price{_price[Price::ClearBridge], Money{100}};
+	AutoRestoreBackup<Money> build_signal_price{_price[Price::BuildSignals], Money{50}};
+	AutoRestoreBackup<Money> clear_signal_price{_price[Price::ClearSignals], Money{25}};
 	AutoRestoreBackup<uint8_t> max_bridge_height{_settings_game.construction.max_bridge_height, 12};
 	AutoRestoreBackup<uint16_t> max_bridge_len{_settings_game.construction.max_bridge_length, 64};
 	AutoRestoreBackup<bool> build_on_slopes{_settings_game.construction.build_on_slopes, true};
@@ -62,6 +65,7 @@ protected:
 	{
 		AllocateMap(64, 64);
 		ClearBridgeJunctions();
+		ClearBridgeSignals();
 		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
 		if (GetRoadTypeInfo(ROADTYPE_ROAD)->label.Empty()) ResetRoadTypes();
 		if (StationClass::GetClassCount() == 0) StationClass::Reset();
@@ -88,6 +92,7 @@ protected:
 	{
 		UpdateSignalsInBuffer();
 		ClearBridgeJunctions();
+		ClearBridgeSignals();
 		_vehicle_pool.CleanPool();
 		_engine_pool.CleanPool();
 		_station_pool.CleanPool();
@@ -681,4 +686,156 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "TryClearDetachedRailBridgeReservation p
 	CHECK_FALSE(TryClearDetachedRailBridgeReservation(rs2));
 	CHECK(HasAcrossBridgeReservation(rn1));
 	CHECK(HasAcrossBridgeReservation(rs2));
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Bridge deck signals accept only PBS, flip at zero cost, never touch ramps, and split 1D segments", "[bridge-signal][bridge-junction]")
+{
+	this->BuildRailBridgeX(10, 22, 10);
+	const TileIndex ramp_n = TileXY(10, 10);
+	const TileIndex ramp_s = TileXY(22, 10);
+	const TileIndex sig_tile = TileXY(15, 10);
+	const TileIndex junc_tile = TileXY(18, 10);
+	const TileIndex plat_tile = TileXY(12, 10);
+
+	/* Never touch bridge ramps. */
+	CHECK(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, ramp_n, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).Failed());
+	CHECK(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, ramp_s, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).Failed());
+
+	/* Reject all non-PBS signal types. */
+	for (SignalType bad : {SignalType::Block, SignalType::Entry, SignalType::Exit, SignalType::Combo}) {
+		CHECK(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, bad, SignalVariant::Electric, uint8_t{0}, false, false).GetErrorMessage() == STR_ERROR_UNSUITABLE_SIGNAL_TYPE);
+	}
+	CHECK_FALSE(HasBridgeSignal(sig_tile));
+
+	/* Build two-way PBS signal and verify infrastructure count + 1D segment split. */
+	const uint32_t sig_before = this->company->infrastructure.signal;
+	const CommandCost build_ret = Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false);
+	REQUIRE(build_ret.Succeeded());
+	CHECK(build_ret.GetCost() == Money{50});
+	CHECK(this->company->infrastructure.signal == sig_before + 1);
+	REQUIRE(HasBridgeSignal(sig_tile));
+	CHECK(GetBridgeRailSegmentEnd(ramp_n, DiagDirection::SW) == sig_tile);
+	CHECK(GetBridgeRailSegmentEnd(sig_tile, DiagDirection::SW) == ramp_s);
+	CHECK(HasBridgeSignalOnTrackdir(sig_tile, TRACKDIR_X_SW));
+	CHECK(HasBridgeSignalOnTrackdir(sig_tile, TRACKDIR_X_NE));
+
+	/* Clicking existing signal cycles direction at zero cost: both -> SW -> NE -> both. */
+	const CommandCost flip1 = Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false);
+	REQUIRE(flip1.Succeeded());
+	CHECK(flip1.GetCost() == Money{0});
+	CHECK(HasBridgeSignalOnTrackdir(sig_tile, TRACKDIR_X_SW));
+	CHECK_FALSE(HasBridgeSignalOnTrackdir(sig_tile, TRACKDIR_X_NE));
+
+	const CommandCost flip2 = Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false);
+	REQUIRE(flip2.Succeeded());
+	CHECK(flip2.GetCost() == Money{0});
+	CHECK_FALSE(HasBridgeSignalOnTrackdir(sig_tile, TRACKDIR_X_SW));
+	CHECK(HasBridgeSignalOnTrackdir(sig_tile, TRACKDIR_X_NE));
+
+	/* Convert to one-way PBS and verify blocking opposite direction + 2-state flip. */
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, true).Succeeded());
+	CHECK(HasBridgeOnewaySignalBlockingTrackdir(sig_tile, TRACKDIR_X_SW));
+	CHECK_FALSE(HasBridgeOnewaySignalBlockingTrackdir(sig_tile, TRACKDIR_X_NE));
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	CHECK(HasBridgeOnewaySignalBlockingTrackdir(sig_tile, TRACKDIR_X_NE));
+	CHECK_FALSE(HasBridgeOnewaySignalBlockingTrackdir(sig_tile, TRACKDIR_X_SW));
+
+	/* Mutual exclusion per tile with junction & platform, coexistence on other tiles of same bridge. */
+	CHECK(this->BuildJunctionTrack(sig_tile, TRACK_RIGHT).GetErrorMessage() == STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
+	REQUIRE(this->BuildJunctionTrack(junc_tile, TRACK_RIGHT).Succeeded());
+	CHECK(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, junc_tile, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+	CHECK(GetBridgeRailSegmentEnd(sig_tile, DiagDirection::SW) == junc_tile);
+
+	REQUIRE(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, plat_tile, uint8_t{2}, false, NEW_STATION, true, STAT_CLASS_DFLT, uint16_t{0}, uint8_t{1}).Succeeded());
+	CHECK(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, plat_tile, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+
+	/* Soft mutual exclusion with JGRPP simulated signals on bridge ramp. */
+	CHECK(Command<Commands::BuildSignal>::Do(DoCommandFlag::Execute, ramp_n, TRACK_X, SignalType::Path, SignalVariant::Electric, uint8_t{0}, uint8_t{2}, BuildSignalFlags::None, SignalCycleGroups{}, uint8_t{0}, uint8_t{0}).Failed());
+
+	/* Reserved bridge signal blocks removal and bridge demolition; once cleared, removal restores infra count. */
+	SetBridgeSignalSegmentReserved(sig_tile, DiagDirection::SW, true);
+	CHECK(IsBridgeRailMiddleTileReserved(TileXY(16, 10), ramp_n, ramp_s));
+	CHECK(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, SignalType::Path, SignalVariant::Electric, uint8_t{0}, true, false).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+	CHECK(EnsureBridgeSignalsFreeForDemolish(ramp_n, ramp_s).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+	SetBridgeSignalSegmentReserved(sig_tile, DiagDirection::SW, false);
+
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, SignalType::Path, SignalVariant::Electric, uint8_t{0}, true, false).Succeeded());
+	CHECK_FALSE(HasBridgeSignal(sig_tile));
+	CHECK(this->company->infrastructure.signal == sig_before);
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Multi-tile BridgeSignalDrag and BridgeJunctionTrackDrag verify and execute atomically", "[bridge-signal][bridge-junction]")
+{
+	/* Build 3 parallel X-axis bridges at y=10, 11, 12. */
+	this->BuildRailBridgeX(10, 24, 10);
+	this->BuildRailBridgeX(10, 24, 11);
+	this->BuildRailBridgeX(10, 24, 12);
+
+	/* Diagonal drag across all 3 parallel bridges in one command: (14,10) -> (16,12) with TRACK_RIGHT/LEFT alternation. */
+	const CommandCost track_drag = Command<Commands::BridgeJunctionTrackDrag>::Do(DoCommandFlag::Execute, TileXY(14, 10), TileXY(16, 12), RAILTYPE_RAIL, TRACK_RIGHT, false);
+	CAPTURE(track_drag.GetErrorMessage().base());
+	REQUIRE(track_drag.Succeeded());
+	CHECK(HasBridgeJunction(TileXY(14, 10)));
+	CHECK(HasBridgeJunction(TileXY(15, 10)));
+	CHECK(HasBridgeJunction(TileXY(15, 11)));
+	CHECK(HasBridgeJunction(TileXY(16, 11)));
+	CHECK(HasBridgeJunction(TileXY(16, 12)));
+
+	/* Drag-fill one-way PBS signals along bridge 1 from x=12 to x=22 every 2 tiles; skips junction at x=14! */
+	const CommandCost sig_drag = Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(12, 10), TileXY(22, 10), SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, uint8_t{2});
+	CAPTURE(sig_drag.GetErrorMessage().base());
+	REQUIRE(sig_drag.Succeeded());
+	CHECK(HasBridgeSignal(TileXY(12, 10)));
+	CHECK_FALSE(HasBridgeSignal(TileXY(14, 10))); // skipped junction tile
+	CHECK(HasBridgeSignal(TileXY(16, 10)));
+	CHECK(HasBridgeSignal(TileXY(18, 10)));
+	CHECK(HasBridgeSignal(TileXY(20, 10)));
+	CHECK(HasBridgeSignal(TileXY(22, 10)));
+	CHECK(HasBridgeSignalOnTrackdir(TileXY(16, 10), TRACKDIR_X_SW));
+	CHECK_FALSE(HasBridgeSignalOnTrackdir(TileXY(16, 10), TRACKDIR_X_NE));
+
+	/* Drag-remove signals along bridge 1. */
+	REQUIRE(Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(12, 10), TileXY(22, 10), SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, true, uint8_t{1}).Succeeded());
+	CHECK_FALSE(BridgeHasSignals(TileXY(10, 10), TileXY(24, 10)));
+
+	/* Drag-remove diagonal crossover across all 3 bridges. */
+	REQUIRE(Command<Commands::BridgeJunctionTrackDrag>::Do(DoCommandFlag::Execute, TileXY(14, 10), TileXY(16, 12), RAILTYPE_RAIL, TRACK_RIGHT, true).Succeeded());
+	CHECK_FALSE(HasBridgeJunction(TileXY(14, 10)));
+	CHECK_FALSE(HasBridgeJunction(TileXY(16, 12)));
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "BRSG load validation accepts valid records and rejects corrupt entries", "[bridge-signal][bridge-junction]")
+{
+	this->BuildRailBridgeX(10, 20, 14);
+	const TileIndex mid = TileXY(15, 14);
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, mid, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	const BridgeSignal saved = *GetBridgeSignalConst(mid);
+	ClearBridgeSignals();
+
+	/* Valid record loads cleanly. */
+	CHECK(InsertLoadedBridgeSignal(saved) == nullptr);
+	REQUIRE(HasBridgeSignal(mid));
+	CHECK(GetBridgeSignalConst(mid)->present == saved.present);
+
+	/* Duplicate tile rejected. */
+	CHECK(InsertLoadedBridgeSignal(saved) != nullptr);
+	ClearBridgeSignals();
+
+	/* Corrupt records rejected. */
+	BridgeSignal bad = saved;
+	bad.type = SignalType::Block;
+	CHECK(InsertLoadedBridgeSignal(bad) != nullptr);
+
+	bad = saved;
+	bad.height = saved.height + 1;
+	CHECK(InsertLoadedBridgeSignal(bad) != nullptr);
+
+	bad = saved;
+	bad.type = SignalType::PathOneWay;
+	bad.present = SignalOnTrack(TRACK_X); // one-way cannot be present in both directions
+	CHECK(InsertLoadedBridgeSignal(bad) != nullptr);
+
+	bad = saved;
+	bad.tile = TileXY(10, 14); // ramp tile, not bridge middle
+	CHECK(InsertLoadedBridgeSignal(bad) != nullptr);
 }
