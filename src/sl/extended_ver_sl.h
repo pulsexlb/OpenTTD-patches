@@ -254,6 +254,7 @@ enum SlXvFeatureIndex {
 	XSLFI_UNDERGROUND_ROAD,                        ///< Buried road, its surface mouths and underground road stops.
 	XSLFI_BRIDGE_ROAD_STOP,                        ///< Drive-through bus and truck stops on the deck of a road bridge.
 	XSLFI_BURIED_DEPOT_SHELTER,                   ///< Train flags distinguish sheltered buried workshop vehicles from surface workshops.
+	XSLFI_BRIDGE_JUNCTIONS,                       ///< Mid-bridge rail junctions stored as floating custom bridge heads.
 	XSLFI_SIZE,                                   ///< Total count of features, including null feature
 };
 

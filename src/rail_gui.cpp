@@ -119,6 +119,95 @@ struct StationPickerSelection {
 static Track _diagonal_station_drag_track = INVALID_TRACK;
 static StationPickerSelection _station_gui; ///< Settings of the station picker.
 static bool _build_bridge_platform = false;
+static bool _build_rail_on_bridge_deck = false;
+static int _bridge_deck_edit_height = -1;
+static uint8_t _bridge_deck_flash_ticks = 0;
+
+static void ShowBridgeDeckView(bool open);
+
+bool IsRailBridgeDeckBuildMode()
+{
+	return _build_rail_on_bridge_deck;
+}
+
+int GetRailBridgeDeckEditHeight()
+{
+	return _bridge_deck_edit_height;
+}
+
+bool IsRailBridgeDeckFlashPhase()
+{
+	return _bridge_deck_flash_ticks > 0 && ((_bridge_deck_flash_ticks / 6) % 2) == 1;
+}
+
+void SetRailBridgeDeckEditHeight(int height)
+{
+	_bridge_deck_edit_height = height;
+	_bridge_deck_flash_ticks = height >= 0 ? 42 : 0;
+	if (Window *w = FindWindowById(WindowClass::BridgeDeckView, 0); w != nullptr) {
+		w->SetDirty();
+	}
+	MarkWholeNonMapViewportsDirty();
+	UpdateTileSelection();
+}
+
+void SetRailBridgeDeckBuildMode(bool enabled)
+{
+	_build_rail_on_bridge_deck = enabled;
+	if (!enabled) {
+		_bridge_deck_edit_height = -1;
+		_bridge_deck_flash_ticks = 0;
+	} else if (_underground_rail_view) {
+		SetUndergroundRailView(false, _rail_slice_level);
+	}
+	_thd.prefer_bridge_deck = enabled;
+	_thd.bridge_deck_type = TransportType::Rail;
+	if (Window *tb = FindWindowById(WindowClass::BuildToolbar, TransportType::Rail); tb != nullptr) {
+		tb->SetWidgetLoweredState(WID_RAT_BRIDGE_DECK, enabled);
+		tb->SetWidgetDirty(WID_RAT_BRIDGE_DECK);
+	}
+	ShowBridgeDeckView(enabled);
+	MarkWholeNonMapViewportsDirty();
+	UpdateTileSelection();
+}
+
+static bool IsRailDeckToolWidget(WidgetID widget)
+{
+	return widget >= WID_RAT_BUILD_NS && widget <= WID_RAT_AUTORAIL;
+}
+
+static Track GetBridgeDeckTrackFromHit(const BridgeDeckHit &hit)
+{
+	if (_thd.place_mode & HT_RAIL) {
+		return static_cast<Track>(GetAutorailHT(hit.pos.x, hit.pos.y) & HT_DIR_MASK);
+	}
+	switch (_thd.place_mode & HT_DIR_MASK) {
+		case HT_DIR_X: return TRACK_X;
+		case HT_DIR_Y: return TRACK_Y;
+		case HT_DIR_HU:
+		case HT_DIR_HL:
+			return (hit.pos.x & TILE_UNIT_MASK) + (hit.pos.y & TILE_UNIT_MASK) <= TILE_SIZE ? TRACK_UPPER : TRACK_LOWER;
+		case HT_DIR_VL:
+		case HT_DIR_VR:
+			return (hit.pos.x & TILE_UNIT_MASK) > (hit.pos.y & TILE_UNIT_MASK) ? TRACK_LEFT : TRACK_RIGHT;
+		default:
+			return static_cast<Track>(_thd.drawstyle & HT_DIR_MASK);
+	}
+}
+
+static bool PlaceRailOnBridgeDeck()
+{
+	if (_bridge_deck_edit_height < 0) return false;
+	const BridgeDeckHit hit = GetBridgeDeckPointAtHeightBelowCursor(TransportType::Rail, _bridge_deck_edit_height);
+	if (hit.tile == INVALID_TILE || !IsBridgeAbove(hit.tile)) return false;
+	const Track track = GetBridgeDeckTrackFromHit(hit);
+	if (!IsValidTrack(track)) return false;
+	Command<Commands::BridgeJunctionTrack>::Post(
+			_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_RAILROAD_TRACK : STR_ERROR_CAN_T_BUILD_RAILROAD_TRACK,
+			CommandCallback::PlaySound_CONSTRUCTION_RAIL,
+			hit.tile, _cur_railtype, track, _remove_button_clicked);
+	return true;
+}
 
 /** Ordinary station placement uses the saved drag mode; diagonal and bridge platforms handle dragging separately. */
 static bool IsStationDragDrop()
@@ -720,6 +809,10 @@ static void HandleAutodirPlacement()
 					!_shift_pressed && !_remove_button_clicked) StoreRailPlacementEndpoints(start_tile, end_tile, track, true);
 			return;
 		}
+	} else if (_build_rail_on_bridge_deck) {
+		/* Explicit bridge-deck mode never falls back to ground rail underneath. */
+		PlaceRailOnBridgeDeck();
+		return;
 	}
 	RailTrackCommandContainer cmd = (_thd.drawstyle & HT_RAIL) ?
 			RailTrackCommandContainer(GenericPlaceRailCmd(end_tile, track)) : // one tile case
@@ -1072,6 +1165,25 @@ struct BuildRailToolbarWindow : Window {
 			return;
 		}
 
+		if (widget == WID_RAT_BRIDGE_DECK) {
+			const bool next_state = !_build_rail_on_bridge_deck;
+			bool has_rail_tool = false;
+			for (WidgetID w = WID_RAT_BUILD_NS; w <= WID_RAT_AUTORAIL; ++w) {
+				if (this->IsWidgetLowered(w)) {
+					has_rail_tool = true;
+					break;
+				}
+			}
+			if (next_state && !has_rail_tool) {
+				this->last_user_action = WID_RAT_AUTORAIL;
+				HandlePlacePushButton(this, WID_RAT_AUTORAIL, this->GetCursorForWidget(WID_RAT_AUTORAIL), this->GetHighLightStyleForWidget(WID_RAT_AUTORAIL));
+				this->UpdateRemoveWidgetStatus(WID_RAT_AUTORAIL);
+				has_rail_tool = true;
+			}
+			SetRailBridgeDeckBuildMode(next_state);
+			return;
+		}
+
 		auto guard = scope_guard([this, widget]() {
 			this->UpdateRemoveWidgetStatus(widget);
 			if (_ctrl_pressed) RailToolbar_CtrlChanged(this);
@@ -1112,8 +1224,21 @@ struct BuildRailToolbarWindow : Window {
 			return;
 		}
 
+		const bool keep_deck = _build_rail_on_bridge_deck && IsRailDeckToolWidget(widget);
+		const int saved_height = _bridge_deck_edit_height;
 		this->last_user_action = widget;
 		bool started = HandlePlacePushButton(this, widget, this->GetCursorForWidget(widget), this->GetHighLightStyleForWidget(widget));
+		if (keep_deck && started) {
+			_build_rail_on_bridge_deck = true;
+			_bridge_deck_edit_height = saved_height;
+			this->SetWidgetLoweredState(WID_RAT_BRIDGE_DECK, true);
+			this->SetWidgetDirty(WID_RAT_BRIDGE_DECK);
+			_thd.prefer_bridge_deck = true;
+			_thd.bridge_deck_type = TransportType::Rail;
+			ShowBridgeDeckView(true);
+		} else if (_build_rail_on_bridge_deck) {
+			SetRailBridgeDeckBuildMode(false);
+		}
 		switch (widget) {
 			case WID_RAT_BUILD_DEPOT:
 				if (started) {
@@ -1187,6 +1312,16 @@ struct BuildRailToolbarWindow : Window {
 
 	void OnPlaceObject([[maybe_unused]] Point pt, TileIndex tile) override
 	{
+		if (!_underground_rail_view && _build_rail_on_bridge_deck && IsRailDeckToolWidget(this->last_user_action)) {
+			/* Clicking ANY railway bridge ramp (inclined or flat CustomBridgeHead) locks its
+			 * absolute elevation without triggering ramp errors or building custom bridge head rail. */
+			if (IsValidTile(tile) && IsRailBridgeHeadTile(tile)) {
+				SetRailBridgeDeckEditHeight(GetBridgeHeight(tile));
+				return;
+			}
+			PlaceRailOnBridgeDeck();
+			return;
+		}
 		switch (this->last_user_action) {
 			case WID_RAT_BUILD_NS:
 				VpStartPlaceSizing(tile, VPM_FIX_VERTICAL | VPM_RAILDIRS, DDSP_PLACE_RAIL);
@@ -1475,6 +1610,7 @@ struct BuildRailToolbarWindow : Window {
 		if (this->IsWidgetLowered(WID_RAT_BUILD_WAYPOINT)) SetViewportCatchmentWaypoint(nullptr, true);
 
 		this->RaiseButtons();
+		if (_build_rail_on_bridge_deck) SetRailBridgeDeckBuildMode(false);
 		this->DisableWidget(WID_RAT_REMOVE);
 		this->SetWidgetDirty(WID_RAT_REMOVE);
 
@@ -1577,6 +1713,7 @@ struct BuildRailToolbarWindow : Window {
 		Hotkey('B', "bridge", WID_RAT_BUILD_BRIDGE),
 		Hotkey('T', "tunnel", WID_RAT_BUILD_TUNNEL),
 		Hotkey('R', "remove", WID_RAT_REMOVE),
+		Hotkey('J', "bridge_deck", WID_RAT_BRIDGE_DECK),
 		Hotkey('C', "convert", WID_RAT_CONVERT_RAIL),
 		Hotkey(WKC_CTRL | 'C', "convert_track", WID_RAT_CONVERT_RAIL_TRACK),
 		Hotkey(WKC_L_BRACKET, "prev_railtype", to_underlying(SpecialListHotkeys::PreviousItem)),
@@ -1628,6 +1765,8 @@ static constexpr std::initializer_list<NWidgetPart> _nested_build_rail_widgets =
 						SetFill(0, 1), SetToolbarMinimalSize(1), SetSpriteTip(SPR_IMG_REMOVE, STR_RAIL_TOOLBAR_TOOLTIP_TOGGLE_BUILD_REMOVE_FOR),
 		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_CONVERT_RAIL),
 						SetFill(0, 1), SetToolbarMinimalSize(1), SetSpriteTip(SPR_IMG_CONVERT_RAIL, STR_NULL),
+		NWidget(WWT_TEXTBTN, Colours::DarkGreen, WID_RAT_BRIDGE_DECK),
+						SetFill(0, 1), SetMinimalSize(34, 22), SetStringTip(STR_BUILD_RAIL_ON_BRIDGE_DECK, STR_BUILD_RAIL_ON_BRIDGE_DECK_TIP),
 	EndContainer(),
 };
 
@@ -1707,6 +1846,7 @@ struct UndergroundViewWindow : Window {
 	void Activate()
 	{
 		if (_underground_rail_view) return;
+		if (_build_rail_on_bridge_deck) SetRailBridgeDeckBuildMode(false);
 		ResetObjectToPlace();
 		SetUndergroundRailView(true, _rail_slice_level);
 	}
@@ -1861,6 +2001,106 @@ void CloseLinkedUndergroundView()
 {
 	auto *w = static_cast<UndergroundViewWindow *>(FindWindowById(WindowClass::UndergroundView, 0));
 	if (w != nullptr && w->linked) w->Close();
+	CloseWindowById(WindowClass::BridgeDeckView, 0);
+}
+
+/** Floating panel for bridge-deck elevation lock and mode status (mirrors UndergroundViewWindow). */
+struct BridgeDeckViewWindow : Window {
+	BridgeDeckViewWindow(WindowDesc &desc) : Window(desc)
+	{
+		this->InitNested(0);
+	}
+
+	void Close(int = 0) override
+	{
+		if (_build_rail_on_bridge_deck) {
+			_build_rail_on_bridge_deck = false;
+			_bridge_deck_edit_height = -1;
+			_bridge_deck_flash_ticks = 0;
+			_thd.prefer_bridge_deck = false;
+			if (Window *tb = FindWindowById(WindowClass::BuildToolbar, TransportType::Rail); tb != nullptr) {
+				tb->SetWidgetLoweredState(WID_RAT_BRIDGE_DECK, false);
+				tb->SetWidgetDirty(WID_RAT_BRIDGE_DECK);
+			}
+			MarkWholeNonMapViewportsDirty();
+			UpdateTileSelection();
+		}
+		this->Window::Close();
+	}
+
+	Point OnInitialPosition(int16_t sm_width, [[maybe_unused]] int16_t sm_height, [[maybe_unused]] int window_number) override
+	{
+		if (Window *rail = FindWindowById(WindowClass::BuildToolbar, TransportType::Rail); rail != nullptr) {
+			return {rail->left, rail->top + rail->height};
+		}
+		return GetToolbarAlignedWindowPosition(sm_width);
+	}
+
+	std::string GetWidgetString(WidgetID widget, StringID id) const override
+	{
+		if (widget == WID_RAT_BRIDGE_DECK_ELEVATION) {
+			if (_bridge_deck_edit_height < 0) return GetString(STR_BRIDGE_DECK_PICK_RAMP);
+			return GetString(STR_RAIL_SLICE_ELEVATION, _bridge_deck_edit_height * TILE_HEIGHT_STEP);
+		}
+		return Window::GetWidgetString(widget, id);
+	}
+
+	void OnClick(Point, WidgetID widget, int) override
+	{
+		if (widget == WID_RAT_BRIDGE_DECK_SURFACE) {
+			SetRailBridgeDeckBuildMode(false);
+		}
+	}
+
+	void OnRealtimeTick([[maybe_unused]] uint delta_ms) override
+	{
+		if (_bridge_deck_flash_ticks == 0) return;
+		const bool was_flash = IsRailBridgeDeckFlashPhase();
+		--_bridge_deck_flash_ticks;
+		if (was_flash != IsRailBridgeDeckFlashPhase() || _bridge_deck_flash_ticks == 0) {
+			MarkWholeNonMapViewportsDirty();
+		}
+	}
+
+	void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, [[maybe_unused]] Dimension &fill, [[maybe_unused]] Dimension &resize) override
+	{
+		if (widget == WID_RAT_BRIDGE_DECK_ELEVATION) {
+			const Dimension pick_dim = GetStringBoundingBox(GetString(STR_BRIDGE_DECK_PICK_RAMP));
+			const Dimension elev_dim = GetStringBoundingBox(GetString(STR_RAIL_SLICE_ELEVATION, 1500));
+			size.width = std::max({size.width, pick_dim.width + padding.width + 8, elev_dim.width + padding.width + 8});
+		}
+	}
+};
+
+static constexpr std::initializer_list<NWidgetPart> _bridge_deck_view_widgets = {
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_CLOSEBOX, Colours::DarkGreen),
+		NWidget(WWT_CAPTION, Colours::DarkGreen), SetStringTip(STR_BRIDGE_DECK_MODE, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
+		NWidget(WWT_STICKYBOX, Colours::DarkGreen),
+	EndContainer(),
+	NWidget(NWID_HORIZONTAL),
+		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_BRIDGE_DECK_SURFACE), SetToolbarMinimalSize(1), SetFill(0, 1), SetSpriteTip(SPR_IMG_SHOW_COUNTOURS, STR_BRIDGE_DECK_SURFACE_TIP),
+		NWidget(WWT_PANEL, Colours::DarkGreen), SetToolbarMinimalSize(1), SetFill(1, 1), SetToolTip(STR_BRIDGE_DECK_ELEVATION_TIP),
+			NWidget(WWT_LABEL, Colours::Invalid, WID_RAT_BRIDGE_DECK_ELEVATION), SetPadding(2, 4, 2, 4), SetFill(1, 1),
+		EndContainer(),
+	EndContainer(),
+};
+
+static WindowDesc _bridge_deck_view_desc(__FILE__, __LINE__, WindowPosition::Manual, "toolbar_bridge_deck", 0, 0,
+	WindowClass::BridgeDeckView, WindowClass::None, {}, _bridge_deck_view_widgets);
+
+static void ShowBridgeDeckView(bool open)
+{
+	if (!open) {
+		CloseWindowById(WindowClass::BridgeDeckView, 0);
+		return;
+	}
+	Window *w = FindWindowById(WindowClass::BridgeDeckView, 0);
+	if (w == nullptr) {
+		new BridgeDeckViewWindow(_bridge_deck_view_desc);
+	} else {
+		w->SetDirty();
+	}
 }
 
 /* TODO: For custom stations, respect their allowed platforms/lengths bitmasks!

@@ -35,6 +35,8 @@ DEF_CMD_TUPLE(Commands::UndergroundRail, CmdUndergroundRail, CMD_AUTO, CommandTy
 
 DEF_CMD_TUPLE(Commands::BuriedSignal, CmdBuriedSignal, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, uint8_t, uint8_t, uint8_t, uint8_t, bool, uint8_t, bool, SignalDragFlags>)
 
+DEF_CMD_TUPLE(Commands::BridgeJunctionTrack, CmdBridgeJunctionTrack, CMD_AUTO, CommandType::LandscapeConstruction, CmdDataT<RailType, Track, bool>)
+
 CommandCost OpenLaidTunnelForSignals(DoCommandFlags flags, TileIndex portal);
 Money TunnelExcavationCost(uint tiles);
 

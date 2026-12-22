@@ -804,6 +804,7 @@ enum class Commands : uint16_t {
 	SelectTrainFareTemplate,                ///< Select the fare template used for future ticket sales.
 	BridgePlatform,                         ///< Build or remove a platform on an existing railway bridge.
 	BridgeRoadStop,                         ///< Build or remove a drive-through road stop on an existing road bridge.
+	BridgeJunctionTrack,                    ///< Build or remove a switch/crossover track on a railway bridge middle tile.
 	UndergroundRail,                        ///< Build a railway underneath the surface.
 	BuriedTrack,                            ///< Lay or remove track on a selected underground level.
 	UndergroundGrade,                       ///< Shape a tile between two neighbouring underground levels.

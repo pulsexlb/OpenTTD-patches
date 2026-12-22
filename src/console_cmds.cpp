@@ -28,6 +28,7 @@
 #include "fios.h"
 #include "fileio_func.h"
 #include "fontcache.h"
+#include "bridge_junction_visual.h"
 #include "screenshot.h"
 #include "genworld.h"
 #include "string_func.h"
@@ -5297,9 +5298,25 @@ static bool ConRVTransport(std::span<std::string_view> argv)
 
 #endif /* RORO_DEBUG_COMMANDS */
 
+static bool ConBridgeJunctionVisualTest(std::span<std::string_view> argv)
+{
+	if (argv.size() != 2) {
+		IConsolePrint(CC_HELP, "Usage: bridge_junction_visual_test <output_dir>");
+		return true;
+	}
+	std::string err;
+	if (!RunBridgeJunctionVisualTest(argv[1], err)) {
+		IConsolePrint(CC_ERROR, "bridge_junction_visual_test failed: {}", err);
+		return true;
+	}
+	IConsolePrint(CC_DEFAULT, "bridge_junction_visual_test completed: {}", argv[1]);
+	return true;
+}
+
 /** Console command registration. */
 void IConsoleStdLibRegister()
 {
+	IConsole::CmdRegister("bridge_junction_visual_test", ConBridgeJunctionVisualTest);
 	IConsole::CmdRegister("debug_level",             ConDebugLevel);
 	IConsole::CmdRegister("echo",                    ConEcho);
 	IConsole::CmdRegister("echoc",                   ConEchoC);

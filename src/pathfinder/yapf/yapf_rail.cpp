@@ -100,9 +100,11 @@ private:
 	TileIndex res_fail_tile;   ///< The tile where the reservation failed
 	Trackdir res_fail_td;      ///< The trackdir where the reservation failed
 	TileIndex origin_tile;     ///< Tile our reservation will originate from
+	bool res_on_bridge_junction = false; ///< Current reservation node is a floating bridge junction.
 
 	bool FindSafePositionProc(TileIndex tile, Trackdir td)
 	{
+		if (this->res_on_bridge_junction) return true;
 		if (IsSafeWaitingPosition(Yapf().GetVehicle(), tile, td, true, !TrackFollower::Allow90degTurns())) {
 			this->res_dest_tile = tile;
 			this->res_dest_td = td;
@@ -267,6 +269,14 @@ private:
 	bool ReserveSingleTrack(TileIndex tile, Trackdir td)
 	{
 		const Train *v = Yapf().GetVehicle();
+		if (this->res_on_bridge_junction) {
+			if (!TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td))) {
+				this->res_fail_tile = tile;
+				this->res_fail_td = td;
+				return false;
+			}
+			return tile != this->res_dest_tile || td != this->res_dest_td;
+		}
 		if (IsRailStationTile(tile) && RailPlatformPosition{tile, td}.IsPlatform()) {
 			if (!ReserveRailStationPlatform(tile, td)) return false;
 		} else {
@@ -304,6 +314,12 @@ private:
 	 */
 	bool UnreserveSingleTrack(TileIndex tile, Trackdir td)
 	{
+		if (this->res_on_bridge_junction) {
+			if (tile != this->res_fail_tile || td != this->res_fail_td) {
+				UnreserveBridgeJunctionTrack(tile, TrackdirToTrack(td));
+			}
+			return (tile != this->res_dest_tile || td != this->res_dest_td) && (tile != this->res_fail_tile || td != this->res_fail_td);
+		}
 		if (IsRailStationTile(tile) && RailPlatformPosition{tile, td}.IsPlatform()) {
 			const RailPlatformPosition start{tile, ReverseTrackdir(td)};
 			const Train *v = Yapf().GetVehicle();
@@ -341,6 +357,7 @@ public:
 	{
 		dbg_assert(node->parent != nullptr);
 
+		this->res_on_bridge_junction = node->flags_u.flags_s.on_bridge_junction;
 		if (!node->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::FindSafePositionProc)) {
 			this->res_dest_node = node;
 			return true;
@@ -532,9 +549,10 @@ public:
 
 		for (Node *node = this->res_dest_node; node->parent != nullptr; node = node->parent) {
 			const size_t intermediary_restricted_signals_current_size = intermediary_restricted_signals.size();
+			this->res_on_bridge_junction = node->flags_u.flags_s.on_bridge_junction;
 			node->template IterateTiles<CYapfReserveTrack>(Yapf().GetVehicle(), Yapf(), [&](TileIndex tile, Trackdir td) -> bool {
 				/* Cheapest tests first */
-				if (HasSignals(tile) && IsRestrictedSignal(tile) && HasSignalOnTrack(tile, TrackdirToTrack(td))) {
+				if (!this->res_on_bridge_junction && HasSignals(tile) && IsRestrictedSignal(tile) && HasSignalOnTrack(tile, TrackdirToTrack(td))) {
 					const bool front_side = HasSignalOnTrackdir(tile, td);
 
 					TraceRestrictProgramActionsUsedFlags au_flags = TRPAUF_SLOT_ACQUIRE;
@@ -562,6 +580,7 @@ public:
 				do {
 					/* If this is the node that failed, stop at the failed tile. */
 					this->res_fail_tile = fail_node == node ? stop_tile : INVALID_TILE;
+					this->res_on_bridge_junction = fail_node->flags_u.flags_s.on_bridge_junction;
 					fail_node->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::UnreserveSingleTrack);
 				} while (fail_node != node && (fail_node = fail_node->parent) != nullptr);
 
@@ -572,6 +591,7 @@ public:
 
 		auto undo_reservation = [&]() {
 			for (Node *node = this->res_dest_node; node->parent != nullptr; node = node->parent) {
+				this->res_on_bridge_junction = node->flags_u.flags_s.on_bridge_junction;
 				node->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::UnreserveSingleTrack);
 			}
 			if (temporary_slot_state.IsActive()) temporary_slot_state.PopFromChangeStackRevertTemporaryChanges(Yapf().GetVehicle()->index);
@@ -701,8 +721,8 @@ public:
 	inline void PfFollowNode(Node &old_node)
 	{
 		TrackFollower F(Yapf().GetVehicle(), Yapf().GetCompatibleRailTypes());
-		if (F.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
-			Yapf().AddMultipleNodes(&old_node, F);
+		if (F.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir(), old_node.flags_u.flags_s.on_bridge_junction)) {
+			Yapf().AddMultipleNodes(&old_node, F, [&](Node &n) { n.flags_u.flags_s.on_bridge_junction = F.is_bridge_junction; });
 		} else if (this->CanExpandUnderground()) {
 			ExpandUndergroundRailEdges(Yapf(), old_node, true);
 		}
@@ -911,8 +931,8 @@ public:
 				return;
 			}
 		}
-		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
-			Yapf().AddMultipleNodes(&old_node, follower);
+		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir(), old_node.flags_u.flags_s.on_bridge_junction)) {
+			Yapf().AddMultipleNodes(&old_node, follower, [&](Node &n) { n.flags_u.flags_s.on_bridge_junction = follower.is_bridge_junction; });
 		} else if (this->CanExpandUnderground()) {
 			FindDepotData workshop;
 			ExpandUndergroundRailEdges(Yapf(), old_node, false, &workshop);
@@ -1023,8 +1043,8 @@ public:
 	inline void PfFollowNode(Node &old_node)
 	{
 		TrackFollower follower{Yapf().GetVehicle(), Yapf().GetCompatibleRailTypes()};
-		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir()) && follower.MaskReservedTracks()) {
-			Yapf().AddMultipleNodes(&old_node, follower);
+		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir(), old_node.flags_u.flags_s.on_bridge_junction) && follower.MaskReservedTracks()) {
+			Yapf().AddMultipleNodes(&old_node, follower, [&](Node &n) { n.flags_u.flags_s.on_bridge_junction = follower.is_bridge_junction; });
 		}
 	}
 
@@ -1140,8 +1160,8 @@ public:
 				return;
 			}
 		}
-		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
-			Yapf().AddMultipleNodes(&old_node, follower);
+		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir(), old_node.flags_u.flags_s.on_bridge_junction)) {
+			Yapf().AddMultipleNodes(&old_node, follower, [&](Node &n) { n.flags_u.flags_s.on_bridge_junction = follower.is_bridge_junction; });
 		} else if (this->CanExpandUnderground()) {
 			ExpandUndergroundRailEdges(Yapf(), old_node, true);
 		}
@@ -1676,6 +1696,43 @@ Track YapfTrainChooseTrack(const Train *v, TileIndex tile, DiagDirection enterdi
 
 
 	return (td_ret != INVALID_TRACKDIR) ? TrackdirToTrack(td_ret) : FindFirstTrack(tracks);
+}
+
+Trackdir YapfTrainChooseBridgeJunctionTrackdir(const Train *v, TileIndex tile, TrackdirBits candidates)
+{
+	if (v == nullptr || candidates == TRACKDIR_BIT_NONE) return INVALID_TRACKDIR;
+	if (HasExactlyOneBit(candidates)) return FindFirstTrackdir(candidates);
+
+	Trackdir best_td = INVALID_TRACKDIR;
+	uint32_t best_cost = UINT32_MAX;
+
+	/* Evaluate each candidate branch by stepping past immediate floating bridge junctions onto
+	 * the next real bridge ramp / track tile, then running bounded native YAPF route planning. */
+	auto eval_branch = [&](Trackdir root_td, TileIndex cur_tile, Trackdir cur_td, uint32_t hop_cost, int depth, auto &&self) -> void {
+		if (depth > 6) return;
+		CFollowTrackRail ft(v, v->GetIndirectCompatibleRailTypes());
+		if (!ft.Follow(cur_tile, cur_td, true)) return;
+		const uint32_t step_cost = hop_cost + (ft.tiles_skipped + 1) * YAPF_TILE_LENGTH;
+		for (Trackdir next_td : SetTrackdirBitIterator(ft.new_td_bits)) {
+			if (ft.is_bridge_junction) {
+				self(root_td, ft.new_tile, next_td, step_cost, depth + 1, self);
+			} else {
+				const YapfRailRoute route = YapfTrainPlanRoute(v, ft.new_tile, next_td, 2000, {}, INVALID_TILE, INVALID_TRACKDIR, 256, std::nullopt, {}, StationID::Invalid());
+				if (route.complete) {
+					const uint32_t total = step_cost + route.cost;
+					if (total < best_cost) {
+						best_cost = total;
+						best_td = root_td;
+					}
+				}
+			}
+		}
+	};
+
+	for (Trackdir td : SetTrackdirBitIterator(candidates)) {
+		eval_branch(td, tile, td, 0, 0, eval_branch);
+	}
+	return best_td;
 }
 
 struct CYapfCoupleRail     : CYapfRailBase<CYapfRail_TypesT<CYapfCoupleRail,     CFollowTrackRail,     CYapfDestinationTrainRailT, CYapfFollowCoupleRailT>> {};

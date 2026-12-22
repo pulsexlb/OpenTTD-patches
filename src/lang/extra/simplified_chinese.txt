@@ -2987,6 +2987,12 @@ STR_ERROR_BRIDGE_ROAD_STOP_TOO_SHORT                            :{WHITE}两桥�
 STR_ERROR_BRIDGE_ROAD_STOP_WRONG_TYPE                           :{WHITE}这座桥上已经建有另一种车站
 STR_BUILD_BRIDGE_ROAD_STOP                                      :{BLACK}桥面站台
 STR_BUILD_BRIDGE_ROAD_STOP_TIP                                  :{BLACK}选中后，巴士站和卡车站建在公路桥的桥面上，而不是桥下的地面。沿桥面拖拽建造；桥面车站只能是直通式，且不使用 NewGRF 车站图形
+STR_BUILD_RAIL_ON_BRIDGE_DECK                                   :{BLACK}桥面
+STR_BUILD_RAIL_ON_BRIDGE_DECK_TIP                               :{BLACK}打开桥面编辑面板（快捷键 J）。在铺轨模式下点击任意铁路桥头即可锁定该桥的绝对海拔（50m 步长）并闪动高亮同海拔所有可编辑桥面，随后铺轨/拆轨仅作用于该高度。
+STR_BRIDGE_DECK_MODE                                            :{WHITE}桥面编辑
+STR_BRIDGE_DECK_PICK_RAMP                                       :{BLACK}点击桥头标定高度
+STR_BRIDGE_DECK_SURFACE_TIP                                     :{BLACK}退出桥面编辑，返回普通地表铺轨
+STR_BRIDGE_DECK_ELEVATION_TIP                                   :{BLACK}当前锁定的桥面绝对海拔。使用铺轨工具点击任意铁路桥头即可切换高度。
 
 STR_PASSENGER_SERVICE_GROUP                                     :购票状态／发车车次
 STR_PASSENGER_SERVICE_NO_DESTINATION                            :{YELLOW}{CARGO_SHORT} · 目的站未确定
