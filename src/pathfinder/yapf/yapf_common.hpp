@@ -73,6 +73,7 @@ protected:
 	TileIndex reverse_tile; ///< second (reverse) origin tile
 	Trackdir reverse_td; ///< second (reverse) origin trackdir
 	int reverse_penalty; ///< penalty to be added for using the reverse origin
+	bool origin_on_bridge_deck = false; ///< true if forward origin is a floating bridge deck node
 
 	/** to access inherited path finder */
 	inline Tpf &Yapf()
@@ -99,6 +100,12 @@ public:
 		this->reverse_tile = reverse_tile;
 		this->reverse_td = reverse_td;
 		this->reverse_penalty = reverse_penalty;
+		this->origin_on_bridge_deck = false;
+	}
+
+	void SetOriginBridgeDeck(bool on_bridge)
+	{
+		this->origin_on_bridge_deck = on_bridge;
 	}
 
 	/** Called when YAPF needs to place origin nodes into open list */
@@ -107,6 +114,9 @@ public:
 		if (this->origin_tile != INVALID_TILE && this->origin_td != INVALID_TRACKDIR) {
 			Node &n1 = Yapf().CreateNewNode();
 			n1.Set(nullptr, this->origin_tile, this->origin_td, false);
+			if constexpr (requires { n1.flags_u.flags_s.on_bridge_junction; }) {
+				n1.flags_u.flags_s.on_bridge_junction = this->origin_on_bridge_deck;
+			}
 			Yapf().AddStartupNode(n1);
 		}
 		if (this->reverse_tile != INVALID_TILE && this->reverse_td != INVALID_TRACKDIR) {

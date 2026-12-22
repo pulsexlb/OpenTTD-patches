@@ -2239,7 +2239,10 @@ static std::optional<int> LayeredStationStopDistance(const Train *front)
 	/* Bridge decks are straight runs of full tiles, so the deck rectangle is exact. */
 	const TileArea a = GetLayeredRailPlatformArea(front, st, true);
 	if (a.IsEmpty()) return {};
-	const auto dir = DirToDiagDir(front->GetMovingDirection());
+	const Direction moving_dir = front->GetMovingDirection();
+	if (!IsDiagonalDirection(moving_dir)) return {};
+	const auto dir = DirToDiagDir(moving_dir);
+	if (IsRailBridgeHeadTile(front->tile) && DiagDirToAxis(dir) != DiagDirToAxis(GetTunnelBridgeDirection(front->tile))) return {};
 	return PlatformStopDistanceAt(front, st, a, dir, DiagDirToAxis(dir) == Axis::X ? front->x_pos : front->y_pos);
 }
 

@@ -27,6 +27,7 @@
 #include "../signal_func.h"
 #include "../station_base.h"
 #include "../station_cmd.h"
+#include "../station_func.h"
 #include "../table/strings.h"
 #include "../town.h"
 #include "../train.h"
@@ -67,6 +68,7 @@ protected:
 		ClearBridgeJunctions();
 		ClearBridgeSignals();
 		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
+		if (!GetRailTypeInfo(RAILTYPE_RAIL)->indirect_compatible_railtypes.Test(RAILTYPE_RAIL)) InitRailTypesIndirectCompatibility();
 		if (GetRoadTypeInfo(ROADTYPE_ROAD)->label.Empty()) ResetRoadTypes();
 		if (StationClass::GetClassCount() == 0) StationClass::Reset();
 		ResetBridges();
@@ -929,4 +931,108 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Physical bridge deck PBS signal enforce
 	CHECK_FALSE(HasAcrossBridgeReservation(rs));
 	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
 	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "GetLayeredRailPlatformArea ignores diagonal and cross-axis motion on bridge junctions", "[bridge-junction][bridge-signal]")
+{
+	/* Bridge along X at y=10 (x=10..22), with a mid-bridge junction at (12,10) and a bridge platform at (16,10). */
+	this->BuildRailBridgeX(10, 22, 10);
+	const TileIndex rn = TileXY(10, 10);
+
+	const TileIndex junc = TileXY(12, 10);
+	const TileIndex plat = TileXY(16, 10);
+	REQUIRE(Command<Commands::BridgeJunctionTrack>::Do(DoCommandFlag::Execute, junc, RAILTYPE_RAIL, TRACK_UPPER, false).Succeeded());
+	REQUIRE(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, plat, 1, false, NEW_STATION, true,
+			STAT_CLASS_DFLT, 0, 1).Succeeded());
+
+	Station *st = GetBridgePlatform(plat);
+	REQUIRE(st != nullptr);
+
+	Train *t = Train::Create();
+	t->SetFrontEngine();
+	t->SetEngine();
+	t->owner = this->company->index;
+	t->tile = rn;
+	t->track = TRACK_BIT_WORMHOLE;
+	t->x_pos = static_cast<int32_t>(TileX(junc) * TILE_SIZE + 1);
+	t->y_pos = static_cast<int32_t>(TileY(junc) * TILE_SIZE + 7);
+	t->z_pos = GetBridgePixelHeight(rn);
+
+	/* Diagonal turn (Direction::W) on the junction must NOT resolve the X-axis platform area. */
+	t->direction = Direction::W;
+	CHECK(GetLayeredRailPlatformArea(t, st, true).IsEmpty());
+
+	/* Perpendicular direction (Direction::NW) must NOT resolve the X-axis platform area. */
+	t->direction = Direction::NW;
+	CHECK(GetLayeredRailPlatformArea(t, st, true).IsEmpty());
+
+	/* Axial direction along the bridge (Direction::SW) DOES resolve the approaching platform area. */
+	t->direction = Direction::SW;
+	CHECK_FALSE(GetLayeredRailPlatformArea(t, st, true).IsEmpty());
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Bridge deck signal before junction checks segment beyond junction via full PBS", "[bridge-signal][bridge-junction]")
+{
+	/* Bridge along X at y=10 (x=10..22): signal at x=15, junction at x=17, SW ramp at x=22, exit station at x=24. */
+	this->BuildRailBridgeX(10, 22, 10);
+	const TileIndex rn = TileXY(10, 10);
+	const TileIndex rs = TileXY(22, 10);
+
+	const TileIndex approach = TileXY(9, 10);
+	const TileIndex exit1 = TileXY(23, 10);
+	const TileIndex exit_st = TileXY(24, 10);
+	MakeRailNormal(approach, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(exit1, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	REQUIRE(Command<Commands::BuildRailStation>::Do(DoCommandFlag::Execute, exit_st, RAILTYPE_RAIL, Axis::X, 1, 1,
+			STAT_CLASS_DFLT, 0, StationID::Invalid(), true).Succeeded());
+	const StationID dest_st = GetStationIndex(exit_st);
+
+	const TileIndex sig = TileXY(15, 10);
+	const TileIndex junc = TileXY(17, 10);
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	REQUIRE(Command<Commands::BridgeJunctionTrack>::Do(DoCommandFlag::Execute, junc, RAILTYPE_RAIL, TRACK_LOWER, false).Succeeded());
+
+	auto make_train = [&](int x_px, TileIndex tile_idx) -> Train * {
+		Train *t = Train::Create();
+		t->SetFrontEngine();
+		t->SetEngine();
+		t->owner = this->company->index;
+		t->railtypes = {RAILTYPE_RAIL};
+		t->compatible_railtypes = {RAILTYPE_RAIL};
+		t->gcache.cached_veh_length = VEHICLE_LENGTH;
+		t->gcache.cached_total_length = VEHICLE_LENGTH;
+		t->cur_speed = 64;
+		t->tile = tile_idx;
+		t->x_pos = x_px;
+		t->y_pos = 10 * TILE_SIZE + TILE_SIZE / 2;
+		t->z_pos = GetBridgePixelHeight(rn);
+		t->direction = Direction::SW;
+		t->track = TRACK_BIT_WORMHOLE;
+		return t;
+	};
+
+	/* Train 1 physically occupies the segment AFTER the junction (x=19), even if ramp reservation were cleared. */
+	Train *t1 = make_train(19 * TILE_SIZE + TILE_SIZE / 2, rs);
+
+	/* Train 2 approaches sig headed to dest_st. */
+	Train *t2 = make_train(14 * TILE_SIZE + TILE_SIZE / 2, rn);
+	t2->current_order.MakeGoToStation(dest_st);
+	t2->dest_tile = exit_st;
+	REQUIRE(TryReserveRailTrack(rn, TRACK_X));
+	REQUIRE(TryReserveBridgeSignalApproach(sig, TRACKDIR_X_SW));
+
+	/* Because t1 occupies junc..rs, TryReserveBridgeSignalProceed MUST fail and keep sig/junc unreserved! */
+	CHECK_FALSE(TryReserveBridgeSignalProceed(t2, sig, TRACKDIR_X_SW));
+	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+	CHECK(GetBridgeJunctionReservedTrackBits(junc) == TRACK_BIT_NONE);
+	CHECK_FALSE(HasAcrossBridgeReservation(rs));
+
+	/* Once t1 is removed, TryReserveBridgeSignalProceed reserves the full path through junc, rs, exit1, and exit_st! */
+	t1->vehstatus.Set(VehState::Hidden);
+	REQUIRE(TryReserveBridgeSignalProceed(t2, sig, TRACKDIR_X_SW));
+	CHECK(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+	CHECK((GetBridgeJunctionReservedTrackBits(junc) & TRACK_BIT_X) != TRACK_BIT_NONE);
+	CHECK(HasAcrossBridgeReservation(rs));
+	CHECK(HasReservedTracks(exit1, TRACK_BIT_X));
+	CHECK(HasReservedTracks(exit_st, TRACK_BIT_X));
 }

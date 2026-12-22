@@ -1066,7 +1066,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 
 	if (lookahead != nullptr) lookahead->reservation_end_z = z;
 
-	return PBSTileInfo(tile, trackdir, false);
+	return PBSTileInfo(tile, trackdir, false, on_bridge_junction);
 }
 
 /** Follow a reservation starting from a specific tile to the end. */

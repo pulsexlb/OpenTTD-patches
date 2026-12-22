@@ -289,6 +289,12 @@ void Waypoint::IndexBridgeWaypoint(bool add)
 TileArea GetLayeredRailPlatformArea(const Train *part, const BaseStation *station, bool approaching)
 {
 	const TileIndex tile = TileVirtXY(part->x_pos, part->y_pos);
+	if (part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
+		const Direction moving_dir = part->GetMovingDirection();
+		if (!IsDiagonalDirection(moving_dir) || DiagDirToAxis(DirToDiagDir(moving_dir)) != DiagDirToAxis(GetTunnelBridgeDirection(part->tile))) {
+			return {};
+		}
+	}
 	if (Waypoint::IsExpected(station) && part->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(part->tile)) {
 		const auto *wp = Waypoint::From(station);
 		const TileIndex north = std::min(part->tile, GetOtherBridgeEnd(part->tile));

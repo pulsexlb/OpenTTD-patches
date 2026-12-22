@@ -277,8 +277,11 @@ private:
 	{
 		const Train *v = Yapf().GetVehicle();
 		if (this->res_on_bridge_junction) {
-			if (HasBridgeSignal(tile)) {
-				if (!TryReserveBridgeSignalApproach(tile, td)) {
+			if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
+				const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(td));
+				const TileIndex prev_end = GetBridgeRailSegmentEnd(tile, enter_edge);
+				if (HasTrainOnBridgeTile(tile, s->height) || !IsBridgeRailSegmentFree(prev_end, tile) ||
+						!TryReserveBridgeSignalApproach(tile, td)) {
 					this->res_fail_tile = tile;
 					this->res_fail_td = td;
 					return false;
@@ -294,12 +297,28 @@ private:
 				}
 				return true;
 			}
-			if (!TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td))) {
+			if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
+				const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(td));
+				if (HasTrainOnBridgeTile(tile, j->height) ||
+						(DiagDirToAxis(enter_edge) == j->axis && !IsBridgeRailSegmentFree(GetBridgeRailSegmentEnd(tile, enter_edge), tile)) ||
+						!TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td))) {
+					this->res_fail_tile = tile;
+					this->res_fail_td = td;
+					return false;
+				}
+				return tile != this->res_dest_tile || td != this->res_dest_td;
+			}
+			this->res_fail_tile = tile;
+			this->res_fail_td = td;
+			return false;
+		}
+		if (IsRailBridgeHeadTile(tile) && TrackdirExitsTunnelBridge(tile, td)) {
+			const TileIndex prev_end = GetBridgeRailSegmentEnd(tile, GetTunnelBridgeDirection(tile));
+			if (!IsBridgeRailSegmentFree(prev_end, tile)) {
 				this->res_fail_tile = tile;
 				this->res_fail_td = td;
 				return false;
 			}
-			return tile != this->res_dest_tile || td != this->res_dest_td;
 		}
 		if (IsRailStationTile(tile) && RailPlatformPosition{tile, td}.IsPlatform()) {
 			if (!ReserveRailStationPlatform(tile, td)) return false;
@@ -1253,6 +1272,7 @@ public:
 		Yapf().SetTraceRestrictProgramInputFlags({TraceRestrictProgramInputFlag::NativeRouteChoice});
 		if (AutoYieldHasNativeRoute(v)) Yapf().SetRailRouteFilter([v](TileIndex here, Trackdir td) { return AutoYieldNativeRouteAllows(v, here, td); });
 		Yapf().SetOrigin(origin.tile, origin.trackdir, INVALID_TILE, INVALID_TRACKDIR, 1);
+		Yapf().SetOriginBridgeDeck(origin.on_bridge_deck);
 		Yapf().SetTreatFirstRedTwoWaySignalAsEOL(true);
 
 		/* find the best path */
@@ -1317,6 +1337,45 @@ public:
 		/* Treat the path as found if stopped on the first two way signal(s). */
 		path_found |= Yapf().stopped_on_first_two_way_signal;
 		return next_trackdir;
+	}
+
+	/** Reserve a full PBS path starting from a physical bridge deck signal up to the next safe waiting position. */
+	inline bool ReserveFromBridgeSignal(const Train *v, TileIndex sig_tile, Trackdir td)
+	{
+		Yapf().SetDestination(v);
+		if (!Yapf().HasDestination()) return false;
+
+		Yapf().SetOrigin(sig_tile, td, INVALID_TILE, INVALID_TRACKDIR, 1);
+		Yapf().SetOriginBridgeDeck(true);
+		Yapf().SetTreatFirstRedTwoWaySignalAsEOL(true);
+
+		if (!Yapf().FindPath(v)) return false;
+
+		Node *node = Yapf().GetBestNode();
+		if (node == nullptr) return false;
+
+		this->SetReservationTarget(node, node->GetLastTile(), node->GetLastTrackdir());
+
+		auto &safe_position_nodes = CYapfReserveTrackSafePositionNodes<Node>::safe_position_nodes;
+		safe_position_nodes.clear();
+		Node *prev = nullptr;
+		while (node->parent != nullptr) {
+			prev = node;
+			node = node->parent;
+			safe_position_nodes.push_back(prev);
+		}
+		this->FindSafePositionOnSafePositionNodes();
+
+		if (prev == nullptr) return false;
+
+		PBSTileInfo target;
+		if (!this->TryReservePath(&target, sig_tile, false, true)) return false;
+
+		if (!TryReserveBridgeSignalExit(sig_tile, td)) {
+			/* Signal exit became reserved concurrently; fail safely. */
+			return false;
+		}
+		return true;
 	}
 
 	static std::optional<bool> stCheckReverseTrain(const Train *v, TileIndex t1, Trackdir td1, TileIndex t2, Trackdir td2, int reverse_penalty, TraceRestrictProgramInputFlags tracerestrict_flags)
@@ -1760,6 +1819,18 @@ Trackdir YapfTrainChooseBridgeJunctionTrackdir(const Train *v, TileIndex tile, T
 		eval_branch(td, tile, td, 0, 0, eval_branch);
 	}
 	return best_td;
+}
+
+bool YapfTrainReserveFromBridgeSignal(const Train *v, TileIndex sig_tile, Trackdir td)
+{
+	if (v == nullptr || !HasBridgeSignal(sig_tile) || !IsValidTrackdir(td)) return false;
+	if (_settings_game.pf.forbid_90_deg) {
+		CYapfRailNo90 pf;
+		return pf.ReserveFromBridgeSignal(v, sig_tile, td);
+	} else {
+		CYapfRail pf;
+		return pf.ReserveFromBridgeSignal(v, sig_tile, td);
+	}
 }
 
 struct CYapfCoupleRail     : CYapfRailBase<CYapfRail_TypesT<CYapfCoupleRail,     CFollowTrackRail,     CYapfDestinationTrainRailT, CYapfFollowCoupleRailT>> {};

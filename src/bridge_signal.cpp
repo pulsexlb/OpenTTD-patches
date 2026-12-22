@@ -13,11 +13,13 @@
 #include "economy_func.h"
 #include "map_func.h"
 #include "newgrf_newsignals.h"
+#include "pathfinder/yapf/yapf.h"
 #include "pathfinder/yapf/yapf_cache.h"
 #include "rail.h"
 #include "rail_map.h"
 #include "station_base.h"
 #include "table/strings.h"
+#include "train.h"
 #include "tunnelbridge_map.h"
 #include "viewport_func.h"
 #include "waypoint_base.h"
@@ -139,6 +141,14 @@ bool TryReserveBridgeSignalProceed(const Train *v, TileIndex sig_tile, Trackdir 
 	if (!IsValidTile(next_end)) return false;
 	if (!IsBridgeRailSegmentFree(sig_tile, next_end)) return false;
 
+	/* When the train has an active destination, reserve a complete PBS path via YAPF all the way
+	 * to the next safe waiting position (never stopping mid-junction or on an unsafe bridge ramp). */
+	if (v != nullptr && !v->current_order.IsType(OT_NOTHING)) {
+		return YapfTrainReserveFromBridgeSignal(v, sig_tile, td);
+	}
+
+	/* Fallback for orderless trains (e.g. unit tests / wandering trains): reserve only to a safe
+	 * next endpoint (bridge signal or clear bridge ramp), never stopping at an intermediate junction. */
 	const DiagDirection rev_dir = ReverseDiagDir(exit_dir);
 	if (IsRailBridgeHeadTile(next_end)) {
 		if (HasAcrossBridgeReservation(next_end)) return false;
@@ -156,17 +166,6 @@ bool TryReserveBridgeSignalProceed(const Train *v, TileIndex sig_tile, Trackdir 
 		if (IsBridgeSignalSegmentReserved(next_end, rev_dir) || HasTrainOnBridgeTile(next_end, s->height)) return false;
 		SetBridgeSignalSegmentReserved(sig_tile, exit_dir, true);
 		SetBridgeSignalSegmentReserved(next_end, rev_dir, true);
-		if (HasBridgeSignalOnTrackdir(sig_tile, td)) {
-			SetBridgeSignalStateByTrackdir(sig_tile, td, SignalState::Green);
-		}
-		return true;
-	}
-	if (HasBridgeJunction(next_end)) {
-		if (IsBridgeJunctionSegmentReserved(next_end, rev_dir) || HasTrainOnBridgeTile(next_end, s->height)) return false;
-		const Trackdir j_td = ChooseBridgeJunctionTrackdir(v, next_end, exit_dir);
-		if (j_td == INVALID_TRACKDIR) return false;
-		if (!TryReserveBridgeJunctionTrack(next_end, TrackdirToTrack(j_td))) return false;
-		SetBridgeSignalSegmentReserved(sig_tile, exit_dir, true);
 		if (HasBridgeSignalOnTrackdir(sig_tile, td)) {
 			SetBridgeSignalStateByTrackdir(sig_tile, td, SignalState::Green);
 		}

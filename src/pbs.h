@@ -48,14 +48,15 @@ void UnreserveRailTrackdir(TileIndex tile, Trackdir td);
 
 /** This struct contains information about the end of a reserved path. */
 struct PBSTileInfo {
-	TileIndex tile;      ///< Tile the path ends, INVALID_TILE if no valid path was found.
-	Trackdir  trackdir;  ///< The reserved trackdir on the tile.
-	bool      okay;      ///< True if tile is a safe waiting position, false otherwise.
+	TileIndex tile;           ///< Tile the path ends, INVALID_TILE if no valid path was found.
+	Trackdir  trackdir;       ///< The reserved trackdir on the tile.
+	bool      okay;           ///< True if tile is a safe waiting position, false otherwise.
+	bool      on_bridge_deck; ///< True if tile is a floating bridge deck node (signal or junction).
 
 	/**
 	 * Create an empty PBSTileInfo.
 	 */
-	PBSTileInfo() : tile(INVALID_TILE), trackdir(INVALID_TRACKDIR), okay(false) {}
+	PBSTileInfo() : tile(INVALID_TILE), trackdir(INVALID_TRACKDIR), okay(false), on_bridge_deck(false) {}
 
 	/**
 	 * Create a PBSTileInfo with given tile, track direction and safe waiting position information.
@@ -63,7 +64,7 @@ struct PBSTileInfo {
 	 * @param _td The reserved track dir on the tile.
 	 * @param _okay Whether the tile is a safe waiting point or not.
 	 */
-	PBSTileInfo(TileIndex _t, Trackdir _td, bool _okay) : tile(_t), trackdir(_td), okay(_okay) {}
+	PBSTileInfo(TileIndex _t, Trackdir _td, bool _okay, bool _on_bridge_deck = false) : tile(_t), trackdir(_td), okay(_okay), on_bridge_deck(_on_bridge_deck) {}
 };
 
 enum TrainReservationLookAheadItemType : uint8_t {
