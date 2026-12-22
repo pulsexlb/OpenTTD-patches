@@ -82,6 +82,7 @@ bool YapfRoadVehicleProbeToStation(const RoadVehicle *v, TileIndex tile, DiagDir
  * @return         the best track for next turn
  */
 Track YapfTrainChooseTrack(const Train *v, TileIndex tile, DiagDirection enterdir, TrackBits tracks, bool &path_found, bool reserve_track, struct PBSTileInfo *target, TileIndex *dest);
+Trackdir YapfTrainChooseBridgeJunctionTrackdir(const Train *v, TileIndex tile, TrackdirBits candidates);
 struct Train;
 struct Order;
 Track YapfTrainCoupleTrack(const Train *v, bool dont_reserve, Train **couple_target = nullptr, uint32_t *couple_cost = nullptr, const Order *criteria = nullptr, const Train *only_target = nullptr, uint32_t max_nodes = 0);

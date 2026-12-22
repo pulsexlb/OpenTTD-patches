@@ -343,6 +343,19 @@ bool TryClearUnsignalledRailTunnelBridgeReservation(TileIndex tile, const Train 
 {
 	const TileIndex end = GetOtherTunnelBridgeEnd(tile);
 	if (IsTunnelBridgeWithSignalSimulation(tile) || IsTunnelBridgeWithSignalSimulation(end)) return false;
+	if (IsBridge(tile) && BridgeHasJunctions(std::min(tile, end), std::max(tile, end))) {
+		/* A bridge split by mid-bridge junctions releases each ramp's logical sub-segment independently. */
+		const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, GetTunnelBridgeDirection(tile));
+		if (!IsBridgeRailSegmentFree(tile, seg_end)) return false;
+		for (const Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
+			if (u->Primary() == (leaving != nullptr ? leaving->Primary() : nullptr)) continue;
+			if (!u->vehstatus.Test(VehState::Hidden) && !u->IsVirtualOrCarried()) return false;
+		}
+		if (!HasAcrossTunnelBridgeReservation(tile)) return true;
+		UnreserveAcrossRailTunnelBridge(tile);
+		MarkBridgeOrTunnelDirtyOnReservationChange(tile, VMDF_NOT_MAP_MODE);
+		return true;
+	}
 	/* Wormhole vehicles are indexed at their entrance. Test the real crossing
 	 * and both ramps, not surface tiles along its projected map coordinates. */
 	if (TunnelBridgeIsFree(tile, end, leaving, TBIFM_ACROSS_ONLY).Failed()) return false;
@@ -395,6 +408,7 @@ bool TryClearDetachedRailBridgeReservation(TileIndex tile)
 
 	const TileIndex other_end = GetOtherBridgeEnd(tile);
 	if (HasAcrossBridgeReservation(other_end)) return false;
+	if (BridgeHasJunctions(std::min(tile, other_end), std::max(tile, other_end))) return false;
 
 	if (IsTunnelBridgeWithSignalSimulation(tile) || IsTunnelBridgeWithSignalSimulation(other_end)) {
 		/* A one-way entrance may legitimately be the end of a reservation

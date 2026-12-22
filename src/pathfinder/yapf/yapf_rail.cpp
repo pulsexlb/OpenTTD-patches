@@ -1692,6 +1692,43 @@ Track YapfTrainChooseTrack(const Train *v, TileIndex tile, DiagDirection enterdi
 	return (td_ret != INVALID_TRACKDIR) ? TrackdirToTrack(td_ret) : FindFirstTrack(tracks);
 }
 
+Trackdir YapfTrainChooseBridgeJunctionTrackdir(const Train *v, TileIndex tile, TrackdirBits candidates)
+{
+	if (v == nullptr || candidates == TRACKDIR_BIT_NONE) return INVALID_TRACKDIR;
+	if (HasExactlyOneBit(candidates)) return FindFirstTrackdir(candidates);
+
+	Trackdir best_td = INVALID_TRACKDIR;
+	uint32_t best_cost = UINT32_MAX;
+
+	/* Evaluate each candidate branch by stepping past immediate floating bridge junctions onto
+	 * the next real bridge ramp / track tile, then running bounded native YAPF route planning. */
+	auto eval_branch = [&](Trackdir root_td, TileIndex cur_tile, Trackdir cur_td, uint32_t hop_cost, int depth, auto &&self) -> void {
+		if (depth > 6) return;
+		CFollowTrackRail ft(v, v->GetIndirectCompatibleRailTypes());
+		if (!ft.Follow(cur_tile, cur_td, true)) return;
+		const uint32_t step_cost = hop_cost + (ft.tiles_skipped + 1) * YAPF_TILE_LENGTH;
+		for (Trackdir next_td : SetTrackdirBitIterator(ft.new_td_bits)) {
+			if (ft.is_bridge_junction) {
+				self(root_td, ft.new_tile, next_td, step_cost, depth + 1, self);
+			} else {
+				const YapfRailRoute route = YapfTrainPlanRoute(v, ft.new_tile, next_td, 2000, {}, INVALID_TILE, INVALID_TRACKDIR, 256, std::nullopt, {}, StationID::Invalid());
+				if (route.complete) {
+					const uint32_t total = step_cost + route.cost;
+					if (total < best_cost) {
+						best_cost = total;
+						best_td = root_td;
+					}
+				}
+			}
+		}
+	};
+
+	for (Trackdir td : SetTrackdirBitIterator(candidates)) {
+		eval_branch(td, tile, td, 0, 0, eval_branch);
+	}
+	return best_td;
+}
+
 struct CYapfCoupleRail     : CYapfRailBase<CYapfRail_TypesT<CYapfCoupleRail,     CFollowTrackRail,     CYapfDestinationTrainRailT, CYapfFollowCoupleRailT>> {};
 struct CYapfCoupleRailNo90 : CYapfRailBase<CYapfRail_TypesT<CYapfCoupleRailNo90, CFollowTrackRailNo90, CYapfDestinationTrainRailT, CYapfFollowCoupleRailT>> {};
 

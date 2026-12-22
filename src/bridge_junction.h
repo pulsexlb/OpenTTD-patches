@@ -79,6 +79,8 @@ bool HasTrainOnBridgeTile(TileIndex tile, uint8_t height);
 bool IsBridgeRailSegmentFree(TileIndex a, TileIndex b);
 /** True if any bridge junction exists strictly between `ramp_n` and `ramp_s` (inclusive of middle tiles). */
 bool BridgeHasJunctions(TileIndex ramp_n, TileIndex ramp_s);
+/** True if the logical bridge sub-segment containing middle `tile` currently holds a reservation. */
+bool IsBridgeRailMiddleTileReserved(TileIndex tile, TileIndex ramp_n, TileIndex ramp_s);
 /** Clear any bridge junctions belonging to the bridge between `ramp_n` and `ramp_s`. */
 void ClearBridgeJunctionsOnSpan(TileIndex ramp_n, TileIndex ramp_s);
 /** Check whether bridge junctions block demolishing the bridge between `ramp_n` and `ramp_s`. */

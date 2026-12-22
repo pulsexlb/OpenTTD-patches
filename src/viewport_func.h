@@ -34,8 +34,20 @@ void InitializeWindowViewport(Window *w, int x, int y, int width, int height, ui
 Viewport *IsPtInWindowViewport(const Window *w, int x, int y);
 Point TranslateXYToTileCoord(const Viewport *vp, int x, int y, bool clamp_to_map = true);
 Point GetTileBelowCursor();
+struct BridgeDeckHit {
+	TileIndex tile = INVALID_TILE;
+	Point pos{-1, -1};
+};
+BridgeDeckHit GetBridgeDeckPointBelowCursor(TransportType transport_type, bool allow_underground = false);
+BridgeDeckHit GetBridgeDeckPointAtHeightBelowCursor(TransportType transport_type, int height);
+BridgeDeckHit GetRailBridgeDeckPointBelowCursor();
 TileIndex GetRailBridgeDeckBelowCursor();
 TileIndex GetBridgeDeckBelowCursor(TransportType transport_type);
+bool IsRailBridgeDeckBuildMode();
+void SetRailBridgeDeckBuildMode(bool enabled);
+int GetRailBridgeDeckEditHeight();
+void SetRailBridgeDeckEditHeight(int height);
+bool IsRailBridgeDeckFlashPhase();
 struct Waypoint;
 void DrawBridgeWaypointSelection(const TileInfo &deck, const Waypoint *wp);
 void UpdateNextViewportPosition(Window *w, uint32_t delta_ms);

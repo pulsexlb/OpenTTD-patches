@@ -5339,7 +5339,7 @@ void DrawBridgeMiddle(const TileInfo *ti)
 			}
 
 			if (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation && !IsInvisibilitySet(TransparencyOption::Bridges)
-					&& !IsTunnelBridgeWithSignalSimulation(rampnorth) && (HasAcrossBridgeReservation(rampnorth) || HasAcrossBridgeReservation(rampsouth))) {
+					&& !IsTunnelBridgeWithSignalSimulation(rampnorth) && IsBridgeRailMiddleTileReserved(ti->tile, rampnorth, rampsouth)) {
 				if (rti->UsesOverlay()) {
 					SpriteID overlay = GetCustomRailSprite(rti, rampnorth, RailSpriteType::Overlay, TileContext::OnBridge);
 					AddSortableSpriteToDraw(overlay + RTO_X + to_underlying(axis), PALETTE_CRASH, ti->x, ti->y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
@@ -5350,6 +5350,15 @@ void DrawBridgeMiddle(const TileInfo *ti)
 		}
 
 		EndSpriteCombine();
+
+		if (IsRailBridgeDeckBuildMode() && !IsInvisibilitySet(TransparencyOption::Bridges) &&
+				GetRailBridgeDeckEditHeight() == static_cast<int>(GetBridgeHeight(rampnorth)) &&
+				GetTileOwner(rampnorth) == _local_company &&
+				GetBridgePlatformByRamp(rampnorth) == nullptr && GetBridgeWaypointByRamp(rampnorth) == nullptr &&
+				!IsTunnelBridgeWithSignalSimulation(rampnorth) && !IsTunnelBridgeWithSignalSimulation(rampsouth)) {
+			const PaletteID zone_pal = IsRailBridgeDeckFlashPhase() ? SPR_ZONING_INNER_HIGHLIGHT_GREEN : SPR_ZONING_INNER_HIGHLIGHT_LIGHT_BLUE;
+			AddSortableSpriteToDraw(SPR_SELECT_TILE, zone_pal, x, y, bridge_z + 7, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
+		}
 
 		if (!IsInvisibilitySet(TransparencyOption::Bridges) && !IsInvisibilitySet(TransparencyOption::Buildings)) {
 			if (auto *wp = GetBridgeWaypoint(ti->tile); wp != nullptr) {

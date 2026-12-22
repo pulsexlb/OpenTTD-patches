@@ -13,6 +13,7 @@
 #include "economy_func.h"
 #include "landscape.h"
 #include "map_func.h"
+#include "pathfinder/yapf/yapf.h"
 #include "pathfinder/yapf/yapf_cache.h"
 #include "rail.h"
 #include "station_base.h"
@@ -63,6 +64,15 @@ void SetBridgeJunctionSegmentReserved(TileIndex from, DiagDirection dir, bool re
 	AssignBit(j->seg_reserved, to_underlying(dir), reserved);
 }
 
+static void UpdateBridgeJunctionSegmentReservation(BridgeJunction &j)
+{
+	j.seg_reserved = 0;
+	const DiagDirection south = AxisToDiagDir(j.axis);
+	const DiagDirection north = ReverseDiagDir(south);
+	if ((j.reserved & DiagdirReachesTracks(south)) != TRACK_BIT_NONE) SetBit(j.seg_reserved, to_underlying(north));
+	if ((j.reserved & DiagdirReachesTracks(north)) != TRACK_BIT_NONE) SetBit(j.seg_reserved, to_underlying(south));
+}
+
 bool TryReserveBridgeJunctionTrack(TileIndex tile, Track track)
 {
 	auto *j = GetBridgeJunction(tile);
@@ -72,7 +82,13 @@ bool TryReserveBridgeJunctionTrack(TileIndex tile, Track track)
 	const TrackBits next = j->reserved | bits;
 	if (TracksOverlap(next)) return false;
 	j->reserved = next;
-	if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+	UpdateBridgeJunctionSegmentReservation(*j);
+	if (_settings_client.gui.show_track_reservation) {
+		if (IsBridgeAbove(tile)) {
+			MarkBridgeDirty(GetNorthernBridgeEnd(tile), GetSouthernBridgeEnd(tile), VMDF_NOT_MAP_MODE);
+		}
+		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+	}
 	return true;
 }
 
@@ -81,7 +97,13 @@ void UnreserveBridgeJunctionTrack(TileIndex tile, Track track)
 	auto *j = GetBridgeJunction(tile);
 	if (j == nullptr) return;
 	j->reserved &= ~TrackToTrackBits(track);
-	if (_settings_client.gui.show_track_reservation) MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+	UpdateBridgeJunctionSegmentReservation(*j);
+	if (_settings_client.gui.show_track_reservation) {
+		if (IsBridgeAbove(tile)) {
+			MarkBridgeDirty(GetNorthernBridgeEnd(tile), GetSouthernBridgeEnd(tile), VMDF_NOT_MAP_MODE);
+		}
+		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+	}
 }
 
 TrackBits GetBridgeJunctionSideTrackBits(const BridgeJunction &j, DiagDirection side)
@@ -236,13 +258,29 @@ Trackdir ChooseBridgeJunctionTrackdir(const Train *train, TileIndex tile, DiagDi
 {
 	const auto *j = GetBridgeJunctionConst(tile);
 	if (j == nullptr) return INVALID_TRACKDIR;
-	const TrackdirBits candidates = GetBridgeJunctionReachableTrackdirs(tile, enterdir);
+	TrackdirBits raw_candidates = GetBridgeJunctionReachableTrackdirs(tile, enterdir);
+	if (raw_candidates == TRACKDIR_BIT_NONE) return INVALID_TRACKDIR;
+
+	/* Never steer a wormhole train off the side of a bridge onto a non-connected dead-end diagonal. */
+	TrackdirBits candidates = TRACKDIR_BIT_NONE;
+	for (Trackdir td : SetTrackdirBitIterator(raw_candidates)) {
+		const DiagDirection exitdir = TrackdirToExitdir(td);
+		if (DiagDirToAxis(exitdir) == j->axis || CanConnectBridgeJunctions(tile, exitdir, TileAddByDiagDir(tile, exitdir))) {
+			candidates |= TrackdirToTrackdirBits(td);
+		}
+	}
 	if (candidates == TRACKDIR_BIT_NONE) return INVALID_TRACKDIR;
 	if (HasExactlyOneBit(candidates)) return FindFirstTrackdir(candidates);
 
 	/* Prefer a reserved track matching our entry direction (PBS reservation). */
 	const TrackdirBits reserved = candidates & TrackBitsToTrackdirBits(j->reserved);
 	if (reserved != TRACKDIR_BIT_NONE) return FindFirstTrackdir(reserved);
+
+	/* Without a pre-existing PBS reservation, ask YAPF which branch leads to the train's destination. */
+	if (train != nullptr) {
+		const Trackdir chosen = YapfTrainChooseBridgeJunctionTrackdir(train, tile, candidates);
+		if (chosen != INVALID_TRACKDIR && HasTrackdir(candidates, chosen)) return chosen;
+	}
 
 	/* Prefer continuing straight along the bridge axis as the default fallback. */
 	const Trackdir straight = DiagDirToDiagTrackdir(enterdir);
@@ -252,6 +290,7 @@ Trackdir ChooseBridgeJunctionTrackdir(const Train *train, TileIndex tile, DiagDi
 
 static bool IsBridgeEndpointReservedToward(TileIndex endpoint, DiagDirection toward_tile)
 {
+	if (!IsValidTile(endpoint)) return false;
 	if (IsRailBridgeHeadTile(endpoint)) {
 		return HasAcrossBridgeReservation(endpoint);
 	}
@@ -259,6 +298,19 @@ static bool IsBridgeEndpointReservedToward(TileIndex endpoint, DiagDirection tow
 		return HasBit(j->seg_reserved, to_underlying(toward_tile));
 	}
 	return false;
+}
+
+bool IsBridgeRailMiddleTileReserved(TileIndex tile, TileIndex ramp_n, TileIndex ramp_s)
+{
+	if (!BridgeHasJunctions(ramp_n, ramp_s)) {
+		return HasAcrossBridgeReservation(ramp_n) || HasAcrossBridgeReservation(ramp_s);
+	}
+	const Axis axis = GetBridgeAxis(tile);
+	const DiagDirection south_dir = AxisToDiagDir(axis);
+	const DiagDirection north_dir = ReverseDiagDir(south_dir);
+	const TileIndex seg_n = GetBridgeRailSegmentEnd(tile, north_dir);
+	const TileIndex seg_s = GetBridgeRailSegmentEnd(tile, south_dir);
+	return IsBridgeEndpointReservedToward(seg_n, south_dir) || IsBridgeEndpointReservedToward(seg_s, north_dir);
 }
 
 static void MarkBridgeJunctionAreaDirty(TileIndex tile, TileIndex ramp_n, TileIndex ramp_s, Axis axis)

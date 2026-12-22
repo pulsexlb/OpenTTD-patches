@@ -31,6 +31,7 @@ void VpSetPresizeRange(TileIndex from, TileIndex to);
 void VpSetPlaceSizingLimit(int limit);
 
 void UpdateTileSelection();
+HighLightStyle GetAutorailHT(int x, int y);
 
 void StoreRailPlacementEndpoints(TileIndex start_tile, TileIndex end_tile, Track start_track, bool bidirectional = true);
 void ResetRailPlacementSnapping();
