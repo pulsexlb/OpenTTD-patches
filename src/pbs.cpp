@@ -775,7 +775,13 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		}
 		if (buried_length != 0 && IsForeignReservedPortalApproach(v, ft)) break;
 		if (lookahead != nullptr && buried_length != 0) {
-			lookahead->reservation_end_position += AddBookedUndergroundLookAhead(*lookahead, v, tile, trackdir, buried_length);
+			/* Compare consecutive pieces, never the two surface directions
+			 * across a curved tunnel. Both mouths are ordinary track here. */
+			AddBookedUndergroundLookAhead(*lookahead, v, tile, trackdir, buried_length, [&](const UndergroundRouteStep &step) {
+				z = step.entry_level * int(TILE_HEIGHT);
+				check_direction(TrackdirToDirection(step.direction), 0, step.tile);
+				z = step.exit_level * int(TILE_HEIGHT);
+			});
 		}
 		buried_length = 0;
 		flags &= ~FRF_TB_EXIT_FREE;

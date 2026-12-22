@@ -10,6 +10,7 @@
 #ifndef PBS_H
 #define PBS_H
 
+#include <functional>
 #include <vector>
 #include "tile_type.h"
 #include "direction_type.h"
@@ -28,6 +29,7 @@ struct PortalExitReservationAttempt {
 	void Commit() { this->committed = true; }
 	static void Record(const Train *owner, TileIndex tile, Trackdir td);
 	static void Forget(TileIndex tile, Track track);
+	static bool IsActive() { return current != nullptr; }
 
 private:
 	static PortalExitReservationAttempt *current;
@@ -202,7 +204,9 @@ int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_positi
 int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);
 uint16_t GetSignalLookAheadFlags(uint8_t style);
 void SetTrainReservationLookaheadEnd(Train *v);
-int AddBookedUndergroundLookAhead(TrainReservationLookAhead &ahead, const Train *train, TileIndex tile, Trackdir td, uint length);
+struct UndergroundRouteStep;
+void AddBookedUndergroundLookAhead(TrainReservationLookAhead &ahead, const Train *train, TileIndex tile, Trackdir td, uint length,
+		const std::function<void(const UndergroundRouteStep &)> &visit);
 void FillTrainReservationLookAhead(Train *v);
 bool TrainReservationPassesThroughTile(const Train *v, TileIndex search_tile, Track search_track = INVALID_TRACK);
 void RestoreLegacyPortalExitRecords();

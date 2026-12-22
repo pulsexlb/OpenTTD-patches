@@ -4098,6 +4098,54 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reversing a stuck app
 	CHECK(GetTunnelBridgeEntranceSignalState(entrance) == SignalState::Red);
 }
 
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reversing before joined portals releases the surface continuation", "[portal-reverse]")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup<UndergroundReservations> reservations(_underground_reservations, UndergroundReservations{});
+	AutoRestoreBackup<BuriedTrackMap> rails(_buried_tracks, BuriedTrackMap{});
+	AutoRestoreBackup portals(_unfinished_portals, std::map<TileIndex, uint32_t>{});
+	auto at = [](uint x) { return TileXY(x, 12); };
+	auto crossing = [&](uint start) {
+		for (uint x : {start, start + 4}) {
+			SetTileType(at(x), TileType::Object);
+			SetTileOwner(at(x), _current_company);
+			_unfinished_portals.emplace(at(x), 0);
+		}
+		for (uint x = start + 1; x <= start + 4; ++x) {
+			SetTileHeight(at(x), 1);
+			SetTileHeight(TileXY(x, 13), 1);
+		}
+		std::vector<UndergroundRouteStep> route;
+		for (uint x = start; x <= start + 4; ++x) {
+			if (x > start && x < start + 4) {
+				_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, 0, TRACK_BIT_X, _current_company.base()});
+			}
+			route.push_back({at(x), TRACKDIR_X_SW, 0, 0});
+		}
+		return route;
+	};
+	Place(slow, 11, 12);
+	slow->cur_speed = 0;
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	for (uint x = 11; x <= 30; ++x) MakeRailNormal(at(x), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(at(11), TRACK_X));
+	REQUIRE(_underground_reservations.TryReserve(slow->index, crossing(12)));
+	_underground_reservations.SetJoinedExit(slow->index, at(16));
+	for (uint x = 17; x <= 23; ++x) REQUIRE(TryReserveRailTrack(at(x), TRACK_X));
+	bool joined = false;
+	SECTION("the following crossing also has a booked exit") {
+		REQUIRE(_underground_reservations.TryReserveFollowingPortal(slow->index, crossing(24)));
+		_underground_reservations.SetJoinedExit(slow->index, at(28));
+		joined = true;
+	}
+	SECTION("the following crossing is unclaimed") { crossing(24); }
+	REQUIRE(TryReserveRailTrack(at(29), TRACK_X));
+	REQUIRE(CmdReverseTrainDirection(DoCommandFlag::Execute, slow->index, false).Succeeded());
+	CHECK_FALSE(_underground_reservations.Claims().contains(slow->index));
+	for (uint x = 17; x <= 23; ++x) CHECK(GetReservedTrackbits(at(x)) == TRACK_BIT_NONE);
+	CHECK(GetReservedTrackbits(at(29)) == (joined ? TRACK_BIT_NONE : TRACK_BIT_X));
+}
+
 TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - internal signal retries only within a freshly cleared block")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
