@@ -247,9 +247,10 @@ struct CFollowTrackT {
 	}
 
 	/** Follow a booked surface path through the actual exit selected by its owner. */
-	inline bool FollowReservationStep(TileIndex tile, Trackdir td, const Train *owner, uint *buried_length = nullptr)
+	inline bool FollowReservationStep(TileIndex tile, Trackdir td, const Train *owner, uint *buried_length = nullptr, bool on_bridge_junction = false)
 	{
-		if (this->Follow(tile, td)) return true;
+		if (this->Follow(tile, td, on_bridge_junction)) return true;
+		if (on_bridge_junction) return false;
 		uint length = 0;
 		const TileIndex exit = GetReservedUndergroundExit(tile, td, owner, length);
 		if (exit == INVALID_TILE) return false;

@@ -586,19 +586,8 @@ static void Load_BRJN()
 	while (SlIterateArray() != -1) {
 		BridgeJunction j{};
 		SlObjectLoadFiltered(&j, table);
-		if (j.tile >= Map::Size() || !IsValidAxis(j.axis) || !IsBridgeAbove(j.tile) || GetBridgeAxis(j.tile) != j.axis) {
-			SlErrorCorrupt("Invalid bridge junction tile");
-		}
-		const TileIndex ramp = GetNorthernBridgeEnd(j.tile);
-		if (GetTunnelBridgeTransportType(ramp) != TransportType::Rail || j.height != static_cast<uint8_t>(GetBridgeHeight(ramp))) {
-			SlErrorCorrupt("Invalid bridge junction height or bridge type");
-		}
-		const TrackBits axial = AxisToTrackBits(j.axis);
-		if ((j.tracks & ~TRACK_BIT_MASK) != 0 || (j.tracks & axial) == TRACK_BIT_NONE || (j.reserved & ~j.tracks) != 0 || TracksOverlap(j.reserved)) {
-			SlErrorCorrupt("Invalid bridge junction tracks or reservations");
-		}
-		if (!_bridge_junctions.emplace(j.tile, j).second) {
-			SlErrorCorrupt("Duplicate bridge junction tile");
+		if (const char *err = InsertLoadedBridgeJunction(j); err != nullptr) {
+			SlErrorCorrupt(err);
 		}
 	}
 }

@@ -227,7 +227,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 		while (cur != GetLastTile() || cur_td != GetLastTrackdir()) {
 			if (!(func(cur, cur_td))) return false;
 
-			if (!follower.Follow(cur, cur_td)) break;
+			if (!follower.Follow(cur, cur_td, this->flags_u.flags_s.on_bridge_junction)) break;
 			cur = follower.new_tile;
 			dbg_assert(KillFirstBit(follower.new_td_bits) == TRACKDIR_BIT_NONE);
 			cur_td = FindFirstTrackdir(follower.new_td_bits);

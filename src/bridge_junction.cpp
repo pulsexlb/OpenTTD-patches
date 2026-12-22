@@ -202,6 +202,29 @@ bool HasAnyBridgeJunctions()
 	return !_bridge_junctions.empty();
 }
 
+const char *ValidateBridgeJunctionForLoad(const BridgeJunction &j)
+{
+	if (j.tile >= Map::Size() || !IsValidAxis(j.axis) || !IsBridgeAbove(j.tile) || GetBridgeAxis(j.tile) != j.axis) {
+		return "Invalid bridge junction tile";
+	}
+	const TileIndex ramp = GetNorthernBridgeEnd(j.tile);
+	if (GetTunnelBridgeTransportType(ramp) != TransportType::Rail || j.height != static_cast<uint8_t>(GetBridgeHeight(ramp))) {
+		return "Invalid bridge junction height or bridge type";
+	}
+	const TrackBits axial = AxisToTrackBits(j.axis);
+	if ((j.tracks & ~TRACK_BIT_MASK) != 0 || (j.tracks & axial) == TRACK_BIT_NONE || (j.reserved & ~j.tracks) != 0 || TracksOverlap(j.reserved)) {
+		return "Invalid bridge junction tracks or reservations";
+	}
+	return nullptr;
+}
+
+const char *InsertLoadedBridgeJunction(const BridgeJunction &j)
+{
+	if (const char *err = ValidateBridgeJunctionForLoad(j); err != nullptr) return err;
+	if (!_bridge_junctions.emplace(j.tile, j).second) return "Duplicate bridge junction tile";
+	return nullptr;
+}
+
 TrackdirBits GetBridgeJunctionReachableTrackdirs(TileIndex tile, DiagDirection enterdir)
 {
 	const auto *j = GetBridgeJunctionConst(tile);

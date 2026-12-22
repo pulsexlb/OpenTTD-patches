@@ -720,6 +720,15 @@ static void HandleAutodirPlacement()
 					!_shift_pressed && !_remove_button_clicked) StoreRailPlacementEndpoints(start_tile, end_tile, track, true);
 			return;
 		}
+	} else if ((_thd.drawstyle & HT_RAIL) || start_tile == end_tile) {
+		const TileIndex deck = GetRailBridgeDeckBelowCursor();
+		if (deck != INVALID_TILE && IsBridgeAbove(deck)) {
+			Command<Commands::BridgeJunctionTrack>::Post(
+					_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_RAILROAD_TRACK : STR_ERROR_CAN_T_BUILD_RAILROAD_TRACK,
+					CommandCallback::PlaySound_CONSTRUCTION_RAIL,
+					deck, _cur_railtype, track, _remove_button_clicked);
+			return;
+		}
 	}
 	RailTrackCommandContainer cmd = (_thd.drawstyle & HT_RAIL) ?
 			RailTrackCommandContainer(GenericPlaceRailCmd(end_tile, track)) : // one tile case

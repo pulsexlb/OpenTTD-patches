@@ -86,6 +86,10 @@ CommandCost EnsureBridgeJunctionsFreeForDemolish(TileIndex ramp_n, TileIndex ram
 /** Clear all bridge junctions (called on new game / load reset). */
 void ClearBridgeJunctions();
 bool HasAnyBridgeJunctions();
+/** Validate a loaded BridgeJunction record; returns nullptr when valid, otherwise an error message. */
+const char *ValidateBridgeJunctionForLoad(const BridgeJunction &j);
+/** Validate and insert a loaded BridgeJunction record; returns nullptr on success. */
+const char *InsertLoadedBridgeJunction(const BridgeJunction &j);
 
 /** Track choices reachable on a junction when travelling from `enterdir` onto `tile`. */
 TrackdirBits GetBridgeJunctionReachableTrackdirs(TileIndex tile, DiagDirection enterdir);
