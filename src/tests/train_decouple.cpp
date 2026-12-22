@@ -8,6 +8,7 @@
 #include "../stdafx.h"
 #include "../3rdparty/catch2/catch.hpp"
 #include "../train.h"
+#include "../newgrf_engine.h"
 #include "../buried_rail_depot.h"
 #include "../debug_port/train_data.h"
 #include "../vehiclelist.h"
@@ -1577,6 +1578,54 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Couple reversal preserves facing of ever
 	plain->ClearEngine();
 	plain->SetMultiheaded();
 	CHECK(plain->PreserveFacingOnCoupleReverse());
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Articulated cab artwork follows facing independently of part order")
+{
+	bool flipped = true;
+	bool reversed = false;
+	bool mixed = false;
+	SECTION("flipped base-first pair after load") {}
+	SECTION("flipped base-last pair after coupling") { reversed = true; }
+	SECTION("unflipped base-first pair") { flipped = false; }
+	SECTION("unflipped base-last pair") { reversed = true; flipped = false; }
+	SECTION("a partly flipped unit breaks the mirrored run") { mixed = true; }
+
+	Train *previous = nullptr;
+	Train *centres[2];
+	for (Train *&centre : centres) {
+		Train *base = MakeTrain();
+		centre = MakeTrain();
+		Train *end = MakeTrain();
+		base->SetUnitMain(base);
+		for (Train *part : {centre, end}) {
+			part->ClearEngine();
+			part->SetArticulatedPart();
+			part->SetUnitMain(base);
+		}
+		for (Train *part : {reversed ? end : base, centre, reversed ? base : end}) {
+			part->flags.Set(VehicleRailFlag::Flipped, flipped);
+			if (previous != nullptr) previous->SetNext(part);
+			previous = part;
+		}
+	}
+	if (mixed) previous->flags.Reset(VehicleRailFlag::Flipped);
+
+	ResolverObject resolver(nullptr);
+	for (uint i = 0; i < 2; ++i) {
+		VehicleScopeResolver scope(resolver, centres[i]->engine_type, centres[i], false);
+		GetVariableExtra extra;
+		const uint32_t position = scope.GetVariable(0x41, 0, extra);
+		CHECK(GB(position, 0, 8) == 1 + 3 * i);
+		scope.resolving_sprite = true;
+		const uint32_t sprite = scope.GetVariable(0x41, 0, extra);
+		const uint index = flipped && !mixed ? 1 - i : i;
+		CHECK(GB(sprite, 0, 8) == 1 + 3 * index);
+		CHECK(GB(sprite, 8, 8) == 4 - 3 * index);
+		CHECK(GB(sprite, 16, 8) == 6);
+		scope.resolving_sprite = false;
+		CHECK(scope.GetVariable(0x41, 0, extra) == position);
+	}
 }
 
 TEST_CASE_METHOD(TrainDecoupleFixture, "Train snapshot keeps ownership of adjacent articulated units facing opposite directions")
