@@ -183,10 +183,17 @@ public:
 				buried_couple = true;
 			}
 		}
+		/* A surface node after one tunnel can still be the approach to a
+		 * second portal that leads directly to the buried destination.
+		 * Check the current approach regardless of any tunnel already used. */
+		const bool base_station_order = order.IsBaseStationOrder();
+		if (base_station_order) {
+			if (this->dest_station_id == StationID::Invalid() || order.GetDestination().ToStationID() != this->dest_station_id) return false;
+			if (!UndergroundStationApproach(train, n.GetLastTile(), n.GetLastTrackdir()).empty()) return true;
+		}
 		if (n.underground_entrance == INVALID_TILE) {
-			if (order.IsBaseStationOrder()) {
-				if (this->dest_station_id == StationID::Invalid() || order.GetDestination().ToStationID() != this->dest_station_id) return false;
-			} else if (buried_couple || (order.IsType(OT_WAIT_COUPLE) && expected_station != StationID::Invalid())) {
+			if (base_station_order) return false;
+			if (buried_couple || (order.IsType(OT_WAIT_COUPLE) && expected_station != StationID::Invalid())) {
 				if (expected_station == StationID::Invalid() || this->dest_station_id != expected_station) return false;
 			} else {
 				const auto *depot = GetOrderedBuriedRailDepot(order);

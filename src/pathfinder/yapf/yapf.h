@@ -193,7 +193,12 @@ YapfRailRoute YapfTrainPlanRoute(const Train *v, TileIndex origin, Trackdir td, 
 		const YapfRailRouteFilter &filter = {}, TileIndex exact_target = INVALID_TILE,
 		Trackdir exact_td = INVALID_TRACKDIR, uint max_path_steps = 16384,
 		std::optional<std::pair<TileIndex, Trackdir>> required_point = std::nullopt,
-		const YapfRailRouteFilter &export_end = {}, StationID station_override = StationID::Invalid());
+		const YapfRailRouteFilter &export_end = {}, StationID station_override = StationID::Invalid(),
+		bool first_red_eol = true);
+
+/** Reachability probe for a route continuation. A temporary red two-way signal
+ * is not treated as a dead end, so only a real absence of track yields NoPath. */
+YapfRailRoute YapfTrainPlanRouteForReachability(const Train *v, TileIndex origin, Trackdir td, uint max_nodes);
 
 #endif /* YAPF_H */
 

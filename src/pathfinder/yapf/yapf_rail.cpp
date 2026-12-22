@@ -1571,13 +1571,13 @@ template <class Tpf>
 static YapfRailRoute YapfPlanRailRoute(const Train *v, TileIndex origin, Trackdir td, uint max_nodes,
 		const YapfRailRouteFilter &filter, TileIndex exact_target, Trackdir exact_td, uint max_path_steps,
 		std::optional<std::pair<TileIndex, Trackdir>> required_point, const YapfRailRouteFilter &export_end,
-		StationID station_override)
+		StationID station_override, bool first_red_eol)
 {
 	YapfRailRoute result;
 	Tpf pf;
 	if (required_point) pf.SetRailRouteRequiredPoint(required_point->first, required_point->second);
 	pf.SetOrigin(origin, td, INVALID_TILE, INVALID_TRACKDIR, 1);
-	pf.SetTreatFirstRedTwoWaySignalAsEOL(true);
+	pf.SetTreatFirstRedTwoWaySignalAsEOL(first_red_eol);
 	if (station_override != StationID::Invalid()) {
 		pf.SetDestinationStation(v, station_override, origin, StationType::Rail);
 	} else if (exact_target != INVALID_TILE) {
@@ -1615,7 +1615,7 @@ static YapfRailRoute YapfPlanRailRoute(const Train *v, TileIndex origin, Trackdi
 YapfRailRoute YapfTrainPlanRoute(const Train *v, TileIndex origin, Trackdir td, uint max_nodes,
 		const YapfRailRouteFilter &filter, TileIndex exact_target, Trackdir exact_td, uint max_path_steps,
 		std::optional<std::pair<TileIndex, Trackdir>> required_point, const YapfRailRouteFilter &export_end,
-		StationID station_override)
+		StationID station_override, bool first_red_eol)
 {
 	YapfRailRoute result;
 	if (v == nullptr || max_nodes == 0 || max_nodes > uint(std::numeric_limits<int>::max()) || max_path_steps == 0 ||
@@ -1655,12 +1655,18 @@ YapfRailRoute YapfTrainPlanRoute(const Train *v, TileIndex origin, Trackdir td, 
 	}
 	if (required_point) {
 		return _settings_game.pf.forbid_90_deg
-				? YapfPlanRailRoute<CYapfRailRequiredPointNo90>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, required_point, export_end, station_override)
-				: YapfPlanRailRoute<CYapfRailRequiredPoint>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, required_point, export_end, station_override);
+				? YapfPlanRailRoute<CYapfRailRequiredPointNo90>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, required_point, export_end, station_override, first_red_eol)
+				: YapfPlanRailRoute<CYapfRailRequiredPoint>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, required_point, export_end, station_override, first_red_eol);
 	}
 	return _settings_game.pf.forbid_90_deg
-		? YapfPlanRailRoute<CYapfRailNo90>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, std::nullopt, export_end, station_override)
-		: YapfPlanRailRoute<CYapfRail>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, std::nullopt, export_end, station_override);
+		? YapfPlanRailRoute<CYapfRailNo90>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, std::nullopt, export_end, station_override, first_red_eol)
+		: YapfPlanRailRoute<CYapfRail>(v, origin, td, max_nodes, filter, exact_target, exact_td, max_path_steps, std::nullopt, export_end, station_override, first_red_eol);
+}
+
+YapfRailRoute YapfTrainPlanRouteForReachability(const Train *v, TileIndex origin, Trackdir td, uint max_nodes)
+{
+	return YapfTrainPlanRoute(v, origin, td, max_nodes, {}, INVALID_TILE, INVALID_TRACKDIR, 16384,
+			std::nullopt, {}, StationID::Invalid(), false);
 }
 
 

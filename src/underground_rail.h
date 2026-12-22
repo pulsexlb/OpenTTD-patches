@@ -185,6 +185,9 @@ bool ExtendUndergroundStationJourney(Train *train);
 bool ReplanBuriedSuffix(Train *train, bool immediate = false);
 bool ReplanBlockedUndergroundSignal(const Train *train);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
+/** Static reachability probe for a surface station/waypoint from a portal.
+ * Ignores temporary red signals and returns true when the answer is unknown. */
+bool BuriedEntranceHasSurfaceExitRoute(const Train *train, TileIndex entrance);
 TileIndex FindLaidTunnelAt(TileIndex tile, int level);
 void NotifyBuriedTrackLayoutChange();
 void ChangeOwnerOfBuriedRail(Owner old_owner, Owner new_owner);

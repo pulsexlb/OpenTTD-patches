@@ -2437,7 +2437,13 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 		const uint depth = node.depth;
 		if (!IsValidTile(tile) || best_cost.at(node.position) != node.cost) continue;
 		if (_unfinished_portals.contains(tile) && level == GetTileZ(tile)) {
-			if ((from == nullptr && tile == entrance) || !IsSearchPortalExit(tile, level, travel, owner, train, required_types)) continue;
+			const bool at_origin_portal = from == nullptr && tile == entrance;
+			if (at_origin_portal) continue;
+			if (!IsSearchPortalExit(tile, level, travel, owner, train, required_types)) {
+				/* A portal facing the other way is an entrance mouth, not an
+				 * outlet for this search direction. */
+				continue;
+			} else {
 			const auto portal_level = static_cast<int16_t>(level);
 			if (allow_step != nullptr && !(*allow_step)({tile, DiagDirToDiagTrackdir(travel), portal_level, portal_level})) continue;
 			uint32_t exit_penalty = 0;
@@ -2469,16 +2475,59 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 				if (exit_signals != nullptr && last_signal.tile != INVALID_TILE) {
 					exit_signals->emplace(tile, UndergroundPathSignal{last_signal.tile, last_signal.direction, last_signal.level});
 				}
-				if (route == nullptr || tile != destination) continue;
-				Position pos = node.position;
-				while (pos != first) {
-					const auto &previous = predecessors.at(pos);
-					route->push_back(previous.second);
-					pos = previous.first;
+				if (route != nullptr && tile == destination) {
+					Position pos = node.position;
+					while (pos != first) {
+						const auto &previous = predecessors.at(pos);
+						route->push_back(previous.second);
+						pos = previous.first;
+					}
+					std::reverse(route->begin(), route->end());
 				}
-				std::reverse(route->begin(), route->end());
+			}
+			/* An exit immediately backed by an entrance is a portal-to-portal
+			 * link, not a surface outlet. Continue on the buried rail beyond
+			 * the entrance; otherwise the search would stop at a bare portal. */
+			const TileIndex link_tile = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(travel));
+			const TileIndex prev_tile = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(ReverseDiagDir(travel)));
+			const TileIndex after_tile = IsValidTile(link_tile) ? AddTileIndexDiffCWrap(link_tile, TileIndexDiffCByDiagDir(travel)) : INVALID_TILE;
+			const auto prev_rail = IsValidTile(prev_tile) ? _buried_tracks.find({level, prev_tile}) : _buried_tracks.end();
+			const auto after_rail = IsValidTile(after_tile) ? _buried_tracks.find({level, after_tile}) : _buried_tracks.end();
+			const auto link_portal = IsValidTile(link_tile) ? _unfinished_portals.find(link_tile) : _unfinished_portals.end();
+			const bool link_ok = route == nullptr || tile != destination;
+			if (link_ok && link_portal != _unfinished_portals.end() && GetTileZ(link_tile) == level &&
+					GetInclinedSlopeDirection(GetTileSlope(link_tile)) == travel &&
+					CanSearchUndergroundRailLabel(link_portal->second, required_types) &&
+					(train != nullptr ? IsInfraTileUsageAllowed(VehicleType::Train, train->owner, link_tile) : IsTileOwner(link_tile, owner)) &&
+					prev_rail != _buried_tracks.end() && after_rail != _buried_tracks.end() &&
+					can_use_rail(prev_rail->second) && can_use_rail(after_rail->second) &&
+					prev_rail->second.uphill == DiagDirection::Invalid && after_rail->second.uphill == DiagDirection::Invalid &&
+					HasBit(prev_rail->second.bits, DiagDirToDiagTrack(travel)) &&
+					HasBit(after_rail->second.bits, DiagDirToDiagTrack(travel)) &&
+					(allow_step == nullptr || (*allow_step)({link_tile, DiagDirToDiagTrackdir(travel), portal_level, portal_level}))) {
+				const auto link_type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(after_rail->second.label));
+				const Trackdir link_td = DiagDirToDiagTrackdir(travel);
+				const Position link_position{link_tile, static_cast<int>(level), travel, last_signal, link_td, link_type};
+				const Position successor{after_tile, static_cast<int>(level), travel, last_signal, link_td, link_type};
+				if (link_portal->second != label || prev_rail->second.label != link_portal->second ||
+						after_rail->second.label != link_portal->second ||
+						prev_rail->second.owner != after_rail->second.owner) result.has_junction = true;
+				const uint64_t link_cost = node.cost + 2 * YAPF_TILE_LENGTH;
+				const auto [best_link, fresh_link] = best_cost.try_emplace(successor, link_cost);
+				const bool better_link = fresh_link || link_cost < best_link->second;
+				if (better_link) {
+					best_link->second = link_cost;
+					if (route != nullptr) {
+						predecessors.insert_or_assign(link_position,
+								std::make_pair(node.position, UndergroundRouteStep{tile, link_td, portal_level, portal_level}));
+						predecessors.insert_or_assign(successor,
+								std::make_pair(link_position, UndergroundRouteStep{link_tile, link_td, portal_level, portal_level}));
+					}
+					frontier.push({link_cost, sequence++, successor, depth + 2, node.clearance_distance + 2 * TILE_SIZE});
+				}
 			}
 			continue;
+			}
 		}
 		auto it = FindBuriedTile(level, tile);
 		if (it == _buried_tracks.end()) continue;
@@ -2779,16 +2828,19 @@ bool WaitForBuriedWaypointRoute(const Train *train)
 		const auto tr = FindBuriedTile(pc.entry_level, pc.tile);
 		return tr != _buried_tracks.end() && tr->second.facility == target.station.base();
 	})) return false;
+	const auto pivot = std::next(head) == end ? head : std::next(head);
+	std::vector<UndergroundRouteStep> route;
+	FindBuriedFacilityRoute(train, front->tile, target, &*pivot, route);
+	/* If the target waypoint is not reachable from the current buried route
+	 * without surfacing, do not hold the train at the waypoint platform: let
+	 * it continue to the portal and replan on the surface. */
+	if (route.empty()) return false;
 	/* Stuck trains are re-examined from the 20-tick PBS retry; its phase may
 	 * never hit this 16-tick modulo, so allow the retry tick through. */
 	const bool stuck_retry = train->flags.Test(VehicleRailFlag::Stuck) && train->wait_counter != 0 &&
 			_settings_game.pf.path_backoff_interval != 0 &&
 			train->wait_counter % _settings_game.pf.path_backoff_interval == 0;
 	if ((train->tick_counter & 15) != 0 && !stuck_retry) return true;
-	const auto pivot = std::next(head) == end ? head : std::next(head);
-	std::vector<UndergroundRouteStep> route;
-	FindBuriedFacilityRoute(train, front->tile, target, &*pivot, route);
-	if (route.empty()) return false; // The ordered waypoint may be accessible from another portal.
 	return !_underground_reservations.RedirectAhead(train->index, pivot - path.route.begin(), route);
 }
 
@@ -3482,6 +3534,7 @@ static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance,
 	TileIndex best = INVALID_TILE;
 	int64_t best_cost = INT64_MAX;
 	const auto preferred = from == nullptr && !override_valid ? PreferredUndergroundExits(train, entrance, network) : std::vector<TileIndex>{};
+	const auto target = depot ? BuriedRouteTarget{} : override_valid ? BuriedRouteTarget{station_override, DepotID::Invalid()} : GetBuriedRouteTarget(train);
 	for (const auto &[exit, distance] : network.exits) {
 		if (!preferred.empty() && std::ranges::find(preferred, exit) == preferred.end()) continue;
 		const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
@@ -3501,7 +3554,6 @@ static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance,
 			}
 			continue;
 		}
-		const auto target = depot ? BuriedRouteTarget{} : override_valid ? BuriedRouteTarget{station_override, DepotID::Invalid()} : GetBuriedRouteTarget(train);
 		const auto *st = target.station != StationID::Invalid() ? BaseStation::GetIfValid(target.station) : nullptr;
 		if (!override_valid && from == nullptr && st != nullptr && st->buried_level != INT16_MIN &&
 				UndergroundRouteVisits(entrance, exit, target.station.base(), train)) {
@@ -3676,6 +3728,42 @@ bool ReplanBlockedUndergroundSignal(const Train *train)
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route)
 {
 	return PlanUndergroundExitFrom(train, entrance, route, nullptr);
+}
+
+bool BuriedEntranceHasSurfaceExitRoute(const Train *train, TileIndex entrance)
+{
+	if (train == nullptr || !_unfinished_portals.contains(entrance)) return true;
+	const auto &portal = _unfinished_portals.at(entrance);
+	if (!IsInfraTileUsageAllowed(VehicleType::Train, train->owner, entrance)) return true;
+	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(portal));
+	const RailTypes compatible = train->GetIndirectCompatibleRailTypes();
+	if (rt == INVALID_RAILTYPE || !compatible.Test(rt)) return true;
+	const auto network = SearchUnderground(entrance, INVALID_TILE, nullptr, train, StationID::Invalid());
+	/* An empty or signal-restricted network is not proof of a missing route. */
+	if (network.exits.empty()) return true;
+	bool unknown = false;
+	for (const auto &[exit, distance] : network.exits) {
+		(void)distance;
+		const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
+		const auto next = AddTileIndexDiffCWrap(exit, TileIndexDiffCByDiagDir(outward));
+		if (!IsValidTile(next) || !IsInfraTileUsageAllowed(VehicleType::Train, train->owner, next)) {
+			unknown = true;
+			continue;
+		}
+		const auto tracks = GetTileTrackdirBits(next, TransportType::Rail, 0) & DiagdirReachesTrackdirs(outward);
+		if (!tracks) continue;
+		const auto surface_type = GetTileRailTypeByEntryDir(next, outward);
+		if (surface_type == INVALID_RAILTYPE || !compatible.Test(surface_type)) {
+			unknown = true;
+			continue;
+		}
+		for (Trackdir next_td : SetTrackdirBitIterator(tracks)) {
+			const auto onward = YapfTrainPlanRouteForReachability(train, next, next_td, std::max(1u, _settings_game.pf.yapf.max_search_nodes));
+			if (onward.destination_cost >= 0 && (onward.complete || onward.reason == YapfRailRouteReason::UnsupportedReverse)) return true;
+			if (onward.reason != YapfRailRouteReason::NoPath) unknown = true;
+		}
+	}
+	return unknown;
 }
 
 /** Resolve the visible surface for conversion just as the cut viewport does. INT16_MIN is ground view. */
