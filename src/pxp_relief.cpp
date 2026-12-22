@@ -5,7 +5,7 @@
  * See the GNU General Public License for more details. You should have received a copy of the GNU General Public License along with OpenTTD. If not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0>.
  */
 
-/** @file pxp_relief.cpp Confirm a bounded, single-player retreat using ordinary train commands. */
+/** @file pxp_relief.cpp Coordinate a bounded tunnel retreat using ordinary train commands. */
 #include "stdafx.h"
 #include "pxp_relief.h"
 #include "openttd.h"
@@ -37,12 +37,20 @@
 #include "company_base.h"
 #include "company_func.h"
 #include <set>
+#include <cstdlib>
 #include "safeguards.h"
 
 namespace RailRelief {
 
 struct Refused { const char *reason; };
 [[noreturn]] static void Reject(const char *reason) { throw Refused{reason}; }
+
+static bool ScheduledWait(const Train *v)
+{
+	return v->current_order.IsAnyLoadingType() || v->current_order.IsType(OT_WAITING) ||
+			v->flags.Test(VehicleRailFlag::WaitingRestriction) || v->flags.Test(VehicleRailFlag::Reversing) ||
+			v->flags.Test(VehicleRailFlag::SameDirDecouplePending);
+}
 
 static bool Waiting(const Train *v)
 {
@@ -258,6 +266,16 @@ struct Identity {
 
 enum class Decision { Observe, Pending, Approved, Cancelled };
 
+/* A client never initiates an automatic manoeuvre. A dedicated server has
+ * no player company, so its operator must explicitly designate one. */
+static bool CanDispatch(CompanyID owner)
+{
+	if (!Company::IsValidHumanID(owner)) return false;
+	if (!_network_dedicated) return owner == _local_company;
+	const char *company = std::getenv("PXP_AUTO_RELIEF_COMPANY");
+	return _network_server && company != nullptr && fmt::format("{}", owner.base() + 1) == company;
+}
+
 static bool LocalGame()
 {
 	return !_networking && !_network_dedicated && !_network_server && !_exit_game && _game_mode == GameMode::Normal &&
@@ -269,7 +287,7 @@ static void Notice(StringID msg, const Args &...args)
 {
 	IConsolePrint(CC_DEFAULT, GetString(msg, args...));
 	Debug(misc, 1, "relief notice {}", GetString(msg, args...));
-	ShowErrorMessage(GetEncodedString(msg, args...), {}, msg == STR_PXP_RELIEF_ABORT ? WarningLevel::Critical : WarningLevel::Info);
+	if (!_network_dedicated) ShowErrorMessage(GetEncodedString(msg, args...), {}, msg == STR_PXP_RELIEF_ABORT ? WarningLevel::Critical : WarningLevel::Info);
 }
 
 /** Never persisted. Loading another game invalidates the decision and all vehicle references. */
@@ -283,8 +301,14 @@ struct Session {
 	int64_t start = _state_ticks.base();
 	int64_t released = 0;
 	int initial_lead = 0;
-	int phase = 0;
+	enum class Phase { Observe, Held, Retreat, Brake, Return, Resume, Released, Done };
+	Phase phase = Phase::Observe;
 	bool retreated = false, resumed = false;
+	bool automatic = false;
+	bool network = _networking;
+	enum class Pending { None, Hold, Retreat, Brake, Return, Resume, Release };
+	Pending pending = Pending::None;
+	int64_t sent = 0;
 	static constexpr int MAX_WAIT = 2400;
 	uint8_t aspect = _settings_game.vehicle.realistic_braking_aspect_limited;
 	decltype(_settings_game.vehicle.train_braking_model) braking = _settings_game.vehicle.train_braking_model;
@@ -319,6 +343,8 @@ struct Session {
 };
 
 static std::optional<Session> session;
+static int64_t next_scan = 0;
+static bool suspended = false;
 
 /* UI callbacks must not post commands or start a save while a window is closing. */
 static void Decide(Window *, bool yes)
@@ -330,6 +356,8 @@ void Reset()
 {
 	const bool pending = session && session->decision == Decision::Pending;
 	session.reset();
+	next_scan = 0;
+	suspended = false;
 	/* Close only our own stale prompt. Close() calls Decide(false). */
 	if (pending) RemoveExistingQueryWindow(GetMainWindow(), Decide);
 }
@@ -338,38 +366,60 @@ void Session::Advance()
 {
 	const auto now = _state_ticks.base();
 	const auto elapsed = now - start;
-	if (elapsed < 0 || elapsed > 12000 || (phase < 4 && elapsed > MAX_WAIT)) Reject("time limit");
+	if (elapsed < 0 || elapsed > 12000 || (phase < Phase::Released && elapsed > MAX_WAIT)) Reject("time limit");
 	if (aspect != _settings_game.vehicle.realistic_braking_aspect_limited || braking != _settings_game.vehicle.train_braking_model) Reject("braking changed");
 	std::array<Train *, 6> actors;
 	for (size_t i = 0; i < actors.size(); ++i) {
 		auto *v = Train::GetIfValid(plan.ids[i]);
 		if (!v || !v->IsPrimaryVehicle() || v->unitnumber != numbers[i] || v->owner != owners[i] ||
 				Identity(v) != identities[i] || v->vehstatus.Test(VehState::Crashed) || v->force_proceed != TFP_NONE) Reject("identity or safety");
-		if (phase == 0 && (!Waiting(v) || TileVirtXY(v->GetMovingFront()->x_pos, v->GetMovingFront()->y_pos) != initial[i])) Reject("queue moved");
+		if (automatic && (phase == Phase::Observe || phase == Phase::Held) && ScheduledWait(v)) Reject("scheduled wait");
+		if ((phase == Phase::Observe || (phase == Phase::Held && i != 5)) && (!Waiting(v) || TileVirtXY(v->GetMovingFront()->x_pos, v->GetMovingFront()->y_pos) != initial[i])) Reject("queue moved");
 		actors[i] = v;
 	}
 	auto *yield = actors[0], *pass = actors[1], *hold = actors[5];
-	if (_local_company != owners[0] || !Company::IsValidHumanID(_local_company)) Reject("changed company");
-	if (phase >= 1 && phase <= 3) {
+	if (!CanDispatch(owners[0]) || network != _networking) Reject("changed company");
+	auto reverse_direction = [&]() { return plan.Progress(yield->GetMovingFront()) > plan.Progress(yield->GetMovingBack()); };
+	auto stopped = [](Train *v) { return v->vehstatus.Test(VehState::Stopped); };
+	if (pending != Pending::None) {
+		/* Post queues a server command. Never retry a toggle. Wait for its
+		 * effect in the authoritative simulation before advancing. */
+		if (now - sent > 128) Reject("command timeout");
+		bool applied = false;
+		switch (pending) {
+			case Pending::Hold: applied = stopped(hold); break;
+			case Pending::Retreat: applied = reverse_direction(); break;
+			case Pending::Brake: applied = stopped(yield); break;
+			case Pending::Return: applied = !reverse_direction(); break;
+			case Pending::Resume: applied = !stopped(yield); break;
+			case Pending::Release: applied = !stopped(hold); break;
+			default: Reject("unknown command");
+		}
+		if (!applied) return;
+		pending = Pending::None;
+	}
+	if (phase >= Phase::Held && phase <= Phase::Resume) {
 		if (hold->cur_speed || !hold->vehstatus.Test(VehState::Stopped) || hold->GetMovingFront()->tile != initial[5]) Reject("hold changed");
 		CheckRetreat(plan, yield, hold);
 	}
-	auto stopped = [](Train *v) { return v->vehstatus.Test(VehState::Stopped); };
-	auto post = [&](Train *v, bool reverse, bool stop) {
-		if ((v != yield && v != hold) || v->owner != _local_company ||
+	auto post = [&](Train *v, bool reverse, bool stop, Pending action) {
+		if ((v != yield && v != hold) || v->owner != owners[0] ||
 				(reverse ? (v != yield || v->cur_speed != 0) : stopped(v) == stop)) Reject("unauthorised or stale command");
 		AutoRestoreBackup scope(_current_company, v->owner);
 		const bool ok = reverse ? Command<Commands::ReverseTrainDirection>::Post(v->tile, v->index, false) :
 				Command<Commands::StartStopVehicle>::Post(v->tile, v->index, false);
 		Debug(misc, 1, "relief {} train={} action={} ok={}", now, v->unitnumber, reverse ? "reverse" : stop ? "stop" : "start", ok);
-		if (!ok || (!reverse && stopped(v) != stop)) Reject("native command refused");
+		if (!ok || (!network && !reverse && stopped(v) != stop)) Reject("native command refused");
+		if (network) {
+			pending = action;
+			sent = now;
+		}
 	};
-	auto reverse_direction = [&]() { return plan.Progress(yield->GetMovingFront()) > plan.Progress(yield->GetMovingBack()); };
-	if (phase == 0) {
+	if (phase == Phase::Observe) {
 		if (elapsed < 512 || decision == Decision::Pending) return;
 		if (Find() != plan || reverse_direction() || plan.Clear(yield, 1) || plan.Clear(pass, -1)) Reject("changed or already clear");
 		CheckRetreat(plan, yield, hold);
-		if (decision == Decision::Observe) {
+		if (!automatic && decision == Decision::Observe) {
 			Debug(misc, 1, "relief preview {} company={} hold={} retreat={} pass={}", now, owners[0].base()+1, numbers[5], numbers[0], numbers[1]);
 			IConsoleClose();
 			ShowQuery(GetEncodedString(STR_PXP_RELIEF_TITLE), GetEncodedString(STR_PXP_RELIEF_ASK,
@@ -377,19 +427,27 @@ void Session::Advance()
 			decision = Decision::Pending;
 			return;
 		}
-		if (decision != Decision::Approved) Reject("no consent");
+		if (!automatic && decision != Decision::Approved) Reject("no consent");
 		if (!Backup()) {
 			Notice(STR_PXP_RELIEF_FAILED);
-			phase = 5;
+			phase = Phase::Done;
 			return;
 		}
 		Notice(STR_PXP_RELIEF_RUN, backup);
 		start = now;
-		post(hold, false, true);
-		post(yield, true, false);
+		post(hold, false, true, Pending::Hold);
+		phase = Phase::Held;
+		if (network) return;
+	}
+	if (phase == Phase::Held) {
+		if (!stopped(hold) || hold->cur_speed || !Waiting(yield) || reverse_direction() ||
+				yield->GetMovingFront()->tile != initial[0] || plan.Clear(pass, -1)) Reject("changed before retreat");
+		CheckRetreat(plan, yield, hold);
+		post(yield, true, false, Pending::Retreat);
+		phase = Phase::Retreat;
+		if (network) return;
 		if (!reverse_direction()) Reject("no retreat");
-		phase = 1;
-	} else if (phase == 1) {
+	} else if (phase == Phase::Retreat) {
 		if (stopped(yield) || !reverse_direction() || !stopped(hold) || hold->cur_speed) Reject("approach moved");
 		retreated |= yield->cur_speed && reverse_direction() && plan.Progress(yield->GetMovingBack()) > initial_lead;
 		/* Request a normal stop as the rear approaches the first clear
@@ -402,27 +460,30 @@ void Session::Advance()
 		const int64_t coast = int64_t(yield->cur_speed) * yield->cur_speed / stats.uncapped_deceleration_x2;
 		if (remaining <= coast) {
 			if (!retreated) Reject("retreat not confirmed");
-			post(yield, false, true);
-			phase = 2;
+			post(yield, false, true, Pending::Brake);
+			phase = Phase::Brake;
 		}
-	} else if (phase == 2) {
+	} else if (phase == Phase::Brake) {
 		if (!reverse_direction() || !stopped(hold) || !stopped(yield) || hold->cur_speed) Reject("unexpected release");
 		if (yield->cur_speed == 0 && !plan.Clear(yield, 1)) Reject("insufficient retreat");
 		if (yield->cur_speed == 0 && plan.Clear(pass, -1)) {
-			post(yield, true, false);
-			if (reverse_direction()) Reject("no return");
-			post(yield, false, false);
-			phase = 3;
+			post(yield, true, false, Pending::Return);
+			phase = Phase::Return;
 		}
-	} else if (phase == 3) {
+	} else if (phase == Phase::Return) {
+		if (reverse_direction() || !stopped(hold) || !stopped(yield) || !plan.Clear(pass, -1)) Reject("no return");
+		CheckRetreat(plan, yield, hold);
+		post(yield, false, false, Pending::Resume);
+		phase = Phase::Resume;
+	} else if (phase == Phase::Resume) {
 		if (reverse_direction() || !stopped(hold) || stopped(yield) || !plan.Clear(pass, -1)) Reject("conflict");
 		resumed |= yield->cur_speed && !reverse_direction();
 		if (resumed && !plan.Clear(yield, 1)) {
-			post(hold, false, false);
+			post(hold, false, false, Pending::Release);
 			released = elapsed;
-			phase = 4;
+			phase = Phase::Released;
 		}
-	} else if (phase == 4 && elapsed > released + 100) {
+	} else if (phase == Phase::Released && elapsed > released + 100) {
 		for (auto *v : actors) if (stopped(v)) Reject("unrestored train");
 		if (reverse_direction()) Reject("heading");
 		for (size_t i : {1U, 2U, 3U}) {
@@ -430,7 +491,7 @@ void Session::Advance()
 		}
 		Debug(misc, 1, "relief cleared {}", now);
 		Notice(STR_PXP_RELIEF_DONE, backup);
-		phase = 5;
+		phase = Phase::Done;
 	}
 }
 
@@ -445,6 +506,8 @@ bool Preview(std::span<std::string_view> argv)
 		IConsolePrint(CC_ERROR, GetString(STR_PXP_RELIEF_UNAVAILABLE));
 		return true;
 	}
+	/* A manual preview takes priority over a passive observation. */
+	if (session && session->automatic && session->phase == Session::Phase::Observe) Reset();
 	if (session) {
 		IConsolePrint(CC_ERROR, GetString(STR_PXP_RELIEF_BUSY));
 		return true;
@@ -468,38 +531,55 @@ bool Preview(std::span<std::string_view> argv)
 	return true;
 }
 
-/* Idle games do no detection. Commands run only from this local, unpaused tick. */
+/* Observe only. Start a manoeuvre after a second full geometry check and
+ * a successful backup. A failed attempt never retries a partial operation. */
 void Tick()
 {
-	if (!session) return;
-	if (!LocalGame()) {
-		if (_networking || _network_dedicated || _network_server || _game_mode != GameMode::Normal || _exit_game) {
-			Reset();
-			return;
-		}
-		if (_switch_mode != SwitchMode::None || HasModalProgress()) return;
+	if (_exit_game || _game_mode != GameMode::Normal || (_networking && !_network_server)) {
+		if (session) Reset();
+		return;
 	}
-	if (_local_company != session->owners[0] || !Company::IsValidHumanID(_local_company)) {
-		if (session->phase != 0) Notice(STR_PXP_RELIEF_ABORT, session->backup);
-		else Notice(STR_PXP_RELIEF_STALE);
-		Reset();
+	if (_pause_mode.Any() || _switch_mode != SwitchMode::None || HasModalProgress()) return;
+	const auto now = _state_ticks.base();
+	if (!session) {
+		if (suspended || now < next_scan) return;
+		if (_network_dedicated && std::getenv("PXP_AUTO_RELIEF_COMPANY") == nullptr) return;
+		next_scan = now + 512;
+		try {
+			auto plan = Find();
+			if (!plan || !CanDispatch(Train::Get(plan->ids[0])->owner)) return;
+			for (auto id : plan->ids) {
+				const Train *v = Train::Get(id);
+				if (ScheduledWait(v)) return;
+			}
+			CheckRetreat(*plan, Train::Get(plan->ids[0]), Train::Get(plan->ids[5]));
+			session.emplace(*plan);
+			session->automatic = true;
+			Debug(misc, 1, "relief observation {} at {},{}", now, TileX(plan->mouth), TileY(plan->mouth));
+		} catch (const Refused &) {}
 		return;
 	}
 	if (session->decision == Decision::Cancelled) {
 		Reset();
+		suspended = true;
 		Notice(STR_PXP_RELIEF_CANCEL);
 		return;
 	}
-	if (_pause_mode.Any()) return;
 	try {
 		session->Advance();
-		if (session->phase == 5) Reset();
+		if (session->phase != Session::Phase::Done) return;
 	} catch (const Refused &e) {
-		Debug(misc, 1, "relief interrupted {} phase={} {}", _state_ticks.base(), session->phase, e.reason);
-		if (!session->backup.empty()) Notice(STR_PXP_RELIEF_ABORT, session->backup);
-		else Notice(STR_PXP_RELIEF_STALE);
-		Reset();
+		Debug(misc, 1, "relief interrupted {} phase={} {}", now, static_cast<int>(session->phase), e.reason);
+		if (!session->backup.empty()) {
+			Notice(STR_PXP_RELIEF_ABORT, session->backup);
+			Reset();
+			suspended = true;
+			return;
+		}
+		else if (!session->automatic) Notice(STR_PXP_RELIEF_STALE);
 	}
+	Reset();
+	next_scan = now + 12000;
 }
 
 } // namespace RailRelief
