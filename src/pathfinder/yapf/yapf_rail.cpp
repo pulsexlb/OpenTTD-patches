@@ -701,8 +701,8 @@ public:
 	inline void PfFollowNode(Node &old_node)
 	{
 		TrackFollower F(Yapf().GetVehicle(), Yapf().GetCompatibleRailTypes());
-		if (F.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
-			Yapf().AddMultipleNodes(&old_node, F);
+		if (F.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir(), old_node.flags_u.flags_s.on_bridge_junction)) {
+			Yapf().AddMultipleNodes(&old_node, F, [&](Node &n) { n.flags_u.flags_s.on_bridge_junction = F.is_bridge_junction; });
 		} else if (this->CanExpandUnderground()) {
 			ExpandUndergroundRailEdges(Yapf(), old_node, true);
 		}
@@ -911,8 +911,8 @@ public:
 				return;
 			}
 		}
-		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
-			Yapf().AddMultipleNodes(&old_node, follower);
+		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir(), old_node.flags_u.flags_s.on_bridge_junction)) {
+			Yapf().AddMultipleNodes(&old_node, follower, [&](Node &n) { n.flags_u.flags_s.on_bridge_junction = follower.is_bridge_junction; });
 		} else if (this->CanExpandUnderground()) {
 			FindDepotData workshop;
 			ExpandUndergroundRailEdges(Yapf(), old_node, false, &workshop);
@@ -1023,8 +1023,8 @@ public:
 	inline void PfFollowNode(Node &old_node)
 	{
 		TrackFollower follower{Yapf().GetVehicle(), Yapf().GetCompatibleRailTypes()};
-		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir()) && follower.MaskReservedTracks()) {
-			Yapf().AddMultipleNodes(&old_node, follower);
+		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir(), old_node.flags_u.flags_s.on_bridge_junction) && follower.MaskReservedTracks()) {
+			Yapf().AddMultipleNodes(&old_node, follower, [&](Node &n) { n.flags_u.flags_s.on_bridge_junction = follower.is_bridge_junction; });
 		}
 	}
 
@@ -1140,8 +1140,8 @@ public:
 				return;
 			}
 		}
-		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
-			Yapf().AddMultipleNodes(&old_node, follower);
+		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir(), old_node.flags_u.flags_s.on_bridge_junction)) {
+			Yapf().AddMultipleNodes(&old_node, follower, [&](Node &n) { n.flags_u.flags_s.on_bridge_junction = follower.is_bridge_junction; });
 		} else if (this->CanExpandUnderground()) {
 			ExpandUndergroundRailEdges(Yapf(), old_node, true);
 		}

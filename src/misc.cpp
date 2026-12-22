@@ -195,6 +195,8 @@ void InitializeGame(uint size_x, uint size_y, bool reset_date, bool reset_settin
 	ClearTraceRestrictMapping();
 	ClearBridgeSimulatedSignalMapping();
 	ClearBridgeSignalStyleMapping();
+	extern void ClearBridgeJunctions();
+	ClearBridgeJunctions();
 	ClearCargoPacketDeferredPayments();
 	ClearTemplateReplacements();
 	PoolBase::Clean(PoolType::Normal);

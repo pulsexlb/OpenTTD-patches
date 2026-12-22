@@ -24,6 +24,7 @@
 #include "autoslope.h"
 #include "water.h"
 #include "tunnelbridge_map.h"
+#include "bridge_junction.h"
 #include "bridge_signal_map.h"
 #include "vehicle_func.h"
 #include "sound_func.h"
@@ -2184,6 +2185,9 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 			}
 		}
 
+		if (IsBridge(tile) && BridgeHasJunctions(std::min(tile, tile_exit), std::max(tile, tile_exit))) {
+			return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+		}
 		if (flags.Test(DoCommandFlag::Execute)) {
 			auto remove_pbs_bidi = [&]() {
 				if (IsTunnelBridgeSignalSimulationBidirectional(tile)) {

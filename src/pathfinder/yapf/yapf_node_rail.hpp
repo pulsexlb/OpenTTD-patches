@@ -147,6 +147,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 			bool          last_signal_was_red : 1;
 			bool          reverse_pending : 1;
 			bool          teleport : 1;
+			bool          on_bridge_junction : 1;
 		} flags_s;
 	} flags_u;
 	SignalType        last_red_signal_type;
@@ -194,6 +195,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 		}
 		this->flags_u.flags_s.choice_seen |= is_choice;
 		this->flags_u.flags_s.teleport = false;
+		this->flags_u.flags_s.on_bridge_junction = false;
 	}
 
 	inline TileIndex GetLastTile() const

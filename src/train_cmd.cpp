@@ -8,6 +8,7 @@
 /** @file train_cmd.cpp Handling of trains. */
 
 #include "stdafx.h"
+#include "bridge_junction.h"
 #include "depot_func.h"
 #include "passenger_journey.h"
 #include "depot_base.h"
@@ -14602,6 +14603,64 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					gp.x = v->x_pos + (x_axis ? 0 : step);
 					gp.y = v->y_pos + (x_axis ? step : 0);
 					gp.new_tile = TileVirtXY(gp.x, gp.y);
+				}
+			}
+		}
+		if (v->track == TRACK_BIT_WORMHOLE && !_bridge_junctions.empty() && IsBridgeTile(v->tile)) {
+			const TileIndex cur_tile = TileVirtXY(v->x_pos, v->y_pos);
+			if (BridgeJunction *j = GetBridgeJunction(cur_tile); j != nullptr) {
+				const Direction moving_dir = v->GetMovingDirection();
+				auto angle_dist = [](Direction d1, Direction d2) {
+					const int d = to_underlying(DirDifference(d1, d2));
+					return std::min(d, 8 - d);
+				};
+				DiagDirection moving_diag = DiagDirection::Invalid;
+				const int lx = v->x_pos & TILE_UNIT_MASK;
+				const int ly = v->y_pos & TILE_UNIT_MASK;
+				if (lx == 0 && angle_dist(moving_dir, DiagDirToDir(DiagDirection::SW)) <= 1) moving_diag = DiagDirection::SW;
+				else if (lx == TILE_SIZE - 1 && angle_dist(moving_dir, DiagDirToDir(DiagDirection::NE)) <= 1) moving_diag = DiagDirection::NE;
+				else if (ly == 0 && angle_dist(moving_dir, DiagDirToDir(DiagDirection::SE)) <= 1) moving_diag = DiagDirection::SE;
+				else if (ly == TILE_SIZE - 1 && angle_dist(moving_dir, DiagDirToDir(DiagDirection::NW)) <= 1) moving_diag = DiagDirection::NW;
+				Trackdir td = moving_diag != DiagDirection::Invalid ? ChooseBridgeJunctionTrackdir(consist, cur_tile, moving_diag) : INVALID_TRACKDIR;
+				if (td == INVALID_TRACKDIR) {
+					/* Fallback when already halfway across a diagonal track on the junction tile. */
+					const TrackBits active = j->reserved != TRACK_BIT_NONE ? j->reserved : j->tracks;
+					int best_dist = 9;
+					for (Track tr : SetTrackBitIterator(active)) {
+						for (Trackdir cand : {TrackToTrackdir(tr), ReverseTrackdir(TrackToTrackdir(tr))}) {
+							const int dist = angle_dist(TrackdirToDirection(cand), moving_dir);
+							if (dist < best_dist) {
+								best_dist = dist;
+								td = cand;
+							}
+						}
+						if (j->reserved != TRACK_BIT_NONE) break;
+					}
+				}
+				if (td != INVALID_TRACKDIR) {
+					const Track tr = TrackdirToTrack(td);
+					if (v->IsMovingFront() && !HasBit(j->reserved, tr)) {
+						TryReserveBridgeJunctionTrack(cur_tile, tr);
+					}
+					const DiagDirection exitdir = TrackdirToExitdir(td);
+					const TileIndexDiffC delta = TileIndexDiffCByDiagDir(exitdir);
+					const int tx = static_cast<int>(TileX(cur_tile) * TILE_SIZE + TILE_SIZE / 2) + delta.x * (static_cast<int>(TILE_SIZE / 2) + (delta.x < 0));
+					const int ty = static_cast<int>(TileY(cur_tile) * TILE_SIZE + TILE_SIZE / 2) + delta.y * (static_cast<int>(TILE_SIZE / 2) + (delta.y < 0));
+					gp.x = v->x_pos + (tx > v->x_pos) - (tx < v->x_pos);
+					gp.y = v->y_pos + (ty > v->y_pos) - (ty < v->y_pos);
+					gp.new_tile = TileVirtXY(gp.x, gp.y);
+					const Direction new_dir = TrackdirToDirection(td);
+					v->direction = v->IsDrivingBackwards() ? ReverseDir(new_dir) : new_dir;
+					direction_changed |= old_direction != v->direction;
+					v->z_pos = j->height * static_cast<int>(TILE_HEIGHT);
+					if (gp.new_tile != cur_tile) {
+						if (HasBridgeJunction(gp.new_tile) || IsBridgeAbove(gp.new_tile)) {
+							v->tile = GetNorthernBridgeEnd(gp.new_tile);
+						}
+						if (v->GetMovingNext() == nullptr) {
+							UnreserveBridgeJunctionTrack(cur_tile, tr);
+						}
+					}
 				}
 			}
 		}

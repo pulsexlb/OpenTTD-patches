@@ -17,6 +17,7 @@
 #include "aircraft.h"
 #include "core/checksum_func.hpp"
 #include "bridge_map.h"
+#include "bridge_junction.h"
 #include "viewport_func.h"
 #include "viewport_kdtree.h"
 #include "command_func.h"
@@ -3021,6 +3022,7 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 	TileIndex ramp = from_ramp ? std::min(tile, GetOtherBridgeEnd(tile)) : GetNorthernBridgeEnd(tile);
 	TileIndex other = GetOtherBridgeEnd(ramp);
 	if (GetTunnelBridgeTransportType(ramp) != TransportType::Rail) return CMD_ERROR;
+	if (!remove && BridgeHasJunctions(ramp, other)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
 	auto owner = CheckTileOwnership(ramp);
 	if (owner.Failed()) return owner;
 	const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(ramp));

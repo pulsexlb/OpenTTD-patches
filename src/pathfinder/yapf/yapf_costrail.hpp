@@ -14,6 +14,7 @@
 #include <functional>
 
 #include "../../pbs.h"
+#include "../../bridge_junction.h"
 #include "../../underground_rail.h"
 #include "../../rail_platform_geometry.h"
 #include "../../tracerestrict.h"
@@ -40,10 +41,16 @@ protected:
 		Trackdir    td;
 		TileType    tile_type;
 		RailType    rail_type;
+		bool        on_bridge_junction;
 
-		TILE() : tile(INVALID_TILE), td(INVALID_TRACKDIR), tile_type(TileType::Void), rail_type(INVALID_RAILTYPE) { }
+		TILE() : tile(INVALID_TILE), td(INVALID_TRACKDIR), tile_type(TileType::Void), rail_type(INVALID_RAILTYPE), on_bridge_junction(false) { }
 
-		TILE(TileIndex tile, Trackdir td) : tile(tile), td(td), tile_type(GetTileType(tile)), rail_type(GetTileRailTypeByTrack(tile, TrackdirToTrack(td))) { }
+		TILE(TileIndex tile, Trackdir td, bool bridge_junction = false)
+			: tile(tile),
+			  td(td),
+			  tile_type(bridge_junction ? TileType::TunnelBridge : GetTileType(tile)),
+			  rail_type(bridge_junction ? GetRailType(GetNorthernBridgeEnd(tile)) : GetTileRailTypeByTrack(tile, TrackdirToTrack(td))),
+			  on_bridge_junction(bridge_junction) { }
 	};
 
 protected:
@@ -679,10 +686,10 @@ public:
 		const Train *v = Yapf().GetVehicle();
 
 		/* start at n.key.tile / n.key.td and walk to the end of segment */
-		TILE cur(n.key.tile, n.key.td);
+		TILE cur(n.key.tile, n.key.td, n.flags_u.flags_s.on_bridge_junction);
 
 		/* the previous tile will be needed for transition cost calculations */
-		TILE prev = !has_parent ? TILE() : TILE(n.parent->GetLastTile(), n.parent->GetLastTrackdir());
+		TILE prev = !has_parent ? TILE() : TILE(n.parent->GetLastTile(), n.parent->GetLastTrackdir(), n.parent->flags_u.flags_s.on_bridge_junction);
 
 		EndSegmentReasons end_segment_reason{};
 
@@ -703,7 +710,9 @@ public:
 		for (;;) {
 			/* Transition cost (cost of the move from previous tile) */
 			transition_cost = Yapf().CurveCost(prev.td, cur.td);
-			transition_cost += Yapf().SwitchCost(prev.tile, cur.tile, TrackdirToExitdir(prev.td));
+			if (!prev.on_bridge_junction && !cur.on_bridge_junction) {
+				transition_cost += Yapf().SwitchCost(prev.tile, cur.tile, TrackdirToExitdir(prev.td));
+			}
 
 			/* First transition cost counts against segment entry cost, other transitions
 			 * inside segment will come to segment cost (and will be cached) */
@@ -770,6 +779,13 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			}
 
 			/* All other tile costs will be calculated here. */
+			if (cur.on_bridge_junction) {
+				segment_cost += IsDiagonalTrackdir(cur.td) ? YAPF_TILE_LENGTH : YAPF_TILE_CORNER_LENGTH;
+				segment_cost += YAPF_TILE_LENGTH * follower->tiles_skipped;
+				/* Never compress a floating bridge junction into a cached ground-tile segment. */
+				end_segment_reason.Set(EndSegmentReason::ChoiceFollows);
+				break;
+			}
 			segment_cost += Yapf().OneTileCost(cur.tile, cur.td);
 
 			/* If we skipped some tunnel/bridge/station tiles, add their base cost */
@@ -893,7 +909,7 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			follower = &follower_local;
 			follower_local.Init(v, Yapf().GetCompatibleRailTypes());
 
-			if (!follower_local.Follow(cur.tile, cur.td)) {
+			if (!follower_local.Follow(cur.tile, cur.td, cur.on_bridge_junction)) {
 				dbg_assert(follower_local.err != TrackFollower::ErrorCode::None);
 				/* A branching underground passage is expanded into separate surface
 				 * successors by the normal station pathfinder. */
@@ -917,9 +933,9 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 				break;
 			}
 
-			/* Check if the next tile is not a choice. */
-			if (KillFirstBit(follower_local.new_td_bits) != TRACKDIR_BIT_NONE) {
-				/* More than one segment will follow. Close this one. */
+			/* Check if the next tile is not a choice or enters a floating bridge junction. */
+			if (KillFirstBit(follower_local.new_td_bits) != TRACKDIR_BIT_NONE || follower_local.is_bridge_junction) {
+				/* More than one segment will follow, or a bridge junction needs its own flagged node. */
 				end_segment_reason.Set(EndSegmentReason::ChoiceFollows);
 				break;
 			}
@@ -1079,6 +1095,8 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			&& (n.parent != nullptr)
 			&& (n.parent->num_signals_passed >= this->sig_look_ahead_costs.size())
 			&& !n.flags_u.flags_s.reverse_pending && n.underground_entrance == INVALID_TILE
+			&& !n.flags_u.flags_s.on_bridge_junction && !n.parent->flags_u.flags_s.on_bridge_junction
+			&& !HasBridgeJunction(n.GetTile())
 			&& (_unfinished_portals.empty() || GetUndergroundApproach(n.GetTile(), n.GetTrackdir()) == INVALID_TILE);
 	}
 
