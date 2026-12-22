@@ -94,6 +94,7 @@
 
 #include "table/strings.h"
 
+#include "pxp_relief.h"
 #include "safeguards.h"
 
 /* scriptfile handling */
@@ -1232,6 +1233,13 @@ static bool ConJoinCompany(std::span<std::string_view> argv)
 		/* Check we have a valid company id! */
 		if (!Company::IsValidID(*company_id)) {
 			IConsolePrint(CC_ERROR, "Company does not exist. Company-id must be between 1 and {}.", MAX_COMPANIES);
+			return true;
+		}
+
+		/* Date scripts can run under OWNER_NONE. Switching there would
+		 * invalidate the company restored at the end of the game tick. */
+		if (!IsLocalCompany()) {
+			IConsolePrint(CC_ERROR, GetString(STR_PXP_JOIN_OUTSIDE_LOCAL_CONTEXT));
 			return true;
 		}
 
@@ -5334,6 +5342,7 @@ void IConsoleStdLibRegister()
 	IConsole::CmdRegister("load_scenario",           ConLoadScenario);
 	IConsole::CmdRegister("load_heightmap",          ConLoadHeightmap);
 	IConsole::CmdRegister("rm",                      ConRemove);
+	IConsole::CmdRegister("pxp_relief",              RailRelief::Preview, ConHookNoNetwork);
 	IConsole::CmdRegister("save",                    ConSave);
 	IConsole::CmdRegister("saveconfig",              ConSaveConfig);
 	IConsole::CmdRegister("ls",                      ConListFiles);

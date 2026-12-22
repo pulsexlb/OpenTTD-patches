@@ -67,7 +67,7 @@ struct PassengerQueryJob;
 
 /** Game-thread only. No game objects or game-owned pointers escape the snapshot. */
 PassengerQuerySnapshot CapturePassengerQuery(StationID from, StationID to, uint after_minutes);
-std::shared_ptr<PassengerQueryJob> StartPassengerQuery(PassengerQuerySnapshot snapshot);
+std::shared_ptr<PassengerQueryJob> StartPassengerQuery(PassengerQuerySnapshot snapshot, int64_t departure_end = INT64_MAX, int64_t horizon = INT64_MAX);
 void CancelPassengerQuery(std::shared_ptr<PassengerQueryJob> &job);
 std::optional<PassengerQueryResult> TakePassengerQueryResult(const std::shared_ptr<PassengerQueryJob> &job);
 void StopPassengerQueries();

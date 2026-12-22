@@ -930,9 +930,14 @@ void VehicleCargoList::ShiftCargoWithFrontInsert(Taction action, Tfilter filter)
 {
 	std::vector<CargoPacket *> packets_to_front_insert;
 
+	/* Only the transfer prefix may be rerouted. Skipped sources consume
+	 * that prefix too, even though they do not consume the move budget. */
+	uint transfers_left = this->ActionCount(MoveToAction::Transfer);
 	Iterator it(this->packets.begin());
 	while (it != this->packets.end() && action.MaxMove() > 0) {
 		CargoPacket *cp = *it;
+		if (cp->Count() > transfers_left) break;
+		transfers_left -= cp->Count();
 		if (!filter(cp)) {
 			++it;
 			continue;
@@ -1671,6 +1676,12 @@ uint StationCargoList::AvailableViaCount(StationID next) const
 	return count;
 }
 
+/** A through journey remains valid between alighting and booking the next train. */
+static bool HasProtectedJourney(const CargoPacket &packet)
+{
+	return packet.ticket.train != VehicleID::Invalid() || packet.HasThroughFare();
+}
+
 /**
  * Truncates where each destination loses roughly the same percentage of its
  * cargo. This is done by randomizing the selection of packets to be removed.
@@ -1690,6 +1701,24 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 	uint moved = 0;
 	uint loop = 0;
 	bool do_count = cargo_per_source != nullptr;
+	/* Station rating updates request per-source counts. Unlike clearing a
+	 * station, they must not remove passengers with a booking or a through fare.
+	 * Bound the random draw and the removal budget to eligible cargo. */
+	if (do_count && max_move != 0) {
+		uint eligible = 0;
+		for (const auto &[via, list] : this->packets) {
+			for (const CargoPacket *cp : list) {
+				if (!HasProtectedJourney(*cp)) {
+					eligible += cp->Count();
+				} else {
+					(*cargo_per_source)[cp->first_station] += cp->Count();
+				}
+			}
+		}
+		/* A stale total can otherwise leave only protected packets in the loop. */
+		prev_count = eligible;
+		max_move = std::min(max_move, eligible);
+	}
 	/* Consume a fixed amount of the global RNG stream (one draw) and make all
 	 * per-packet choices with a local randomizer; together with CompactPackets
 	 * this keeps both the global RNG state and retained cargo identical for
@@ -1703,6 +1732,10 @@ uint StationCargoList::Truncate(uint max_move, StationCargoAmountMap *cargo_per_
 	while (max_move > moved && !this->packets.empty()) {
 		for (Iterator it(this->packets.begin()); it != this->packets.end();) {
 			CargoPacket *cp = *it;
+			if (do_count && HasProtectedJourney(*cp)) {
+				++it;
+				continue;
+			}
 			if (randomised && local_random.Next(prev_count) < prev_count - max_move) {
 				if (do_count && loop == 0) {
 					(*cargo_per_source)[cp->first_station] += cp->count;
@@ -1758,7 +1791,7 @@ uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 	std::vector<Candidate> candidates;
 	for (auto &[via, list] : this->packets) {
 		for (CargoPacket *cp : list) {
-			if (!only_unticketed || cp->ticket.train == VehicleID::Invalid()) candidates.push_back({cp->periods_in_transit, cp->index.base(), cp});
+			if (!only_unticketed || !HasProtectedJourney(*cp)) candidates.push_back({cp->periods_in_transit, cp->index.base(), cp});
 		}
 	}
 	uint available = 0;
@@ -1773,12 +1806,13 @@ uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 	 * by waiting time first, then look them up wherever they sit. The last one
 	 * picked may be left partly in place. */
 	std::sort(candidates.begin(), candidates.end());
-	std::vector<CargoPacket *> chosen;
+	/* Packets are freed while scanning buckets. Keep the search keys alive. */
+	std::vector<uint32_t> chosen;
 	CargoPacket *partial = nullptr;
 	uint partial_count = 0;
 	for (const Candidate &c : candidates) {
 		if (leave == 0) break;
-		chosen.push_back(c.packet);
+		chosen.push_back(c.id);
 		if (c.packet->count > leave) {
 			partial = c.packet;
 			partial_count = leave;
@@ -1787,15 +1821,12 @@ uint StationCargoList::Abandon(uint max_move, bool only_unticketed)
 			leave -= c.packet->count;
 		}
 	}
-	const auto by_index = [](const CargoPacket *a, const CargoPacket *b) {
-		return a->index.base() < b->index.base();
-	};
-	std::sort(chosen.begin(), chosen.end(), by_index);
+	std::sort(chosen.begin(), chosen.end());
 
 	for (auto &[via, list] : this->packets) {
 		for (size_t i = 0; i < list.size();) {
 			CargoPacket *cp = list[i];
-			if (!std::binary_search(chosen.begin(), chosen.end(), cp, by_index)) {
+			if (!std::binary_search(chosen.begin(), chosen.end(), cp->index.base())) {
 				++i;
 				continue;
 			}
@@ -1936,11 +1967,9 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 	}
 	}
 	if (requests.size() > 1) {
-		/* Prioritise the rail leg being bought. The CargoDist next hop is already
-		 * the assigned direction of this waiting group, so its distance is an O(1)
-		 * proxy for the booked leg. Running a full itinerary search here only to
-		 * rank the queue cost more than the sale itself. Bound the head start so
-		 * earlier short-distance travellers can still buy seats. */
+		/* Preserve the platform queue and the background slice boundary.
+		 * The flow hop only seeds the queue. Competing train passengers
+		 * are reordered by their selected rail leg below. */
 		for (Request &request : requests) {
 			const CargoPacket &p = *request.packet;
 			const Station *via = Station::GetIfValid(p.GetNextHop());
@@ -1961,6 +1990,47 @@ bool StationCargoList::SellPassengerSeats(PassengerBoarding &sale)
 	 * of searching the network again. An arrival sale is never sliced: the train
 	 * is already at the platform and boarding must see a fully priced list. */
 	const size_t budget = sale.sliced ? static_cast<size_t>(PASSENGER_SALE_BATCH) : std::numeric_limits<size_t>::max();
+	const size_t count = std::min(requests.size(), budget);
+	if (count > 1) {
+		/* Compare only passengers actually competing for this departure.
+		 * NextLeg can reuse a temporary ticket, so keep no references to it.
+		 * CheckTicket rechecks the live itinerary after any section sells out. */
+		using Departure = std::tuple<VehicleID, VehicleOrderID, uint8_t>;
+		struct Ride { size_t slot; uint distance; };
+		std::map<Departure, std::vector<Ride>> departures;
+		for (size_t pos = 0; pos < count; ++pos) {
+			const auto &ticket = sale.NextLeg(*requests[pos].packet);
+			if (ticket.train == VehicleID::Invalid()) continue;
+			const auto *train = Vehicle::GetIfValid(ticket.train);
+			if (train == nullptr || train->type != VehicleType::Train) continue;
+			const auto distance = PassengerBookedDistance(*train, ticket.call, sale.station, ticket.alight);
+			if (!distance) continue;
+			departures[{ticket.train, ticket.call, ticket.visit}].push_back({pos, *distance});
+		}
+
+		std::vector<Request> ranked;
+		for (const auto &[departure, rides] : departures) {
+			if (rides.size() < 2) continue;
+			ranked.clear();
+			for (const Ride &ride : rides) {
+				auto &request = ranked.emplace_back(requests[ride.slot]);
+				/* Aging only advances on board. Give a group that missed a
+				 * seat an additional turn ahead of new arrivals of equal age.
+				 * Distance earns half its maximum at 512 booked tiles and
+				 * never outweighs eight aging periods. */
+				constexpr uint64_t credit = 8 * 256;
+				request.rail_distance = ride.distance;
+				request.priority = uint64_t{request.packet->GetPeriodsInTransit()} * 256 +
+						(request.packet->ticket.rebooking == PassengerRebooking::Full ? credit : 0) +
+						credit * ride.distance / (512ULL + ride.distance);
+			}
+			std::stable_sort(ranked.begin(), ranked.end(), [](const Request &a, const Request &b) {
+				if (a.priority != b.priority) return a.priority > b.priority;
+				return a.rail_distance > b.rail_distance;
+			});
+			for (size_t n = 0; n < rides.size(); ++n) requests[rides[n].slot] = ranked[n];
+		}
+	}
 	size_t i = 0;
 	{
 	for (; i < requests.size() && i < budget; ++i) {
@@ -2027,12 +2097,15 @@ uint StationCargoList::BoardCargo(Taction action, std::span<const StationID> nex
 		bool arrival_offer = false;
 		if (front->type == VehicleType::Road) {
 			/* Buses can price a new leg on arrival. Direct service to the final
-			 * destination is an offer even if the assigned hop differs. */
+			 * destination is an offer even if the assigned hop differs. A planned
+			 * bus leg can also differ from the CargoDist hop. Validate its direction
+			 * and transfer stop with CanBoardPassengerBus below. */
 			arrival_offer = !packet->ticket.reviewed;
 			if (packet->ticket.train == VehicleID::Invalid()) {
 				if (std::ranges::find(next, packet->passenger_destination) != next.end()) {
 					arrival_offer = true;
-				} else if (it.GetKey() != StationID::Invalid() && std::ranges::find(next, it.GetKey()) == next.end()) {
+				} else if (packet->ticket.rebooking != PassengerRebooking::Bus &&
+						it.GetKey() != StationID::Invalid() && std::ranges::find(next, it.GetKey()) == next.end()) {
 					++it;
 					continue;
 				}

@@ -3966,6 +3966,198 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Automatic yield - station platforms are
 	_station_pool.CleanPool();
 }
 
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - simulated entrance distinguishes the next block from the ramp")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12,12), exit = TileXY(21,12);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 21; ++x) SetBridgeMiddle(TileXY(x,12), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+	Place(slow, 11, 12);
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	REQUIRE(TryReserveRailTrack(slow->tile, TRACK_X));
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	Place(fast, 12, 12);
+	fast->track = TRACK_BIT_WORMHOLE;
+	fast->x_pos += 5 * TILE_SIZE;
+	SECTION("first block cleared") { CHECK(FindForeignTrainOnReservation(slow) == nullptr); }
+	SECTION("tail at signal") {
+		fast->x_pos -= TILE_SIZE;
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	SECTION("entrance occupied") {
+		fast->x_pos -= 5 * TILE_SIZE;
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	SECTION("red signal") {
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Red);
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	SECTION("opposing train") {
+		fast->direction = Direction::NE;
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	SECTION("bidirectional entrance") {
+		SetTunnelBridgeSignalSimulationExit(entrance);
+		CHECK(FindForeignTrainOnReservation(slow) == fast);
+	}
+	CHECK(HasAcrossTunnelBridgeReservation(entrance));
+}
+
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reversing a stuck approach releases only its own unoccupied red entrance")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12,12), exit = TileXY(21,12);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 21; ++x) SetBridgeMiddle(TileXY(x,12), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Red);
+	Place(slow, 11, 12);
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	REQUIRE(TryReserveRailTrack(slow->tile, TRACK_X));
+	REQUIRE(TryReserveRailTrack(entrance, TRACK_X));
+	Place(fast, 12, 12);
+	fast->track = TRACK_BIT_WORMHOLE;
+	fast->x_pos += 3 * TILE_SIZE;
+	slow->cur_speed = 0;
+	slow->flags.Set(VehicleRailFlag::Stuck);
+	slow->lookahead = std::make_unique<TrainReservationLookAhead>();
+	slow->lookahead->reservation_end_tile = entrance;
+	slow->lookahead->reservation_end_trackdir = TRACKDIR_X_SW;
+	REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+	bool release = false;
+	SECTION("a train in the first block retains its exit and red aspect") {
+		REQUIRE(GetTrainForReservation(entrance, TRACK_X) == slow);
+		release = true;
+	}
+	SECTION("occupied ramp") { fast->x_pos -= 3 * TILE_SIZE; }
+	SECTION("no approach record") { slow->lookahead.reset(); }
+	SECTION("other direction") { slow->lookahead->reservation_end_trackdir = TRACKDIR_X_NE; }
+	SECTION("two-way protection") { SetTunnelBridgeSignalSimulationExit(entrance); }
+	REQUIRE(CmdReverseTrainDirection(DoCommandFlag::Execute, slow->index, false).Succeeded());
+	CHECK(HasAcrossTunnelBridgeReservation(entrance) == !release);
+	CHECK(HasAcrossTunnelBridgeReservation(exit));
+	CHECK(GetTunnelBridgeEntranceSignalState(entrance) == SignalState::Red);
+}
+
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - internal signal retries only within a freshly cleared block")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12, 12), exit = TileXY(21, 12);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 21; ++x) SetBridgeMiddle(TileXY(x, 12), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeExitSignalState(exit, SignalState::Green);
+	Place(slow, 12, 12);
+	slow->track = TRACK_BIT_WORMHOLE;
+	slow->x_pos = 16 * TILE_SIZE - 1;
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->flags.Set(VehicleRailFlag::Stuck);
+	AutoRestoreBackup<bool> headless{_network_dedicated, true};
+	AutoRestoreBackup<uint8_t> backoff{_settings_game.pf.path_backoff_interval, 20};
+	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
+	slow->gcache.cached_weight = 100;
+	slow->wait_counter = _settings_game.pf.path_backoff_interval - 1;
+	slow->lookahead = std::make_unique<TrainReservationLookAhead>();
+	auto &ahead = *slow->lookahead;
+	AutoRestoreBackup expert(_settings_game.vehicle.realistic_braking_aspect_limited, uint8_t{TRBALM_ON});
+	slow->cur_speed = 0;
+	slow->tunnel_bridge_tile_ctr = 0;
+	slow->vehstatus.Reset(VehState::Stopped);
+	ahead.reservation_end_tile = entrance;
+	ahead.reservation_end_trackdir = TRACKDIR_X_SW;
+	ahead.reservation_end_position = 5 * TILE_SIZE - 1;
+	ahead.lookahead_end_position = ahead.reservation_end_position;
+	ahead.tunnel_bridge_reserved_tiles = 8;
+	ahead.flags.Set(TrainReservationLookAheadFlag::TunnelBridgeExitFree);
+	bool resume = false;
+	SECTION("clear only as far as the exit signal") { resume = true; }
+	SECTION("intermediate block can reopen before the last block") {
+		SetTunnelBridgeSignalSimulationSpacing(entrance, 2);
+		SetTunnelBridgeSignalSimulationSpacing(exit, 2);
+		slow->tunnel_bridge_signal_num = 1;
+		ahead.flags.Reset(TrainReservationLookAheadFlag::TunnelBridgeExitFree);
+		ahead.tunnel_bridge_reserved_tiles = 3;
+		ahead.reservation_end_position = ahead.lookahead_end_position = ahead.current_position - 1;
+		Place(fast, 12, 12);
+		fast->track = TRACK_BIT_WORMHOLE;
+		fast->x_pos = 19 * TILE_SIZE;
+		SECTION("the next signal is clear") { resume = true; }
+		SECTION("the tail still touches the following boundary") { fast->x_pos = 18 * TILE_SIZE; }
+		SECTION("a restriction still controls the wait") { slow->flags.Set(VehicleRailFlag::WaitingRestriction); }
+		SECTION("a different track direction cannot authorize movement") { ahead.reservation_end_trackdir = TRACKDIR_X_NE; }
+	}
+	SECTION("a closer train invalidates the cached clearance") {
+		Place(fast, 12, 12);
+		fast->track = TRACK_BIT_WORMHOLE;
+		fast->x_pos += 7 * TILE_SIZE;
+	}
+	SECTION("waiting for a restriction") { slow->flags.Set(VehicleRailFlag::WaitingRestriction); }
+	REQUIRE(slow->Tick());
+	CHECK(slow->flags.Test(VehicleRailFlag::Stuck) == !resume);
+	CHECK_FALSE(HasAcrossTunnelBridgeReservation(exit));
+}
+
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - stopped simulated block retries require a usable own exit")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(12, 12), exit = TileXY(21, 12);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 13; x < 21; ++x) SetBridgeMiddle(TileXY(x, 12), Axis::X);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeExitSignalState(exit, SignalState::Green);
+	Place(slow, 12, 12);
+	slow->track = TRACK_BIT_WORMHOLE;
+	slow->x_pos = 16 * TILE_SIZE - 1;
+	slow->tcache.cached_tflags |= TCF_RL_BRAKING;
+	slow->flags.Set(VehicleRailFlag::Stuck);
+	slow->wait_counter = 20;
+	slow->lookahead = std::make_unique<TrainReservationLookAhead>();
+	auto &ahead = *slow->lookahead;
+	ahead.reservation_end_tile = exit;
+	ahead.reservation_end_trackdir = TRACKDIR_X_SW;
+	ahead.reservation_end_position = 6 * TILE_SIZE;
+	ahead.lookahead_end_position = ahead.reservation_end_position;
+	bool resume = false;
+	SECTION("exit booked by the stopped train") { resume = true; }
+	SECTION("exit belongs to a closer train") {
+		Place(fast, 12, 12);
+		fast->track = TRACK_BIT_WORMHOLE;
+		fast->x_pos += 7 * TILE_SIZE;
+	}
+	SECTION("waiting for a restriction") { slow->flags.Set(VehicleRailFlag::WaitingRestriction); }
+	SECTION("no remaining distance") { ahead.reservation_end_position = ahead.current_position; }
+	SECTION("lookahead alone is not a booking") {
+		CHECK_FALSE(TryPathReserve(slow));
+		CHECK(slow->flags.Test(VehicleRailFlag::Stuck));
+		return;
+	}
+	REQUIRE(TryReserveRailTrack(exit, TRACK_X));
+	const Train *owner = GetTrainForReservation(exit, TRACK_X);
+	REQUIRE(owner != nullptr);
+	CHECK(TryPathReserve(slow) == resume);
+	CHECK(slow->flags.Test(VehicleRailFlag::Stuck) == !resume);
+	CHECK(slow->wait_counter == (resume ? 0 : 20));
+	CHECK(GetTrainForReservation(exit, TRACK_X) == owner);
+}
+
 TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "Automatic yield - removing bridge signals safely refreshes detector topology")
 {
 	const TileIndex entrance = TileXY(12,12), exit = TileXY(16,12);
@@ -7187,6 +7379,171 @@ protected:
 	}
 };
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - departure signal just past the platform must not bypass the points clearance check")
+{
+	const TileIndex gate = TileXY(13, 10), points = TileXY(14, 10);
+	const TileIndex entrance = TileXY(18, 10), exit = TileXY(35, 10);
+	for (uint x = 13; x < 18; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(points, _current_company, TRACK_BIT_X | TRACK_BIT_Y, RAILTYPE_RAIL);
+	SB(_m[gate].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(gate, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(gate, TRACK_X, SignalType::Path);
+	REQUIRE(Tunnel::CanAllocateItem());
+	const auto *tunnel = Tunnel::Create(entrance, exit, 0, false);
+	auto cleanup = scope_guard([] { _tunnel_pool.CleanPool(); });
+	MakeRailTunnel(entrance, _current_company, tunnel->index, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(exit, _current_company, tunnel->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 9);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 9);
+	SetTunnelBridgeEntranceSignalState(entrance, SignalState::Red);
+	Place(waiting, 18);
+	waiting->track = TRACK_BIT_WORMHOLE;
+	waiting->vehstatus.Set(VehState::Hidden);
+	waiting->x_pos += 8 * TILE_SIZE;
+	moving->current_order.Free();
+	Place(moving, 12);
+	moving->gcache.cached_total_length = 3 * TILE_SIZE + 1;
+	REQUIRE_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+
+	SECTION("plain approach with a signal before the points and a road crossing at the mouth") {
+		MakeRailNormal(station->xy, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		SetSignalType(gate, TRACK_X, SignalType::Block);
+		MakeRoadCrossing(TileXY(17, 10), _current_company, OWNER_NONE, _current_company, Axis::Y,
+				RAILTYPE_RAIL, ROADTYPE_ROAD, INVALID_ROADTYPE, TownID::Invalid());
+		CHECK_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		CHECK(GetReservedTrackbits(points) == TRACK_BIT_NONE);
+		SECTION("the signal protects two adjacent switches on the same straight route") {
+			Place(moving, 11);
+			MakeRailNormal(gate, _current_company, TRACK_BIT_X | TRACK_BIT_Y, RAILTYPE_RAIL);
+			SB(_m[station->xy].m5, 6, 2, to_underlying(RailTileType::Signals));
+			SetPresentSignals(station->xy, SignalAlongTrackdir(TRACKDIR_X_SW));
+			SetSignalType(station->xy, TRACK_X, SignalType::Block);
+			CHECK_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+			MakeRailNormal(gate, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		SECTION("short train fits on the approach") {
+			moving->gcache.cached_total_length = 3 * TILE_SIZE;
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		SECTION("the signal faces the other way") {
+			SetPresentSignals(gate, SignalAlongTrackdir(TRACKDIR_X_NE));
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		SECTION("already past the protecting signal") {
+			Place(moving, 15);
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		SECTION("no space restriction after the tunnel clears") {
+			Place(waiting, 36);
+			waiting->track = TRACK_BIT_X;
+			SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+			CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+		}
+		return;
+	}
+
+	Place(moving, 13);
+	Train *rear = MakeTrain();
+	rear->owner = moving->owner;
+	rear->direction = moving->direction;
+	Place(rear, 12);
+	moving->SetNext(rear);
+	REQUIRE(TryReserveRailTrack(gate, TRACK_X));
+	CHECK_FALSE(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	CHECK(GetReservedTrackbits(points) == TRACK_BIT_NONE);
+	CHECK(GetReservedTrackbits(gate) == TRACK_BIT_X);
+	SECTION("exact fit") {
+		moving->gcache.cached_total_length = 3 * TILE_SIZE;
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+	SECTION("clear tunnel") {
+		Place(waiting, 36);
+		waiting->track = TRACK_BIT_X;
+		SetTunnelBridgeEntranceSignalState(entrance, SignalState::Green);
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+	SECTION("no conflicting points") {
+		MakeRailNormal(points, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+	SECTION("no platform behind this signal") {
+		MakeRailNormal(station->xy, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		CHECK(IsWaitingPositionFree(moving, entrance, TRACKDIR_X_SW, true));
+	}
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - native tunnel interior waits resume without booking the exit")
+{
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	AutoRestoreBackup<uint8_t> pbs_wait(_settings_game.pf.wait_for_pbs_path, 20);
+	AutoRestoreBackup<bool> headless(_network_dedicated, true);
+
+	const TileIndex entrance = TileXY(13, 10), exit = TileXY(22, 10);
+	REQUIRE(Tunnel::CanAllocateItem());
+	const auto *tunnel = Tunnel::Create(entrance, exit, 0, false);
+	auto cleanup = scope_guard([] { _tunnel_pool.CleanPool(); });
+	MakeRailTunnel(entrance, _current_company, tunnel->index, DiagDirection::SW, RAILTYPE_RAIL);
+	MakeRailTunnel(exit, _current_company, tunnel->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetTunnelBridgeSignalSimulationEntrance(entrance);
+	SetTunnelBridgeSignalSimulationExit(exit);
+
+	SetTunnelBridgeSignalSimulationSpacing(entrance, 4);
+	SetTunnelBridgeSignalSimulationSpacing(exit, 4);
+	SetTunnelBridgeExitSignalState(exit, SignalState::Red);
+	AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 20);
+	Train *train = MakeTrain();
+	train->SetFrontEngine();
+	train->owner = _current_company;
+	train->compatible_railtypes.Set(RAILTYPE_RAIL);
+	train->railtypes.Set(RAILTYPE_RAIL);
+	train->vcache.cached_max_speed = 120;
+	train->gcache.cached_total_length = VEHICLE_LENGTH;
+	train->gcache.cached_weight = 100;
+	train->gcache.cached_power = 1000;
+	train->gcache.cached_max_track_speed = 120;
+	train->acceleration = 8;
+	train->tcache.cached_deceleration = 4;
+	train->tcache.cached_uncapped_decel = 4;
+	train->current_order.Free();
+	train->tile = entrance;
+	train->x_pos = (TileX(entrance) + 1) * TILE_SIZE + 8;
+	train->y_pos = TileY(entrance) * TILE_SIZE + 8;
+	train->z_pos = 0;
+	train->track = TRACK_BIT_WORMHOLE;
+	train->direction = Direction::SW;
+	train->vehstatus.Set(VehState::Hidden);
+	train->cur_speed = 0;
+	train->flags.Set(VehicleRailFlag::Stuck);
+	UpdateVehicleTileHash(train, false);
+
+	train->tcache.cached_tflags |= TCF_RL_BRAKING;
+	train->wait_counter = 0;
+	train->tunnel_bridge_tile_ctr = 2;
+	const auto x = train->x_pos;
+
+	SECTION("route restriction still applies") {
+		train->flags.Set(VehicleRailFlag::WaitingRestriction);
+		REQUIRE(train->Tick());
+		CHECK(train->flags.Test(VehicleRailFlag::Stuck));
+		CHECK(train->flags.Test(VehicleRailFlag::WaitingRestriction));
+		CHECK(train->x_pos == x);
+	}
+	SECTION("a stale path wait cannot trap the train inside a clear block") {
+		REQUIRE(train->Tick());
+		CHECK_FALSE(train->flags.Test(VehicleRailFlag::Stuck));
+		CHECK(train->wait_counter == 0);
+		for (uint i = 1; i < 40 && train->x_pos == x; ++i) REQUIRE(train->Tick());
+		CHECK(train->cur_speed > 0);
+		for (uint i = 40; i < 160 && train->x_pos == x; ++i) REQUIRE(train->Tick());
+		CHECK(train->x_pos > x);
+		CHECK(train->tile == entrance);
+	}
+	CHECK_FALSE(HasAcrossTunnelBridgeReservation(exit));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Train movement - a follower brakes on the platform when its predecessor has passed the end")
 {
 	const bool overhang = GENERATE(false, true);
@@ -8658,6 +9015,87 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried reverse waypoint runs and c
 	CHECK(moving->last_station_visited == station->index);
 }
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "Old underground workshop waypoints retain their depot identity and door", "[buried-depot-migration]")
+{
+	REQUIRE(_buried_tracks.empty());
+	REQUIRE(Depot::GetNumItems() == 0);
+	auto cleanup = scope_guard([] {
+		_station_pool.CleanPool();
+		_depot_pool.CleanPool();
+		_buried_tracks.clear();
+	});
+	const TileIndex tile = TileXY(25, 25);
+	auto *surface = Depot::Create(tile);
+	MakeRailDepot(tile, _current_company, surface->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetDepotReservation(tile, true);
+	auto add_workshop = [&](int16_t level, DiagDirection dir) {
+		auto *wp = Waypoint::Create(tile);
+		wp->owner = _current_company;
+		wp->buried_level = level;
+		wp->facilities.Set(StationFacility::Train);
+		wp->train_station = TileArea(tile, 1, 1);
+		auto &rail = _buried_tracks[{level, tile}];
+		rail = BuriedTrack{tile, level, FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL), static_cast<uint8_t>(TrackToTrackBits(DiagDirToDiagTrack(dir))), _current_company.base()};
+		rail.facility = wp->index.base();
+		rail.style = (to_underlying(dir) << 1) | 1;
+		auto *d = Depot::Create(tile);
+		d->buried_level = level;
+		return d;
+	};
+	const auto *upper = add_workshop(15, DiagDirection::SW);
+	const auto *lower = add_workshop(-1, DiagDirection::NE);
+	auto &rail = _buried_tracks.at({-1, tile});
+	const StationID marker{rail.facility};
+	slow->current_order.MakeGoToDepot(lower->index, {OrderDepotTypeFlag::PartOfOrders});
+	SECTION("both levels migrate once, without changing a depot order or surface protection") {
+		CHECK_FALSE(ValidateBuriedRailDepots());
+		REQUIRE(MigrateLegacyBuriedRailDepots());
+		REQUIRE(MigrateLegacyBuriedRailDepots());
+		CHECK(ValidateBuriedRailDepots());
+		CHECK(FindBuriedRailDepot(tile, 15) == upper);
+		CHECK(FindBuriedRailDepot(tile, -1) == lower);
+		CHECK(GetOrderedBuriedRailDepot(slow->current_order) == lower);
+		CHECK(_buried_tracks.at({15, tile}).depot_facing == DiagDirection::SW);
+		CHECK(rail.depot_facing == DiagDirection::NE);
+		CHECK_FALSE(Waypoint::IsValidID(marker));
+		CHECK(HasDepotReservation(tile));
+		CHECK(Depot::GetNumItems() == 3);
+	}
+	SECTION("legacy stop destinations and their explicit timetable survive in both order copies") {
+		auto &visit = slow->current_order;
+		visit.MakeGoToWaypoint(marker);
+		visit.SetWaypointFlags({OrderWaypointFlag::Stop});
+		visit.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		visit.SetWaitTime(1);
+		visit.SetWaitTimetabled(true);
+		visit.SetTravelTime(467);
+		visit.SetTravelTimetabled(true);
+		slow->orders = OrderList::Create(Order(visit), slow);
+		slow->primary_order = slow->orders->index;
+		auto release_orders = scope_guard([&] { DeleteVehicleOrders(slow); });
+		REQUIRE(MigrateLegacyBuriedRailDepots());
+		for (const auto *order : {&visit, slow->orders->GetOrderAt(0)}) {
+			REQUIRE(GetOrderedBuriedRailDepot(*order) == lower);
+			CHECK(order->GetDepotOrderType().Test(OrderDepotTypeFlag::PartOfOrders));
+			CHECK(order->GetDepotActionType() == ODATF_SERVICE_ONLY);
+			CHECK(order->GetTimetabledWait() == 1);
+			CHECK(order->GetTimetabledTravel() == 467);
+			CHECK(order->GetNonStopType() == ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
+		}
+	}
+	SECTION("ambiguous data must not partially convert the first level") {
+		SECTION("ordinary waypoint") { rail.style = 0; }
+		SECTION("wrong axis") { rail.bits = TRACK_BIT_Y; }
+		SECTION("wrong level") { Waypoint::Get(marker)->buried_level = 0; }
+		SECTION("duplicate depot") { Depot::Create(tile)->buried_level = -1; }
+		SECTION("waypoint still in use") { slow->current_order.MakeGoToWaypoint(marker); }
+		CHECK_FALSE(MigrateLegacyBuriedRailDepots());
+		CHECK_FALSE(_buried_tracks.at({15, tile}).IsDepot());
+		CHECK(Waypoint::IsValidID(marker));
+		CHECK(rail.facility == marker.base());
+	}
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "Native workshop identities are layer specific and survive reindexing", "[buried-depot-native]")
 {
 	REQUIRE(_buried_tracks.empty());
@@ -9599,8 +10037,18 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Train stuck - a native structure
 	train->flags.Set(VehicleRailFlag::Stuck);
 	UpdateVehicleTileHash(train, false);
 
-	REQUIRE(train->Tick());
-	CHECK_FALSE(train->flags.Test(VehicleRailFlag::Stuck));
+	SECTION("Ordinary simulated signal wait") {
+		REQUIRE(train->Tick());
+		CHECK_FALSE(train->flags.Test(VehicleRailFlag::Stuck));
+	}
+	SECTION("A restriction is not a stale structure wait") {
+		AutoRestoreBackup<uint8_t> backoff(_settings_game.pf.path_backoff_interval, 10);
+		train->flags.Set(VehicleRailFlag::WaitingRestriction);
+		REQUIRE(train->Tick());
+		CHECK(train->flags.Test(VehicleRailFlag::WaitingRestriction));
+		CHECK(train->flags.Test(VehicleRailFlag::Stuck));
+		CHECK(train->cur_speed == 0);
+	}
 }
 
 class BridgeDeckTrainFixture : public TrainDecoupleFixture {
