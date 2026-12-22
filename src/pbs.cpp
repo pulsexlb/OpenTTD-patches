@@ -355,6 +355,8 @@ bool TryClearUnsignalledRailTunnelBridgeReservation(TileIndex tile, const Train 
 		}
 		if (HasBridgeSignal(seg_end)) {
 			SetBridgeSignalSegmentReserved(seg_end, ReverseDiagDir(bridge_dir), false);
+		} else if (HasBridgeJunction(seg_end)) {
+			SetBridgeJunctionSegmentReserved(seg_end, ReverseDiagDir(bridge_dir), false);
 		}
 		if (!HasAcrossTunnelBridgeReservation(tile)) return true;
 		UnreserveAcrossRailTunnelBridge(tile);
@@ -691,7 +693,7 @@ static void AddPlatformToLookAhead(TrainReservationLookAhead &lookahead, RailPla
  * @param ignore_oneway Whether one way signals are to be ignored.
  * @return The end of the path.
  */
-static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Trackdir trackdir, FollowReservationFlags flags, const Train *v, TrainReservationLookAhead *lookahead, bool *stopped_at_portal = nullptr)
+static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Trackdir trackdir, FollowReservationFlags flags, const Train *v, TrainReservationLookAhead *lookahead, bool *stopped_at_portal = nullptr, bool start_on_bridge_deck = false)
 {
 	TileIndex start_tile = tile;
 	Trackdir  start_trackdir = trackdir;
@@ -702,7 +704,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 	 * is not ours in this case, so exit. */
 	const bool buried_origin = v != nullptr && v->lookahead && v->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
 			_unfinished_portals.contains(tile) && v->lookahead->reservation_end_tile == tile && v->lookahead->reservation_end_trackdir == trackdir;
-	if (!buried_origin && !(flags & FRF_TB_EXIT_FREE) && !HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(trackdir)))) return PBSTileInfo(tile, trackdir, false);
+	if (!start_on_bridge_deck && !buried_origin && !(flags & FRF_TB_EXIT_FREE) && !HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(trackdir)))) return PBSTileInfo(tile, trackdir, false);
 
 	RailType rt = INVALID_RAILTYPE;
 	Direction dir = Direction::Invalid;
@@ -729,7 +731,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 	};
 
 	if (lookahead != nullptr) {
-		rt = buried_origin ? v->GetMovingFront()->GetUndergroundRunningRailType() : GetRailTypeByTrack(tile, TrackdirToTrack(trackdir));
+		rt = start_on_bridge_deck ? GetRailType(GetNorthernBridgeEnd(tile)) : (buried_origin ? v->GetMovingFront()->GetUndergroundRunningRailType() : GetRailTypeByTrack(tile, TrackdirToTrack(trackdir)));
 		dir = TrackdirToDirection(trackdir);
 		update_z(tile, trackdir, true);
 	}
@@ -797,7 +799,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		return true;
 	};
 	uint buried_length = 0;
-	bool on_bridge_junction = false;
+	bool on_bridge_junction = start_on_bridge_deck;
 	while ((on_bridge_junction || check_tunnel_bridge()) && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length, on_bridge_junction))) {
 		if (buried_length != 0 && stopped_at_portal != nullptr) {
 			*stopped_at_portal = true;
@@ -1064,7 +1066,10 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		if (HasBlockSignalOnTrackdir(tile, trackdir)) break;
 	}
 
-	if (lookahead != nullptr) lookahead->reservation_end_z = z;
+	if (lookahead != nullptr) {
+		lookahead->reservation_end_z = z;
+		lookahead->flags.Set(TrainReservationLookAheadFlag::BridgeDeckEnd, on_bridge_junction);
+	}
 
 	return PBSTileInfo(tile, trackdir, false, on_bridge_junction);
 }
@@ -1278,17 +1283,20 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 
 	TileIndex tile;
 	Trackdir  trackdir;
+	bool      start_on_bridge_deck = false;
 
 	if (!flags.Test(FollowTrainReservationFlag::IgnoreLookahead) && v->lookahead != nullptr &&
 			(_settings_game.vehicle.train_braking_model == TBM_REALISTIC || v->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach))) {
 		tile = v->lookahead->reservation_end_tile;
 		trackdir = v->lookahead->reservation_end_trackdir;
+		start_on_bridge_deck = v->lookahead->flags.Test(TrainReservationLookAheadFlag::BridgeDeckEnd);
 		if (v->lookahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd)) return PBSTileInfo(tile, trackdir, false);
 		if (v->lookahead->flags.Test(TrainReservationLookAheadFlag::TunnelBridgeExitFree)) {
 			TileIndex exit_tile = GetOtherTunnelBridgeEnd(tile);
 			if (IsTunnelBridgeSignalSimulationExit(exit_tile) && GetTunnelBridgeExitSignalState(exit_tile) == SignalState::Green && HasAcrossTunnelBridgeReservation(exit_tile)) {
 				tile = exit_tile;
 				trackdir = GetTunnelBridgeExitTrackdir(exit_tile);
+				start_on_bridge_deck = false;
 			}
 		}
 	} else {
@@ -1296,6 +1304,56 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 
 		tile = moving_front->tile;
 		trackdir = moving_front->GetVehicleTrackdir();
+
+		/* On a rail bridge split by mid-bridge junctions or physical signals, moving_front->tile
+		 * is the bridge ramp whose reservation may already have been released behind the train.
+		 * Anchor FollowReservation at the train's actual deck position or next logical segment end. */
+		if (moving_front->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(tile)) {
+			const TileIndex other_end = GetOtherBridgeEnd(tile);
+			const TileIndex north = std::min(tile, other_end);
+			const TileIndex south = std::max(tile, other_end);
+			if (BridgeHasJunctions(north, south) || BridgeHasSignals(north, south)) {
+				const TileIndex cur_tile = TileVirtXY(moving_front->x_pos, moving_front->y_pos);
+				const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(tile));
+				const DiagDirection axial_dir = DirToDiagDirAlongAxis(moving_front->GetMovingDirection(), axis);
+				if (HasBridgeSignal(cur_tile) && IsValidDiagDirection(axial_dir)) {
+					tile = cur_tile;
+					trackdir = DiagDirToDiagTrackdir(axial_dir);
+					start_on_bridge_deck = true;
+				} else if (const auto *j = GetBridgeJunctionConst(cur_tile); j != nullptr) {
+					const TrackBits res = j->reserved;
+					if (res != TRACK_BIT_NONE && HasExactlyOneBit(res)) {
+						const Track tr = FindFirstTrack(res);
+						const Trackdir cand_td = TrackDirectionToTrackdir(tr, moving_front->GetMovingDirection());
+						if (IsValidTrackdir(cand_td)) {
+							tile = cur_tile;
+							trackdir = cand_td;
+							start_on_bridge_deck = true;
+						}
+					}
+				} else if (IsValidDiagDirection(axial_dir)) {
+					const TileIndex ahead = GetBridgeRailSegmentEnd(cur_tile, axial_dir);
+					if (HasBridgeSignal(ahead)) {
+						if (IsBridgeSignalSegmentReserved(ahead, ReverseDiagDir(axial_dir))) {
+							tile = ahead;
+							trackdir = DiagDirToDiagTrackdir(axial_dir);
+							start_on_bridge_deck = true;
+						}
+					} else if (HasBridgeJunction(ahead)) {
+						const TrackBits r = GetBridgeJunctionReservedTrackBits(ahead) & DiagdirReachesTracks(axial_dir);
+						if (r != TRACK_BIT_NONE && HasExactlyOneBit(r)) {
+							tile = ahead;
+							trackdir = TrackEnterdirToTrackdir(FindFirstTrack(r), axial_dir);
+							start_on_bridge_deck = true;
+						}
+					} else if (IsRailBridgeHeadTile(ahead) && HasAcrossBridgeReservation(ahead)) {
+						tile = ahead;
+						trackdir = GetTunnelBridgeExitTrackdir(ahead);
+						start_on_bridge_deck = false;
+					}
+				}
+			}
+		}
 	}
 
 	/* A layered train can be between surface reservation anchors. Its
@@ -1303,10 +1361,10 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 	 * cannot walk a missing surface tile or direction. */
 	if (!IsValidTile(tile) || !IsValidTrackdir(trackdir)) return PBSTileInfo(tile, trackdir, false);
 
-	if (IsRailDepotTile(tile) && !GetDepotReservationTrackBits(tile)) return PBSTileInfo(tile, trackdir, false);
+	if (!start_on_bridge_deck && IsRailDepotTile(tile) && !GetDepotReservationTrackBits(tile)) return PBSTileInfo(tile, trackdir, false);
 
 	FindTrainOnTrackInfo ftoti;
-	ftoti.res = FollowReservation(v->owner, v->GetIndirectCompatibleRailTypes(), tile, trackdir, FRF_NONE, v, nullptr);
+	ftoti.res = FollowReservation(v->owner, v->GetIndirectCompatibleRailTypes(), tile, trackdir, FRF_NONE, v, nullptr, nullptr, start_on_bridge_deck);
 	ftoti.res.okay = flags.Test(FollowTrainReservationFlag::OkayUnused) ? false : IsSafeWaitingPosition(v, ftoti.res.tile, ftoti.res.trackdir, true, _settings_game.pf.forbid_90_deg);
 	if (train_on_res != nullptr) {
 		CheckTrainsOnTrack(ftoti, ftoti.res.tile, v);

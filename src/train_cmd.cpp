@@ -6774,7 +6774,7 @@ static size_t CancellableBridgeApproachLength(const Train *consist, TileIndex ra
  * @param origin %Tile to start clearing (if #INVALID_TILE, use the current tile of \a v).
  * @param orig_td Track direction (if #INVALID_TRACKDIR, use the track direction of \a v).
  */
-void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_td)
+void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_td, bool on_bridge_deck)
 {
 	assert(consist->IsPrimaryVehicle());
 	/* Rolling back a failed extension to its origin leaves the selected route
@@ -6851,17 +6851,65 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 			orig_td = GetTunnelBridgeExitTrackdir(exit);
 			free_origin_tunnel_bridge = true;
 		}
+	} else if (use_moving_front && moving_front->track == TRACK_BIT_WORMHOLE && IsRailBridgeHeadTile(moving_tile)) {
+		const TileIndex other_end = GetOtherBridgeEnd(moving_tile);
+		const TileIndex north = std::min(moving_tile, other_end);
+		const TileIndex south = std::max(moving_tile, other_end);
+		if (BridgeHasJunctions(north, south) || BridgeHasSignals(north, south)) {
+			const TileIndex cur_tile = TileVirtXY(moving_front->x_pos, moving_front->y_pos);
+			const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(moving_tile));
+			const DiagDirection axial_dir = DirToDiagDirAlongAxis(moving_front->GetMovingDirection(), axis);
+			if (HasBridgeSignal(cur_tile) && IsValidDiagDirection(axial_dir)) {
+				origin = cur_tile;
+				orig_td = DiagDirToDiagTrackdir(axial_dir);
+				on_bridge_deck = true;
+			} else if (const auto *j = GetBridgeJunctionConst(cur_tile); j != nullptr) {
+				const TrackBits res = j->reserved;
+				if (res == TRACK_BIT_NONE || !HasExactlyOneBit(res)) return;
+				const Track tr = FindFirstTrack(res);
+				const Trackdir cand_td = TrackDirectionToTrackdir(tr, moving_front->GetMovingDirection());
+				if (!IsValidTrackdir(cand_td)) return;
+				origin = cur_tile;
+				orig_td = cand_td;
+				on_bridge_deck = true;
+			} else if (IsValidDiagDirection(axial_dir)) {
+				const TileIndex ahead = GetBridgeRailSegmentEnd(cur_tile, axial_dir);
+				if (HasBridgeSignal(ahead)) {
+					if (!IsBridgeSignalSegmentReserved(ahead, axial_dir)) return;
+					origin = ahead;
+					orig_td = DiagDirToDiagTrackdir(axial_dir);
+					on_bridge_deck = true;
+				} else if (const auto *j = GetBridgeJunctionConst(ahead); j != nullptr) {
+					const TrackBits r = j->reserved & DiagdirReachesTracks(axial_dir);
+					if (r == TRACK_BIT_NONE || !HasExactlyOneBit(r)) return;
+					const Track tr = FindFirstTrack(r);
+					if (!HasTrainOnBridgeTile(ahead, j->height)) UnreserveBridgeJunctionTrack(ahead, tr);
+					origin = ahead;
+					orig_td = TrackEnterdirToTrackdir(tr, axial_dir);
+					on_bridge_deck = true;
+				} else if (IsRailBridgeHeadTile(ahead)) {
+					if (!HasAcrossBridgeReservation(ahead)) return;
+					origin = ahead;
+					orig_td = GetTunnelBridgeExitTrackdir(ahead);
+					on_bridge_deck = false;
+				} else {
+					return;
+				}
+			} else {
+				return;
+			}
+		}
 	}
 
 	TileIndex tile = origin != INVALID_TILE ? origin : moving_tile;
 	Trackdir td = orig_td != INVALID_TRACKDIR ? orig_td : front_td;
-	if (!IsValidTile(tile) || !IsValidTrackdir(td) || (!releasing_buried_exit &&
+	if (!IsValidTile(tile) || !IsValidTrackdir(td) || (!on_bridge_deck && !releasing_buried_exit &&
 			(GetTileTrackdirBits(tile, TransportType::Rail, 0) & TrackdirToTrackdirBits(td)) == TRACKDIR_BIT_NONE)) return;
-	bool free_tile = tile != moving_tile || !(IsRailStationTile(moving_tile) || IsTileType(moving_tile, TileType::TunnelBridge));
+	bool free_tile = on_bridge_deck || tile != moving_tile || !(IsRailStationTile(moving_tile) || IsTileType(moving_tile, TileType::TunnelBridge));
 	StationID station_id = IsRailStationTile(moving_tile) ? GetStationIndex(moving_tile) : StationID::Invalid();
 
 	/* Can't be holding a reservation if we enter a depot. */
-	if (IsRailDepotTile(tile) && TrackdirToExitdir(td) != GetRailDepotDirection(tile)) return;
+	if (!on_bridge_deck && IsRailDepotTile(tile) && TrackdirToExitdir(td) != GetRailDepotDirection(tile)) return;
 	if (moving_front->track == TRACK_BIT_DEPOT) {
 		/* Front engine is in a depot. We enter if some part is not in the depot.
 		 * The consist is the whole physical chain: walk it from the chain head, as
@@ -6871,7 +6919,12 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 		}
 	}
 	/* Don't free reservation if it's not ours. */
-	if (TracksOverlap(GetReservedTrackbits(tile) | TrackToTrackBits(TrackdirToTrack(td)))) return;
+	if (!on_bridge_deck && TracksOverlap(GetReservedTrackbits(tile) | TrackToTrackBits(TrackdirToTrack(td)))) return;
+
+	if (on_bridge_deck && HasBridgeSignal(tile)) {
+		if (!IsBridgeSignalSegmentReserved(tile, TrackdirToExitdir(td))) return;
+		UnreserveBridgeSignalExit(tile, td);
+	}
 
 	/* Do not attempt to unreserve out of a signalled tunnel/bridge entrance, as this would unreserve the reservations of another train coming in */
 	if (IsTunnelBridgeWithSignalSimulation(tile) && TrackdirExitsTunnelBridge(tile, td) && IsTunnelBridgeSignalSimulationEntranceOnly(tile)) return;
@@ -6896,7 +6949,7 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 	}
 
 	CFollowTrackRail ft(consist, consist->GetIndirectCompatibleRailTypes());
-	bool on_bridge_junction = false;
+	bool on_bridge_junction = on_bridge_deck;
 	while (releasing_buried_exit ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(td)) : ft.FollowReservationStep(tile, td, consist, nullptr, on_bridge_junction)) {
 		if (releasing_buried_exit) _underground_reservations.ForgetJoinedExit(consist->index, tile);
 		releasing_buried_exit = false;
@@ -8402,7 +8455,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 	/* A path was found, but could not be reserved. */
 	if (res_dest.tile != INVALID_TILE && !res_dest.okay) {
 		if (mark_stuck) MarkTrainAsStuck(consist);
-		FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
+		FreeTrainTrackReservation(consist, origin.tile, origin.trackdir, origin.on_bridge_deck);
 		return { best_track, result_flags };
 	}
 
@@ -8422,7 +8475,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 			if (changed_signal != INVALID_TRACKDIR) MarkSingleSignalDirty(tile, changed_signal);
 			if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) FillTrainReservationLookAhead(consist);
 		} else {
-			FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
+			FreeTrainTrackReservation(consist, origin.tile, origin.trackdir, origin.on_bridge_deck);
 			if (mark_stuck) MarkTrainAsStuck(consist);
 		}
 		return { best_track, result_flags };;
@@ -8469,7 +8522,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 					continue;
 				}
 				/* Path found, but could not be reserved. */
-				FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
+				FreeTrainTrackReservation(consist, origin.tile, origin.trackdir, origin.on_bridge_deck);
 				if (mark_stuck) MarkTrainAsStuck(consist);
 				result_flags &= ~CTTRF_RESERVATION_MADE;
 				changed_signal = INVALID_TRACKDIR;
@@ -8479,7 +8532,7 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 		}
 		/* No order or no safe position found, try any position. */
 		if (!TryReserveSafeTrack(consist, res_dest.tile, res_dest.trackdir, true)) {
-			FreeTrainTrackReservation(consist, origin.tile, origin.trackdir);
+			FreeTrainTrackReservation(consist, origin.tile, origin.trackdir, origin.on_bridge_deck);
 			if (mark_stuck) MarkTrainAsStuck(consist);
 			result_flags &= ~CTTRF_RESERVATION_MADE;
 			changed_signal = INVALID_TRACKDIR;
@@ -14717,6 +14770,8 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 									MarkBridgeOrTunnelDirtyOnReservationChange(prev_end, VMDF_NOT_MAP_MODE);
 								} else if (HasBridgeSignal(prev_end) && IsBridgeRailSegmentFree(prev_end, cur_tile)) {
 									SetBridgeSignalSegmentReserved(prev_end, ReverseDiagDir(enter_edge), false);
+								} else if (HasBridgeJunction(prev_end) && IsBridgeRailSegmentFree(prev_end, cur_tile)) {
+									SetBridgeJunctionSegmentReserved(prev_end, ReverseDiagDir(enter_edge), false);
 								}
 							}
 						}
@@ -14743,6 +14798,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 									consist->wait_counter++;
 									return false;
 								}
+								if (consist->lookahead != nullptr) consist->lookahead.reset();
 							}
 							SetBridgeSignalStateByTrackdir(gp.new_tile, td, SignalState::Red);
 						}

@@ -1036,3 +1036,72 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Bridge deck signal before junction chec
 	CHECK(HasReservedTracks(exit1, TRACK_BIT_X));
 	CHECK(HasReservedTracks(exit_st, TRACK_BIT_X));
 }
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "FreeTrainTrackReservation and FollowTrainReservation work mid-bridge after entry ramp is released", "[bridge-signal][bridge-junction]")
+{
+	/* Bridge along X at y=10 (x=10..22): passed junction at x=12, train at x=14, signal at x=15,
+	 * junction at x=17, SW ramp at x=22, exit rail at x=23, exit station at x=24. */
+	this->BuildRailBridgeX(10, 22, 10);
+	const TileIndex rn = TileXY(10, 10);
+	const TileIndex rs = TileXY(22, 10);
+	const TileIndex exit1 = TileXY(23, 10);
+	const TileIndex exit_st = TileXY(24, 10);
+	MakeRailNormal(TileXY(9, 10), this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(exit1, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	REQUIRE(Command<Commands::BuildRailStation>::Do(DoCommandFlag::Execute, exit_st, RAILTYPE_RAIL, Axis::X, 1, 1,
+			STAT_CLASS_DFLT, 0, StationID::Invalid(), true).Succeeded());
+	const StationID dest_st = GetStationIndex(exit_st);
+
+	const TileIndex junc1 = TileXY(12, 10);
+	const TileIndex sig = TileXY(15, 10);
+	const TileIndex junc2 = TileXY(17, 10);
+	REQUIRE(Command<Commands::BridgeJunctionTrack>::Do(DoCommandFlag::Execute, junc1, RAILTYPE_RAIL, TRACK_LOWER, false).Succeeded());
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	REQUIRE(Command<Commands::BridgeJunctionTrack>::Do(DoCommandFlag::Execute, junc2, RAILTYPE_RAIL, TRACK_LOWER, false).Succeeded());
+
+	/* Train already passed rn and junc1 (both unreserved), now sits at x=14 approaching sig with full forward reservation to exit_st. */
+	Train *t = Train::Create();
+	t->SetFrontEngine();
+	t->SetEngine();
+	t->owner = this->company->index;
+	t->railtypes = {RAILTYPE_RAIL};
+	t->compatible_railtypes = {RAILTYPE_RAIL};
+	t->gcache.cached_veh_length = VEHICLE_LENGTH;
+	t->gcache.cached_total_length = VEHICLE_LENGTH;
+	t->cur_speed = 0;
+	t->tile = rn;
+	t->x_pos = 14 * TILE_SIZE + TILE_SIZE / 2;
+	t->y_pos = 10 * TILE_SIZE + TILE_SIZE / 2;
+	t->z_pos = GetBridgePixelHeight(rn);
+	t->direction = Direction::SW;
+	t->track = TRACK_BIT_WORMHOLE;
+	t->current_order.MakeGoToStation(dest_st);
+	t->dest_tile = exit_st;
+
+	REQUIRE(TryReserveBridgeSignalApproach(sig, TRACKDIR_X_SW));
+	REQUIRE(TryReserveBridgeSignalProceed(t, sig, TRACKDIR_X_SW));
+	REQUIRE_FALSE(HasAcrossBridgeReservation(rn));
+	REQUIRE(GetBridgeJunctionReservedTrackBits(junc1) == TRACK_BIT_NONE);
+	REQUIRE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+	REQUIRE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+	REQUIRE((GetBridgeJunctionReservedTrackBits(junc2) & TRACK_BIT_X) != TRACK_BIT_NONE);
+	REQUIRE(HasAcrossBridgeReservation(rs));
+	REQUIRE(HasReservedTracks(exit1, TRACK_BIT_X));
+	REQUIRE(HasReservedTracks(exit_st, TRACK_BIT_X));
+
+	/* FollowTrainReservation must reach exit_st even though rn and junc1 are already unreserved. */
+	const PBSTileInfo end = FollowTrainReservation(t);
+	CHECK(end.tile == exit_st);
+	CHECK(end.okay);
+
+	/* FreeTrainTrackReservation must clear everything strictly ahead of the train (sig exit, junc2, rs, exit1, exit_st)
+	 * while keeping sig's approach bit because the train still occupies junc1..sig. */
+	FreeTrainTrackReservation(t);
+	CHECK(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+	CHECK(GetBridgeSignalStateByTrackdir(sig, TRACKDIR_X_SW) == SignalState::Red);
+	CHECK(GetBridgeJunctionReservedTrackBits(junc2) == TRACK_BIT_NONE);
+	CHECK_FALSE(HasAcrossBridgeReservation(rs));
+	CHECK_FALSE(HasReservedTracks(exit1, TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(exit_st, TRACK_BIT_X));
+}

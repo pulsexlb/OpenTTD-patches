@@ -111,6 +111,7 @@ enum class TrainReservationLookAheadFlag : uint8_t {
 	Chunnel                         = 3,  ///< Reservation ends at a signalled chunnel entrance
 	BuriedExitApproach              = 5,  ///< Surface PBS acquired from the last block of a manually laid tunnel.
 	TunnelBridgeCombinedDefer       = 4,  ///< Deferred combined normal/shunt tunnel/bridge exit
+	BridgeDeckEnd                   = 6,  ///< Reservation ends on a floating bridge deck node (signal or junction).
 };
 using TrainReservationLookAheadFlags = EnumBitSet<TrainReservationLookAheadFlag, uint16_t>;
 
