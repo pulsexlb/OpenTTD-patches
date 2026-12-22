@@ -371,8 +371,8 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 	CommandCost ret = CheckTileOwnership(ramp_n);
 	if (ret.Failed()) return ret;
 
-	/* Decision #1: stay clear of bridges with platforms or waypoints. */
-	if (GetBridgePlatformByRamp(ramp_n) != nullptr || GetBridgeWaypointByRamp(ramp_n) != nullptr) {
+	/* Stay clear of platform or waypoint tiles on the deck (coexistence on other tiles of the same bridge is allowed). */
+	if (GetBridgePlatform(tile) != nullptr || GetBridgeWaypoint(tile) != nullptr) {
 		return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
 	}
 	/* Stay clear of bridges with JGRPP simulated signals (mirrors CustomBridgeHead restriction). */

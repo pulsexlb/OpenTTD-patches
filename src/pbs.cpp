@@ -606,6 +606,7 @@ static void AddSignalToLookAhead(TrainReservationLookAhead *lookahead, uint16_t 
 
 /** Add platform intervals in deck order among the simulated signals. */
 class BridgePlatformLookAhead {
+	TileIndex start_tile;
 	TileIndex ramp;
 	TileIndexDiff step;
 	int first_offset;
@@ -613,16 +614,24 @@ class BridgePlatformLookAhead {
 	int next = 0;
 
 public:
+	BridgePlatformLookAhead(TileIndex start_tile, DiagDirection dir, int first_offset, int length) :
+			start_tile(start_tile),
+			ramp(IsBridgeTile(start_tile) ? start_tile : (IsBridgeAbove(start_tile) ? GetNorthernBridgeEnd(start_tile) : INVALID_TILE)),
+			step(this->ramp != INVALID_TILE ? TileOffsByDiagDir(dir) : 0),
+			first_offset(first_offset),
+			length(step != 0 && (GetBridgePlatformByRamp(this->ramp) != nullptr || GetBridgeWaypointByRamp(this->ramp) != nullptr) ? length : 0)
+	{
+	}
+
 	BridgePlatformLookAhead(TileIndex ramp, int first_offset, int length) :
-			ramp(ramp), step(IsBridgeTile(ramp) ? TileOffsByDiagDir(GetTunnelBridgeDirection(ramp)) : 0),
-			first_offset(first_offset), length(step != 0 && (GetBridgePlatformByRamp(ramp) != nullptr || GetBridgeWaypointByRamp(ramp) != nullptr) ? length : 0)
+			BridgePlatformLookAhead(ramp, IsBridgeTile(ramp) ? GetTunnelBridgeDirection(ramp) : DiagDirection::Begin, first_offset, length)
 	{
 	}
 
 	void AddBefore(TrainReservationLookAhead &ahead, int offset)
 	{
 		while (this->next < this->length && this->first_offset + this->next * int(TILE_SIZE) <= offset) {
-			const TileIndex tile = this->ramp + (this->next + 1) * this->step;
+			const TileIndex tile = this->start_tile + (this->next + 1) * this->step;
 			const auto *station = GetBridgePlatform(tile);
 			const auto *waypoint = GetBridgeWaypoint(tile);
 			if (station == nullptr && waypoint == nullptr) {
@@ -862,7 +871,10 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 				}
 				const int start_offset = (IsDiagonalTrackdir(trackdir) ? 16 : 8);
 				const Tunnel *tunnel = IsTunnel(tile) ? Tunnel::GetByTile(tile) : nullptr;
-				const TileIndex end = IsTunnel(tile) ? tunnel->GetOtherEnd(tile) : GetOtherBridgeEnd(tile);
+				const TileIndex other_end = IsTunnel(tile) ? tunnel->GetOtherEnd(tile) : GetOtherBridgeEnd(tile);
+				const TileIndex end = (IsBridge(tile) && BridgeHasJunctions(std::min(tile, other_end), std::max(tile, other_end)))
+						? GetBridgeRailSegmentEnd(tile, GetTunnelBridgeDirection(tile))
+						: other_end;
 				const int length = GetTunnelBridgeLength(tile, end);
 				BridgePlatformLookAhead platforms(tile, start_offset, length);
 				if (IsTunnelBridgeSignalSimulationEntrance(tile)) {
@@ -923,6 +935,19 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 					update_z(tile, trackdir, false);
 					if (length > 1) {
 						check_direction(DiagDirToDir(GetTunnelBridgeDirection(tile)), start_offset, tile);
+					}
+				}
+			} else if (on_bridge_junction) {
+				if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
+					const DiagDirection exit_dir = TrackdirToExitdir(trackdir);
+					if (DiagDirToAxis(exit_dir) == j->axis) {
+						const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, exit_dir);
+						if (IsValidTile(seg_end)) {
+							const int start_offset = (IsDiagonalTrackdir(trackdir) ? 16 : 8);
+							const int length = GetTunnelBridgeLength(tile, seg_end);
+							BridgePlatformLookAhead platforms(tile, exit_dir, start_offset, length);
+							platforms.AddBefore(*lookahead, start_offset + TILE_SIZE * length);
+						}
 					}
 				}
 			}

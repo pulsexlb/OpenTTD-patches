@@ -131,6 +131,7 @@ def main():
             "-r", "1280x720",
             "-c", str(pdir / "openttd.cfg"),
             "-g",
+            "-G", "12345",
             "-x",
         ]
         # Note: OpenTTD reads scripts/autoexec.scr from cwd/personal_dir on macOS.

@@ -23,6 +23,7 @@
 #include "../rail_map.h"
 #include "../road.h"
 #include "../settings_type.h"
+#include "../signal_func.h"
 #include "../station_base.h"
 #include "../station_cmd.h"
 #include "../table/strings.h"
@@ -85,11 +86,15 @@ protected:
 
 	~BridgeJunctionFixture()
 	{
+		UpdateSignalsInBuffer();
 		ClearBridgeJunctions();
 		_vehicle_pool.CleanPool();
+		_engine_pool.CleanPool();
 		_station_pool.CleanPool();
 		_town_pool.CleanPool();
 		_company_pool.CleanPool();
+		RebuildStationKdtree();
+		RebuildTownKdtree();
 		DeallocateMap();
 	}
 
@@ -293,22 +298,39 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Auto-merge is rejected while a junction
 	CHECK(GetBridgeRailSegmentEnd(ramp_n, DiagDirection::SW) == ramp_s);
 }
 
-TEST_CASE_METHOD(BridgeJunctionFixture, "Junctions and bridge platforms are mutually exclusive", "[bridge-junction]")
+TEST_CASE_METHOD(BridgeJunctionFixture, "Junctions and bridge platforms coexist on the same bridge while staying mutually exclusive per tile", "[bridge-junction]")
 {
 	this->BuildRailBridgeX(10, 20, 16);
-	const TileIndex mid = TileXY(14, 16);
-	const TileIndex other = TileXY(16, 16);
+	const TileIndex ramp_n = TileXY(10, 16);
+	const TileIndex ramp_s = TileXY(20, 16);
+	const TileIndex plat_start = TileXY(14, 16);
+	const TileIndex plat_end = TileXY(15, 16);
+	const TileIndex throat = TileXY(17, 16);
 
-	/* Build a platform on the bridge first -> adding a junction is rejected. */
-	const CommandCost plat = Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, mid, uint8_t{2}, false, NEW_STATION, true, STAT_CLASS_DFLT, uint16_t{0}, uint8_t{1});
+	/* Build a 2-tile platform on the bridge at x=14..15. */
+	const CommandCost plat = Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, plat_start, uint8_t{2}, false, NEW_STATION, true, STAT_CLASS_DFLT, uint16_t{0}, uint8_t{1});
 	CAPTURE(plat.GetErrorMessage().base());
 	REQUIRE(plat.Succeeded());
-	CHECK(this->BuildJunctionTrack(other, TRACK_RIGHT).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
 
-	/* Remove the platform -> junction now succeeds; building a platform back is rejected. */
-	REQUIRE(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, mid, uint8_t{2}, true, StationID::Invalid(), false, STAT_CLASS_DFLT, uint16_t{0}, uint8_t{1}).Succeeded());
-	REQUIRE(this->BuildJunctionTrack(other, TRACK_RIGHT).Succeeded());
-	CHECK(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, mid, uint8_t{2}, false, NEW_STATION, true, STAT_CLASS_DFLT, uint16_t{0}, uint8_t{1}).Failed());
+	/* Junction on platform tiles themselves is rejected. */
+	CHECK(this->BuildJunctionTrack(plat_start, TRACK_RIGHT).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+	CHECK(this->BuildJunctionTrack(plat_end, TRACK_RIGHT).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+
+	/* Junction on a non-platform tile of the SAME bridge succeeds (station throat crossover). */
+	REQUIRE(this->BuildJunctionTrack(throat, TRACK_RIGHT).Succeeded());
+	CHECK(HasBridgeJunction(throat));
+
+	/* Building another platform overlapping the junction tile is rejected. */
+	CHECK(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, TileXY(16, 16), uint8_t{2}, false, NEW_STATION, true, STAT_CLASS_DFLT, uint16_t{0}, uint8_t{1}).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+
+	/* CFollowTrackRail traverses ramp -> throat junction -> far ramp cleanly on the shared bridge. */
+	CFollowTrackRail ft(this->company->index, RailTypes{RAILTYPE_RAIL});
+	REQUIRE(ft.Follow(ramp_n, TRACKDIR_X_SW));
+	CHECK(ft.is_bridge_junction);
+	CHECK(ft.new_tile == throat);
+	REQUIRE(ft.Follow(throat, TRACKDIR_X_SW, true));
+	CHECK_FALSE(ft.is_bridge_junction);
+	CHECK(ft.new_tile == ramp_s);
 }
 
 TEST_CASE_METHOD(BridgeJunctionFixture, "Demolishing a bridge removes its junctions only when clear", "[bridge-junction]")

@@ -1724,7 +1724,7 @@ static PaletteID GetRailBridgeDeckHoverPalette(TileIndex tile, Track track)
 	const TileIndex ramp_n = GetNorthernBridgeEnd(tile);
 	const TileIndex ramp_s = GetSouthernBridgeEnd(tile);
 	if (GetTunnelBridgeTransportType(ramp_n) != TransportType::Rail) return PALETTE_SEL_TILE_RED;
-	if (GetBridgePlatformByRamp(ramp_n) != nullptr || GetBridgeWaypointByRamp(ramp_n) != nullptr) return PALETTE_SEL_TILE_RED;
+	if (GetBridgePlatform(tile) != nullptr || GetBridgeWaypoint(tile) != nullptr) return PALETTE_SEL_TILE_RED;
 	if (IsTunnelBridgeWithSignalSimulation(ramp_n) || IsTunnelBridgeWithSignalSimulation(ramp_s)) return PALETTE_SEL_TILE_RED;
 	const BridgeJunction *j = GetBridgeJunctionConst(tile);
 	if (j != nullptr ? HasTrack(j->tracks, track) : track == AxisToTrack(GetBridgeAxis(tile))) return PALETTE_SEL_TILE_RED;
@@ -1742,8 +1742,8 @@ static void DrawAutorailSelection(const TileInfo *ti, HighLightStyle highlight_s
 		offset = _autorail_slope_sprite_offsets[SLOPE_FLAT][highlight_style & HT_DIR_MASK];
 		image = SPR_AUTORAIL_BASE + (offset >= 0 ? offset : -offset);
 		if (pal == (PaletteID)-1) pal = GetRailBridgeDeckHoverPalette(ti->tile, static_cast<Track>(highlight_style & HT_DIR_MASK));
-		AddSortableSpriteToDraw(SPR_SELECT_TILE, pal, ti->x, ti->y, bridge_z + 7, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
-		AddSortableSpriteToDraw(image, pal, ti->x, ti->y, bridge_z + 7, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
+		AddSortableSpriteToDraw(SPR_SELECT_TILE, pal, ti->x, ti->y, bridge_z + 7, {{0, 0, 44}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, -44}});
+		AddSortableSpriteToDraw(image, pal, ti->x, ti->y, bridge_z + 7, {{0, 0, 45}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, -45}});
 		return;
 	}
 

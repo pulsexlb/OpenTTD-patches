@@ -2898,6 +2898,7 @@ static CommandCost BuildOrRemoveBridgeWaypoint(DoCommandFlags flags, TileIndex r
 			++changed;
 		} else {
 			if (GetBridgePlatform(part) != nullptr) return CommandCost(STR_ERROR_MUST_REMOVE_RAILWAY_STATION_FIRST);
+			if (HasBridgeJunction(part)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
 			if (wp == nullptr) {
 				++changed;
 				continue;
@@ -3022,7 +3023,6 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 	TileIndex ramp = from_ramp ? std::min(tile, GetOtherBridgeEnd(tile)) : GetNorthernBridgeEnd(tile);
 	TileIndex other = GetOtherBridgeEnd(ramp);
 	if (GetTunnelBridgeTransportType(ramp) != TransportType::Rail) return CMD_ERROR;
-	if (!remove && BridgeHasJunctions(ramp, other)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
 	auto owner = CheckTileOwnership(ramp);
 	if (owner.Failed()) return owner;
 	const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(ramp));
@@ -3056,6 +3056,7 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 	if (!remove) {
 		for (TileIndex part : area) {
 			if (GetBridgeWaypoint(part) != nullptr) return CMD_ERROR;
+			if (HasBridgeJunction(part)) return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
 			const Station *platform = GetBridgePlatform(part);
 			if (platform == nullptr) {
 				++added;

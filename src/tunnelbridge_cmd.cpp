@@ -5354,10 +5354,10 @@ void DrawBridgeMiddle(const TileInfo *ti)
 		if (IsRailBridgeDeckBuildMode() && !IsInvisibilitySet(TransparencyOption::Bridges) &&
 				GetRailBridgeDeckEditHeight() == static_cast<int>(GetBridgeHeight(rampnorth)) &&
 				GetTileOwner(rampnorth) == _local_company &&
-				GetBridgePlatformByRamp(rampnorth) == nullptr && GetBridgeWaypointByRamp(rampnorth) == nullptr &&
+				GetBridgePlatform(ti->tile) == nullptr && GetBridgeWaypoint(ti->tile) == nullptr &&
 				!IsTunnelBridgeWithSignalSimulation(rampnorth) && !IsTunnelBridgeWithSignalSimulation(rampsouth)) {
 			const PaletteID zone_pal = IsRailBridgeDeckFlashPhase() ? SPR_ZONING_INNER_HIGHLIGHT_GREEN : SPR_ZONING_INNER_HIGHLIGHT_LIGHT_BLUE;
-			AddSortableSpriteToDraw(SPR_SELECT_TILE, zone_pal, x, y, bridge_z + 7, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}});
+			AddSortableSpriteToDraw(SPR_SELECT_TILE, zone_pal, x, y, bridge_z + 7, {{0, 0, 44}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, -44}});
 		}
 
 		if (!IsInvisibilitySet(TransparencyOption::Bridges) && !IsInvisibilitySet(TransparencyOption::Buildings)) {
