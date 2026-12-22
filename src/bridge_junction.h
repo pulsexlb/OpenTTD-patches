@@ -96,6 +96,22 @@ TrackdirBits GetBridgeJunctionReachableTrackdirs(TileIndex tile, DiagDirection e
 /** Choose the outgoing trackdir on a bridge junction for `train` entering from `enterdir`. */
 Trackdir ChooseBridgeJunctionTrackdir(const Train *train, TileIndex tile, DiagDirection enterdir);
 
+/** Precomputed catenary wire and pylon placement for a floating bridge junction. */
+struct BridgeJunctionCatenaryLayout {
+	TrackBits diagonal_wires = TRACK_BIT_NONE;     ///< Non-axial tracks that need full overhead wire sprites.
+	bool draw_north_pylon = false;                 ///< True when the periodic northern pylon should be drawn.
+	Direction north_pylon_dir = Direction::Invalid;
+	bool draw_south_pylon = false;                 ///< True when the terminal southern pylon should be drawn.
+	Direction south_pylon_dir = Direction::Invalid;
+};
+
+/**
+ * Compute overhead wire tracks and pylon placement for a floating bridge junction.
+ * Flips the pylon away from a connected lateral side onto the free outer edge,
+ * and suppresses it when both lateral sides connect to neighbouring junctions.
+ */
+BridgeJunctionCatenaryLayout ComputeBridgeJunctionCatenaryLayout(const BridgeJunction &junction, uint num, uint length, bool tlg_flip);
+
 /** Build or remove a switch/crossover track on a rail bridge middle tile. */
 CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailType railtype, Track track, bool remove);
 

@@ -261,6 +261,48 @@ static bool IsBridgeEndpointReservedToward(TileIndex endpoint, DiagDirection tow
 	return false;
 }
 
+static void MarkBridgeJunctionAreaDirty(TileIndex tile, TileIndex ramp_n, TileIndex ramp_s, Axis axis)
+{
+	MarkBridgeDirty(ramp_n, ramp_s, VMDF_NOT_MAP_MODE);
+	MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+	const DiagDirection far_side = (axis == Axis::X) ? DiagDirection::NW : DiagDirection::NE;
+	for (DiagDirection side : {far_side, ReverseDiagDir(far_side)}) {
+		const TileIndex adj = TileAddByDiagDir(tile, side);
+		if (IsValidTile(adj) && HasBridgeJunction(adj)) {
+			MarkTileDirtyByTile(adj, VMDF_NOT_MAP_MODE);
+		}
+	}
+}
+
+BridgeJunctionCatenaryLayout ComputeBridgeJunctionCatenaryLayout(const BridgeJunction &junction, uint num, uint length, bool tlg_flip)
+{
+	BridgeJunctionCatenaryLayout layout;
+	layout.diagonal_wires = junction.tracks & ~AxisToTrackBits(junction.axis);
+
+	const DiagDirection far_side = (junction.axis == Axis::X) ? DiagDirection::NW : DiagDirection::NE;
+	const DiagDirection near_side = ReverseDiagDir(far_side);
+	const bool far_conn = IsBridgeJunctionConnectionSide(junction, far_side);
+	const bool near_conn = IsBridgeJunctionConnectionSide(junction, near_side);
+	if (far_conn && near_conn) return layout;
+
+	Direction pref = DiagDirToDir(far_side);
+	if (tlg_flip) pref = ReverseDir(pref);
+	const bool pref_is_far = (pref == DiagDirToDir(far_side));
+	if ((pref_is_far && far_conn) || (!pref_is_far && near_conn)) {
+		pref = ReverseDir(pref);
+	}
+
+	if ((num % 2) != 0) {
+		layout.draw_north_pylon = true;
+		layout.north_pylon_dir = pref;
+	}
+	if (num == length) {
+		layout.draw_south_pylon = true;
+		layout.south_pylon_dir = pref;
+	}
+	return layout;
+}
+
 CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailType railtype, Track track, bool remove)
 {
 	if (!IsValidTile(tile) || !ValParamRailType(railtype) || !IsValidTrack(track) || !Company::IsValidID(_current_company)) {
@@ -326,8 +368,7 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 				existing->tracks |= track_bit;
 			}
 			YapfNotifyTrackLayoutChange(tile, track);
-			MarkBridgeDirty(ramp_n, ramp_s, VMDF_NOT_MAP_MODE);
-			MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+			MarkBridgeJunctionAreaDirty(tile, ramp_n, ramp_s, axis);
 		}
 		return cost;
 	}
@@ -367,8 +408,7 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 			existing->tracks = future;
 		}
 		YapfNotifyTrackLayoutChange(tile, track);
-		MarkBridgeDirty(ramp_n, ramp_s, VMDF_NOT_MAP_MODE);
-		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+		MarkBridgeJunctionAreaDirty(tile, ramp_n, ramp_s, axis);
 	}
 	return cost;
 }

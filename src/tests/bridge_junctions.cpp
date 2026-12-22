@@ -507,3 +507,84 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "TrainController steers a train across a
 	CHECK(GetBridgeJunctionReservedTrackBits(j1n) == TRACK_BIT_NONE);
 	CHECK(GetBridgeJunctionReservedTrackBits(j1s) == TRACK_BIT_NONE);
 }
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Bridge junction catenary layout draws diagonal wires and avoids inner crossover pylons", "[bridge-junction]")
+{
+	/* Build 3 parallel X-axis electrified rail bridges at y=10, y=11, y=12. */
+	this->BuildRailBridgeX(10, 20, 10, RAILTYPE_ELECTRIC);
+	this->BuildRailBridgeX(10, 20, 11, RAILTYPE_ELECTRIC);
+	this->BuildRailBridgeX(10, 20, 12, RAILTYPE_ELECTRIC);
+	const TileIndex jn = TileXY(14, 10);
+	const TileIndex jm = TileXY(14, 11);
+	const TileIndex js = TileXY(14, 12);
+	REQUIRE(this->BuildJunctionTrack(jn, TRACK_RIGHT, RAILTYPE_ELECTRIC).Succeeded());
+	REQUIRE(this->BuildJunctionTrack(jm, TRACK_LEFT, RAILTYPE_ELECTRIC).Succeeded());
+
+	/* 2-bridge inner seam: jn connects SE to jm; jm connects NW to jn. */
+	{
+		const auto *j_north = GetBridgeJunctionConst(jn);
+		REQUIRE(j_north != nullptr);
+		const auto layout_even = ComputeBridgeJunctionCatenaryLayout(*j_north, 3, 9, false);
+		CHECK(layout_even.diagonal_wires == TRACK_BIT_RIGHT);
+		CHECK(layout_even.draw_north_pylon);
+		CHECK(layout_even.north_pylon_dir == Direction::NW);
+		CHECK_FALSE(layout_even.draw_south_pylon);
+
+		/* With tlg_flip=true, preferred side would be SE (connected inner seam), so it must flip to NW. */
+		const auto layout_flipped = ComputeBridgeJunctionCatenaryLayout(*j_north, 9, 9, true);
+		CHECK(layout_flipped.diagonal_wires == TRACK_BIT_RIGHT);
+		CHECK(layout_flipped.draw_north_pylon);
+		CHECK(layout_flipped.north_pylon_dir == Direction::NW);
+		CHECK(layout_flipped.draw_south_pylon);
+		CHECK(layout_flipped.south_pylon_dir == Direction::NW);
+
+		const auto *j_mid = GetBridgeJunctionConst(jm);
+		REQUIRE(j_mid != nullptr);
+		const auto layout_south = ComputeBridgeJunctionCatenaryLayout(*j_mid, 1, 9, false);
+		CHECK(layout_south.diagonal_wires == TRACK_BIT_LEFT);
+		CHECK(layout_south.draw_north_pylon);
+		CHECK(layout_south.north_pylon_dir == Direction::SE);
+		CHECK_FALSE(layout_south.draw_south_pylon);
+
+		/* Even middle tile keeps the periodic pylon suppressed. */
+		const auto layout_skip = ComputeBridgeJunctionCatenaryLayout(*j_mid, 2, 9, false);
+		CHECK(layout_skip.diagonal_wires == TRACK_BIT_LEFT);
+		CHECK_FALSE(layout_skip.draw_north_pylon);
+		CHECK_FALSE(layout_skip.draw_south_pylon);
+	}
+
+	/* Connect the 3rd parallel bridge so jm is connected on BOTH NW and SE: suppress both pylons. */
+	REQUIRE(this->BuildJunctionTrack(jm, TRACK_RIGHT, RAILTYPE_ELECTRIC).Succeeded());
+	REQUIRE(this->BuildJunctionTrack(js, TRACK_LEFT, RAILTYPE_ELECTRIC).Succeeded());
+	{
+		const auto *j_center = GetBridgeJunctionConst(jm);
+		REQUIRE(j_center != nullptr);
+		const auto layout = ComputeBridgeJunctionCatenaryLayout(*j_center, 9, 9, false);
+		CHECK(layout.diagonal_wires == (TRACK_BIT_LEFT | TRACK_BIT_RIGHT));
+		CHECK_FALSE(layout.draw_north_pylon);
+		CHECK_FALSE(layout.draw_south_pylon);
+	}
+
+	/* Build 2 parallel Y-axis electrified rail bridges at x=30, x=31 and verify NE/SW flipping. */
+	for (int x : {30, 31}) {
+		const TileIndex r1 = TileXY(x, 10);
+		const TileIndex r2 = TileXY(x, 20);
+		for (TileIndex r : {r1, r2}) {
+			for (TileIndex corner : TileArea(r, 2, 2)) SetTileHeight(corner, 1);
+		}
+		REQUIRE(Command<Commands::BuildBridge>::Do(DoCommandFlag::Execute, r2, r1, TransportType::Rail, BridgeType{0}, RAILTYPE_ELECTRIC, BuildBridgeFlags::None).Succeeded());
+	}
+	const TileIndex yw = TileXY(30, 14);
+	const TileIndex ye = TileXY(31, 14);
+	REQUIRE(this->BuildJunctionTrack(yw, TRACK_LOWER, RAILTYPE_ELECTRIC).Succeeded());
+	REQUIRE(this->BuildJunctionTrack(ye, TRACK_UPPER, RAILTYPE_ELECTRIC).Succeeded());
+	{
+		const auto *j_east = GetBridgeJunctionConst(ye);
+		REQUIRE(j_east != nullptr);
+		const auto layout = ComputeBridgeJunctionCatenaryLayout(*j_east, 1, 5, false);
+		CHECK(layout.diagonal_wires == TRACK_BIT_UPPER);
+		CHECK(layout.draw_north_pylon);
+		CHECK(layout.north_pylon_dir == Direction::SW);
+		CHECK_FALSE(layout.draw_south_pylon);
+	}
+}

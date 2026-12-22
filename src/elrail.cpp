@@ -59,6 +59,7 @@
 #include "rail_gui.h"
 #include "tile_cmd.h"
 #include "tile_track_func.h"
+#include "bridge_junction.h"
 #include "tunnelbridge_map.h"
 #include "tunnelbridge.h"
 #include "elrail_func.h"
@@ -734,6 +735,30 @@ void DrawRailCatenaryOnBridge(const TileInfo *ti)
 	SpriteID pylon_base = GetPylonBase(end, GetRailType(end), TileContext::OnBridge);
 
 	static constexpr SpriteBounds pylon_bounds{{-1, -1, 0}, {1, 1, BB_HEIGHT_UNDER_BRIDGE}, {1, 1, 0}};
+
+	if (const BridgeJunction *junction = GetBridgeJunctionConst(ti->tile); junction != nullptr) {
+		const BridgeJunctionCatenaryLayout layout = ComputeBridgeJunctionCatenaryLayout(*junction, num, length, HasBit(tlg, axis == Axis::X ? 0 : 1));
+		const bool transparent = IsTransparencySet(TransparencyOption::Catenary);
+		for (Track t : SetTrackBitIterator(layout.diagonal_wires)) {
+			const SortableSpriteStruct &diag_sss = _rail_catenary_sprite_data[_rail_wires[0][t][3]];
+			AddSortableSpriteToDraw(wire_base + diag_sss.image_offset, PAL_NONE, ti->x, ti->y, height, diag_sss, transparent);
+		}
+		if (layout.draw_north_pylon) {
+			const DiagDirection pcp_pos = (axis == Axis::X ? DiagDirection::NE : DiagDirection::NW);
+			const Direction ppp_pos = layout.north_pylon_dir;
+			const uint x = ti->x + _x_pcp_offsets[pcp_pos] + _x_ppp_offsets[ppp_pos];
+			const uint y = ti->y + _y_pcp_offsets[pcp_pos] + _y_ppp_offsets[ppp_pos];
+			AddSortableSpriteToDraw(pylon_base + _pylon_sprites[ppp_pos], PAL_NONE, x, y, height, pylon_bounds, transparent);
+		}
+		if (layout.draw_south_pylon) {
+			const DiagDirection pcp_pos = (axis == Axis::X ? DiagDirection::SW : DiagDirection::SE);
+			const Direction ppp_pos = layout.south_pylon_dir;
+			const uint x = ti->x + _x_pcp_offsets[pcp_pos] + _x_ppp_offsets[ppp_pos];
+			const uint y = ti->y + _y_pcp_offsets[pcp_pos] + _y_ppp_offsets[ppp_pos];
+			AddSortableSpriteToDraw(pylon_base + _pylon_sprites[ppp_pos], PAL_NONE, x, y, height, pylon_bounds, transparent);
+		}
+		return;
+	}
 
 	/* Finished with wires, draw pylons
 	 * every other tile needs a pylon on the northern end */
