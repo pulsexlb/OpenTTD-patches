@@ -787,7 +787,7 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Multi-tile BridgeSignalDrag and BridgeJ
 	CHECK(HasBridgeJunction(TileXY(16, 12)));
 
 	/* Drag-fill one-way PBS signals along bridge 1 from x=12 to x=22 every 2 tiles; skips junction at x=14! */
-	const CommandCost sig_drag = Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(12, 10), TileXY(22, 10), SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, uint8_t{2});
+	const CommandCost sig_drag = Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(12, 10), TileXY(22, 10), SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, uint8_t{2}, false, false);
 	CAPTURE(sig_drag.GetErrorMessage().base());
 	REQUIRE(sig_drag.Succeeded());
 	CHECK(HasBridgeSignal(TileXY(12, 10)));
@@ -800,7 +800,7 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Multi-tile BridgeSignalDrag and BridgeJ
 	CHECK_FALSE(HasBridgeSignalOnTrackdir(TileXY(16, 10), TRACKDIR_X_NE));
 
 	/* Drag-remove signals along bridge 1. */
-	REQUIRE(Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(12, 10), TileXY(22, 10), SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, true, uint8_t{1}).Succeeded());
+	REQUIRE(Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(12, 10), TileXY(22, 10), SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, true, uint8_t{1}, false, false).Succeeded());
 	CHECK_FALSE(BridgeHasSignals(TileXY(10, 10), TileXY(24, 10)));
 
 	/* Drag-remove diagonal crossover across all 3 bridges. */
@@ -1203,4 +1203,45 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Split bridge exit ramp clears reservati
 	REQUIRE(TryClearUnsignalledRailTunnelBridgeReservation(rn, t1));
 	CHECK_FALSE(HasAcrossBridgeReservation(rn));
 	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+TEST_CASE_METHOD(BridgeJunctionFixture, "BridgeSignalDrag supports autofill across span, inherited direction, and drag-convert", "[bridge-signal][bridge-junction]")
+{
+	/* Bridge along X at y=10 (x=10..22): middle tiles are x=11..21. Place a junction at x=15 to verify autofill skips it. */
+	this->BuildRailBridgeX(10, 22, 10);
+	REQUIRE(Command<Commands::BridgeJunctionTrack>::Do(DoCommandFlag::Execute, TileXY(15, 10), RAILTYPE_RAIL, TRACK_LOWER, false).Succeeded());
+
+	/* Place a starting one-way PBS signal at x=11 and flip it to face NE (opposite of SW drag direction). */
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, TileXY(11, 10), SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, TileXY(11, 10), SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	const uint8_t expected_present = GetBridgeSignalConst(TileXY(11, 10))->present;
+	REQUIRE(HasBridgeSignalOnTrackdir(TileXY(11, 10), TRACKDIR_X_NE));
+
+	/* Autofill drag from x=11 -> x=12 with density=2 must fill x=13, 17, 19, 21 (skipping x=11 already built and x=15 junction),
+	 * inheriting x=11's NE facing direction! */
+	REQUIRE(Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(11, 10), TileXY(12, 10),
+			SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, uint8_t{2}, false, true).Succeeded());
+	CHECK(HasBridgeSignal(TileXY(13, 10)));
+	CHECK_FALSE(HasBridgeSignal(TileXY(15, 10)));
+	CHECK(HasBridgeSignal(TileXY(17, 10)));
+	CHECK(HasBridgeSignal(TileXY(19, 10)));
+	CHECK(HasBridgeSignal(TileXY(21, 10)));
+	CHECK(GetBridgeSignalConst(TileXY(13, 10))->present == expected_present);
+	CHECK(GetBridgeSignalConst(TileXY(17, 10))->present == expected_present);
+	CHECK(GetBridgeSignalConst(TileXY(21, 10))->present == expected_present);
+
+	/* Drag-convert with autofill from x=11 -> x=12 to two-way Semaphore PBS must convert all signals on the span. */
+	REQUIRE(Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(11, 10), TileXY(12, 10),
+			SignalType::Path, SignalVariant::Semaphore, uint8_t{0}, false, uint8_t{2}, true, true).Succeeded());
+	for (int x : {11, 13, 17, 19, 21}) {
+		const auto *s = GetBridgeSignalConst(TileXY(x, 10));
+		REQUIRE(s != nullptr);
+		CHECK(s->type == SignalType::Path);
+		CHECK(s->variant == SignalVariant::Semaphore);
+	}
+
+	/* Drag-remove with autofill from x=11 -> x=12 must clear every signal on the span. */
+	REQUIRE(Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, TileXY(11, 10), TileXY(12, 10),
+			SignalType::Path, SignalVariant::Semaphore, uint8_t{0}, true, uint8_t{1}, false, true).Succeeded());
+	for (int x = 11; x <= 21; ++x) {
+		CHECK_FALSE(HasBridgeSignal(TileXY(x, 10)));
+	}
 }

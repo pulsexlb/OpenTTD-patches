@@ -892,7 +892,7 @@ static void HandleAutoSignalPlacement()
 			Command<Commands::BridgeSignalDrag>::Post(
 					_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_SIGNALS_FROM : STR_ERROR_CAN_T_BUILD_SIGNALS_HERE,
 					CommandCallback::PlaySound_CONSTRUCTION_RAIL,
-					start, end, sigtype, sigvar, sigstyle, _remove_button_clicked, _settings_client.gui.drag_signals_density);
+					start, end, sigtype, sigvar, sigstyle, _remove_button_clicked, _settings_client.gui.drag_signals_density, convert, _ctrl_pressed);
 		}
 		return;
 	}
@@ -1915,6 +1915,32 @@ static int GetUndergroundViewLevel(TileIndex tile)
 	return best == INT_MIN ? int(GetTileZ(tile)) : best;
 }
 
+/** Maximum valid underground slice level in the current main viewport (never above visible terrain). */
+static int GetMaxUndergroundSliceLevel()
+{
+	const int map_cap = int(_settings_game.construction.map_height_limit);
+	const Window *main_w = GetMainWindow();
+	if (main_w == nullptr || main_w->viewport == nullptr) return map_cap;
+	const Viewport *vp = main_w->viewport;
+	int max_z = 0;
+	bool any = false;
+	const int cols = 8;
+	const int rows = 8;
+	for (int ry = 0; ry <= rows; ++ry) {
+		const int sy = vp->top + (vp->height * ry) / rows;
+		for (int rx = 0; rx <= cols; ++rx) {
+			const int sx = vp->left + (vp->width * rx) / cols;
+			const Point pt = TranslateXYToTileCoord(vp, sx, sy);
+			if (pt.x < 0 || pt.y < 0) continue;
+			const TileIndex t = TileVirtXY(pt.x, pt.y);
+			if (!IsValidTile(t)) continue;
+			max_z = std::max<int>(max_z, GetTileMaxZ(t));
+			any = true;
+		}
+	}
+	return any ? std::clamp(max_z, 0, map_cap) : map_cap;
+}
+
 /** View controls remain open independently of the construction tool in use. */
 struct UndergroundViewWindow : Window {
 	bool linked;
@@ -1927,6 +1953,7 @@ struct UndergroundViewWindow : Window {
 			const Point centre = TranslateXYToTileCoord(vp, vp->left + vp->width / 2, vp->top + vp->height / 2);
 			if (centre.x >= 0 && centre.y >= 0) _rail_slice_level = GetTileZ(TileVirtXY(centre.x, centre.y));
 		}
+		_rail_slice_level = std::clamp(_rail_slice_level, -16, GetMaxUndergroundSliceLevel());
 		this->InitNested(0);
 		if (activate) this->Activate();
 	}
@@ -1971,7 +1998,9 @@ struct UndergroundViewWindow : Window {
 			ShowQueryString(std::to_string(_rail_slice_level * TILE_HEIGHT_STEP), STR_RAIL_SLICE_PROMPT, 8, this, CS_NUMERAL_SIGNED, QueryStringFlag::AcceptUnchanged);
 		} else if (widget == WID_RAT_SLICE_DOWN || widget == WID_RAT_SLICE_UP) {
 			ResetObjectToPlace();
-			const int level = std::clamp(_rail_slice_level + (widget == WID_RAT_SLICE_UP ? 1 : -1), -16, int(_settings_game.construction.map_height_limit));
+			const int max_level = GetMaxUndergroundSliceLevel();
+			const int upper = (widget == WID_RAT_SLICE_UP) ? max_level : std::max(max_level, _rail_slice_level);
+			const int level = std::clamp(_rail_slice_level + (widget == WID_RAT_SLICE_UP ? 1 : -1), -16, upper);
 			SetUndergroundRailView(true, level);
 		} else if (widget == WID_RAT_PICK_HEIGHT) {
 			if (this->picking_height) {
@@ -2014,8 +2043,9 @@ struct UndergroundViewWindow : Window {
 		if (!value || value->empty()) return;
 		int metres = 0;
 		auto [end, err] = std::from_chars(value->data(), value->data() + value->size(), metres);
+		const int max_level = GetMaxUndergroundSliceLevel();
 		if (err != std::errc() || end != value->data() + value->size() || metres % TILE_HEIGHT_STEP != 0 ||
-				metres < -16 * TILE_HEIGHT_STEP || metres > int(_settings_game.construction.map_height_limit) * TILE_HEIGHT_STEP) {
+				metres < -16 * TILE_HEIGHT_STEP || metres > max_level * TILE_HEIGHT_STEP) {
 			ShowErrorMessage(GetEncodedString(STR_RAIL_SLICE_INVALID), {}, WarningLevel::Error);
 			return;
 		}
@@ -3587,6 +3617,16 @@ void ShowBuildRailToolbarWithPickTile(RailType railtype, TileIndex tile)
 	if (w == nullptr) return;
 
 	if (IsPlainRailTile(tile) || IsRailTunnelBridgeTile(tile)) {
+		if (!_underground_rail_view && _build_rail_on_bridge_deck && _bridge_deck_edit_height >= 0) {
+			const Point deck_pt = GetPointAtHeightBelowCursor(_bridge_deck_edit_height);
+			if (deck_pt.x >= 0 && deck_pt.y >= 0) {
+				const TileIndex deck_tile = TileVirtXY(deck_pt.x, deck_pt.y);
+				if (const auto *sig = GetBridgeSignalConst(deck_tile); sig != nullptr) {
+					OpenBuildSignalWindow(w, sig->variant, sig->type, sig->style);
+					return;
+				}
+			}
+		}
 		TrackBits trackbits = TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0));
 		if (trackbits & TRACK_BIT_VERT) { // N-S direction
 			trackbits = (_tile_fract_coords.x <= _tile_fract_coords.y) ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;

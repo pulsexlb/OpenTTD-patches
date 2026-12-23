@@ -33,6 +33,8 @@
 #include "newgrf_debug.h"
 #include "zoom_func.h"
 #include "tunnelbridge_map.h"
+#include "bridge_junction.h"
+#include "bridge_signal.h"
 #include "viewport_type.h"
 #include "guitimer_func.h"
 #include "viewport_func.h"
@@ -239,6 +241,16 @@ public:
 
 		/* Location */
 		this->landinfo_data.push_back(GetString(STR_LAND_AREA_INFORMATION_LANDINFO_COORDS, TileX(this->tile), TileY(this->tile), GetTileZ(this->tile)));
+
+		/* Bridge deck rail junction / physical PBS signal summary */
+		if (IsBridgeAbove(this->tile)) {
+			if (const auto *s = GetBridgeSignalConst(this->tile); s != nullptr) {
+				const StringID desc = (s->type == SignalType::PathOneWay) ? STR_LAI_RAIL_DESCRIPTION_TRACK_WITH_NOENTRYSIGNALS : STR_LAI_RAIL_DESCRIPTION_TRACK_WITH_PBSSIGNALS;
+				this->landinfo_data.push_back(fmt::format("{} ({})", GetString(desc), GetString(STR_RAIL_SLICE_ELEVATION, int(s->height) * TILE_HEIGHT_STEP)));
+			} else if (const auto *j = GetBridgeJunctionConst(this->tile); j != nullptr) {
+				this->landinfo_data.push_back(fmt::format("{} ({})", GetString(STR_LAI_RAIL_DESCRIPTION_TRACK), GetString(STR_RAIL_SLICE_ELEVATION, int(j->height) * TILE_HEIGHT_STEP)));
+			}
+		}
 
 		/* Tile index */
 		this->landinfo_data.push_back(GetString(STR_LAND_AREA_INFORMATION_LANDINFO_INDEX, this->tile, this->tile));

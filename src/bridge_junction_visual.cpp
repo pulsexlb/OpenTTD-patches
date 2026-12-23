@@ -292,7 +292,7 @@ bool RunBridgeJunctionVisualTest(std::string_view out_dir_sv, std::string &error
 	const TileIndex sig_start = rn1 + TileOffsByAxis(Axis::X);
 	const TileIndex sig_end = GetOtherBridgeEnd(rn1) - TileOffsByAxis(Axis::X);
 	const TileIndex sig_b2 = rn2 + TileOffsByAxis(Axis::X) * 2;
-	Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, sig_start, sig_end, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, uint8_t{2});
+	Command<Commands::BridgeSignalDrag>::Do(DoCommandFlag::Execute, sig_start, sig_end, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, uint8_t{2}, false, false);
 	Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_b2, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false);
 	SetBridgeSignalStateByTrackdir(sig_start, TRACKDIR_X_SW, SignalState::Green);
 	if (!RenderAndSave(out_dir / "05c_bridge_signals.png")) {

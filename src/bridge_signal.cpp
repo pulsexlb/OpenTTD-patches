@@ -415,7 +415,7 @@ CommandCost CmdBridgeSignal(DoCommandFlags flags, TileIndex tile, SignalType sig
 	return cost;
 }
 
-CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, TileIndex end_tile, SignalType sigtype, SignalVariant sigvar, uint8_t signal_style, bool remove, uint8_t signal_density)
+CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, TileIndex end_tile, SignalType sigtype, SignalVariant sigvar, uint8_t signal_style, bool remove, uint8_t signal_density, bool convert, bool autofill)
 {
 	if (!IsValidTile(start_tile) || !IsValidTile(end_tile)) return CMD_ERROR;
 	if (!IsBridgeAbove(start_tile) || !IsBridgeAbove(end_tile)) return CMD_ERROR;
@@ -440,8 +440,20 @@ CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, Tile
 	const bool forward = (axis == Axis::X) ? (TileX(end_tile) >= TileX(start_tile)) : (TileY(end_tile) >= TileY(start_tile));
 	const DiagDirection drag_dir = forward ? south_dir : north_dir;
 	const TileIndexDiff step = TileOffsByDiagDir(drag_dir);
-	const uint dist = DistanceManhattan(start_tile, end_tile);
-	const uint stride = remove ? 1u : static_cast<uint>(Clamp<uint8_t>(signal_density, 1, 16));
+	const TileIndex stop_ramp = forward ? ramp_s : ramp_n;
+	const uint max_span_dist = DistanceManhattan(start_tile, stop_ramp) > 0 ? DistanceManhattan(start_tile, stop_ramp) - 1 : 0;
+	const uint dist = autofill ? max_span_dist : std::min(DistanceManhattan(start_tile, end_tile), max_span_dist);
+	const uint stride = (remove || convert) ? 1u : static_cast<uint>(Clamp<uint8_t>(signal_density, 1, 16));
+
+	/* If dragging to build from an existing bridge signal, inherit its facing direction (matching vanilla CmdBuildSignalTrack). */
+	uint8_t target_present = InitialBridgeSignalPresent(axis, sigtype, drag_dir);
+	if (!remove && !convert) {
+		if (const auto *start_sig = GetBridgeSignalConst(start_tile); start_sig != nullptr) {
+			if (sigtype != SignalType::PathOneWay || HasExactlyOneBit(start_sig->present)) {
+				target_present = start_sig->present;
+			}
+		}
+	}
 
 	/* Dry-run pass over all stepped tiles first so execution is verified up-front. */
 	std::vector<TileIndex> targets;
@@ -453,7 +465,7 @@ CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, Tile
 	for (uint i = 0; i <= dist; i += stride) {
 		const TileIndex t = start_tile + step * static_cast<int>(i);
 		if (!IsBridgeAbove(t) || GetNorthernBridgeEnd(t) != ramp_n) continue;
-		if (remove) {
+		if (remove || convert) {
 			if (!HasBridgeSignal(t)) continue;
 		} else {
 			if (HasBridgeSignal(t) || HasBridgeJunction(t) || GetBridgePlatform(t) != nullptr || GetBridgeWaypoint(t) != nullptr) {
@@ -463,7 +475,7 @@ CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, Tile
 				continue;
 			}
 		}
-		const CommandCost c = CmdBridgeSignal(test_flags, t, sigtype, sigvar, signal_style, remove, false);
+		const CommandCost c = CmdBridgeSignal(test_flags, t, sigtype, sigvar, signal_style, remove, convert);
 		if (c.Failed()) {
 			last_error = c;
 			continue;
@@ -473,15 +485,15 @@ CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, Tile
 	}
 
 	if (targets.empty()) {
-		return last_error.Failed() ? last_error : CommandCost(remove ? STR_ERROR_THERE_ARE_NO_SIGNALS : STR_ERROR_ALREADY_BUILT);
+		return last_error.Failed() ? last_error : CommandCost((remove || convert) ? STR_ERROR_THERE_ARE_NO_SIGNALS : STR_ERROR_ALREADY_BUILT);
 	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		for (TileIndex t : targets) {
-			CmdBridgeSignal(flags, t, sigtype, sigvar, signal_style, remove, false);
-			if (!remove && sigtype == SignalType::PathOneWay) {
+			CmdBridgeSignal(flags, t, sigtype, sigvar, signal_style, remove, convert);
+			if (!remove && !convert) {
 				if (auto *s = GetBridgeSignal(t); s != nullptr) {
-					s->present = InitialBridgeSignalPresent(axis, sigtype, drag_dir);
+					s->present = target_present;
 					s->states = 0;
 				}
 			}

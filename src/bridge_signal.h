@@ -95,7 +95,7 @@ const char *InsertLoadedBridgeSignal(const BridgeSignal &s);
 
 /** Build, flip, convert, or remove a single physical PBS signal on a rail bridge middle tile. */
 CommandCost CmdBridgeSignal(DoCommandFlags flags, TileIndex tile, SignalType sigtype, SignalVariant sigvar, uint8_t signal_style, bool remove, bool convert);
-/** Drag-fill or drag-remove physical PBS signals along a rail bridge middle span. */
-CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, TileIndex end_tile, SignalType sigtype, SignalVariant sigvar, uint8_t signal_style, bool remove, uint8_t signal_density);
+/** Drag-fill, drag-convert, or drag-remove physical PBS signals along a rail bridge middle span. */
+CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, TileIndex end_tile, SignalType sigtype, SignalVariant sigvar, uint8_t signal_style, bool remove, uint8_t signal_density, bool convert, bool autofill);
 
 #endif /* BRIDGE_SIGNAL_H */
