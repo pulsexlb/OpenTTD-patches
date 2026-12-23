@@ -889,6 +889,17 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 			if (lookahead != nullptr) {
 				lookahead->reservation_end_position += ft.tiles_skipped * TILE_SIZE + (IsDiagonalTrackdir(trackdir) ? 16 : 8);
 				check_direction(TrackdirToDirection(trackdir), 0, tile);
+				if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
+					const DiagDirection exit_dir = TrackdirToExitdir(trackdir);
+					if (DiagDirToAxis(exit_dir) == j->axis) {
+						const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, exit_dir);
+						if (IsValidTile(seg_end)) {
+							const int length = GetTunnelBridgeLength(tile, seg_end);
+							BridgePlatformLookAhead platforms(tile, exit_dir, 0, length);
+							platforms.AddBefore(*lookahead, TILE_SIZE * length);
+						}
+					}
+				}
 			}
 			first_loop = false;
 			continue;
@@ -983,19 +994,6 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 					update_z(tile, trackdir, false);
 					if (length > 1) {
 						check_direction(DiagDirToDir(GetTunnelBridgeDirection(tile)), start_offset, tile);
-					}
-				}
-			} else if (on_bridge_junction) {
-				if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
-					const DiagDirection exit_dir = TrackdirToExitdir(trackdir);
-					if (DiagDirToAxis(exit_dir) == j->axis) {
-						const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, exit_dir);
-						if (IsValidTile(seg_end)) {
-							const int start_offset = (IsDiagonalTrackdir(trackdir) ? 16 : 8);
-							const int length = GetTunnelBridgeLength(tile, seg_end);
-							BridgePlatformLookAhead platforms(tile, exit_dir, start_offset, length);
-							platforms.AddBefore(*lookahead, start_offset + TILE_SIZE * length);
-						}
 					}
 				}
 			}

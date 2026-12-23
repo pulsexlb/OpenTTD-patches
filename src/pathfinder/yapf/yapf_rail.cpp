@@ -1808,36 +1808,30 @@ Trackdir YapfTrainChooseBridgeJunctionTrackdir(const Train *v, TileIndex tile, T
 	if (v == nullptr || candidates == TRACKDIR_BIT_NONE) return INVALID_TRACKDIR;
 	if (HasExactlyOneBit(candidates)) return FindFirstTrackdir(candidates);
 
-	Trackdir best_td = INVALID_TRACKDIR;
-	uint32_t best_cost = UINT32_MAX;
-
-	/* Evaluate each candidate branch by stepping past immediate floating bridge junctions onto
-	 * the next real bridge ramp / track tile, then running bounded native YAPF route planning. */
-	auto eval_branch = [&](Trackdir root_td, TileIndex cur_tile, Trackdir cur_td, uint32_t hop_cost, int depth, auto &&self) -> void {
-		if (depth > 6) return;
-		CFollowTrackRail ft(v, v->GetIndirectCompatibleRailTypes());
-		if (!ft.Follow(cur_tile, cur_td, true)) return;
-		const uint32_t step_cost = hop_cost + (ft.tiles_skipped + 1) * YAPF_TILE_LENGTH;
-		for (Trackdir next_td : SetTrackdirBitIterator(ft.new_td_bits)) {
-			if (ft.is_bridge_junction) {
-				self(root_td, ft.new_tile, next_td, step_cost, depth + 1, self);
-			} else {
-				const YapfRailRoute route = YapfTrainPlanRoute(v, ft.new_tile, next_td, 2000, {}, INVALID_TILE, INVALID_TRACKDIR, 256, std::nullopt, {}, StationID::Invalid());
-				if (route.complete) {
-					const uint32_t total = step_cost + route.cost;
-					if (total < best_cost) {
-						best_cost = total;
-						best_td = root_td;
-					}
+	auto eval_with_pf = [&]<typename TPf>() -> Trackdir {
+		Trackdir best_td = INVALID_TRACKDIR;
+		int best_cost = INT_MAX;
+		for (Trackdir td : SetTrackdirBitIterator(candidates)) {
+			TPf pf;
+			pf.SetDestination(v);
+			if (!pf.HasDestination()) return INVALID_TRACKDIR;
+			pf.SetOrigin(tile, td, INVALID_TILE, INVALID_TRACKDIR, 1);
+			pf.SetOriginBridgeDeck(true);
+			pf.SetTreatFirstRedTwoWaySignalAsEOL(true);
+			if (pf.FindPath(v)) {
+				const auto *best = pf.GetBestNode();
+				if (best != nullptr && best->cost < best_cost) {
+					best_cost = best->cost;
+					best_td = td;
 				}
 			}
 		}
+		return best_td;
 	};
 
-	for (Trackdir td : SetTrackdirBitIterator(candidates)) {
-		eval_branch(td, tile, td, 0, 0, eval_branch);
-	}
-	return best_td;
+	return _settings_game.pf.forbid_90_deg
+			? eval_with_pf.template operator()<CYapfRailNo90>()
+			: eval_with_pf.template operator()<CYapfRail>();
 }
 
 bool YapfTrainReserveFromBridgeSignal(const Train *v, TileIndex sig_tile, Trackdir td)

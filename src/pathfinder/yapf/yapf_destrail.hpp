@@ -318,6 +318,30 @@ public:
 			});
 			return found;
 		}
+		if (n.flags_u.flags_s.on_bridge_junction && this->dest_station_id != StationID::Invalid() && !this->couple_station_dest) {
+			const TileIndex tile = n.GetLastTile();
+			const Trackdir td = n.GetLastTrackdir();
+			const DiagDirection exit_dir = TrackdirToExitdir(td);
+			Axis bridge_axis = Axis::Invalid;
+			if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
+				bridge_axis = j->axis;
+			} else if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
+				if (HasBridgeOnewaySignalBlockingTrackdir(tile, td)) return false;
+				bridge_axis = s->axis;
+			}
+			if (IsValidAxis(bridge_axis) && DiagDirToAxis(exit_dir) == bridge_axis) {
+				const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, exit_dir);
+				if (IsValidTile(seg_end)) {
+					const auto *wp = Waypoint::GetIfValid(this->dest_station_id);
+					const Station *st = Station::GetIfValid(this->dest_station_id);
+					const TileIndexDiff delta = TileOffsByDiagDir(exit_dir);
+					for (TileIndex t = tile + delta; t != seg_end; t += delta) {
+						if (wp != nullptr && wp->IsInUse() && GetBridgeWaypoint(t) == wp) return true;
+						if (st != nullptr && st->platform_bridge != INVALID_TILE && GetBridgePlatform(t) == st) return true;
+					}
+				}
+			}
+		}
 		return this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
 	}
 
