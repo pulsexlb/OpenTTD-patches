@@ -147,11 +147,13 @@ bool IsRailBridgeDeckSignalToolActive()
 	return tb != nullptr && tb->IsWidgetLowered(WID_RAT_BUILD_SIGNALS);
 }
 
+static SignalType GetDefaultSignalType();
+
 bool IsRailBridgeDeckSelectedSignalValid()
 {
 	if (_remove_button_clicked) return true;
 	const bool picker = FindWindowById(WindowClass::BuildSignal, 0) != nullptr;
-	const SignalType sigtype = picker ? _cur_signal_type : SignalType::Path;
+	const SignalType sigtype = picker ? _cur_signal_type : GetDefaultSignalType();
 	return IsBridgeDeckSignalTypeAllowed(sigtype);
 }
 
@@ -875,8 +877,9 @@ static void HandleAutoSignalPlacement()
 		const TileIndex start = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
 		const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
 		const bool picker = FindWindowById(WindowClass::BuildSignal, 0) != nullptr;
-		const SignalType sigtype = picker ? _cur_signal_type : SignalType::Path;
-		const SignalVariant sigvar = picker ? _cur_signal_variant : SignalVariant::Electric;
+		const SignalType sigtype = picker ? _cur_signal_type : GetDefaultSignalType();
+		const SignalVariant sigvar = picker ? _cur_signal_variant :
+				(CalTime::CurYear() < _settings_client.gui.semaphore_build_before ? SignalVariant::Semaphore : SignalVariant::Electric);
 		const uint8_t sigstyle = picker ? _cur_signal_style : 0;
 		const bool convert = picker && _convert_signal_button;
 		if (!_remove_button_clicked && !IsBridgeDeckSignalTypeAllowed(sigtype)) {
@@ -1379,25 +1382,25 @@ struct BuildRailToolbarWindow : Window {
 			const BridgeDeckHit hit = GetBridgeDeckPointAtHeightBelowCursor(TransportType::Rail, _bridge_deck_edit_height);
 			if (hit.tile == INVALID_TILE || !IsBridgeAbove(hit.tile)) return;
 			if (this->last_user_action == WID_RAT_BUILD_SIGNALS) {
-				VpStartPlaceSizing(hit.tile, VPM_SIGNALDIRS, DDSP_BUILD_SIGNALS);
+				VpStartPlaceSizing(hit.tile, VPM_SIGNALDIRS, DDSP_BUILD_SIGNALS, GetNorthernBridgeEnd(hit.tile));
 				return;
 			}
 			switch (this->last_user_action) {
 				case WID_RAT_BUILD_NS:
-					VpStartPlaceSizing(hit.tile, VPM_FIX_VERTICAL | VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					VpStartPlaceSizing(hit.tile, VPM_FIX_VERTICAL | VPM_RAILDIRS, DDSP_PLACE_RAIL, GetNorthernBridgeEnd(hit.tile));
 					break;
 				case WID_RAT_BUILD_X:
-					VpStartPlaceSizing(hit.tile, VPM_FIX_Y | VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					VpStartPlaceSizing(hit.tile, VPM_FIX_Y | VPM_RAILDIRS, DDSP_PLACE_RAIL, GetNorthernBridgeEnd(hit.tile));
 					break;
 				case WID_RAT_BUILD_EW:
-					VpStartPlaceSizing(hit.tile, VPM_FIX_HORIZONTAL | VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					VpStartPlaceSizing(hit.tile, VPM_FIX_HORIZONTAL | VPM_RAILDIRS, DDSP_PLACE_RAIL, GetNorthernBridgeEnd(hit.tile));
 					break;
 				case WID_RAT_BUILD_Y:
-					VpStartPlaceSizing(hit.tile, VPM_FIX_X | VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					VpStartPlaceSizing(hit.tile, VPM_FIX_X | VPM_RAILDIRS, DDSP_PLACE_RAIL, GetNorthernBridgeEnd(hit.tile));
 					break;
 				case WID_RAT_AUTORAIL:
 				default:
-					VpStartPlaceSizing(hit.tile, VPM_RAILDIRS, DDSP_PLACE_RAIL);
+					VpStartPlaceSizing(hit.tile, VPM_RAILDIRS, DDSP_PLACE_RAIL, GetNorthernBridgeEnd(hit.tile));
 					break;
 			}
 			return;

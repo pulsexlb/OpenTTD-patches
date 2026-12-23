@@ -88,6 +88,11 @@ CommandCost EnsureBridgeSignalsFreeForDemolish(TileIndex ramp_n, TileIndex ramp_
 void ClearBridgeSignals();
 bool HasAnyBridgeSignals();
 
+/** Number of signal directions (faces) represented by one bridge signal. */
+uint GetBridgeSignalInfrastructureCount(const BridgeSignal &s);
+/** Number of signal directions on the middle tiles strictly between two bridge ramps. */
+uint CountBridgeSignalsOnSpan(TileIndex ramp_n, TileIndex ramp_s);
+
 /** Validate a loaded BridgeSignal record; returns nullptr when valid, otherwise an error message. */
 const char *ValidateBridgeSignalForLoad(const BridgeSignal &s);
 /** Validate and insert a loaded BridgeSignal record; returns nullptr on success. */

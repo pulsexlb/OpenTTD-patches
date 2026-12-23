@@ -16,6 +16,7 @@
 #include "map_func.h"
 #include "pathfinder/yapf/yapf.h"
 #include "pathfinder/yapf/yapf_cache.h"
+#include "rail_cmd.h"
 #include "rail.h"
 #include "station_base.h"
 #include "table/strings.h"
@@ -483,53 +484,12 @@ CommandCost CmdBridgeJunctionTrackDrag(DoCommandFlags flags, TileIndex start_til
 	const TileIndex start_ramp = GetNorthernBridgeEnd(start_tile);
 	if (GetTunnelBridgeTransportType(start_ramp) != TransportType::Rail) return CMD_ERROR;
 	const uint8_t target_height = GetBridgeHeight(start_ramp);
+	const Axis target_axis = GetBridgeAxis(start_tile);
 
-	int x = TileX(start_tile);
-	int y = TileY(start_tile);
-	const int ex = TileX(end_tile);
-	const int ey = TileY(end_tile);
-
-	/* Compute track-aligned stepping matching OpenTTD's CmdBuildRailroadTrack. */
-	int dx = ex - x;
-	int dy = ey - y;
-	Track cur_track = track;
-	auto step_next = [&](int &cx, int &cy, Track &tr) -> bool {
-		if (cx == ex && cy == ey) return false;
-		if (tr == TRACK_X) {
-			cx += (dx > 0) ? 1 : -1;
-			return true;
-		}
-		if (tr == TRACK_Y) {
-			cy += (dy > 0) ? 1 : -1;
-			return true;
-		}
-		/* Diagonal track alternates paired tracks across neighbouring tiles:
-		 * LEFT (NE<->SE) <-> RIGHT (NW<->SW): net step (+1,+1) or (-1,-1)
-		 * UPPER (NE<->NW) <-> LOWER (SW<->SE): net step (+1,-1) or (-1,+1) */
-		const bool lr_pos = (dx > 0 || dy > 0);
-		const bool ul_x_pos = (dx > 0 || dy < 0);
-		if (tr == TRACK_RIGHT) {
-			if (lr_pos) { ++cx; } else { --cy; }
-			tr = TRACK_LEFT;
-			return true;
-		}
-		if (tr == TRACK_LEFT) {
-			if (lr_pos) { ++cy; } else { --cx; }
-			tr = TRACK_RIGHT;
-			return true;
-		}
-		if (tr == TRACK_LOWER) {
-			if (ul_x_pos) { ++cx; } else { ++cy; }
-			tr = TRACK_UPPER;
-			return true;
-		}
-		if (tr == TRACK_UPPER) {
-			if (ul_x_pos) { --cy; } else { --cx; }
-			tr = TRACK_LOWER;
-			return true;
-		}
-		return false;
-	};
+	/* Use the same validation and trackdir stepping as CmdBuildRailroadTrack. */
+	Trackdir trackdir = TrackToTrackdir(track);
+	CommandCost drag_ret = ValidateAutoDrag(&trackdir, start_tile, end_tile);
+	if (drag_ret.Failed()) return drag_ret;
 
 	struct Step {
 		TileIndex tile;
@@ -541,33 +501,46 @@ CommandCost CmdBridgeJunctionTrackDrag(DoCommandFlags flags, TileIndex start_til
 	DoCommandFlags test_flags = flags;
 	test_flags.Reset(DoCommandFlag::Execute);
 
-	const int max_steps = static_cast<int>(DistanceManhattan(start_tile, end_tile)) + 2;
-	for (int iter = 0; iter < max_steps; ++iter) {
-		if (x < 0 || y < 0 || static_cast<uint>(x) >= Map::SizeX() || static_cast<uint>(y) >= Map::SizeY()) break;
-		const TileIndex t = TileXY(x, y);
+	TileIndex t = start_tile;
+	for (;;) {
 		if (IsBridgeAbove(t)) {
 			const TileIndex rn = GetNorthernBridgeEnd(t);
-			if (GetTunnelBridgeTransportType(rn) == TransportType::Rail && GetBridgeHeight(rn) == target_height) {
-				const CommandCost c = CmdBridgeJunctionTrack(test_flags, t, railtype, cur_track, remove);
+			if (GetTunnelBridgeTransportType(rn) == TransportType::Rail &&
+					GetBridgeAxis(t) == target_axis && GetBridgeHeight(rn) == target_height) {
+				const Track step_track = TrackdirToTrack(trackdir);
+				const CommandCost c = CmdBridgeJunctionTrack(test_flags, t, railtype, step_track, remove);
 				if (c.Succeeded()) {
 					total_cost.AddCost(c.GetCost());
-					targets.push_back({t, cur_track});
+					targets.push_back({t, step_track});
 				} else {
 					last_error = c;
 				}
 			}
 		}
-		if (!step_next(x, y, cur_track)) break;
+		if (t == end_tile) break;
+		t += TileOffsByDiagDir(TrackdirToExitdir(trackdir));
+		if (!IsDiagonalTrackdir(trackdir)) trackdir = static_cast<Trackdir>(to_underlying(trackdir) ^ 1);
+		if (!IsValidTile(t)) break;
 	}
 
 	if (targets.empty()) {
 		return last_error.Failed() ? last_error : CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
 	}
 
-	if (flags.Test(DoCommandFlag::Execute)) {
-		for (const auto &s : targets) {
-			CmdBridgeJunctionTrack(flags, s.tile, railtype, s.track, remove);
+	if (!flags.Test(DoCommandFlag::Execute)) return total_cost;
+
+	CommandCost actual_cost(ExpensesType::Construction);
+	CommandCost execute_error = last_error;
+	bool any_success = false;
+	for (const auto &s : targets) {
+		const CommandCost c = CmdBridgeJunctionTrack(flags, s.tile, railtype, s.track, remove);
+		if (c.Succeeded()) {
+			actual_cost.AddCost(c.GetCost());
+			any_success = true;
+		} else {
+			execute_error = c;
 		}
 	}
-	return total_cost;
+	if (any_success) return actual_cost;
+	return execute_error.Failed() ? execute_error : CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
 }

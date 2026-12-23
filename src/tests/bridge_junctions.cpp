@@ -58,6 +58,7 @@ protected:
 	AutoRestoreBackup<uint16_t> max_bridge_len{_settings_game.construction.max_bridge_length, 64};
 	AutoRestoreBackup<bool> build_on_slopes{_settings_game.construction.build_on_slopes, true};
 	AutoRestoreBackup<uint8_t> station_spread{_settings_game.station.station_spread, 12};
+	AutoRestoreBackup<uint8_t> path_backoff{_settings_game.pf.path_backoff_interval, 20};
 	AutoRestoreBackup<uint16_t> bridge_max_len{_bridge[0].max_length, 64};
 	AutoRestoreBackup<CalTime::Year> bridge_year{_bridge[0].avail_year, CalTime::Year{0}};
 	Company *company = nullptr;
@@ -712,12 +713,12 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Bridge deck signals accept only PBS, fl
 	}
 	CHECK_FALSE(HasBridgeSignal(sig_tile));
 
-	/* Build two-way PBS signal and verify infrastructure count + 1D segment split. */
+	/* Build two-way PBS signal and verify infrastructure count (one per signal face) + 1D segment split. */
 	const uint32_t sig_before = this->company->infrastructure.signal;
 	const CommandCost build_ret = Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig_tile, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false);
 	REQUIRE(build_ret.Succeeded());
 	CHECK(build_ret.GetCost() == Money{50});
-	CHECK(this->company->infrastructure.signal == sig_before + 1);
+	CHECK(this->company->infrastructure.signal == sig_before + 2);
 	REQUIRE(HasBridgeSignal(sig_tile));
 	CHECK(GetBridgeRailSegmentEnd(ramp_n, DiagDirection::SW) == sig_tile);
 	CHECK(GetBridgeRailSegmentEnd(sig_tile, DiagDirection::SW) == ramp_s);
@@ -776,14 +777,15 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Multi-tile BridgeSignalDrag and BridgeJ
 	this->BuildRailBridgeX(10, 24, 11);
 	this->BuildRailBridgeX(10, 24, 12);
 
-	/* Diagonal drag across all 3 parallel bridges in one command: (14,10) -> (16,12) with TRACK_RIGHT/LEFT alternation. */
+	/* Diagonal drag across all 3 parallel bridges in one command: (14,10) -> (16,12) with TRACK_RIGHT/LEFT alternation.
+	 * The tile sequence must match CmdRailTrackHelper's _trackdelta stepping. */
 	const CommandCost track_drag = Command<Commands::BridgeJunctionTrackDrag>::Do(DoCommandFlag::Execute, TileXY(14, 10), TileXY(16, 12), RAILTYPE_RAIL, TRACK_RIGHT, false);
 	CAPTURE(track_drag.GetErrorMessage().base());
 	REQUIRE(track_drag.Succeeded());
 	CHECK(HasBridgeJunction(TileXY(14, 10)));
-	CHECK(HasBridgeJunction(TileXY(15, 10)));
+	CHECK(HasBridgeJunction(TileXY(14, 11)));
 	CHECK(HasBridgeJunction(TileXY(15, 11)));
-	CHECK(HasBridgeJunction(TileXY(16, 11)));
+	CHECK(HasBridgeJunction(TileXY(15, 12)));
 	CHECK(HasBridgeJunction(TileXY(16, 12)));
 
 	/* Drag-fill one-way PBS signals along bridge 1 from x=12 to x=22 every 2 tiles; skips junction at x=14! */
@@ -806,6 +808,9 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Multi-tile BridgeSignalDrag and BridgeJ
 	/* Drag-remove diagonal crossover across all 3 bridges. */
 	REQUIRE(Command<Commands::BridgeJunctionTrackDrag>::Do(DoCommandFlag::Execute, TileXY(14, 10), TileXY(16, 12), RAILTYPE_RAIL, TRACK_RIGHT, true).Succeeded());
 	CHECK_FALSE(HasBridgeJunction(TileXY(14, 10)));
+	CHECK_FALSE(HasBridgeJunction(TileXY(14, 11)));
+	CHECK_FALSE(HasBridgeJunction(TileXY(15, 11)));
+	CHECK_FALSE(HasBridgeJunction(TileXY(15, 12)));
 	CHECK_FALSE(HasBridgeJunction(TileXY(16, 12)));
 }
 
@@ -1203,4 +1208,139 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Split bridge exit ramp clears reservati
 	REQUIRE(TryClearUnsignalledRailTunnelBridgeReservation(rn, t1));
 	CHECK_FALSE(HasAcrossBridgeReservation(rn));
 	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Bridge deck signal reserves toward a bridge platform between signals", "[bridge-signal][bridge-junction]")
+{
+	/* Bridge along X at y=10 (x=10..22): signal at x=11, bridge platform at x=16..17, signal at x=21. */
+	this->BuildRailBridgeX(10, 22, 10);
+	const TileIndex rn = TileXY(10, 10);
+	const TileIndex plat = TileXY(16, 10);
+	const TileIndex sig1 = TileXY(11, 10);
+	const TileIndex sig2 = TileXY(21, 10);
+	REQUIRE(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, plat, 2, false, NEW_STATION, true,
+			STAT_CLASS_DFLT, 0, 1).Succeeded());
+	const Station *st = GetBridgePlatform(plat);
+	REQUIRE(st != nullptr);
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig1, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig2, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+
+	Train *t = Train::Create();
+	t->SetFrontEngine();
+	t->SetEngine();
+	t->owner = this->company->index;
+	t->railtypes = {RAILTYPE_RAIL};
+	t->compatible_railtypes = {RAILTYPE_RAIL};
+	t->gcache.cached_veh_length = VEHICLE_LENGTH;
+	t->gcache.cached_total_length = VEHICLE_LENGTH;
+	t->cur_speed = 0;
+	t->tile = rn;
+	t->x_pos = 10 * TILE_SIZE + TILE_SIZE / 2;
+	t->y_pos = 10 * TILE_SIZE + TILE_SIZE / 2;
+	t->z_pos = GetBridgePixelHeight(rn);
+	t->direction = Direction::SW;
+	t->track = TRACK_BIT_WORMHOLE;
+	t->current_order.MakeGoToStation(st->index);
+	t->dest_tile = plat;
+
+	/* YAPF jumps from signal x=11 to signal x=21; it must notice the bridge
+	 * platform between them, otherwise it reports no path to the station. */
+	REQUIRE(TryReserveBridgeSignalProceed(t, sig1, TRACKDIR_X_SW));
+	CHECK(IsBridgeSignalSegmentReserved(sig1, DiagDirection::SW));
+	CHECK(IsBridgeSignalSegmentReserved(sig2, DiagDirection::NE));
+	CHECK(GetBridgeSignalStateByTrackdir(sig1, TRACKDIR_X_SW) == SignalState::Green);
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Bridge platform before the far ramp is reachable past a blank-backed Path signal", "[bridge-signal][bridge-junction]")
+{
+	/* Bridge along X at y=10 (x=10..22): only signal at x=11, bridge platform
+	 * at x=16..17, far ramp at x=22. The Path signal is flipped to face only
+	 * NE, so a SW-bound train passes its blank back side (standard Path
+	 * signals are passable from the back). YAPF must still notice the deck
+	 * platform between the signal and the far ramp even though there is no
+	 * second deck node before that ramp. */
+	this->BuildRailBridgeX(10, 22, 10);
+	const TileIndex rn = TileXY(10, 10);
+	const TileIndex plat = TileXY(16, 10);
+	const TileIndex sig = TileXY(11, 10);
+	REQUIRE(Command<Commands::BridgePlatform>::Do(DoCommandFlag::Execute, plat, 2, false, NEW_STATION, true,
+			STAT_CLASS_DFLT, 0, 1).Succeeded());
+	const Station *st = GetBridgePlatform(plat);
+	REQUIRE(st != nullptr);
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	/* both -> SW -> NE: only the NE face remains. */
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	CHECK(HasBridgeSignalOnTrackdir(sig, TRACKDIR_X_NE));
+	CHECK_FALSE(HasBridgeSignalOnTrackdir(sig, TRACKDIR_X_SW));
+
+	Train *t = Train::Create();
+	t->SetFrontEngine();
+	t->SetEngine();
+	t->owner = this->company->index;
+	t->railtypes = {RAILTYPE_RAIL};
+	t->compatible_railtypes = {RAILTYPE_RAIL};
+	t->gcache.cached_veh_length = VEHICLE_LENGTH;
+	t->gcache.cached_total_length = VEHICLE_LENGTH;
+	t->cur_speed = 0;
+	t->tile = rn;
+	t->x_pos = 10 * TILE_SIZE + TILE_SIZE / 2;
+	t->y_pos = 10 * TILE_SIZE + TILE_SIZE / 2;
+	t->z_pos = GetBridgePixelHeight(rn);
+	t->direction = Direction::SW;
+	t->track = TRACK_BIT_WORMHOLE;
+	t->current_order.MakeGoToStation(st->index);
+	t->dest_tile = plat;
+
+	REQUIRE(TryReserveBridgeSignalProceed(t, sig, TRACKDIR_X_SW));
+	CHECK(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+	CHECK(GetBridgeSignalStateByTrackdir(sig, TRACKDIR_X_SW) == SignalState::Red);
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Train stops at a physical bridge signal on the first deck tile after the ramp", "[bridge-signal][bridge-junction]")
+{
+	/* Bridge along X at y=10 (x=10..22), signal on the first deck tile at x=11. */
+	this->BuildRailBridgeX(10, 22, 10);
+	const TileIndex rn = TileXY(10, 10);
+	const TileIndex rs = TileXY(22, 10);
+	const TileIndex sig = TileXY(11, 10);
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+
+	auto make_train = [&](int x_px, TrackBits trk) -> Train * {
+		Train *t = Train::Create();
+		t->SetFrontEngine();
+		t->SetEngine();
+		t->owner = this->company->index;
+		t->railtypes = {RAILTYPE_RAIL};
+		t->compatible_railtypes = {RAILTYPE_RAIL};
+		t->gcache.cached_veh_length = VEHICLE_LENGTH;
+		t->gcache.cached_total_length = VEHICLE_LENGTH;
+		t->cur_speed = 64;
+		t->tile = rn;
+		t->x_pos = x_px;
+		t->y_pos = 10 * TILE_SIZE + TILE_SIZE / 2;
+		t->z_pos = GetBridgePixelHeight(rn);
+		t->direction = Direction::SW;
+		t->track = trk;
+		return t;
+	};
+
+	/* Train 1 occupies the segment beyond the signal. */
+	Train *t1 = make_train(19 * TILE_SIZE + TILE_SIZE / 2, TRACK_BIT_WORMHOLE);
+	REQUIRE(TryReserveBridgeSignalExit(sig, TRACKDIR_X_SW));
+	SetBridgeSignalStateByTrackdir(sig, TRACKDIR_X_SW, SignalState::Red);
+	REQUIRE(TryReserveRailTrack(rs, TRACK_X));
+
+	/* Train 2 is still on the ramp with a surface track bit and steps onto the
+	 * first deck tile; the signal must be evaluated even though the track bit
+	 * only becomes TRACK_BIT_WORMHOLE during this movement. */
+	Train *t2 = make_train(10 * TILE_SIZE + TILE_SIZE - 1, TRACK_BIT_X);
+	for (int step = 0; step < 60; ++step) {
+		TrainController(t2, nullptr, false);
+	}
+	CHECK(TileX(TileVirtXY(t2->x_pos, t2->y_pos)) == 10);
+	CHECK(t2->cur_speed == 0);
+	CHECK(t2->wait_counter > 0);
+	CHECK(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+	CHECK((t1->track & TRACK_BIT_WORMHOLE) != TRACK_BIT_NONE);
 }

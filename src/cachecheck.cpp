@@ -9,6 +9,8 @@
 
 #include "stdafx.h"
 #include "aircraft.h"
+#include "bridge_map.h"
+#include "bridge_signal.h"
 #include "bitmap_type.h"
 #include "cargopacket.h"
 #include "command_func.h"
@@ -99,6 +101,10 @@ static bool SignalInfraTotalMatches()
 			default:
 				break;
 		}
+	}
+	for (const auto &[tile, s] : _bridge_signals) {
+		const Company *c = Company::GetIfValid(GetTileOwner(GetNorthernBridgeEnd(tile)));
+		if (c != nullptr) new_signal_totals[c->index] += GetBridgeSignalInfrastructureCount(s);
 	}
 
 	return old_signal_totals == new_signal_totals;

@@ -5962,6 +5962,13 @@ static void ChangeTileOwner_TunnelBridge(TileIndex tile, Owner old_owner, Owner 
 	if (tt == TransportType::Rail && tile < other_end) {
 		/* Only execute this for one of the two ends */
 		if (new_owner != INVALID_OWNER) {
+			/* Transfer physical bridge deck signal face counts with the bridge; on bankruptcy the
+			 * LandscapeClear()/ClearBridgeSignalsOnSpan() path removes the signals and their counts. */
+			const uint signal_faces = CountBridgeSignalsOnSpan(tile, other_end);
+			if (signal_faces != 0) {
+				old->infrastructure.signal -= signal_faces;
+				Company::Get(new_owner)->infrastructure.signal += signal_faces;
+			}
 			if (GetBridgePlatformByRamp(tile) != nullptr || GetBridgeWaypointByRamp(tile) != nullptr) {
 				uint count = 0;
 				const TileIndexDiff delta = TileOffsByDiagDir(GetTunnelBridgeDirection(tile));
