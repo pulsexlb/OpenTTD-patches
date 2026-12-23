@@ -282,6 +282,14 @@ struct CFollowTrackT {
 			}
 		}
 
+		if (this->is_bridge_junction && HasBridgeSignal(this->new_tile)) {
+			if (IsBridgeSignalSegmentReserved(this->new_tile, ReverseDiagDir(this->exitdir))) {
+				this->new_td_bits = TRACKDIR_BIT_NONE;
+				this->err = ErrorCode::Reserved;
+				return false;
+			}
+			return true;
+		}
 		TrackBits reserved = this->is_bridge_junction ? GetBridgeJunctionReservedTrackBits(this->new_tile) : GetReservedTrackbits(this->new_tile);
 		/* Mask already reserved trackdirs. */
 		this->new_td_bits &= ~TrackBitsToTrackdirBits(reserved);

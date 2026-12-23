@@ -136,6 +136,7 @@ bool TryReserveBridgeSignalProceed(const Train *v, TileIndex sig_tile, Trackdir 
 
 	const DiagDirection exit_dir = TrackdirToExitdir(td);
 	if (HasBit(s->seg_reserved, to_underlying(exit_dir))) return false;
+	if (HasTrainOnBridgeTile(sig_tile, s->height)) return false;
 
 	const TileIndex next_end = GetBridgeRailSegmentEnd(sig_tile, exit_dir);
 	if (!IsValidTile(next_end)) return false;

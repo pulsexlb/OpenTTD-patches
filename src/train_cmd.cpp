@@ -8119,7 +8119,7 @@ static void TryLongReserveChooseTrainTrackFromReservationEnd(Train *v, bool no_r
 	ClearLookAheadIfInvalid(v);
 
 	PBSTileInfo origin = FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::OkayUnused);
-	if (IsRailDepotTile(origin.tile)) return;
+	if (origin.on_bridge_deck || IsRailDepotTile(origin.tile)) return;
 
 	ChooseTrainTrackLookAheadState lookahead_state;
 	if (no_reserve_vehicle_tile) SetBit(lookahead_state.flags, CTTLASF_NO_RES_VEH_TILE);
@@ -9005,6 +9005,12 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 			TryLongReserveChooseTrainTrackFromReservationEnd(consist, true);
 		}
 		return TPRRF_RESERVATION_OK;
+	}
+
+	/* Floating bridge deck origins cannot be extended with surface TileAddByDiagDir/ChooseTrainTrack:
+	 * bridge deck PBS signals reserve via TryReserveBridgeSignalProceed when approached. */
+	if (origin.on_bridge_deck) {
+		return TPRRF_NONE;
 	}
 
 	/* If we are in a depot, tentatively reserve the depot. */
@@ -14736,7 +14742,11 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				if (td != INVALID_TRACKDIR) {
 					const Track tr = TrackdirToTrack(td);
 					if (v->IsMovingFront() && !HasBit(j->reserved, tr)) {
-						TryReserveBridgeJunctionTrack(cur_tile, tr);
+						if (!TryReserveBridgeJunctionTrack(cur_tile, tr) && consist->force_proceed == TFP_NONE) {
+							consist->cur_speed = 0;
+							consist->wait_counter++;
+							return false;
+						}
 					}
 					const DiagDirection exitdir = TrackdirToExitdir(td);
 					const TileIndexDiffC delta = TileIndexDiffCByDiagDir(exitdir);
@@ -14808,15 +14818,17 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					const DiagDirection exit_dir = DiagdirBetweenTiles(cur_tile, gp.new_tile);
 					if (IsValidDiagDirection(exit_dir)) {
 						const DiagDirection enter_edge = ReverseDiagDir(exit_dir);
-						SetBridgeSignalSegmentReserved(cur_tile, enter_edge, false);
 						const TileIndex prev_end = GetBridgeRailSegmentEnd(cur_tile, enter_edge);
-						if (IsRailBridgeHeadTile(prev_end) && HasAcrossBridgeReservation(prev_end) && IsBridgeRailSegmentFree(prev_end, cur_tile)) {
-							UnreserveAcrossRailTunnelBridge(prev_end);
-							MarkBridgeOrTunnelDirtyOnReservationChange(prev_end, VMDF_NOT_MAP_MODE);
-						} else if (HasBridgeSignal(prev_end) && IsBridgeRailSegmentFree(prev_end, cur_tile)) {
-							SetBridgeSignalSegmentReserved(prev_end, exit_dir, false);
-						} else if (HasBridgeJunction(prev_end) && IsBridgeRailSegmentFree(prev_end, cur_tile)) {
-							SetBridgeJunctionSegmentReserved(prev_end, exit_dir, false);
+						if (IsBridgeRailSegmentFree(prev_end, cur_tile)) {
+							SetBridgeSignalSegmentReserved(cur_tile, enter_edge, false);
+							if (IsRailBridgeHeadTile(prev_end) && HasAcrossBridgeReservation(prev_end)) {
+								UnreserveAcrossRailTunnelBridge(prev_end);
+								MarkBridgeOrTunnelDirtyOnReservationChange(prev_end, VMDF_NOT_MAP_MODE);
+							} else if (HasBridgeSignal(prev_end)) {
+								SetBridgeSignalSegmentReserved(prev_end, exit_dir, false);
+							} else if (HasBridgeJunction(prev_end)) {
+								SetBridgeJunctionSegmentReserved(prev_end, exit_dir, false);
+							}
 						}
 					}
 				}

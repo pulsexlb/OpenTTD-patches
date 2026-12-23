@@ -34,6 +34,7 @@
 #include "../tunnelbridge_cmd.h"
 #include "../tunnelbridge_map.h"
 #include "../vehicle_base.h"
+#include "../vehicle_func.h"
 #include "../viewport_kdtree.h"
 #include "../waypoint_func.h"
 
@@ -65,6 +66,7 @@ protected:
 	BridgeJunctionFixture()
 	{
 		AllocateMap(64, 64);
+		ResetVehicleHash();
 		ClearBridgeJunctions();
 		ClearBridgeSignals();
 		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
@@ -95,6 +97,7 @@ protected:
 		UpdateSignalsInBuffer();
 		ClearBridgeJunctions();
 		ClearBridgeSignals();
+		ResetVehicleHash();
 		_vehicle_pool.CleanPool();
 		_engine_pool.CleanPool();
 		_station_pool.CleanPool();
@@ -1104,4 +1107,100 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "FreeTrainTrackReservation and FollowTra
 	CHECK_FALSE(HasAcrossBridgeReservation(rs));
 	CHECK_FALSE(HasReservedTracks(exit1, TRACK_BIT_X));
 	CHECK_FALSE(HasReservedTracks(exit_st, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "TryPathReserve from unreserved mid-bridge train does not orphan surface reservations past ramp", "[bridge-signal][bridge-junction]")
+{
+	/* Reproduces the debug1.sav deadlock: a train in wormhole approaching a bridge signal
+	 * whose approach bit is 0 (unreserved) must NOT have FollowTrainReservation fall back
+	 * to moving_front->tile (the northern ramp) and cause TryPathReserve to reserve surface
+	 * tracks past the ramp while leaving the signal and ramp unreserved. */
+	this->BuildRailBridgeX(12, 22, 10);
+	const TileIndex rn = TileXY(12, 10);
+	const TileIndex sig = TileXY(13, 10);
+	const TileIndex s1 = TileXY(11, 10);
+	const TileIndex s2 = TileXY(10, 10);
+	const TileIndex dest = TileXY(9, 10);
+	MakeRailNormal(s1, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(s2, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(dest, this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	/* Flip so signal faces NE (towards rn). */
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::PathOneWay, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+	REQUIRE(HasBridgeSignalOnTrackdir(sig, TRACKDIR_X_NE));
+
+	Train *t = Train::Create();
+	t->SetFrontEngine();
+	t->SetEngine();
+	t->owner = this->company->index;
+	t->railtypes = {RAILTYPE_RAIL};
+	t->compatible_railtypes = {RAILTYPE_RAIL};
+	t->gcache.cached_veh_length = VEHICLE_LENGTH;
+	t->gcache.cached_total_length = VEHICLE_LENGTH;
+	t->tile = rn;
+	t->track = TRACK_BIT_WORMHOLE;
+	t->direction = Direction::NE;
+	t->x_pos = static_cast<int>(TileX(TileXY(14, 10)) * TILE_SIZE);
+	t->y_pos = static_cast<int>(TileY(TileXY(14, 10)) * TILE_SIZE + TILE_SIZE / 2);
+	t->z_pos = GetBridgePixelHeight(rn);
+	t->current_order.MakeGoToDepot(DepotID{0}, OrderDepotTypeFlag::Service);
+	t->dest_tile = dest;
+
+	/* Signal and ramp are both unreserved. */
+	REQUIRE_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::SW));
+	REQUIRE_FALSE(HasAcrossBridgeReservation(rn));
+
+	const PBSTileInfo origin = FollowTrainReservation(t, nullptr, FollowTrainReservationFlag::OkayUnused);
+	CHECK(origin.on_bridge_deck);
+	CHECK(origin.tile == TileXY(14, 10));
+
+	/* TryPathReserve must NOT teleport a reservation onto s1/s2/dest! */
+	CHECK_FALSE(TryPathReserve(t, false, false));
+	CHECK_FALSE(HasReservedTracks(s1, TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(s2, TRACK_BIT_X));
+	CHECK_FALSE(HasReservedTracks(dest, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(BridgeJunctionFixture, "Split bridge exit ramp clears reservation when following train waits behind deck signal", "[bridge-signal][bridge-junction]")
+{
+	this->BuildRailBridgeX(12, 22, 10);
+	const TileIndex rn = TileXY(12, 10);
+	const TileIndex sig = TileXY(13, 10);
+	MakeRailNormal(TileXY(11, 10), this->company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+
+	REQUIRE(Command<Commands::BridgeSignal>::Do(DoCommandFlag::Execute, sig, SignalType::Path, SignalVariant::Electric, uint8_t{0}, false, false).Succeeded());
+
+	/* Reserve exit segment sig -> rn for leading train t1. */
+	REQUIRE(TryReserveRailBridgeHead(rn, TRACK_X));
+	REQUIRE(TryReserveBridgeSignalExit(sig, TRACKDIR_X_NE));
+
+	/* Leading train t1 is leaving rn; following train t2 is in wormhole at (15, 10)
+	 * with t2->tile == rn (the northern bridge end!). */
+	auto make_ne_train = [&](int x_px, TrackBits trk) -> Train * {
+		Train *t = Train::Create();
+		t->SetFrontEngine();
+		t->SetEngine();
+		t->owner = this->company->index;
+		t->railtypes = {RAILTYPE_RAIL};
+		t->compatible_railtypes = {RAILTYPE_RAIL};
+		t->gcache.cached_veh_length = VEHICLE_LENGTH;
+		t->gcache.cached_total_length = VEHICLE_LENGTH;
+		t->tile = rn;
+		t->track = trk;
+		t->direction = Direction::NE;
+		t->x_pos = x_px;
+		t->y_pos = static_cast<int>(TileY(rn) * TILE_SIZE + TILE_SIZE / 2);
+		t->z_pos = GetBridgePixelHeight(rn);
+		t->UpdatePosition();
+		return t;
+	};
+	Train *t1 = make_ne_train(static_cast<int>(TileX(rn) * TILE_SIZE + TILE_SIZE / 2), TRACK_BIT_X);
+	Train *t2 = make_ne_train(static_cast<int>(TileX(TileXY(15, 10)) * TILE_SIZE + TILE_SIZE / 2), TRACK_BIT_WORMHOLE);
+	(void)t2;
+
+	/* Releasing rn for t1 MUST succeed despite t2 being indexed on rn in wormhole behind sig! */
+	REQUIRE(TryClearUnsignalledRailTunnelBridgeReservation(rn, t1));
+	CHECK_FALSE(HasAcrossBridgeReservation(rn));
+	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
 }

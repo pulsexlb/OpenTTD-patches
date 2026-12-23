@@ -426,6 +426,16 @@ public:
 		}
 	}
 
+	/** Roll back a previously committed TryReservePath(). */
+	void UndoReservedPath()
+	{
+		this->res_fail_tile = INVALID_TILE;
+		for (Node *un = this->res_dest_node; un->parent != nullptr; un = un->parent) {
+			this->res_on_bridge_junction = un->flags_u.flags_s.on_bridge_junction;
+			un->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::UnreserveSingleTrack);
+		}
+	}
+
 	inline bool CheckSafePositionOnNode(Node *node)
 	{
 		dbg_assert(node->parent != nullptr);
@@ -573,7 +583,13 @@ public:
 		restricted_signal_state.defer_test_if_slot_conditional = true;
 		const TileIndex wait_tile = outlet_stop != INVALID_TILE ? outlet_stop : this->res_dest_tile;
 		const Trackdir wait_td = outlet_stop != INVALID_TILE ? outlet_td : this->res_dest_td;
-		if (!unsafe_pos && !IsWaitingPositionFree(train, wait_tile, wait_td, false, &restricted_signal_state, extend_from_own_track)) {
+		const bool wait_on_bridge_deck = (outlet_stop == INVALID_TILE && this->res_dest_node->flags_u.flags_s.on_bridge_junction);
+		if (!unsafe_pos && wait_on_bridge_deck) {
+			const auto *s = GetBridgeSignalConst(wait_tile);
+			if (s == nullptr || !HasBridgeSignalOnTrackdir(wait_tile, wait_td)) return false;
+			const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(wait_td));
+			if (IsBridgeSignalSegmentReserved(wait_tile, enter_edge) || HasTrainOnBridgeTile(wait_tile, s->height)) return false;
+		} else if (!unsafe_pos && !IsWaitingPositionFree(train, wait_tile, wait_td, false, &restricted_signal_state, extend_from_own_track)) {
 			/* The tile in front of the waiting position is reserved. If that is a
 			 * station platform whose reservation no train can reach any more - the
 			 * train holding it left without passing the platform end - release it
@@ -1368,11 +1384,14 @@ public:
 
 		if (prev == nullptr) return false;
 
+		if (IsBridgeSignalSegmentReserved(sig_tile, TrackdirToExitdir(td))) return false;
+
 		PBSTileInfo target;
 		if (!this->TryReservePath(&target, sig_tile, false, true)) return false;
 
 		if (!TryReserveBridgeSignalExit(sig_tile, td)) {
-			/* Signal exit became reserved concurrently; fail safely. */
+			/* Signal exit became reserved concurrently; rollback the newly reserved path. */
+			this->UndoReservedPath();
 			return false;
 		}
 		return true;

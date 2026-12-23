@@ -351,7 +351,8 @@ bool TryClearUnsignalledRailTunnelBridgeReservation(TileIndex tile, const Train 
 		if (!IsBridgeRailSegmentFree(tile, seg_end)) return false;
 		for (const Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
 			if (u->Primary() == (leaving != nullptr ? leaving->Primary() : nullptr)) continue;
-			if (!u->vehstatus.Test(VehState::Hidden) && !u->IsVirtualOrCarried()) return false;
+			if (!u->vehstatus.Test(VehState::Hidden) && !u->IsVirtualOrCarried() &&
+					(!(u->track & TRACK_BIT_WORMHOLE) || TileVirtXY(u->x_pos, u->y_pos) == tile)) return false;
 		}
 		if (HasBridgeSignal(seg_end)) {
 			SetBridgeSignalSegmentReserved(seg_end, ReverseDiagDir(bridge_dir), false);
@@ -1316,10 +1317,12 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 				const TileIndex cur_tile = TileVirtXY(moving_front->x_pos, moving_front->y_pos);
 				const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(tile));
 				const DiagDirection axial_dir = DirToDiagDirAlongAxis(moving_front->GetMovingDirection(), axis);
+				bool anchored = false;
 				if (HasBridgeSignal(cur_tile) && IsValidDiagDirection(axial_dir)) {
 					tile = cur_tile;
 					trackdir = DiagDirToDiagTrackdir(axial_dir);
 					start_on_bridge_deck = true;
+					anchored = true;
 				} else if (const auto *j = GetBridgeJunctionConst(cur_tile); j != nullptr) {
 					const TrackBits res = j->reserved;
 					if (res != TRACK_BIT_NONE && HasExactlyOneBit(res)) {
@@ -1329,6 +1332,7 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 							tile = cur_tile;
 							trackdir = cand_td;
 							start_on_bridge_deck = true;
+							anchored = true;
 						}
 					}
 				} else if (IsValidDiagDirection(axial_dir)) {
@@ -1338,6 +1342,7 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 							tile = ahead;
 							trackdir = DiagDirToDiagTrackdir(axial_dir);
 							start_on_bridge_deck = true;
+							anchored = true;
 						}
 					} else if (HasBridgeJunction(ahead)) {
 						const TrackBits r = GetBridgeJunctionReservedTrackBits(ahead) & DiagdirReachesTracks(axial_dir);
@@ -1345,12 +1350,21 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 							tile = ahead;
 							trackdir = TrackEnterdirToTrackdir(FindFirstTrack(r), axial_dir);
 							start_on_bridge_deck = true;
+							anchored = true;
 						}
 					} else if (IsRailBridgeHeadTile(ahead) && HasAcrossBridgeReservation(ahead)) {
 						tile = ahead;
 						trackdir = GetTunnelBridgeExitTrackdir(ahead);
 						start_on_bridge_deck = false;
+						anchored = true;
 					}
+				}
+				/* Never fall through to moving_front->tile (the northern bridge ramp) when
+				 * no reserved deck anchor exists: callers would mistake the ramp for the
+				 * reservation end and reserve surface tracks across the bridge deck. */
+				if (!anchored) {
+					const Trackdir fallback_td = IsValidDiagDirection(axial_dir) ? DiagDirToDiagTrackdir(axial_dir) : INVALID_TRACKDIR;
+					return PBSTileInfo(cur_tile, fallback_td, false, true);
 				}
 			}
 		}
