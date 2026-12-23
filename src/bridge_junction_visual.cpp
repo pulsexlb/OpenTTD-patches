@@ -299,6 +299,21 @@ bool RunBridgeJunctionVisualTest(std::string_view out_dir_sv, std::string &error
 		error = "Failed to save 05c_bridge_signals.png";
 		return false;
 	}
+	/* Also capture a tall truss/girder bridge (BridgeType 5 = Steel Cantilever) to verify SubSprite far-railing clipping. */
+	auto set_bt = [](TileIndex ramp, BridgeType bt) {
+		SB(_me[ramp].m6, 2, 4, bt);
+		SB(_me[GetOtherBridgeEnd(ramp)].m6, 2, 4, bt);
+	};
+	const BridgeType orig_t1 = GetBridgeType(rn1);
+	const BridgeType orig_t2 = GetBridgeType(rn2);
+	set_bt(rn1, BridgeType{5});
+	set_bt(rn2, BridgeType{5});
+	if (!RenderAndSave(out_dir / "05d_steel_truss_crossover.png")) {
+		error = "Failed to save 05d_steel_truss_crossover.png";
+		return false;
+	}
+	set_bt(rn1, orig_t1);
+	set_bt(rn2, orig_t2);
 	ClearBridgeSignals();
 	TryReserveBridgeJunctionTrack(j1n, TRACK_RIGHT);
 	TryReserveBridgeJunctionTrack(j1s, TRACK_LEFT);

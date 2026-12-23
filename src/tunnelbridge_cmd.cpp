@@ -5334,12 +5334,12 @@ void DrawBridgeMiddle(const TileInfo *ti)
 
 	/* Draw floor and far part of bridge*/
 	if (!IsInvisibilitySet(TransparencyOption::Bridges)) {
-		if (junction != nullptr && (hide_far_rail || hide_near_rail)) {
-			AddSortableSpriteToDraw(SPR_FLAT_BARE_LAND, PAL_NONE, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
-		} else if (axis == Axis::X) {
-			AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 0, BRIDGE_Z_START}, {TILE_SIZE, 1, 40}, {0, 0, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges));
+		static constexpr SubSprite far_rail_clip = { -1000, 0, 1000, 1000 };
+		const SubSprite *sub = hide_far_rail ? &far_rail_clip : nullptr;
+		if (axis == Axis::X) {
+			AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 0, BRIDGE_Z_START}, {TILE_SIZE, 1, 40}, {0, 0, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges), sub);
 		} else {
-			AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 0, BRIDGE_Z_START}, {1, TILE_SIZE, 40}, {0, 0, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges));
+			AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 0, BRIDGE_Z_START}, {1, TILE_SIZE, 40}, {0, 0, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges), sub);
 		}
 	}
 
@@ -5354,17 +5354,54 @@ void DrawBridgeMiddle(const TileInfo *ti)
 		const RailTypeInfo *rti = GetRailTypeInfo(GetRailType(rampsouth));
 		if (junction != nullptr) {
 			if (!IsInvisibilitySet(TransparencyOption::Bridges)) {
-				const SpriteID track_sprites[] = {
-					rti->base_sprites.single_x, rti->base_sprites.single_y,
-					rti->base_sprites.single_n, rti->base_sprites.single_s,
-					rti->base_sprites.single_w, rti->base_sprites.single_e,
-				};
+				const TrackBits tracks = junction->tracks;
 				const TrackBits res_bits = (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation) ? junction->reserved : TRACK_BIT_NONE;
 				const bool transparent = IsTransparencySet(TransparencyOption::Bridges);
-				for (uint i = 0; i < 6; ++i) {
-					if (!HasBit(junction->tracks, i)) continue;
-					const PaletteID pal = HasBit(res_bits, i) ? PALETTE_CRASH : PAL_NONE;
-					AddSortableSpriteToDraw(track_sprites[i], pal, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, transparent);
+
+				if (rti->UsesOverlay()) {
+					const SpriteID ground = GetCustomRailSprite(rti, rampsouth, RailSpriteType::Ground, TileContext::OnBridge);
+					const SpriteID overlay = GetCustomRailSprite(rti, rampsouth, RailSpriteType::Overlay, TileContext::OnBridge);
+					if (ground != 0) {
+						RailTrackOffset ballast = RTO_JUNCTION_NSEW;
+						switch (tracks) {
+							case TRACK_BIT_X:     ballast = RTO_X; break;
+							case TRACK_BIT_Y:     ballast = RTO_Y; break;
+							case TRACK_BIT_UPPER: ballast = RTO_N; break;
+							case TRACK_BIT_LOWER: ballast = RTO_S; break;
+							case TRACK_BIT_LEFT:  ballast = RTO_W; break;
+							case TRACK_BIT_RIGHT: ballast = RTO_E; break;
+							case TRACK_BIT_CROSS: ballast = RTO_CROSSING_XY; break;
+							default:
+								if ((tracks & TRACK_BIT_3WAY_NE) == 0)      ballast = RTO_JUNCTION_SW;
+								else if ((tracks & TRACK_BIT_3WAY_SW) == 0) ballast = RTO_JUNCTION_NE;
+								else if ((tracks & TRACK_BIT_3WAY_NW) == 0) ballast = RTO_JUNCTION_SE;
+								else if ((tracks & TRACK_BIT_3WAY_SE) == 0) ballast = RTO_JUNCTION_NW;
+								else                                        ballast = RTO_JUNCTION_NSEW;
+								break;
+						}
+						AddSortableSpriteToDraw(ground + ballast, PAL_NONE, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, transparent);
+					}
+					if (overlay != 0) {
+						static constexpr RailTrackOffset track_rto[6] = {
+							RTO_X, RTO_Y, RTO_N, RTO_S, RTO_W, RTO_E,
+						};
+						for (uint i = 0; i < 6; ++i) {
+							if (!HasBit(tracks, i)) continue;
+							const PaletteID pal = HasBit(res_bits, i) ? PALETTE_CRASH : PAL_NONE;
+							AddSortableSpriteToDraw(overlay + track_rto[i], pal, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, transparent);
+						}
+					}
+				} else {
+					const SpriteID track_sprites[] = {
+						rti->base_sprites.single_x, rti->base_sprites.single_y,
+						rti->base_sprites.single_n, rti->base_sprites.single_s,
+						rti->base_sprites.single_w, rti->base_sprites.single_e,
+					};
+					for (uint i = 0; i < 6; ++i) {
+						if (!HasBit(tracks, i)) continue;
+						const PaletteID pal = HasBit(res_bits, i) ? PALETTE_CRASH : PAL_NONE;
+						AddSortableSpriteToDraw(track_sprites[i], pal, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, transparent);
+					}
 				}
 			}
 		} else {
