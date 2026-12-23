@@ -101,11 +101,12 @@ private:
 	Trackdir res_fail_td;      ///< The trackdir where the reservation failed
 	TileIndex origin_tile;     ///< Tile our reservation will originate from
 	bool res_on_bridge_junction = false; ///< Current reservation node is a floating bridge junction.
+	bool res_allow_deck_signal_target = true; ///< Whether a bridge signal on this node may be the safe target.
 
 	bool FindSafePositionProc(TileIndex tile, Trackdir td)
 	{
 		if (this->res_on_bridge_junction) {
-			if (HasBridgeSignalOnTrackdir(tile, td)) {
+			if (HasBridgeSignalOnTrackdir(tile, td) && this->res_allow_deck_signal_target) {
 				this->res_dest_tile = tile;
 				this->res_dest_td = td;
 				return false;
@@ -409,6 +410,15 @@ public:
 	{
 		dbg_assert(node->parent != nullptr);
 
+		/* When a reservation is extended from a tile before a bridge signal,
+		 * the signal node itself only represents the approach sub-segment
+		 * (stopping before the signal). That is already covered by the
+		 * origin's safe position, so continue to the next safe position and
+		 * let the extension reserve through the signal. When the origin is
+		 * itself a bridge signal, targeting the following signal's approach
+		 * is the useful next waiting position. */
+		const bool first_node = node->parent->parent == nullptr;
+		this->res_allow_deck_signal_target = !(first_node && !HasBridgeSignal(node->parent->GetLastTile()));
 		this->res_on_bridge_junction = node->flags_u.flags_s.on_bridge_junction;
 		if (!node->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::FindSafePositionProc)) {
 			this->res_dest_node = node;
@@ -846,6 +856,7 @@ public:
 		PBSTileInfo origin = FollowTrainReservation(v, nullptr, FollowTrainReservationFlag::IgnoreLookahead);
 		/* Set origin and destination. */
 		Yapf().SetOrigin(origin.tile, origin.trackdir);
+		Yapf().SetOriginBridgeDeck(origin.on_bridge_deck);
 		Yapf().SetDestination(v, criteria, only_target);
 
 		bool path_found = Yapf().FindPath(v);
@@ -1014,7 +1025,7 @@ public:
 		return pf.FindNearestDepotTwoWay(v, exit, td, INVALID_TILE, INVALID_TRACKDIR, max_cost, 0);
 	}
 
-	static FindDepotData stFindNearestDepotTwoWay(const Train *v, TileIndex t1, Trackdir td1, TileIndex t2, Trackdir td2, int max_penalty, int reverse_penalty)
+	static FindDepotData stFindNearestDepotTwoWay(const Train *v, TileIndex t1, Trackdir td1, TileIndex t2, Trackdir td2, int max_penalty, int reverse_penalty, bool origin_on_bridge_deck = false)
 	{
 		Tpf pf1;
 		/*
@@ -1027,12 +1038,12 @@ public:
 		 * depot orders and you do not disable automatic servicing.
 		 */
 		if (max_penalty != 0) pf1.DisableCache(true);
-		FindDepotData result1 = pf1.FindNearestDepotTwoWay(v, t1, td1, t2, td2, max_penalty, reverse_penalty);
+		FindDepotData result1 = pf1.FindNearestDepotTwoWay(v, t1, td1, t2, td2, max_penalty, reverse_penalty, origin_on_bridge_deck);
 
 		if (GetDebugLevel(DebugLevelID::yapfdesync) > 0 || GetDebugLevel(DebugLevelID::desync) >= 2) {
 			Tpf pf2;
 			pf2.DisableCache(true);
-			FindDepotData result2 = pf2.FindNearestDepotTwoWay(v, t1, td1, t2, td2, max_penalty, reverse_penalty);
+			FindDepotData result2 = pf2.FindNearestDepotTwoWay(v, t1, td1, t2, td2, max_penalty, reverse_penalty, origin_on_bridge_deck);
 			if (result1.tile != result2.tile || result1.buried_depot != result2.buried_depot || result1.reverse != result2.reverse) {
 				Debug(desync, 0, "CACHE ERROR: FindNearestDepotTwoWay() = [{}, {}]",
 						result1.tile != INVALID_TILE ? "T" : "F",
@@ -1044,10 +1055,11 @@ public:
 		return result1;
 	}
 
-	inline FindDepotData FindNearestDepotTwoWay(const Train *v, TileIndex t1, Trackdir td1, TileIndex t2, Trackdir td2, int max_penalty, int reverse_penalty)
+	inline FindDepotData FindNearestDepotTwoWay(const Train *v, TileIndex t1, Trackdir td1, TileIndex t2, Trackdir td2, int max_penalty, int reverse_penalty, bool origin_on_bridge_deck = false)
 	{
 		/* set origin and destination nodes */
 		Yapf().SetOrigin(t1, td1, t2, td2, reverse_penalty);
+		Yapf().SetOriginBridgeDeck(origin_on_bridge_deck);
 		Yapf().SetTreatFirstRedTwoWaySignalAsEOL(true);
 		Yapf().SetDestination(v);
 		Yapf().SetMaxCost(max_penalty);
@@ -1371,10 +1383,8 @@ public:
 		PBSTileInfo target;
 		if (!this->TryReservePath(&target, sig_tile, false, true)) return false;
 
-		if (!TryReserveBridgeSignalExit(sig_tile, td)) {
-			/* Signal exit became reserved concurrently; fail safely. */
-			return false;
-		}
+		/* Signal exit became reserved concurrently; fail safely. */
+		if (!TryReserveBridgeSignalExit(sig_tile, td)) return false;
 		return true;
 	}
 
@@ -2013,8 +2023,8 @@ FindDepotData YapfTrainFindNearestDepot(const Train *v, int max_penalty)
 	const TileIndex last_tile = td_rev == INVALID_TRACKDIR ? INVALID_TILE : moving_back->tile;
 
 	return _settings_game.pf.forbid_90_deg
-		? CYapfAnyDepotRailNo90::stFindNearestDepotTwoWay(v, origin.tile, origin.trackdir, last_tile, td_rev, max_penalty, YAPF_INFINITE_PENALTY)
-		: CYapfAnyDepotRail::stFindNearestDepotTwoWay(v, origin.tile, origin.trackdir, last_tile, td_rev, max_penalty, YAPF_INFINITE_PENALTY);
+		? CYapfAnyDepotRailNo90::stFindNearestDepotTwoWay(v, origin.tile, origin.trackdir, last_tile, td_rev, max_penalty, YAPF_INFINITE_PENALTY, origin.on_bridge_deck)
+		: CYapfAnyDepotRail::stFindNearestDepotTwoWay(v, origin.tile, origin.trackdir, last_tile, td_rev, max_penalty, YAPF_INFINITE_PENALTY, origin.on_bridge_deck);
 }
 
 bool YapfTrainFindNearestSafeTile(const Train *v, TileIndex tile, Trackdir td, bool override_railtype)

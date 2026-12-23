@@ -18,6 +18,12 @@
 #include "../../tracerestrict.h"
 #include "../../vehicle_func.h"
 #include "../../infrastructure_func.h"
+#include "../../station_base.h"
+#include "../../waypoint_base.h"
+#include "../../waypoint_func.h"
+#include "../../bridge_map.h"
+#include "../../bridge_signal.h"
+#include "../../bridge_junction.h"
 #include "../pathfinder_func.h"
 #include "../pathfinder_type.h"
 
@@ -304,6 +310,7 @@ public:
 	{
 		if (!this->HasDestination() || !Yapf().RailRouteRequiredPointSatisfied(n)) return false;
 		if (this->ReachedBuriedFacility(n)) return true;
+		if (this->TransitionCrossesBridgeDestination(n)) return true;
 		if (this->couple_dest) {
 			/* Plain-track couple partner: it stands mid-block, so the
 			 * destination must be detected on any tile of the segment. */
@@ -321,6 +328,62 @@ public:
 		return this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
 	}
 
+	/**
+	 * A bridge deck platform or waypoint can lie between two floating deck
+	 * nodes (signals/junctions). The follower jumps from node to node, so no
+	 * node's own segment contains the platform; check the transition from the
+	 * parent node's end to this node's start.
+	 */
+	inline bool TransitionCrossesBridgeDestination(const Node &n) const
+	{
+		if (n.parent == nullptr || this->dest_station_id == StationID::Invalid()) return false;
+		const TileIndex from = n.parent->GetLastTile();
+		if (!IsValidTile(from) || (!IsBridgeTile(from) && !IsBridgeAbove(from))) return false;
+		const Station *st = Station::GetIfValid(this->dest_station_id);
+		const Waypoint *wp = Waypoint::GetIfValid(this->dest_station_id);
+		const bool station_bridge = st != nullptr && st->platform_bridge != INVALID_TILE;
+		const bool waypoint_bridge = wp != nullptr && wp->bridge_ramp != INVALID_TILE;
+		if (!station_bridge && !waypoint_bridge) return false;
+
+		const TileIndex to = n.GetTile();
+		const Trackdir from_td = n.parent->GetLastTrackdir();
+		if (!IsValidTile(from) || !IsValidTile(to) || from == to || !IsValidTrackdir(from_td)) return false;
+		const DiagDirection dir = TrackdirToExitdir(from_td);
+		if (!IsValidDiagDirection(dir)) return false;
+
+		TileIndex tile = from;
+		for (uint steps = 0; steps < 512 && tile != to; ++steps) {
+			tile = TileAddByDiagDir(tile, dir);
+			if (!IsValidTile(tile)) return false;
+			if (station_bridge && GetBridgePlatform(tile) == st) return true;
+			if (waypoint_bridge && GetBridgeWaypoint(tile) == wp) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * When approaching a bridge platform/waypoint, the near ramp is only a
+	 * valid reservation target while no physical deck node (signal/junction)
+	 * lies between the ramp and the platform. Otherwise the reservation must
+	 * continue through those nodes so their signals are reserved in advance.
+	 */
+	inline bool BridgeDestinationBeforeDeckNode(TileIndex ramp, Trackdir td, const Station *st, const Waypoint *wp) const
+	{
+		const DiagDirection dir = TrackdirToExitdir(td);
+		if (!IsValidDiagDirection(dir)) return false;
+		TileIndex tile = ramp;
+		for (uint steps = 0; steps < 512; ++steps) {
+			if (!IsBridgeTile(tile) && !IsBridgeAbove(tile)) return false;
+			tile = TileAddByDiagDir(tile, dir);
+			if (!IsValidTile(tile)) return false;
+			if (st != nullptr && GetBridgePlatform(tile) == st) return true;
+			if (wp != nullptr && GetBridgeWaypoint(tile) == wp) return true;
+			if (HasBridgeSignal(tile) || HasBridgeJunction(tile)) return false;
+			if (!IsBridgeTile(tile) && !IsBridgeAbove(tile)) return false;
+		}
+		return false;
+	}
+
 	/** @copydoc CYapfBaseT::PfDetectDestinationTileFunc */
 	inline bool PfDetectDestination(TileIndex tile, Trackdir td)
 	{
@@ -330,7 +393,10 @@ public:
 			if (IsTileType(tile, TileType::TunnelBridge) && !this->couple_station_dest) {
 				const auto *wp = Waypoint::GetIfValid(this->dest_station_id);
 				if (wp != nullptr && wp->IsInUse() && wp->bridge_ramp != INVALID_TILE && IsRailBridgeHeadTile(tile) &&
-						wp->bridge_ramp == std::min(tile, GetOtherBridgeEnd(tile))) return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile);
+						wp->bridge_ramp == std::min(tile, GetOtherBridgeEnd(tile))) {
+					return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile) &&
+							this->BridgeDestinationBeforeDeckNode(tile, td, nullptr, wp);
+				}
 				const Station *st = Station::GetIfValid(this->dest_station_id);
 				if (st != nullptr && st->platform_bridge != INVALID_TILE && IsBridge(tile) &&
 						!GetBridgePlatformArea(tile, st).IsEmpty()) {
@@ -339,7 +405,8 @@ public:
 					 * head, but reaching the station is decided here first, so honour
 					 * it explicitly or the wrong side counts as a valid destination. */
 					if (HasOnewaySignalBlockingTrackdir(tile, td)) return false;
-					return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile);
+					return TrackdirToExitdir(td) == GetTunnelBridgeDirection(tile) &&
+							this->BridgeDestinationBeforeDeckNode(tile, td, st, nullptr);
 				}
 			}
 			if (!HasStationTileRail(tile) || GetStationIndex(tile) != this->dest_station_id) return false;

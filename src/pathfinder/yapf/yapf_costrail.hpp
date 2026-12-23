@@ -1050,7 +1050,17 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 
 			/* Do we have an excuse why not to continue pathfinding in this direction? */
 			if (!target_seen && end_segment_reason.Any(ESRF_ABORT_PF_MASK)) {
-				if (likely(!n.flags_u.flags_s.reverse_pending || end_segment_reason.Any(ESRF_ABORT_PF_MASK_PENDING_REVERSE))) {
+				/* A bridge platform/waypoint can lie between the parent deck
+				 * node and this node's start, before the segment runs to a dead
+				 * end. Do not reject the node before destination detection gets
+				 * to see that transition. */
+				bool crosses_bridge_destination = false;
+				if constexpr (requires { Yapf().TransitionCrossesBridgeDestination(n); }) {
+					crosses_bridge_destination = Yapf().TransitionCrossesBridgeDestination(n);
+				}
+				if (crosses_bridge_destination) {
+					target_seen = true;
+				} else if (likely(!n.flags_u.flags_s.reverse_pending || end_segment_reason.Any(ESRF_ABORT_PF_MASK_PENDING_REVERSE))) {
 					/* Reason to not continue. Stop this PF branch. */
 					return false;
 				}

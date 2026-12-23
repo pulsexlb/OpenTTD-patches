@@ -9,6 +9,8 @@
 
 #include "../stdafx.h"
 #include "../company_func.h"
+#include "../bridge_map.h"
+#include "../bridge_signal.h"
 #include "extended_ver_sl.h"
 #include "../company_manager_face.h"
 #include "../fios.h"
@@ -200,6 +202,13 @@ void AfterLoadCompanyStats()
 
 			default:
 				break;
+		}
+	}
+
+	/* Physical bridge deck signals are stored outside _m[tile]; attribute their faces to the ramp owner. */
+	for (const auto &[tile, s] : _bridge_signals) {
+		if (auto *owner = Company::GetIfValid(GetTileOwner(GetNorthernBridgeEnd(tile))); owner != nullptr) {
+			owner->infrastructure.signal += GetBridgeSignalInfrastructureCount(s);
 		}
 	}
 }
