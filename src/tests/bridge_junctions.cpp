@@ -1205,6 +1205,8 @@ TEST_CASE_METHOD(BridgeJunctionFixture, "Split bridge exit ramp clears reservati
 	REQUIRE(TryClearUnsignalledRailTunnelBridgeReservation(rn, t1));
 	CHECK_FALSE(HasAcrossBridgeReservation(rn));
 	CHECK_FALSE(IsBridgeSignalSegmentReserved(sig, DiagDirection::NE));
+}
+
 TEST_CASE_METHOD(BridgeJunctionFixture, "BridgeSignalDrag supports autofill across span, inherited direction, and drag-convert", "[bridge-signal][bridge-junction]")
 {
 	/* Bridge along X at y=10 (x=10..22): middle tiles are x=11..21. Place a junction at x=15 to verify autofill skips it. */

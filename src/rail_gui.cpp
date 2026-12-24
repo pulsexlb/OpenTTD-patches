@@ -177,10 +177,6 @@ void SetRailBridgeDeckBuildMode(bool enabled)
 	}
 	_thd.prefer_bridge_deck = enabled;
 	_thd.bridge_deck_type = TransportType::Rail;
-	if (Window *tb = FindWindowById(WindowClass::BuildToolbar, TransportType::Rail); tb != nullptr) {
-		tb->SetWidgetLoweredState(WID_RAT_BRIDGE_DECK, enabled);
-		tb->SetWidgetDirty(WID_RAT_BRIDGE_DECK);
-	}
 	ShowBridgeDeckView(enabled);
 	MarkWholeNonMapViewportsDirty();
 	UpdateTileSelection();
@@ -700,8 +696,14 @@ static void GenericPlaceSignals(TileIndex tile)
  * @param tile Position of the first tile of the bridge.
  * @param w    Rail toolbar window.
  */
+static void EnterRailBridgeDeckFromRamp(Window *w, TileIndex tile);
+
 static void PlaceRail_Bridge(TileIndex tile, Window *w)
 {
+	if (_ctrl_pressed && IsRailBridgeHeadTile(tile)) {
+		EnterRailBridgeDeckFromRamp(w, tile);
+		return;
+	}
 	if (IsBridgeTile(tile)) {
 		TileIndex other_tile = GetOtherTunnelBridgeEnd(tile);
 		Point pt = {0, 0};
@@ -1287,8 +1289,6 @@ struct BuildRailToolbarWindow : Window {
 		if (keep_deck && started) {
 			_build_rail_on_bridge_deck = true;
 			_bridge_deck_edit_height = saved_height;
-			this->SetWidgetLoweredState(WID_RAT_BRIDGE_DECK, true);
-			this->SetWidgetDirty(WID_RAT_BRIDGE_DECK);
 			_thd.prefer_bridge_deck = true;
 			_thd.bridge_deck_type = TransportType::Rail;
 			ShowBridgeDeckView(true);
@@ -1360,6 +1360,10 @@ struct BuildRailToolbarWindow : Window {
 				if (_ctrl_pressed) RailToolbar_CtrlChanged(this);
 				return EventState::Handled;
 			}
+
+			case WID_RAT_BRIDGE_DECK:
+				this->OnClick({}, WID_RAT_BRIDGE_DECK, 1);
+				return EventState::Handled;
 
 			default:
 				return this->Window::OnHotkey(hotkey);
@@ -1853,8 +1857,6 @@ static constexpr std::initializer_list<NWidgetPart> _nested_build_rail_widgets =
 						SetFill(0, 1), SetToolbarMinimalSize(1), SetSpriteTip(SPR_IMG_REMOVE, STR_RAIL_TOOLBAR_TOOLTIP_TOGGLE_BUILD_REMOVE_FOR),
 		NWidget(WWT_IMGBTN, Colours::DarkGreen, WID_RAT_CONVERT_RAIL),
 						SetFill(0, 1), SetToolbarMinimalSize(1), SetSpriteTip(SPR_IMG_CONVERT_RAIL, STR_NULL),
-		NWidget(WWT_TEXTBTN, Colours::DarkGreen, WID_RAT_BRIDGE_DECK),
-						SetFill(0, 1), SetMinimalSize(34, 22), SetStringTip(STR_BUILD_RAIL_ON_BRIDGE_DECK, STR_BUILD_RAIL_ON_BRIDGE_DECK_TIP),
 	EndContainer(),
 };
 
@@ -1866,6 +1868,20 @@ static WindowDesc _build_rail_desc(__FILE__, __LINE__,
 	&BuildRailToolbarWindow::hotkeys
 );
 
+
+static void EnterRailBridgeDeckFromRamp(Window *w, TileIndex tile)
+{
+	if (!IsRailBridgeHeadTile(tile)) return;
+	const int height = GetBridgeHeight(tile);
+	if (auto *tb = dynamic_cast<BuildRailToolbarWindow *>(w); tb != nullptr) {
+		_remove_button_clicked = false;
+		tb->last_user_action = WID_RAT_AUTORAIL;
+		HandlePlacePushButton(tb, WID_RAT_AUTORAIL, tb->GetCursorForWidget(WID_RAT_AUTORAIL), tb->GetHighLightStyleForWidget(WID_RAT_AUTORAIL));
+		tb->UpdateRemoveWidgetStatus(WID_RAT_AUTORAIL);
+	}
+	SetRailBridgeDeckBuildMode(true);
+	SetRailBridgeDeckEditHeight(height);
+}
 
 /**
  * Open the build rail toolbar window for a specific rail type.
@@ -2136,10 +2152,6 @@ struct BridgeDeckViewWindow : Window {
 			_bridge_deck_edit_height = -1;
 			_bridge_deck_flash_ticks = 0;
 			_thd.prefer_bridge_deck = false;
-			if (Window *tb = FindWindowById(WindowClass::BuildToolbar, TransportType::Rail); tb != nullptr) {
-				tb->SetWidgetLoweredState(WID_RAT_BRIDGE_DECK, false);
-				tb->SetWidgetDirty(WID_RAT_BRIDGE_DECK);
-			}
 			MarkWholeNonMapViewportsDirty();
 			UpdateTileSelection();
 		}
