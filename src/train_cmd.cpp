@@ -2876,8 +2876,18 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 							_settings_game.vehicle.rail_depot_speed_limit, this->lookahead->reservation_end_z - stats.z_pos);
 				}
 			} else if (!ApplyBuriedBrakingHorizon(this, max_speed, true)) {
-				LimitSpeedFromLookAhead(max_speed, stats, this->lookahead->current_position, this->lookahead->reservation_end_position,
-						0, this->lookahead->reservation_end_z - stats.z_pos);
+				/* A goto-couple destination on a bridge deck platform cannot reserve
+				 * through the waiting partner's occupied sub-segment, so the
+				 * reservation ends just before the bridge. Coupling approach braking
+				 * already governs the speed to the partner; do not clamp to the
+				 * short reservation end, which would crawl the train before the bridge. */
+				const Train *couple_target = this->current_order.IsType(OT_GOTO_COUPLE) ? GetClaimedCoupleTarget(this) : nullptr;
+				const TileIndex couple_tile = couple_target != nullptr ? TileVirtXY(couple_target->x_pos, couple_target->y_pos) : INVALID_TILE;
+				const bool couple_target_on_bridge = IsValidTile(couple_tile) && (IsBridgeTile(couple_tile) || IsBridgeAbove(couple_tile));
+				if (!couple_target_on_bridge) {
+					LimitSpeedFromLookAhead(max_speed, stats, this->lookahead->current_position, this->lookahead->reservation_end_position,
+							0, this->lookahead->reservation_end_z - stats.z_pos);
+				}
 				if (trace != nullptr) trace->Note("pbs_end", max_speed, advisory_max_speed);
 			}
 			advisory_max_speed = std::min(advisory_max_speed, max_speed);
