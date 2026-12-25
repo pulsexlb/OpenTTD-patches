@@ -15,6 +15,10 @@
 
 #include "../../pbs.h"
 #include "../../bridge_junction.h"
+#include "../../bridge_signal.h"
+#include "../../bridge_map.h"
+#include "../../station_base.h"
+#include "../../tunnelbridge_map.h"
 #include "../../underground_rail.h"
 #include "../../rail_platform_geometry.h"
 #include "../../tracerestrict.h"
@@ -780,6 +784,53 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 
 			/* All other tile costs will be calculated here. */
 			if (cur.on_bridge_junction) {
+				/* Price foreign reservations on floating bridge deck nodes. Bridge junction
+				 * and signal blocks are invisible to ground ReservationCost, so without
+				 * this A* keeps routing every train into the same already-booked throat
+				 * or platform instead of choosing a parallel free one. */
+				{
+					const bool foreign_reserved = [&]() {
+						if (HasBridgeJunction(cur.tile)) {
+							return (GetBridgeJunctionReservedTrackBits(cur.tile) & TrackToTrackBits(TrackdirToTrack(cur.td))) != TRACK_BIT_NONE;
+						}
+						if (HasBridgeSignal(cur.tile)) {
+							return IsBridgeSignalSegmentReserved(cur.tile, TrackdirToExitdir(cur.td)) ||
+									IsBridgeSignalSegmentReserved(cur.tile, TrackdirToExitdir(ReverseTrackdir(cur.td)));
+						}
+						return false;
+					}();
+					if (foreign_reserved) {
+						segment_cost += Yapf().PfGetSettings().rail_pbs_cross_penalty * 4;
+					}
+					/* Penalise routing into an occupied bridge-deck platform track. */
+					if (const Station *st = v->current_order.IsBaseStationOrder() ? Station::GetIfValid(v->current_order.GetDestination().ToStationID()) : nullptr;
+							st != nullptr && st->platform_bridge != INVALID_TILE) {
+						const DiagDirection ax_dir = AxisToDiagDir(DiagDirToAxis(GetTunnelBridgeDirection(st->platform_bridge)));
+						const TileIndex next_node = GetBridgeRailSegmentEnd(cur.tile, TrackdirToExitdir(cur.td));
+						TileIndex scan = TileAddByDiagDir(cur.tile, TrackdirToExitdir(cur.td));
+						bool occupied_deck = false;
+						for (uint i = 0; i < 64 && IsValidTile(scan); ++i) {
+							if (scan == next_node) break;
+							if (GetBridgePlatform(scan) == st) {
+								const TileIndexDiff step = TileOffsByDiagDir(ax_dir);
+								TileIndex first = scan, last = scan;
+								while (GetBridgePlatform(first - step) == st) first -= step;
+								while (GetBridgePlatform(last + step) == st) last += step;
+								const uint8_t h = GetBridgeHeight(GetNorthernBridgeEnd(scan));
+								for (TileIndex t = first; ; t += step) {
+									if (HasTrainOnBridgeTile(t, h)) { occupied_deck = true; break; }
+									if (t == last) break;
+								}
+								break;
+							}
+							if (scan == next_node || (HasBridgeJunction(scan) && scan != cur.tile)) break;
+							scan = TileAddByDiagDir(scan, TrackdirToExitdir(cur.td));
+						}
+						if (occupied_deck) {
+							segment_cost += Yapf().PfGetSettings().rail_pbs_station_penalty * 8;
+						}
+					}
+				}
 				if (HasBridgeSignal(cur.tile)) {
 					if (HasBridgeOnewaySignalBlockingTrackdir(cur.tile, cur.td)) {
 						/* One-way PBS bridge deck signal facing against us blocks traversal. */

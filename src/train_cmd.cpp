@@ -6632,6 +6632,40 @@ static void UnreserveBridgeTunnelTile(TileIndex tile)
 static bool IsRailStationPlatformOccupiedByOther(const Train *v, TileIndex tile);
 
 /**
+ * Clear a bridge junction track reservation that no live train can use any more.
+ *
+ * Bridge deck reservations are ownerless bits released when a train's tail
+ * crosses the junction. A train that re-plans to another platform without ever
+ * driving that reserved branch never passes the junction, so its branch bits
+ * leak and block the throat for every later arrival. Mirror the safety rules of
+ * TryClearOrphanedStationPlatform(): only release when neither the junction nor
+ * its adjacent axial segments hold a train, no train's reservation chain reaches
+ * the junction, and no train's lookahead ends on it.
+ */
+bool TryClearOrphanedBridgeJunctionReservation(TileIndex tile, Track track)
+{
+	auto *j = GetBridgeJunction(tile);
+	if (j == nullptr || !HasBit(j->reserved, track)) return false;
+
+	const DiagDirection dir = AxisToDiagDir(j->axis);
+	const TileIndex prev_end = GetBridgeRailSegmentEnd(tile, ReverseDiagDir(dir));
+	const TileIndex next_end = GetBridgeRailSegmentEnd(tile, dir);
+	const uint8_t height = j->height;
+	if (HasTrainOnBridgeTile(tile, height)) return false;
+	if (IsValidTile(prev_end) && !IsBridgeRailSegmentFree(prev_end, tile)) return false;
+	if (IsValidTile(next_end) && !IsBridgeRailSegmentFree(tile, next_end)) return false;
+
+	for (const Train *t : Train::Iterate()) {
+		if (t->vehstatus.Test(VehState::Hidden) || t->IsVirtualOrCarried()) continue;
+		if (t->lookahead != nullptr && t->lookahead->reservation_end_tile == tile) return false;
+		if (ReservationChainVisitsBridgeJunctionTrack(t->Primary(), tile, track)) return false;
+	}
+
+	UnreserveBridgeJunctionTrack(tile, track);
+	return true;
+}
+
+/**
  * Clear the reservation of \a tile that was just left by a wagon on \a track_dir.
  * @param v %Train owning the reservation.
  * @param tile Tile with reservation to clear.
@@ -9051,6 +9085,11 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 		return TPRRF_NONE;
 	}
 
+	if (consist->cur_speed == 0 && consist->flags.Test(VehicleRailFlag::Stuck) && moving_front->track == TRACK_BIT_WORMHOLE &&
+			!consist->current_order.IsAnyLoadingType()) {
+		FreeTrainTrackReservation(consist);
+		consist->lookahead.reset();
+	}
 	Vehicle *other_train = nullptr;
 	PBSTileInfo origin = FollowTrainReservation(consist, &other_train);
 	/* The path we are driving on is already blocked by some other train.

@@ -1485,6 +1485,23 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 	return ftoti.res;
 }
 
+bool ReservationChainVisitsBridgeJunctionTrack(const Train *v, TileIndex junction_tile, Track track)
+{
+	if (v == nullptr || v->Primary() != v) return false;
+	const Train *front = v->GetMovingFront();
+	if (front == nullptr || !IsValidTile(front->tile) || !IsValidTrackdir(front->GetVehicleTrackdir())) return false;
+	bool found = false;
+	FollowReservationEnumerate(v, v->owner, v->GetIndirectCompatibleRailTypes(), front->tile, front->GetVehicleTrackdir(), FRF_NONE,
+			[&](TileIndex tile, Trackdir td) -> bool {
+				if (tile == junction_tile && TrackdirToTrack(td) == track) {
+					found = true;
+					return true;
+				}
+				return false;
+			});
+	return found;
+}
+
 /** Ordinary track geometry can distinguish disjoint paths on the same tile. */
 static bool OccupiesRequestedTrack(const Train *part, TileIndex tile, Track track)
 {

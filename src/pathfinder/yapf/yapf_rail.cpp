@@ -17,6 +17,7 @@
 #include "../../viewport_func.h"
 #include "../../newgrf_station.h"
 #include "../../tracerestrict.h"
+#include "../../date_func.h"
 #include "../../debug.h"
 #include "../../underground_reservation.h"
 #include "../../underground_detector.h"
@@ -27,6 +28,7 @@
 
 /* Station platform reservation repair, defined in train_cmd.cpp. */
 bool TryClearOrphanedStationPlatform(TileIndex tile);
+bool TryClearOrphanedBridgeJunctionReservation(TileIndex tile, Track track);
 
 #if defined(UNIX) && defined(__GLIBC__)
 #include <unistd.h>
@@ -300,9 +302,20 @@ private:
 			}
 			if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
 				const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(td));
+				bool track_reserved = TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td));
+				if (!track_reserved && !HasTrainOnBridgeTile(tile, j->height) &&
+						(DiagDirToAxis(enter_edge) != j->axis || IsBridgeRailSegmentFree(GetBridgeRailSegmentEnd(tile, enter_edge), tile))) {
+					static uint32_t last_orphan_scan = 0;
+					const uint32_t now = (uint32_t)_tick_counter;
+					if (now - last_orphan_scan >= 150) {
+						last_orphan_scan = now;
+						TryClearOrphanedBridgeJunctionReservation(tile, TrackdirToTrack(td));
+						track_reserved = TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td));
+					}
+				}
 				if (HasTrainOnBridgeTile(tile, j->height) ||
 						(DiagDirToAxis(enter_edge) == j->axis && !IsBridgeRailSegmentFree(GetBridgeRailSegmentEnd(tile, enter_edge), tile)) ||
-						!TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td))) {
+						!track_reserved) {
 					this->res_fail_tile = tile;
 					this->res_fail_td = td;
 					return false;
