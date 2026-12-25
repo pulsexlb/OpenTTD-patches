@@ -6,6 +6,7 @@
 #include "bridge_signal.h"
 
 #include "bridge_junction.h"
+#include "bridge_deck_rail.h"
 #include "bridge_map.h"
 #include "command_func.h"
 #include "company_base.h"
@@ -95,7 +96,8 @@ void SetBridgeSignalStateByTrackdir(TileIndex tile, Trackdir td, SignalState sta
 	} else {
 		s->states &= ~mask;
 	}
-	/* Bridge deck signals are drawn at deck elevation, above the underlying ground tile. */
+	/* Lamp state only: the deck reservation ledger stays authoritative (head passing a signal turns it red
+	 * while the train's tail still holds the tile reservation; Sync recomputes from the ledger on release). */
 	MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, static_cast<int>(s->height) - static_cast<int>(TileHeight(tile)));
 }
 
@@ -109,10 +111,14 @@ bool IsBridgeSignalSegmentReserved(TileIndex from, DiagDirection dir)
 void SetBridgeSignalSegmentReserved(TileIndex from, DiagDirection dir, bool reserved)
 {
 	auto *s = GetBridgeSignal(from);
-	if (s == nullptr) return;
-	AssignBit(s->seg_reserved, to_underlying(dir), reserved);
-	if (_settings_client.gui.show_track_reservation && IsBridgeAbove(from)) {
-		MarkBridgeDirty(GetNorthernBridgeEnd(from), GetSouthernBridgeEnd(from), VMDF_NOT_MAP_MODE);
+	if (s == nullptr || !IsValidDiagDirection(dir)) return;
+	/* Deprecated compatibility shim: derive mirror bits from the ledger instead of writing s->seg_reserved. */
+	const Trackdir td = DiagDirToDiagTrackdir(dir);
+	if (TrackdirToTrack(td) != AxisToTrack(s->axis)) return;
+	if (reserved) {
+		TryReserveBridgeDeckTrackdir(nullptr, from, td);
+	} else {
+		UnreserveBridgeDeckTrackdir(from, td);
 	}
 }
 
@@ -120,42 +126,31 @@ bool TryReserveBridgeSignalApproach(TileIndex tile, Trackdir td)
 {
 	auto *s = GetBridgeSignal(tile);
 	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return false;
-	const DiagDirection enter_edge = ReverseDiagDir(TrackdirToExitdir(td));
-	if (HasBit(s->seg_reserved, to_underlying(enter_edge))) return false;
-	SetBridgeSignalSegmentReserved(tile, enter_edge, true);
+	/* The signal tile is a single ground-like track: there is no separate approach half-segment.
+	 * Only reject if the tile is already occupied by a conflicting track; do not add a reservation here
+	 * (TryReserveBridgeSignalExit / deck trackdir reservation owns the tile). */
+	if (HasBridgeOnewaySignalBlockingTrackdir(tile, td)) return false;
+	if ((GetBridgeDeckReservedTrackBits(tile) & TrackToTrackBits(TrackdirToTrack(td))) != TRACK_BIT_NONE) return false;
 	return true;
 }
 
 void UnreserveBridgeSignalApproach(TileIndex tile, Trackdir td)
 {
-	auto *s = GetBridgeSignal(tile);
-	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return;
-	const DiagDirection enter_edge = ReverseDiagDir(TrackdirToExitdir(td));
-	SetBridgeSignalSegmentReserved(tile, enter_edge, false);
+	/* No independent approach half-segment exists; never clear the exit direction's reservation here. */
 }
 
 bool TryReserveBridgeSignalExit(TileIndex tile, Trackdir td)
 {
 	auto *s = GetBridgeSignal(tile);
 	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return false;
-	const DiagDirection exit_edge = TrackdirToExitdir(td);
-	if (HasBit(s->seg_reserved, to_underlying(exit_edge))) return false;
-	SetBridgeSignalSegmentReserved(tile, exit_edge, true);
-	if (HasBridgeSignalOnTrackdir(tile, td)) {
-		SetBridgeSignalStateByTrackdir(tile, td, SignalState::Green);
-	}
-	return true;
+	return TryReserveBridgeDeckTrackdir(nullptr, tile, td);
 }
 
 void UnreserveBridgeSignalExit(TileIndex tile, Trackdir td)
 {
 	auto *s = GetBridgeSignal(tile);
 	if (s == nullptr || !IsValidTrackdir(td) || TrackdirToTrack(td) != AxisToTrack(s->axis)) return;
-	const DiagDirection exit_edge = TrackdirToExitdir(td);
-	SetBridgeSignalSegmentReserved(tile, exit_edge, false);
-	if (HasBridgeSignalOnTrackdir(tile, td)) {
-		SetBridgeSignalStateByTrackdir(tile, td, SignalState::Red);
-	}
+	UnreserveBridgeDeckTrackdir(tile, td);
 }
 
 bool TryReserveBridgeSignalProceed(const Train *v, TileIndex sig_tile, Trackdir td)
@@ -165,6 +160,8 @@ bool TryReserveBridgeSignalProceed(const Train *v, TileIndex sig_tile, Trackdir 
 	if (HasBridgeOnewaySignalBlockingTrackdir(sig_tile, td)) return false;
 
 	const DiagDirection exit_dir = TrackdirToExitdir(td);
+	const Track track = TrackdirToTrack(td);
+	const TrackBits track_bits = TrackToTrackBits(track);
 	if (HasBit(s->seg_reserved, to_underlying(exit_dir))) return false;
 	if (HasTrainOnBridgeTile(sig_tile, s->height)) return false;
 
@@ -172,124 +169,81 @@ bool TryReserveBridgeSignalProceed(const Train *v, TileIndex sig_tile, Trackdir 
 	if (!IsValidTile(next_end)) return false;
 	if (!IsBridgeRailSegmentFree(sig_tile, next_end)) return false;
 
-	auto mark_approach_reserved = [&]() {
-		const DiagDirection approach_dir = ReverseDiagDir(exit_dir);
-		if (!IsBridgeSignalSegmentReserved(sig_tile, approach_dir)) {
-			SetBridgeSignalSegmentReserved(sig_tile, approach_dir, true);
-		}
-	};
-
 	/* When the train has an active destination, reserve a complete PBS path via YAPF all the way
-	 * to the next safe waiting position (never stopping mid-junction or on an unsafe bridge ramp). */
+	 * to the next safe waiting position (never stopping mid-junction or on an unsafe bridge ramp).
+	 * Reserve the signal tile itself first: YAPF's TryReservePath only visits nodes with a parent,
+	 * so the origin tile would otherwise stay unreserved and break chain continuity. */
 	if (v != nullptr && !v->current_order.IsType(OT_NOTHING)) {
-		if (!YapfTrainReserveFromBridgeSignal(v, sig_tile, td)) return false;
-		mark_approach_reserved();
-		return true;
-	}
-
-	/* Fallback for orderless trains (e.g. unit tests / wandering trains): reserve only to a safe
-	 * next endpoint (bridge signal or clear bridge ramp), never stopping at an intermediate junction. */
-	const DiagDirection rev_dir = ReverseDiagDir(exit_dir);
-	if (IsRailBridgeHeadTile(next_end)) {
-		if (HasAcrossBridgeReservation(next_end)) return false;
-		if (!TryReserveRailBridgeHead(next_end, TrackdirToTrack(td))) return false;
-		SetBridgeSignalSegmentReserved(sig_tile, exit_dir, true);
-		if (HasBridgeSignalOnTrackdir(sig_tile, td)) {
-			SetBridgeSignalStateByTrackdir(sig_tile, td, SignalState::Green);
-		}
-		if (_settings_client.gui.show_track_reservation) {
-			MarkBridgeDirty(GetNorthernBridgeEnd(sig_tile), GetSouthernBridgeEnd(sig_tile), VMDF_NOT_MAP_MODE);
-		}
-		mark_approach_reserved();
-		return true;
-	}
-	if (HasBridgeSignal(next_end)) {
-		if (IsBridgeSignalSegmentReserved(next_end, rev_dir) || HasTrainOnBridgeTile(next_end, s->height)) return false;
-		SetBridgeSignalSegmentReserved(sig_tile, exit_dir, true);
-		SetBridgeSignalSegmentReserved(next_end, rev_dir, true);
-		if (HasBridgeSignalOnTrackdir(sig_tile, td)) {
-			SetBridgeSignalStateByTrackdir(sig_tile, td, SignalState::Green);
-		}
-		mark_approach_reserved();
-		return true;
-	}
-
-	/* Conservative orderless path through any consecutive bridge junctions ahead: follow the straight
-	 * axial track across junctions until the next bridge signal or clear bridge ramp. Every junction
-	 * track and ramp reservation made along the way is rolled back if any step fails, so no bits leak.
-	 * Only straight-axial progress is allowed; lateral branch choices need an active order for YAPF. */
-	if (HasBridgeJunction(next_end)) {
-		const Track axial_track = TrackdirToTrack(td);
-		TileIndex prev = sig_tile;
-		TileIndex cur = next_end;
-		bool ramp_reserved = false;
-		TileIndex ramp_tile = INVALID_TILE;
-		std::vector<TileIndex> reserved_junctions;
-
-		auto rollback = [&]() {
-			for (auto it = reserved_junctions.rbegin(); it != reserved_junctions.rend(); ++it) {
-				UnreserveBridgeJunctionTrack(*it, axial_track);
-			}
-			if (ramp_reserved) UnreserveRailBridgeHeadTrack(ramp_tile, axial_track);
-		};
-
-		bool success = false;
-		/* Each step advances strictly along exit_dir, so the loop terminates at a ramp or invalid tile. */
-		while (IsValidTile(cur)) {
-			if (HasBridgeJunction(cur)) {
-				const auto *j = GetBridgeJunctionConst(cur);
-				if (j == nullptr || j->height != s->height || j->axis != s->axis ||
-						HasTrainOnBridgeTile(cur, j->height) || !IsBridgeRailSegmentFree(prev, cur) ||
-						!TryReserveBridgeJunctionTrack(cur, axial_track)) {
-					break;
-				}
-				reserved_junctions.push_back(cur);
-				const TileIndex next = GetBridgeRailSegmentEnd(cur, exit_dir);
-				if (!IsValidTile(next) || !IsBridgeRailSegmentFree(cur, next)) {
-					break;
-				}
-				prev = cur;
-				cur = next;
-				continue;
-			}
-			if (IsRailBridgeHeadTile(cur)) {
-				if (HasAcrossBridgeReservation(cur) || !TryReserveRailBridgeHead(cur, axial_track)) {
-					break;
-				}
-				ramp_reserved = true;
-				ramp_tile = cur;
-				success = true;
-				break;
-			}
-			if (HasBridgeSignal(cur)) {
-				const auto *other = GetBridgeSignalConst(cur);
-				if (other == nullptr || other->height != s->height ||
-						IsBridgeSignalSegmentReserved(cur, rev_dir) || HasTrainOnBridgeTile(cur, other->height)) {
-					break;
-				}
-				SetBridgeSignalSegmentReserved(cur, rev_dir, true);
-				success = true;
-				break;
-			}
-			break;
-		}
-
-		if (!success) {
-			rollback();
+		if (!TryReserveBridgeDeckTrackdir(v, sig_tile, td)) return false;
+		if (!YapfTrainReserveFromBridgeSignal(v, sig_tile, td)) {
+			UnreserveBridgeDeckTrackdir(sig_tile, td);
 			return false;
 		}
-		/* The terminal signal/ramp reservation is kept on success; only set the source signal green here. */
-		SetBridgeSignalSegmentReserved(sig_tile, exit_dir, true);
-		if (HasBridgeSignalOnTrackdir(sig_tile, td)) {
-			SetBridgeSignalStateByTrackdir(sig_tile, td, SignalState::Green);
-		}
-		if (_settings_client.gui.show_track_reservation) {
-			MarkBridgeDirty(GetNorthernBridgeEnd(sig_tile), GetSouthernBridgeEnd(sig_tile), VMDF_NOT_MAP_MODE);
-		}
-		mark_approach_reserved();
 		return true;
 	}
-	return false;
+
+	/* Fallback for orderless trains (e.g. unit tests / wandering trains): reserve the straight axial
+	 * path tile-by-tile through the ledger until the next bridge signal or clear bridge ramp.
+	 * Every reservation made here is rolled back if any step fails, so no bits leak. */
+	if (!TryReserveBridgeDeckTrackdir(v, sig_tile, td)) return false;
+	std::vector<TileIndex> reserved_tiles{sig_tile};
+	bool ramp_reserved = false;
+	TileIndex ramp_tile = INVALID_TILE;
+	bool success = false;
+	TileIndex prev = sig_tile;
+	TileIndex cur = next_end;
+
+	auto rollback = [&]() {
+		for (auto it = reserved_tiles.rbegin(); it != reserved_tiles.rend(); ++it) {
+			UnreserveBridgeDeckTrackdir(*it, td);
+		}
+		if (ramp_reserved) UnreserveRailBridgeHeadTrack(ramp_tile, track);
+	};
+
+	/* Each step advances strictly along exit_dir, so the loop terminates at a ramp or invalid tile. */
+	while (IsValidTile(cur)) {
+		if (!IsBridgeRailSegmentFree(prev, cur)) break;
+		if (IsRailBridgeHeadTile(cur)) {
+			if (HasAcrossBridgeReservation(cur) || !TryReserveRailBridgeHead(cur, track)) break;
+			ramp_reserved = true;
+			ramp_tile = cur;
+			success = true;
+			break;
+		}
+		if (HasBridgeSignal(cur)) {
+			const auto *other = GetBridgeSignalConst(cur);
+			if (other == nullptr || other->height != s->height || other->axis != s->axis ||
+					HasTrainOnBridgeTile(cur, other->height) ||
+					(GetBridgeDeckReservedTrackBits(cur) & track_bits) != TRACK_BIT_NONE ||
+					!TryReserveBridgeDeckTrackdir(v, cur, td)) {
+				break;
+			}
+			reserved_tiles.push_back(cur);
+			success = true;
+			break;
+		}
+		if (HasBridgeJunction(cur)) {
+			const auto *j = GetBridgeJunctionConst(cur);
+			if (j == nullptr || j->height != s->height || j->axis != s->axis ||
+					HasTrainOnBridgeTile(cur, j->height) ||
+					!TryReserveBridgeDeckTrackdir(v, cur, td)) {
+				break;
+			}
+			reserved_tiles.push_back(cur);
+			const TileIndex next = GetBridgeRailSegmentEnd(cur, exit_dir);
+			if (!IsValidTile(next)) break;
+			prev = cur;
+			cur = next;
+			continue;
+		}
+		break;
+	}
+
+	if (!success) {
+		rollback();
+		return false;
+	}
+	return true;
 }
 
 bool BridgeHasSignals(TileIndex ramp_n, TileIndex ramp_s)
@@ -313,6 +267,8 @@ void ClearBridgeSignalsOnSpan(TileIndex ramp_n, TileIndex ramp_s)
 		if (const auto *s = GetBridgeSignalConst(t); s != nullptr) {
 			removed += GetBridgeSignalInfrastructureCount(*s);
 			_bridge_signals.erase(t);
+			_bridge_deck_rail.erase(t);
+			MarkTileDirtyByTile(t, VMDF_NOT_MAP_MODE);
 		}
 	}
 	if (removed > 0) {
@@ -330,7 +286,8 @@ CommandCost EnsureBridgeSignalsFreeForDemolish(TileIndex ramp_n, TileIndex ramp_
 	for (TileIndex t = ramp_n + delta; t != ramp_s; t += delta) {
 		const auto *s = GetBridgeSignalConst(t);
 		if (s == nullptr) continue;
-		if (s->seg_reserved != 0 || HasTrainOnBridgeTile(t, s->height)) {
+		if (s->seg_reserved != 0 || GetBridgeDeckReservedTrackBits(t) != TRACK_BIT_NONE ||
+				HasTrainOnBridgeTile(t, s->height)) {
 			return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 		}
 	}
@@ -340,6 +297,15 @@ CommandCost EnsureBridgeSignalsFreeForDemolish(TileIndex ramp_n, TileIndex ramp_
 void ClearBridgeSignals()
 {
 	_bridge_signals.clear();
+	_bridge_deck_rail.clear();
+	for (const auto &[tile, j] : _bridge_junctions) {
+		(void)j;
+		SyncBridgeDeckNodeMirrors(tile);
+	}
+	for (const auto &[tile, s] : _bridge_signals) {
+		(void)s;
+		SyncBridgeDeckNodeMirrors(tile);
+	}
 }
 
 bool HasAnyBridgeSignals()
@@ -448,7 +414,8 @@ CommandCost CmdBridgeSignal(DoCommandFlags flags, TileIndex tile, SignalType sig
 
 	if (remove) {
 		if (existing == nullptr) return CommandCost(STR_ERROR_THERE_ARE_NO_SIGNALS);
-		if (existing->seg_reserved != 0 || HasTrainOnBridgeTile(tile, height)) {
+		if (existing->seg_reserved != 0 || GetBridgeDeckReservedTrackBits(tile) != TRACK_BIT_NONE ||
+				HasTrainOnBridgeTile(tile, height)) {
 			return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 		}
 		const TileIndex end_n = GetBridgeRailSegmentEnd(tile, north_dir);
@@ -465,6 +432,7 @@ CommandCost CmdBridgeSignal(DoCommandFlags flags, TileIndex tile, SignalType sig
 				c->infrastructure.signal -= GetBridgeSignalInfrastructureCount(*existing);
 			}
 			_bridge_signals.erase(tile);
+			_bridge_deck_rail.erase(tile);
 			YapfNotifyTrackLayoutChange(tile, AxisToTrack(axis));
 			MarkBridgeDirty(ramp_n, ramp_s, VMDF_NOT_MAP_MODE);
 			MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
@@ -493,6 +461,9 @@ CommandCost CmdBridgeSignal(DoCommandFlags flags, TileIndex tile, SignalType sig
 		if (flags.Test(DoCommandFlag::Execute)) {
 			const uint8_t present = InitialBridgeSignalPresent(axis, sigtype);
 			_bridge_signals.emplace(tile, BridgeSignal{tile, height, axis, sigtype, sigvar, signal_style, present, 0, 0});
+			auto &ledger = _bridge_deck_rail[tile];
+			ledger.tracks = AxisToTrackBits(axis);
+			SyncBridgeDeckNodeMirrors(tile);
 			if (Company *c = Company::GetIfValid(GetTileOwner(ramp_n)); c != nullptr) {
 				c->infrastructure.signal += GetBridgeSignalInfrastructureCount(_bridge_signals.at(tile));
 			}
@@ -504,7 +475,8 @@ CommandCost CmdBridgeSignal(DoCommandFlags flags, TileIndex tile, SignalType sig
 	}
 
 	/* Existing signal: flipping direction or converting requires clear tile & reservations. */
-	if (existing->seg_reserved != 0 || HasTrainOnBridgeTile(tile, height)) {
+	if (existing->seg_reserved != 0 || GetBridgeDeckReservedTrackBits(tile) != TRACK_BIT_NONE ||
+			HasTrainOnBridgeTile(tile, height)) {
 		return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 	}
 
@@ -643,7 +615,7 @@ CommandCost CmdBridgeSignalDrag(DoCommandFlags flags, TileIndex start_tile, Tile
 					const uint8_t desired = InitialBridgeSignalPresent(axis, sigtype, drag_dir);
 					const uint8_t old_present = s->present;
 					s->present = desired;
-					s->states = 0;
+					SyncBridgeDeckNodeMirrors(t);
 					if (s->present != old_present) {
 						if (Company *owner = Company::GetIfValid(GetTileOwner(ramp_n)); owner != nullptr) {
 							owner->infrastructure.signal -= CountBits(old_present);

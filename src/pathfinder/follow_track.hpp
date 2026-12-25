@@ -18,6 +18,7 @@
 #include "../tunnelbridge_map.h"
 #include "../bridge_junction.h"
 #include "../bridge_signal.h"
+#include "../bridge_deck_rail.h"
 #include "../depot_map.h"
 #include "../infrastructure_func.h"
 #include "../air_map.h"
@@ -55,6 +56,7 @@ struct CFollowTrackT {
 	bool                is_station;    ///< last turn passed station
 	bool                is_bridge_junction = false;   ///< new_tile is a floating mid-bridge rail junction
 	bool                from_bridge_junction = false; ///< old_tile is a floating mid-bridge rail junction
+	bool                from_bridge_deck = false;     ///< old_tile is a virtual rail bridge deck middle tile
 	int                 tiles_skipped; ///< number of skipped tunnel or station tiles
 	ErrorCode           err;
 	RailTypes           railtypes;
@@ -92,6 +94,9 @@ struct CFollowTrackT {
 		this->is_station = false;
 		this->is_bridge = false;
 		this->is_tunnel = false;
+		this->from_bridge_deck = false;
+		this->from_bridge_junction = false;
+		this->is_bridge_junction = false;
 		this->tiles_skipped = 0;
 		this->err = ErrorCode::None;
 		this->railtypes = railtype_override;
@@ -141,7 +146,8 @@ struct CFollowTrackT {
 		this->old_tile = old_tile;
 		this->old_td = old_td;
 		this->err = ErrorCode::None;
-		this->from_bridge_junction = IsRailTT() && on_bridge_junction && (HasBridgeJunction(old_tile) || HasBridgeSignal(old_tile));
+		this->from_bridge_deck = IsRailTT() && IsBridgeDeckRailTile(old_tile);
+		this->from_bridge_junction = !this->from_bridge_deck && IsRailTT() && on_bridge_junction && (HasBridgeJunction(old_tile) || HasBridgeSignal(old_tile));
 		this->is_bridge_junction = false;
 		if constexpr (Ttr_type_ == TransportType::Rail) {
 			if (!this->from_bridge_junction && IsTileType(old_tile, TileType::Object) && this->veh != nullptr && this->veh->Primary()->lookahead &&
@@ -152,6 +158,9 @@ struct CFollowTrackT {
 		}
 
 		dbg_assert_tile([&]() {
+			if (this->from_bridge_deck) {
+				return (GetBridgeDeckTrackBits(this->old_tile) & TrackToTrackBits(TrackdirToTrack(this->old_td))) != TRACK_BIT_NONE;
+			}
 			if (this->from_bridge_junction) {
 				if (const auto *s = GetBridgeSignalConst(this->old_tile); s != nullptr) {
 					return TrackdirToTrack(this->old_td) == AxisToTrack(s->axis);
@@ -196,7 +205,14 @@ struct CFollowTrackT {
 
 			return false;
 		}
-		if (this->tiles_skipped == 0 && ((!IsRailTT() && !Allow90degTurns()) || (IsRailTT() && (this->from_bridge_junction || this->is_bridge_junction ? !Allow90degTurns() : Rail90DegTurnDisallowedTilesFromDiagDir(this->old_tile, this->new_tile, this->exitdir, !Allow90degTurns()))))) {
+		if (this->tiles_skipped == 0 && ((!IsRailTT() && !Allow90degTurns()) || (IsRailTT() && [&]() {
+			if (this->from_bridge_junction || this->is_bridge_junction) return !Allow90degTurns();
+			const RailType rt1 = this->from_bridge_deck ? GetRailType(GetNorthernBridgeEnd(this->old_tile)) :
+					GetTileRailTypeByEntryDir(this->old_tile, ReverseDiagDir(this->exitdir));
+			const RailType rt2 = IsBridgeDeckRailTile(this->new_tile) ? GetRailType(GetNorthernBridgeEnd(this->new_tile)) :
+					GetTileRailTypeByEntryDir(this->new_tile, this->exitdir);
+			return Rail90DegTurnDisallowed(rt1, rt2, !Allow90degTurns());
+		}()))) {
 			this->new_td_bits &= ~TrackdirCrossesTrackdirs(this->old_td);
 			if (this->new_td_bits == TRACKDIR_BIT_NONE) {
 				this->err = ErrorCode::SharpTurn;
@@ -214,6 +230,9 @@ struct CFollowTrackT {
 		this->exitdir = outward;
 		this->is_station = this->is_bridge = this->is_tunnel = false;
 		this->tiles_skipped = 0;
+		this->from_bridge_deck = false;
+		this->from_bridge_junction = false;
+		this->is_bridge_junction = false;
 		this->new_td_bits = TRACKDIR_BIT_NONE;
 		this->err = ErrorCode::None;
 		this->new_tile = AddTileIndexDiffCWrap(portal, TileIndexDiffCByDiagDir(outward));
@@ -248,6 +267,9 @@ struct CFollowTrackT {
 		this->is_station = true;
 		this->is_bridge = this->is_tunnel = false;
 		this->tiles_skipped = 0;
+		this->from_bridge_deck = false;
+		this->from_bridge_junction = false;
+		this->is_bridge_junction = false;
 		this->err = ErrorCode::None;
 		return true;
 	}
@@ -282,15 +304,7 @@ struct CFollowTrackT {
 			}
 		}
 
-		if (this->is_bridge_junction && HasBridgeSignal(this->new_tile)) {
-			if (IsBridgeSignalSegmentReserved(this->new_tile, ReverseDiagDir(this->exitdir))) {
-				this->new_td_bits = TRACKDIR_BIT_NONE;
-				this->err = ErrorCode::Reserved;
-				return false;
-			}
-			return true;
-		}
-		TrackBits reserved = this->is_bridge_junction ? GetBridgeJunctionReservedTrackBits(this->new_tile) : GetReservedTrackbits(this->new_tile);
+		TrackBits reserved = GetReservedTrackbits(this->new_tile);
 		/* Mask already reserved trackdirs. */
 		this->new_td_bits &= ~TrackBitsToTrackdirBits(reserved);
 		/* Mask out all trackdirs that conflict with the reservation. */
@@ -354,10 +368,15 @@ protected:
 					this->new_tile = GetOtherTunnelEnd(this->old_tile);
 				} else { // IsBridge(old_tile)
 					this->is_bridge = true;
-					this->new_tile = IsRailTT() ? GetBridgeRailSegmentEnd(this->old_tile, enterdir) : GetOtherBridgeEnd(this->old_tile);
-					this->is_bridge_junction = IsRailTT() && IsValidTile(this->new_tile) && (HasBridgeJunction(this->new_tile) || HasBridgeSignal(this->new_tile));
+					if (IsRailTT() && IsBridgeDeckRailTile(TileAddByDiagDir(this->old_tile, enterdir))) {
+						/* Bridge deck middle tiles are ordinary, individually stepped rail tiles. */
+						this->new_tile = TileAddByDiagDir(this->old_tile, enterdir);
+					} else {
+						this->new_tile = IsRailTT() ? GetBridgeRailSegmentEnd(this->old_tile, enterdir) : GetOtherBridgeEnd(this->old_tile);
+					}
+					this->is_bridge_junction = false;
 				}
-				this->tiles_skipped = GetTunnelBridgeLength(this->new_tile, this->old_tile);
+				this->tiles_skipped = (IsRailTT() && this->is_bridge && this->new_tile == TileAddByDiagDir(this->old_tile, enterdir)) ? 0 : GetTunnelBridgeLength(this->new_tile, this->old_tile);
 				return;
 			}
 			if (!IsRoadCustomBridgeHeadTile(this->old_tile) && !IsRailCustomBridgeHeadTile(this->old_tile)) {
@@ -386,6 +405,10 @@ protected:
 			if (!IsAirportTile(this->new_tile) ||
 					!MayHaveAirTracks(this->new_tile)) return false;
 			this->new_td_bits = TrackBitsToTrackdirBits(GetAirportTileTracks(this->new_tile));
+			return this->new_td_bits != TRACKDIR_BIT_NONE;
+		}
+		if (IsRailTT() && IsBridgeDeckRailTile(this->new_tile)) {
+			this->new_td_bits = TrackBitsToTrackdirBits(GetBridgeDeckTrackBits(this->new_tile));
 			return this->new_td_bits != TRACKDIR_BIT_NONE;
 		}
 		if (IsRailTT() && this->is_bridge_junction) {
@@ -515,7 +538,7 @@ protected:
 				}
 			}
 
-		if (IsRailTT() && this->is_bridge_junction) {
+		if (IsRailTT() && (this->is_bridge_junction || IsBridgeDeckRailTile(this->new_tile))) {
 			const TileIndex ramp = GetNorthernBridgeEnd(this->new_tile);
 			if (!IsInfraTileUsageAllowed(::VehicleType::Train, this->veh_owner, ramp)) {
 				this->err = ErrorCode::NoWay;
@@ -683,15 +706,15 @@ public:
 		int max_speed = INT_MAX; // no limit
 
 		/* Check for on-bridge speed limit */
-		if (!IsWaterTT() && (IsBridgeTile(this->old_tile) || this->from_bridge_junction)) {
-			const TileIndex ramp = this->from_bridge_junction ? GetNorthernBridgeEnd(this->old_tile) : this->old_tile;
+		if (!IsWaterTT() && (IsBridgeTile(this->old_tile) || this->from_bridge_junction || this->from_bridge_deck)) {
+			const TileIndex ramp = (this->from_bridge_junction || this->from_bridge_deck) ? GetNorthernBridgeEnd(this->old_tile) : this->old_tile;
 			int spd = GetBridgeSpec(GetBridgeType(ramp))->speed;
 			if (IsRoadTT()) spd *= 2;
 			max_speed = std::min(max_speed, spd);
 		}
 		/* Check for speed limit imposed by railtype */
 		if (IsRailTT()) {
-			const RailType rt = this->from_bridge_junction ? GetRailType(GetNorthernBridgeEnd(this->old_tile)) : GetRailTypeByTrack(this->old_tile, TrackdirToTrack(this->old_td));
+			const RailType rt = (this->from_bridge_junction || this->from_bridge_deck) ? GetRailType(GetNorthernBridgeEnd(this->old_tile)) : GetRailTypeByTrack(this->old_tile, TrackdirToTrack(this->old_td));
 			uint16_t rail_speed = GetRailTypeInfo(rt)->max_speed;
 			if (rail_speed > 0) max_speed = std::min<int>(max_speed, rail_speed);
 		}

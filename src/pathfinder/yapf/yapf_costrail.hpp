@@ -14,6 +14,7 @@
 #include <functional>
 
 #include "../../pbs.h"
+#include "../../bridge_deck_rail.h"
 #include "../../bridge_junction.h"
 #include "../../bridge_signal.h"
 #include "../../bridge_map.h"
@@ -53,7 +54,7 @@ protected:
 			: tile(tile),
 			  td(td),
 			  tile_type(bridge_junction ? TileType::TunnelBridge : GetTileType(tile)),
-			  rail_type(bridge_junction ? GetRailType(GetNorthernBridgeEnd(tile)) : GetTileRailTypeByTrack(tile, TrackdirToTrack(td))),
+			  rail_type((bridge_junction || (IsBridgeAbove(tile) && !IsBridgeTile(tile))) ? GetRailType(GetNorthernBridgeEnd(tile)) : GetTileRailTypeByTrack(tile, TrackdirToTrack(td))),
 			  on_bridge_junction(bridge_junction) { }
 	};
 
@@ -783,94 +784,90 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			}
 
 			/* All other tile costs will be calculated here. */
-			if (cur.on_bridge_junction) {
-				/* Price foreign reservations on floating bridge deck nodes. Bridge junction
-				 * and signal blocks are invisible to ground ReservationCost, so without
-				 * this A* keeps routing every train into the same already-booked throat
-				 * or platform instead of choosing a parallel free one. */
-				{
-					const bool foreign_reserved = [&]() {
-						if (HasBridgeJunction(cur.tile)) {
-							return (GetBridgeJunctionReservedTrackBits(cur.tile) & TrackToTrackBits(TrackdirToTrack(cur.td))) != TRACK_BIT_NONE;
-						}
-						if (HasBridgeSignal(cur.tile)) {
-							return IsBridgeSignalSegmentReserved(cur.tile, TrackdirToExitdir(cur.td)) ||
-									IsBridgeSignalSegmentReserved(cur.tile, TrackdirToExitdir(ReverseTrackdir(cur.td)));
-						}
-						return false;
-					}();
-					if (foreign_reserved) {
-						segment_cost += Yapf().PfGetSettings().rail_pbs_cross_penalty * 4;
-					}
-					/* Penalise routing into an occupied bridge-deck platform track. */
-					if (const Station *st = v->current_order.IsBaseStationOrder() ? Station::GetIfValid(v->current_order.GetDestination().ToStationID()) : nullptr;
-							st != nullptr && st->platform_bridge != INVALID_TILE) {
-						const DiagDirection ax_dir = AxisToDiagDir(DiagDirToAxis(GetTunnelBridgeDirection(st->platform_bridge)));
-						const TileIndex next_node = GetBridgeRailSegmentEnd(cur.tile, TrackdirToExitdir(cur.td));
-						TileIndex scan = TileAddByDiagDir(cur.tile, TrackdirToExitdir(cur.td));
-						bool occupied_deck = false;
-						for (uint i = 0; i < 64 && IsValidTile(scan); ++i) {
-							if (scan == next_node) break;
-							if (GetBridgePlatform(scan) == st) {
-								const TileIndexDiff step = TileOffsByDiagDir(ax_dir);
-								TileIndex first = scan, last = scan;
-								while (GetBridgePlatform(first - step) == st) first -= step;
-								while (GetBridgePlatform(last + step) == st) last += step;
-								const uint8_t h = GetBridgeHeight(GetNorthernBridgeEnd(scan));
-								for (TileIndex t = first; ; t += step) {
-									if (HasTrainOnBridgeTile(t, h)) { occupied_deck = true; break; }
-									if (t == last) break;
-								}
-								break;
-							}
-							if (scan == next_node || (HasBridgeJunction(scan) && scan != cur.tile)) break;
-							scan = TileAddByDiagDir(scan, TrackdirToExitdir(cur.td));
-						}
-						if (occupied_deck) {
-							segment_cost += Yapf().PfGetSettings().rail_pbs_station_penalty * 8;
-						}
-					}
-				}
-				if (HasBridgeSignal(cur.tile)) {
-					if (HasBridgeOnewaySignalBlockingTrackdir(cur.tile, cur.td)) {
-						/* One-way PBS bridge deck signal facing against us blocks traversal. */
-						end_segment_reason.Set(EndSegmentReason::DeadEnd);
-						break;
-					}
-					segment_cost += YAPF_TILE_LENGTH * (follower->tiles_skipped + 1);
-					if (HasBridgeSignalOnTrackdir(cur.tile, cur.td)) {
-						if (GetBridgeSignalStateByTrackdir(cur.tile, cur.td) == SignalState::Red) {
-							segment_cost += Yapf().PfGetSettings().rail_pbs_signal_back_penalty;
-						}
-						n.num_signals_passed++;
-						if (TrackFollower::DoTrackMasking()) {
-							end_segment_reason.Set(EndSegmentReason::SafeTile);
-						}
-					}
-					end_segment_reason.Set(EndSegmentReason::ChoiceFollows);
+			const bool on_deck_tile = IsBridgeAbove(cur.tile) && !IsBridgeTile(cur.tile);
+			if (cur.on_bridge_junction || on_deck_tile) {
+				/* Bridge deck middle tiles mirror ground SignalCost/ReservationCost tile-by-tile.
+				 * A PBS signal on a straight line does NOT end a segment on the ground: only a
+				 * junction choice, a station strip end, or track masking (safe-tile search) does.
+				 * Ending segments at every bridge signal made A* pick the signal tile itself as the
+				 * path end and book straight through the signal in front of a full station. */
+				segment_cost += IsDiagonalTrackdir(cur.td) ? YAPF_TILE_LENGTH : YAPF_TILE_CORNER_LENGTH;
+
+				if (HasBridgeOnewaySignalBlockingTrackdir(cur.tile, cur.td)) {
+					end_segment_reason.Set(EndSegmentReason::DeadEnd);
 					break;
 				}
-				segment_cost += IsDiagonalTrackdir(cur.td) ? YAPF_TILE_LENGTH : YAPF_TILE_CORNER_LENGTH;
-				segment_cost += YAPF_TILE_LENGTH * follower->tiles_skipped;
-				/* Never compress a floating bridge junction into a cached ground-tile segment. */
-				end_segment_reason.Set(EndSegmentReason::ChoiceFollows);
-				break;
+				if (HasBridgeSignalOnTrackdir(cur.tile, cur.td)) {
+					const bool sig_red = GetBridgeSignalStateByTrackdir(cur.tile, cur.td) == SignalState::Red;
+					n.last_signal_type = SignalType::Path;
+					n.flags_u.flags_s.last_signal_was_red = sig_red;
+					if (sig_red) n.last_red_signal_type = SignalType::Path;
+					if (n.flags_u.flags_s.reverse_pending) end_segment_reason.Set(EndSegmentReason::SafeTile);
+					n.last_non_reserve_through_signal_tile = cur.tile;
+					n.last_non_reserve_through_signal_td = cur.td;
+					n.last_non_reserve_through_signal_level = INT16_MIN;
+					n.num_signals_passed++;
+					n.segment->last_signal_tile = cur.tile;
+					n.segment->last_signal_td = cur.td;
+					if (TrackFollower::DoTrackMasking()) end_segment_reason.Set(EndSegmentReason::SafeTile);
+					if (end_segment_reason.Any()) break;
+				}
+
+				const Station *bst = GetBridgePlatform(cur.tile);
+				if (bst != nullptr) segment_cost += Yapf().PfGetSettings().rail_station_penalty;
+
+				/* Ground-equivalent reservation penalty against the virtual ledger. */
+				if (n.num_signals_passed < this->sig_look_ahead_costs.size() / 2 && IsPbsSignal(n.last_signal_type)) {
+					bool station_reserved = false;
+					if (bst != nullptr) {
+						const TileIndexDiff step = TileOffsByDiagDir(TrackdirToExitdir(cur.td));
+						for (const TileIndexDiff dir : {step, -step}) {
+							for (TileIndex t = cur.tile; IsValidTile(t) && GetBridgePlatform(t) == bst; t += dir) {
+								if (GetBridgeDeckReservedTrackBits(t) != TRACK_BIT_NONE &&
+										GetBridgeDeckReservationOwner(t) != v->Primary()->index) {
+									station_reserved = true;
+									break;
+								}
+							}
+							if (station_reserved) break;
+						}
+					}
+					if (station_reserved) {
+						segment_cost += Yapf().PfGetSettings().rail_pbs_station_penalty;
+					} else if (TrackOverlapsTracks(GetBridgeDeckReservedTrackBits(cur.tile), TrackdirToTrack(cur.td)) &&
+							GetBridgeDeckReservationOwner(cur.tile) != v->Primary()->index) {
+						int cost = Yapf().PfGetSettings().rail_pbs_cross_penalty;
+						if (!IsDiagonalTrackdir(cur.td)) cost = (cost * YAPF_TILE_CORNER_LENGTH) / YAPF_TILE_LENGTH;
+						segment_cost += cost;
+					}
+				}
+
+				/* Close the segment at the far end of a bridge platform/waypoint strip
+				 * so destination detection sees the strip as a possible target. */
+				if (bst != nullptr && GetBridgePlatform(TileAddByDiagDir(cur.tile, TrackdirToExitdir(cur.td))) != bst) {
+					end_segment_reason.Set(EndSegmentReason::Station);
+				} else if (GetBridgeWaypoint(cur.tile) != nullptr &&
+						GetBridgeWaypoint(TileAddByDiagDir(cur.tile, TrackdirToExitdir(cur.td))) != GetBridgeWaypoint(cur.tile)) {
+					end_segment_reason.Set(EndSegmentReason::Waypoint);
+				}
 			}
-			segment_cost += Yapf().OneTileCost(cur.tile, cur.td);
+			if (!on_deck_tile) {
+				segment_cost += Yapf().OneTileCost(cur.tile, cur.td);
 
-			/* If we skipped some tunnel/bridge/station tiles, add their base cost */
-			segment_cost += (follower->is_station && !IsDiagonalTrackdir(cur.td) ? YAPF_TILE_CORNER_LENGTH : YAPF_TILE_LENGTH) * follower->tiles_skipped;
+				/* If we skipped some tunnel/bridge/station tiles, add their base cost */
+				segment_cost += (follower->is_station && !IsDiagonalTrackdir(cur.td) ? YAPF_TILE_CORNER_LENGTH : YAPF_TILE_LENGTH) * follower->tiles_skipped;
 
-			/* Slope cost. */
-			segment_cost += Yapf().SlopeCost(cur.tile, cur.td);
+				/* Slope cost. */
+				segment_cost += Yapf().SlopeCost(cur.tile, cur.td);
 
-			/* Signal cost (routine can modify segment data). */
-			segment_cost += Yapf().SignalCost(n, cur.tile, cur.td);
+				/* Signal cost (routine can modify segment data). */
+				segment_cost += Yapf().SignalCost(n, cur.tile, cur.td);
 
-			/* Reserved tiles. */
-			segment_cost += Yapf().ReservationCost(n, cur.tile, cur.td, follower->tiles_skipped);
+				/* Reserved tiles. */
+				segment_cost += Yapf().ReservationCost(n, cur.tile, cur.td, follower->tiles_skipped);
 
-			end_segment_reason = segment.end_segment_reason;
+			}
+			if (!cur.on_bridge_junction && !on_deck_tile) end_segment_reason = segment.end_segment_reason;
 			if (cur.tile_type == TileType::TunnelBridge && (GetBridgePlatformByRamp(cur.tile) != nullptr || GetBridgeWaypointByRamp(cur.tile) != nullptr) &&
 					TrackdirToExitdir(cur.td) == GetTunnelBridgeDirection(cur.tile)) end_segment_reason.Set(EndSegmentReason::Waypoint);
 			if (cur.tile == this->rail_route_target && (this->rail_route_target_td == INVALID_TRACKDIR || cur.td == this->rail_route_target_td)) {
@@ -880,7 +877,7 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			}
 
 			/* Tests for 'potential target' reasons to close the segment. */
-			if (cur.tile == prev.tile) {
+			if (!on_deck_tile && !cur.on_bridge_junction && cur.tile == prev.tile) {
 				/* Penalty for reversing in a depot. */
 				dbg_assert_tile(IsRailDepot(cur.tile), cur.tile);
 				segment_cost += Yapf().PfGetSettings().rail_depot_reverse_penalty;
@@ -958,14 +955,16 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			 * it would cause desync in MP. */
 			if (n.num_signals_passed < this->sig_look_ahead_costs.size())
 			{
-				int min_speed = 0;
-				int max_speed = follower->GetSpeedLimit(&min_speed);
-				int max_veh_speed = std::min<int>(v->GetDisplayMaxSpeed(), v->current_order.GetMaxSpeed());
-				if (max_speed < max_veh_speed) {
-					extra_cost += YAPF_TILE_LENGTH * (max_veh_speed - max_speed) * (4 + follower->tiles_skipped) / max_veh_speed;
-				}
-				if (min_speed > max_veh_speed) {
-					extra_cost += YAPF_TILE_LENGTH * (min_speed - max_veh_speed);
+				if (!on_deck_tile && !cur.on_bridge_junction) {
+					int min_speed = 0;
+					int max_speed = follower->GetSpeedLimit(&min_speed);
+					int max_veh_speed = std::min<int>(v->GetDisplayMaxSpeed(), v->current_order.GetMaxSpeed());
+					if (max_speed < max_veh_speed) {
+						extra_cost += YAPF_TILE_LENGTH * (max_veh_speed - max_speed) * (4 + follower->tiles_skipped) / max_veh_speed;
+					}
+					if (min_speed > max_veh_speed) {
+						extra_cost += YAPF_TILE_LENGTH * (min_speed - max_veh_speed);
+					}
 				}
 			}
 
@@ -1032,6 +1031,9 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 					end_segment_reason.Set({EndSegmentReason::SafeTile, EndSegmentReason::DeadEnd});
 					extra_cost += Yapf().PfGetSettings().rail_lastred_exit_penalty;
 				}
+			} else if (TrackFollower::DoTrackMasking() && IsBridgeAbove(next.tile) && !IsBridgeTile(next.tile) &&
+					HasBridgeSignalOnTrackdir(next.tile, next.td)) {
+				end_segment_reason.Set(EndSegmentReason::SafeTile);
 			} else if (TrackFollower::DoTrackMasking() &&
 					_settings_game.pf.back_of_one_way_pbs_waiting_point &&
 					IsTunnelBridgeWithSignalSimulation(next.tile) &&

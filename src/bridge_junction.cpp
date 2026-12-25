@@ -5,6 +5,7 @@
 #include "stdafx.h"
 #include "bridge_junction.h"
 
+#include "bridge_deck_rail.h"
 #include "bridge_map.h"
 #include "bridge_signal.h"
 #include "command_func.h"
@@ -63,49 +64,30 @@ void SetBridgeJunctionSegmentReserved(TileIndex from, DiagDirection dir, bool re
 {
 	auto *j = GetBridgeJunction(from);
 	if (j == nullptr || !IsValidDiagDirection(dir)) return;
-	AssignBit(j->seg_reserved, to_underlying(dir), reserved);
-}
-
-static void UpdateBridgeJunctionSegmentReservation(BridgeJunction &j)
-{
-	j.seg_reserved = 0;
-	const DiagDirection south = AxisToDiagDir(j.axis);
-	const DiagDirection north = ReverseDiagDir(south);
-	if ((j.reserved & DiagdirReachesTracks(south)) != TRACK_BIT_NONE) SetBit(j.seg_reserved, to_underlying(north));
-	if ((j.reserved & DiagdirReachesTracks(north)) != TRACK_BIT_NONE) SetBit(j.seg_reserved, to_underlying(south));
+	/* Deprecated compatibility shim: derive mirror bits from the ledger instead of writing j->seg_reserved. */
+	const Trackdir td = DiagDirToDiagTrackdir(dir);
+	if (reserved) {
+		TryReserveBridgeDeckTrackdir(nullptr, from, td);
+	} else {
+		UnreserveBridgeDeckTrackdir(from, td);
+	}
 }
 
 bool TryReserveBridgeJunctionTrack(TileIndex tile, Track track)
 {
 	auto *j = GetBridgeJunction(tile);
 	if (j == nullptr || !HasTrack(j->tracks, track)) return false;
-	const TrackBits bits = TrackToTrackBits(track);
-	if ((j->reserved & bits) != TRACK_BIT_NONE) return false;
-	const TrackBits next = j->reserved | bits;
-	if (TracksOverlap(next)) return false;
-	j->reserved = next;
-	UpdateBridgeJunctionSegmentReservation(*j);
-	if (_settings_client.gui.show_track_reservation) {
-		if (IsBridgeAbove(tile)) {
-			MarkBridgeDirty(GetNorthernBridgeEnd(tile), GetSouthernBridgeEnd(tile), VMDF_NOT_MAP_MODE);
-		}
-		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
-	}
-	return true;
+	const Trackdir td = TrackToTrackdir(track);
+	if (!IsValidTrackdir(td)) return false;
+	return TryReserveBridgeDeckTrackdir(nullptr, tile, td);
 }
 
 void UnreserveBridgeJunctionTrack(TileIndex tile, Track track)
 {
 	auto *j = GetBridgeJunction(tile);
 	if (j == nullptr) return;
-	j->reserved &= ~TrackToTrackBits(track);
-	UpdateBridgeJunctionSegmentReservation(*j);
-	if (_settings_client.gui.show_track_reservation) {
-		if (IsBridgeAbove(tile)) {
-			MarkBridgeDirty(GetNorthernBridgeEnd(tile), GetSouthernBridgeEnd(tile), VMDF_NOT_MAP_MODE);
-		}
-		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
-	}
+	const Trackdir td = TrackToTrackdir(track);
+	if (IsValidTrackdir(td)) UnreserveBridgeDeckTrackdir(tile, td);
 }
 
 TrackBits GetBridgeJunctionSideTrackBits(const BridgeJunction &j, DiagDirection side)
@@ -136,15 +118,19 @@ bool IsBridgeJunctionConnectionSide(const BridgeJunction &j, DiagDirection side)
 
 TileIndex GetBridgeRailSegmentEnd(TileIndex from, DiagDirection dir)
 {
+	if (!IsValidTile(from) || !IsValidDiagDirection(dir)) return INVALID_TILE;
 	const TileIndexDiff delta = TileOffsByDiagDir(dir);
 	const DiagDirection rev = ReverseDiagDir(dir);
 	TileIndex tile = from;
-	do {
-		tile += delta;
-		if (!IsValidTile(tile)) return INVALID_TILE;
+	for (uint i = 0; i < 512; ++i) {
+		const TileIndex next = TileAddByDiagDir(tile, dir);
+		if (!IsValidTile(next) || next == tile) return INVALID_TILE;
+		tile = next;
 		if (HasBridgeJunction(tile) || HasBridgeSignal(tile)) return tile;
-	} while (!IsBridgeTile(tile) || GetTunnelBridgeDirection(tile) != rev);
-	return tile;
+		if (IsBridgeTile(tile) && GetTunnelBridgeDirection(tile) == rev) return tile;
+		if (!IsBridgeAbove(tile)) return INVALID_TILE;
+	}
+	return INVALID_TILE;
 }
 
 bool HasTrainOnBridgeTile(TileIndex tile, uint8_t height)
@@ -198,6 +184,7 @@ void ClearBridgeJunctionsOnSpan(TileIndex ramp_n, TileIndex ramp_s)
 	const TileIndexDiff delta = TileOffsByDiagDir(dir);
 	for (TileIndex t = ramp_n + delta; t != ramp_s; t += delta) {
 		_bridge_junctions.erase(t);
+		_bridge_deck_rail.erase(t);
 	}
 }
 
@@ -209,7 +196,8 @@ CommandCost EnsureBridgeJunctionsFreeForDemolish(TileIndex ramp_n, TileIndex ram
 	for (TileIndex t = ramp_n + delta; t != ramp_s; t += delta) {
 		const auto *j = GetBridgeJunctionConst(t);
 		if (j == nullptr) continue;
-		if (j->reserved != TRACK_BIT_NONE || j->seg_reserved != 0 || HasTrainOnBridgeTile(t, j->height)) {
+		if (j->reserved != TRACK_BIT_NONE || j->seg_reserved != 0 ||
+				GetBridgeDeckReservedTrackBits(t) != TRACK_BIT_NONE || HasTrainOnBridgeTile(t, j->height)) {
 			return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 		}
 	}
@@ -219,6 +207,15 @@ CommandCost EnsureBridgeJunctionsFreeForDemolish(TileIndex ramp_n, TileIndex ram
 void ClearBridgeJunctions()
 {
 	_bridge_junctions.clear();
+	_bridge_deck_rail.clear();
+	for (const auto &[tile, j] : _bridge_junctions) {
+		(void)j;
+		SyncBridgeDeckNodeMirrors(tile);
+	}
+	for (const auto &[tile, s] : _bridge_signals) {
+		(void)s;
+		SyncBridgeDeckNodeMirrors(tile);
+	}
 }
 
 bool HasAnyBridgeJunctions()
@@ -308,6 +305,11 @@ static bool IsBridgeEndpointReservedToward(TileIndex endpoint, DiagDirection tow
 bool IsBridgeRailMiddleTileReserved(TileIndex tile, TileIndex ramp_n, TileIndex ramp_s)
 {
 	if (!BridgeHasJunctions(ramp_n, ramp_s) && !BridgeHasSignals(ramp_n, ramp_s)) {
+		const DiagDirection dir = GetTunnelBridgeDirection(ramp_n);
+		const TileIndexDiff delta = TileOffsByDiagDir(dir);
+		for (TileIndex t = ramp_n + delta; t != ramp_s && IsValidTile(t); t += delta) {
+			if (GetBridgeDeckReservedTrackBits(t) != TRACK_BIT_NONE) return true;
+		}
 		return HasAcrossBridgeReservation(ramp_n) || HasAcrossBridgeReservation(ramp_s);
 	}
 	const Axis axis = GetBridgeAxis(tile);
@@ -315,6 +317,11 @@ bool IsBridgeRailMiddleTileReserved(TileIndex tile, TileIndex ramp_n, TileIndex 
 	const DiagDirection north_dir = ReverseDiagDir(south_dir);
 	const TileIndex seg_n = GetBridgeRailSegmentEnd(tile, north_dir);
 	const TileIndex seg_s = GetBridgeRailSegmentEnd(tile, south_dir);
+	if (!IsValidTile(seg_n) || !IsValidTile(seg_s)) return false;
+	const TileIndexDiff delta = TileOffsByDiagDir(south_dir);
+	for (TileIndex t = seg_n + delta; t != seg_s && IsValidTile(t); t += delta) {
+		if (GetBridgeDeckReservedTrackBits(t) != TRACK_BIT_NONE) return true;
+	}
 	return IsBridgeEndpointReservedToward(seg_n, south_dir) || IsBridgeEndpointReservedToward(seg_s, north_dir);
 }
 
@@ -403,7 +410,8 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 		BridgeJunction *existing = GetBridgeJunction(tile);
 		if (existing != nullptr) {
 			if ((existing->tracks & track_bit) != TRACK_BIT_NONE) return CommandCost(STR_ERROR_ALREADY_BUILT);
-			if (existing->reserved != TRACK_BIT_NONE || HasTrainOnBridgeTile(tile, height)) {
+			if (existing->reserved != TRACK_BIT_NONE || GetBridgeDeckReservedTrackBits(tile) != TRACK_BIT_NONE ||
+					HasTrainOnBridgeTile(tile, height)) {
 				return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 			}
 		} else {
@@ -427,6 +435,8 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 			} else {
 				existing->tracks |= track_bit;
 			}
+			_bridge_deck_rail[tile].tracks = GetBridgeJunctionTrackBits(tile);
+			SyncBridgeDeckNodeMirrors(tile);
 			YapfNotifyTrackLayoutChange(tile, track);
 			MarkBridgeJunctionAreaDirty(tile, ramp_n, ramp_s, axis);
 		}
@@ -441,7 +451,8 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 	if (track_bit == axial_bits) {
 		return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
 	}
-	if (existing->reserved != TRACK_BIT_NONE || HasTrainOnBridgeTile(tile, height)) {
+	if (existing->reserved != TRACK_BIT_NONE || GetBridgeDeckReservedTrackBits(tile) != TRACK_BIT_NONE ||
+			HasTrainOnBridgeTile(tile, height)) {
 		return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 	}
 
@@ -464,8 +475,16 @@ CommandCost CmdBridgeJunctionTrack(DoCommandFlags flags, TileIndex tile, RailTyp
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (will_merge) {
 			_bridge_junctions.erase(tile);
+			auto it = _bridge_deck_rail.find(tile);
+			if (it != _bridge_deck_rail.end() && it->second.reserved == TRACK_BIT_NONE && it->second.reserved_dirs == 0) {
+				_bridge_deck_rail.erase(it);
+			} else if (it != _bridge_deck_rail.end()) {
+				it->second.tracks = axial_bits;
+			}
 		} else {
 			existing->tracks = future;
+			_bridge_deck_rail[tile].tracks = future;
+			SyncBridgeDeckNodeMirrors(tile);
 		}
 		YapfNotifyTrackLayoutChange(tile, track);
 		MarkBridgeJunctionAreaDirty(tile, ramp_n, ramp_s, axis);

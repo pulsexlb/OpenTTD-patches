@@ -14,6 +14,8 @@
 #include <queue>
 #include "debug.h"
 #include "pbs.h"
+#include "bridge_deck_rail.h"
+#include "bridge_map.h"
 #include "bridge_junction.h"
 #include "bridge_signal.h"
 #include "underground_rail.h"
@@ -43,6 +45,7 @@
  */
 TrackBits GetReservedTrackbits(TileIndex t)
 {
+	if (IsBridgeAbove(t) && !IsBridgeTile(t)) return GetBridgeDeckReservedTrackBits(t);
 	switch (GetTileType(t)) {
 		case TileType::Railway:
 			if (IsRailDepot(t)) return GetDepotReservationTrackBits(t);
@@ -148,6 +151,7 @@ PortalExitReservationAttempt::~PortalExitReservationAttempt()
  */
 bool TryReserveRailTrackdir(const Train *v, TileIndex tile, Trackdir td, bool trigger_stations)
 {
+	if (IsBridgeDeckRailTile(tile)) return TryReserveBridgeDeckTrackdir(v, tile, td);
 	if (IsApproachToReservedUndergroundExit(tile, td)) return false;
 	if (v != nullptr && (IsPlainRailTile(tile) || HasStationTileRail(tile)) && _underground_reservations.Claims().contains(v->Primary()->index) &&
 			HasForeignConsistOnTile(v, tile, TrackdirToTrack(td))) return false;
@@ -189,6 +193,7 @@ bool IsApproachToReservedUndergroundExit(TileIndex tile, Trackdir td)
  */
 bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
 {
+	if (IsBridgeDeckRailTile(tile)) return TryReserveBridgeDeckTrackdir(nullptr, tile, TrackToTrackdir(track));
 	assert_msg_tile((TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0)) & TrackToTrackBits(track)) != 0, tile,
 			"{:X}, {:X}, {:X}", TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0)), track, TrackToTrackBits(track));
 
@@ -270,6 +275,10 @@ bool TryReserveRailTrack(TileIndex tile, Track track, bool trigger_stations)
  */
 void UnreserveRailTrackdir(TileIndex tile, Trackdir td)
 {
+	if (IsBridgeDeckRailTile(tile)) {
+		UnreserveBridgeDeckTrackdir(tile, td);
+		return;
+	}
 	if (HasPbsSignalOnTrackdir(tile, td)) {
 		SetSignalStateByTrackdir(tile, td, SignalState::Red);
 		MarkSingleSignalDirty(tile, td);
@@ -284,6 +293,10 @@ void UnreserveRailTrackdir(TileIndex tile, Trackdir td)
  */
 void UnreserveRailTrack(TileIndex tile, Track t)
 {
+	if (IsBridgeDeckRailTile(tile)) {
+		UnreserveBridgeDeckTrackdir(tile, TrackToTrackdir(t));
+		return;
+	}
 	assert_msg_tile(TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0)) & TrackToTrackBits(t), tile, "track: {:X}", t);
 	PortalExitReservationAttempt::Forget(tile, t);
 
@@ -354,10 +367,14 @@ bool TryClearUnsignalledRailTunnelBridgeReservation(TileIndex tile, const Train 
 			if (!u->vehstatus.Test(VehState::Hidden) && !u->IsVirtualOrCarried() &&
 					(!(u->track & TRACK_BIT_WORMHOLE) || TileVirtXY(u->x_pos, u->y_pos) == tile)) return false;
 		}
-		if (HasBridgeSignal(seg_end)) {
-			SetBridgeSignalSegmentReserved(seg_end, ReverseDiagDir(bridge_dir), false);
-		} else if (HasBridgeJunction(seg_end)) {
-			SetBridgeJunctionSegmentReserved(seg_end, ReverseDiagDir(bridge_dir), false);
+		if (HasBridgeSignal(seg_end) || HasBridgeJunction(seg_end)) {
+			/* Bridge deck nodes are booked trackdir-by-trackdir in the ledger;
+			 * only release the direction belonging to the leaving consist. */
+			const Trackdir td = DiagDirToDiagTrackdir(bridge_dir);
+			const VehicleID owner = GetBridgeDeckReservationOwner(seg_end);
+			if (owner == VehicleID::Invalid() || (leaving != nullptr && owner == leaving->Primary()->index)) {
+				UnreserveBridgeDeckTrackdirIfOwner(seg_end, td, owner);
+			}
 		}
 		if (!HasAcrossTunnelBridgeReservation(tile)) return true;
 		UnreserveAcrossRailTunnelBridge(tile);
@@ -693,10 +710,10 @@ enum class BridgeDeckAnchor : uint8_t {
 };
 
 /**
- * On a rail bridge split by mid-bridge junctions or physical signals, the
- * moving front's tile is the bridge ramp whose reservation may already have
- * been released behind the train. Find the actual deck position or next
- * logical segment end to start following the owned reservation from.
+ * A wormhole consist on a rail bridge is indexed at its ramp; anchor the
+ * reservation walk at the moving front's actual deck tile and direction.
+ * Bridge deck middle tiles are ordinary ledger-backed rail tiles now, so
+ * following proceeds one tile at a time from there.
  */
 static BridgeDeckAnchor AnchorFollowOnBridgeDeck(const Train *v, TileIndex &tile, Trackdir &trackdir)
 {
@@ -705,74 +722,22 @@ static BridgeDeckAnchor AnchorFollowOnBridgeDeck(const Train *v, TileIndex &tile
 	if (moving_front == nullptr || moving_front->tile != tile || moving_front->track != TRACK_BIT_WORMHOLE ||
 			!IsRailBridgeHeadTile(tile)) return BridgeDeckAnchor::None;
 
-	const TileIndex other_end = GetOtherBridgeEnd(tile);
-	const TileIndex north = std::min(tile, other_end);
-	const TileIndex south = std::max(tile, other_end);
-	if (!BridgeHasJunctions(north, south) && !BridgeHasSignals(north, south)) return BridgeDeckAnchor::None;
-
 	const TileIndex cur_tile = TileVirtXY(moving_front->x_pos, moving_front->y_pos);
+	if (!IsBridgeDeckRailTile(cur_tile)) return BridgeDeckAnchor::None;
 	const Axis axis = DiagDirToAxis(GetTunnelBridgeDirection(tile));
 	const DiagDirection axial_dir = DirToDiagDirAlongAxis(moving_front->GetMovingDirection(), axis);
-	if (HasBridgeSignal(cur_tile) && IsValidDiagDirection(axial_dir)) {
-		tile = cur_tile;
-		trackdir = DiagDirToDiagTrackdir(axial_dir);
-		return BridgeDeckAnchor::DeckNode;
-	}
-	if (const auto *j = GetBridgeJunctionConst(cur_tile); j != nullptr) {
-		const TrackBits res = j->reserved;
-		if (res != TRACK_BIT_NONE && HasExactlyOneBit(res)) {
-			const Track tr = FindFirstTrack(res);
-			const Trackdir cand_td = TrackDirectionToTrackdir(tr, moving_front->GetMovingDirection());
-			if (IsValidTrackdir(cand_td)) {
-				tile = cur_tile;
-				trackdir = cand_td;
-				return BridgeDeckAnchor::DeckNode;
-			}
-		}
-	}
-	if (IsValidDiagDirection(axial_dir)) {
-		const TileIndex ahead = GetBridgeRailSegmentEnd(cur_tile, axial_dir);
-		if (HasBridgeSignal(ahead)) {
-			if (IsBridgeSignalSegmentReserved(ahead, ReverseDiagDir(axial_dir))) {
-				tile = ahead;
-				trackdir = DiagDirToDiagTrackdir(axial_dir);
-				return BridgeDeckAnchor::DeckNode;
-			}
-		} else if (HasBridgeJunction(ahead)) {
-			const TrackBits r = GetBridgeJunctionReservedTrackBits(ahead) & DiagdirReachesTracks(axial_dir);
-			if (r != TRACK_BIT_NONE && HasExactlyOneBit(r)) {
-				tile = ahead;
-				trackdir = TrackEnterdirToTrackdir(FindFirstTrack(r), axial_dir);
-				return BridgeDeckAnchor::DeckNode;
-			}
-		} else if (IsRailBridgeHeadTile(ahead) && HasAcrossBridgeReservation(ahead)) {
-			tile = ahead;
-			trackdir = GetTunnelBridgeExitTrackdir(ahead);
-			return BridgeDeckAnchor::BridgeRamp;
-		}
-	}
-	/* No reserved deck anchor exists: report the actual deck position so
-	 * callers never mistake the northern bridge ramp for the reservation end. */
+	if (!IsValidDiagDirection(axial_dir)) return BridgeDeckAnchor::None;
 	tile = cur_tile;
-	trackdir = IsValidDiagDirection(axial_dir) ? DiagDirToDiagTrackdir(axial_dir) : INVALID_TRACKDIR;
-	return BridgeDeckAnchor::UnanchoredDeck;
+	trackdir = DiagDirToDiagTrackdir(axial_dir);
+	return BridgeDeckAnchor::DeckNode;
 }
 
-/** True when a floating bridge deck node holds the directed reservation needed to start a walk there. */
+/** True when a bridge deck middle tile holds the reservation needed to start a walk there. */
 static bool IsBridgeDeckNodeReserved(TileIndex tile, Trackdir trackdir, FollowReservationFlags flags)
 {
-	if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
-		if (TrackdirToTrack(trackdir) != AxisToTrack(s->axis)) return false;
-		if (!(flags & FRF_IGNORE_ONEWAY) && HasBridgeOnewaySignalBlockingTrackdir(tile, trackdir)) return false;
-		/* Arriving at the signal means its approach sub-segment is reserved;
-		 * once past it, the exit sub-segment carries the reservation onwards. */
-		return IsBridgeSignalSegmentReserved(tile, ReverseDiagDir(TrackdirToExitdir(trackdir))) ||
-				IsBridgeSignalSegmentReserved(tile, TrackdirToExitdir(trackdir));
-	}
-	if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
-		return (j->reserved & TrackToTrackBits(TrackdirToTrack(trackdir))) != TRACK_BIT_NONE;
-	}
-	return true;
+	if (!IsBridgeDeckRailTile(tile) || !IsValidTrackdir(trackdir)) return false;
+	if (!(flags & FRF_IGNORE_ONEWAY) && HasBridgeOnewaySignalBlockingTrackdir(tile, trackdir)) return false;
+	return TrackOverlapsTracks(GetBridgeDeckReservedTrackBits(tile), TrackdirToTrack(trackdir));
 }
 
 /**
@@ -802,7 +767,9 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 	int z = 0;
 	auto update_z = [&](TileIndex t, Trackdir td, bool force) {
 		if (force || TrackdirToTrack(td) == TRACK_X || TrackdirToTrack(td) == TRACK_Y) {
-			if (IsBridgeTile(t) && TrackdirToExitdir(td) == GetTunnelBridgeDirection(t)) {
+			if (IsBridgeAbove(t) && !IsBridgeTile(t)) {
+				z = GetBridgePixelHeight(GetNorthernBridgeEnd(t));
+			} else if (IsBridgeTile(t) && TrackdirToExitdir(td) == GetTunnelBridgeDirection(t)) {
 				z = GetBridgePixelHeight(t);
 			} else {
 				int x = (TileX(t) * TILE_SIZE) + 8;
@@ -834,7 +801,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 	}
 
 	auto check_rail_type = [&](TileIndex t, Trackdir td, int offset) {
-		RailType new_rt = GetRailTypeByTrack(t, TrackdirToTrack(td));
+		RailType new_rt = IsBridgeDeckRailTile(t) ? GetRailType(GetNorthernBridgeEnd(t)) : GetRailTypeByTrack(t, TrackdirToTrack(td));
 		if (new_rt != rt) {
 			uint16_t rail_speed = GetTrainSpeedLimitForRailtype(v, new_rt, t, TrackdirToTrack(td));
 			if (rail_speed > 0) lookahead->AddTrackSpeedLimit(rail_speed, offset, 4, z);
@@ -896,8 +863,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		return true;
 	};
 	uint buried_length = 0;
-	bool on_bridge_junction = start_on_bridge_deck;
-	while ((on_bridge_junction || check_tunnel_bridge()) && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length, on_bridge_junction))) {
+	while (check_tunnel_bridge() && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length))) {
 		if (buried_length != 0 && stopped_at_portal != nullptr) {
 			*stopped_at_portal = true;
 			break;
@@ -908,18 +874,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		}
 		buried_length = 0;
 		flags &= ~FRF_TB_EXIT_FREE;
-		TrackdirBits reserved = TRACKDIR_BIT_NONE;
-		if (ft.is_bridge_junction) {
-			if (HasBridgeSignal(ft.new_tile)) {
-				if (IsBridgeSignalSegmentReserved(ft.new_tile, ReverseDiagDir(ft.exitdir))) {
-					reserved = ft.new_td_bits;
-				}
-			} else {
-				reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetBridgeJunctionReservedTrackBits(ft.new_tile));
-			}
-		} else {
-			reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(ft.new_tile));
-		}
+		TrackdirBits reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(ft.new_tile));
 
 		/* No reservation --> path end found */
 		if (reserved == TRACKDIR_BIT_NONE) {
@@ -947,48 +902,12 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 
 		/* One-way signal against us. The reservation can't be ours as it is not
 		 * a safe position from our direction and we can never pass the signal. */
-		if (!ft.is_bridge_junction && !(flags & FRF_IGNORE_ONEWAY) && HasOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir)) break;
+		if (!(flags & FRF_IGNORE_ONEWAY) &&
+				(IsBridgeDeckRailTile(ft.new_tile) ? HasBridgeOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir) :
+				 HasOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir))) break;
 
 		tile = ft.new_tile;
 		trackdir = new_trackdir;
-		on_bridge_junction = ft.is_bridge_junction;
-		if (on_bridge_junction) {
-			if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
-				if (!(flags & FRF_IGNORE_ONEWAY) && HasBridgeOnewaySignalBlockingTrackdir(tile, trackdir)) break;
-				if (lookahead != nullptr) {
-					lookahead->reservation_end_position += ft.tiles_skipped * TILE_SIZE;
-					if (HasBridgeSignalOnTrackdir(tile, trackdir)) {
-						const TileIndex rn = GetNorthernBridgeEnd(tile);
-						uint16_t bridge_speed = GetBridgeSpec(GetBridgeType(rn))->speed;
-						uint16_t signal_speed = GetRailTypeInfo(GetRailType(rn))->max_speed;
-						if (signal_speed == 0 || (bridge_speed != 0 && bridge_speed < signal_speed)) signal_speed = bridge_speed;
-						AddSignalToLookAhead(lookahead, signal_speed, GetSignalLookAheadFlags(s->style), tile, TrackdirToTrack(trackdir), 0, s->height * static_cast<int>(TILE_HEIGHT));
-					}
-					lookahead->reservation_end_position += TILE_SIZE;
-				}
-				/* Stop here if reservation ends at this bridge deck signal (exit sub-segment not reserved). */
-				if (!IsBridgeSignalSegmentReserved(tile, TrackdirToExitdir(trackdir))) {
-					break;
-				}
-				if (lookahead != nullptr) {
-					const DiagDirection exit_dir = TrackdirToExitdir(trackdir);
-					const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, exit_dir);
-					if (IsValidTile(seg_end)) {
-						const int length = GetTunnelBridgeLength(tile, seg_end);
-						BridgePlatformLookAhead platforms(tile, exit_dir, 0, length);
-						platforms.AddBefore(*lookahead, TILE_SIZE * length);
-					}
-				}
-				first_loop = false;
-				continue;
-			}
-			if (lookahead != nullptr) {
-				lookahead->reservation_end_position += ft.tiles_skipped * TILE_SIZE + (IsDiagonalTrackdir(trackdir) ? 16 : 8);
-				check_direction(TrackdirToDirection(trackdir), 0, tile);
-			}
-			first_loop = false;
-			continue;
-		}
 
 		if (lookahead != nullptr) {
 			const RailPlatformPosition end{tile, trackdir};
@@ -1081,22 +1000,34 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 						check_direction(DiagDirToDir(GetTunnelBridgeDirection(tile)), start_offset, tile);
 					}
 				}
-			} else if (on_bridge_junction) {
-				if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
-					const DiagDirection exit_dir = TrackdirToExitdir(trackdir);
-					if (DiagDirToAxis(exit_dir) == j->axis) {
-						const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, exit_dir);
-						if (IsValidTile(seg_end)) {
-							const int start_offset = (IsDiagonalTrackdir(trackdir) ? 16 : 8);
-							const int length = GetTunnelBridgeLength(tile, seg_end);
-							BridgePlatformLookAhead platforms(tile, exit_dir, start_offset, length);
-							platforms.AddBefore(*lookahead, start_offset + TILE_SIZE * length);
-						}
-					}
-				}
 			}
 
-			if (HasSignalOnTrack(tile, TrackdirToTrack(trackdir))) {
+			if (IsBridgeDeckRailTile(tile)) {
+				/* Physical bridge deck PBS signals mirror ground PBS semantics. */
+				if (HasBridgeSignalOnTrackdir(tile, trackdir)) {
+					const TileIndex rn = GetNorthernBridgeEnd(tile);
+					uint16_t bridge_speed = GetBridgeSpec(GetBridgeType(rn))->speed;
+					uint16_t signal_speed = GetRailTypeInfo(rt)->max_speed;
+					if (signal_speed == 0 || (bridge_speed != 0 && bridge_speed < signal_speed)) signal_speed = bridge_speed;
+					const auto *s = GetBridgeSignalConst(tile);
+					AddSignalToLookAhead(lookahead, signal_speed, s != nullptr ? GetSignalLookAheadFlags(s->style) : 0,
+							tile, TrackdirToTrack(trackdir), 0, z);
+					lookahead->SetNextExtendPositionIfUnset();
+				}
+				/* Add one station item on entering a bridge platform strip. */
+				const Station *st = GetBridgePlatform(tile);
+				if (st != nullptr && GetBridgePlatform(TileAddByDiagDir(tile, ReverseDiagDir(TrackdirToExitdir(trackdir)))) != st) {
+					const TileIndexDiff step = TileOffsByDiagDir(TrackdirToExitdir(trackdir));
+					TileIndex first = tile, last = tile;
+					while (IsValidTile(first - step) && GetBridgePlatform(first - step) == st) first -= step;
+					while (IsValidTile(last + step) && GetBridgePlatform(last + step) == st) last += step;
+					const int start = lookahead->RealEndPosition();
+					const int tiles = DistanceManhattan(first, last) + 1;
+					lookahead->items.push_back({start, start + tiles * int(TILE_SIZE),
+							static_cast<int16_t>(GetBridgePixelHeight(GetNorthernBridgeEnd(tile))),
+							st->index.base(), LOOKAHEAD_BRIDGE_PLATFORM, TRLIT_STATION});
+				}
+			} else if (HasSignalOnTrack(tile, TrackdirToTrack(trackdir))) {
 				TraceRestrictProgramActionsUsedFlags au_flags;
 				if (HasSignalOnTrackdir(tile, trackdir)) {
 					/* Passing through a signal from the front side */
@@ -1165,56 +1096,36 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 
 	if (lookahead != nullptr) {
 		lookahead->reservation_end_z = z;
-		lookahead->flags.Set(TrainReservationLookAheadFlag::BridgeDeckEnd, on_bridge_junction);
+		lookahead->flags.Set(TrainReservationLookAheadFlag::BridgeDeckEnd, IsBridgeDeckRailTile(tile));
 	}
 
-	return PBSTileInfo(tile, trackdir, false, on_bridge_junction);
+	return PBSTileInfo(tile, trackdir, false, IsBridgeDeckRailTile(tile));
 }
 
 /**
  * Follow a reservation starting from a specific tile to the end, invoking
  * \a handler for every tile and directed trackdir on the owned chain,
- * including floating bridge deck signals and junctions, before deciding
- * whether the chain continues past that tile.
- *
- * On a bridge deck signal, the approach sub-segment proves arrival at the
- * signal; continuation past it additionally requires one-way compatibility
- * and a reserved exit sub-segment. On a bridge deck junction, the reserved
- * junction track carries the chosen route.
- *
- * @return true if the handler asked to stop the enumeration early.
+ * including bridge deck middle tiles (signals, junctions, plain and platform
+ * tiles) which are booked in the virtual ledger exactly like ground tiles.
  */
 template <typename T>
 static void FollowReservationEnumerate(const Train *train, Owner o, RailTypes rts, TileIndex tile, Trackdir trackdir, FollowReservationFlags flags, T handler)
 {
-	/* Starting at a moving front on a split bridge ramp anchors at its actual
-	 * deck node, matching FollowTrainReservation's surface chain. */
-	const TileIndex orig_tile = tile;
-	const Trackdir orig_trackdir = trackdir;
 	const BridgeDeckAnchor anchor = AnchorFollowOnBridgeDeck(train, tile, trackdir);
-	if (anchor == BridgeDeckAnchor::UnanchoredDeck) {
-		tile = orig_tile;
-		trackdir = orig_trackdir;
-	}
-	const bool anchored_on_deck = anchor == BridgeDeckAnchor::DeckNode;
 	TileIndex start_tile = tile;
 	Trackdir  start_trackdir = trackdir;
 	bool      first_loop = true;
-	bool      on_bridge_junction = anchored_on_deck;
 
 	/* Start track not reserved? This can happen if two trains
 	 * are on the same tile. The reservation on the next tile
 	 * is not ours in this case, so exit. */
-	if (on_bridge_junction) {
+	if (anchor == BridgeDeckAnchor::DeckNode) {
 		if (!IsBridgeDeckNodeReserved(tile, trackdir, flags)) return;
 	} else if (!(flags & FRF_TB_EXIT_FREE) && !HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(trackdir)))) {
 		return;
 	}
 
 	if (handler(start_tile, start_trackdir)) return;
-
-	if (on_bridge_junction && HasBridgeSignal(tile) &&
-			!(flags & FRF_IGNORE_ONEWAY) && !IsBridgeSignalSegmentReserved(tile, TrackdirToExitdir(trackdir))) return;
 
 	/* Do not disallow 90 deg turns as the setting might have changed between reserving and now. */
 	CFollowTrackRail ft(o, rts);
@@ -1248,22 +1159,11 @@ static void FollowReservationEnumerate(const Train *train, Owner o, RailTypes rt
 		return true;
 	};
 	uint buried_length = 0;
-	while ((on_bridge_junction || check_tunnel_bridge()) && ft.FollowReservationStep(tile, trackdir, train, &buried_length, on_bridge_junction)) {
+	while (check_tunnel_bridge() && ft.FollowReservationStep(tile, trackdir, train, &buried_length)) {
 		if (buried_length != 0 && IsForeignReservedPortalApproach(train, ft)) break;
 		buried_length = 0;
 		flags &= ~FRF_TB_EXIT_FREE;
-		TrackdirBits reserved = TRACKDIR_BIT_NONE;
-		if (ft.is_bridge_junction) {
-			if (HasBridgeSignal(ft.new_tile)) {
-				if (IsBridgeSignalSegmentReserved(ft.new_tile, ReverseDiagDir(ft.exitdir))) {
-					reserved = ft.new_td_bits;
-				}
-			} else {
-				reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetBridgeJunctionReservedTrackBits(ft.new_tile));
-			}
-		} else {
-			reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(ft.new_tile));
-		}
+		TrackdirBits reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(ft.new_tile));
 
 		if (ft.is_station) {
 			/* Check skipped station tiles as well, maybe our reservation ends inside the station. */
@@ -1286,22 +1186,13 @@ static void FollowReservationEnumerate(const Train *train, Owner o, RailTypes rt
 
 		/* One-way signal against us. The reservation can't be ours as it is not
 		 * a safe position from our direction and we can never pass the signal. */
-		if (!ft.is_bridge_junction && !(flags & FRF_IGNORE_ONEWAY) && HasOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir)) break;
-		if (ft.is_bridge_junction && HasBridgeSignal(ft.new_tile) && !(flags & FRF_IGNORE_ONEWAY) &&
-				HasBridgeOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir)) break;
+		if (!(flags & FRF_IGNORE_ONEWAY) &&
+				(IsBridgeDeckRailTile(ft.new_tile) ? HasBridgeOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir) :
+				 HasOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir))) break;
 
 		tile = ft.new_tile;
 		trackdir = new_trackdir;
-		on_bridge_junction = ft.is_bridge_junction;
 		if (handler(tile, trackdir)) return;
-		if (on_bridge_junction) {
-			/* Deck signals and junctions are visible to the handler; a signal
-			 * only passes the chain onwards when its exit sub-segment is reserved. */
-			if (HasBridgeSignal(tile) && !(flags & FRF_IGNORE_ONEWAY) &&
-					!IsBridgeSignalSegmentReserved(tile, TrackdirToExitdir(trackdir))) return;
-			first_loop = false;
-			continue;
-		}
 
 		if (first_loop) {
 			/* Update the start tile after we followed the track the first
@@ -1395,13 +1286,9 @@ bool ValidateLookAhead(const Train *v)
 	}
 	if (v->lookahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd) && !IsRailDepotTile(tile)) return false;
 
-	/* Floating bridge deck nodes have no ground rail: validate against the deck
-	 * signal's axis or the junction's laid tracks instead of ground trackdirs. */
-	if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
-		return TrackdirToTrack(trackdir) == AxisToTrack(s->axis);
-	}
-	if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
-		return (j->tracks & TrackToTrackBits(TrackdirToTrack(trackdir))) != TRACK_BIT_NONE;
+	/* Bridge deck middle tiles carry virtual rail in the ledger, not ground _m. */
+	if (IsBridgeDeckRailTile(tile)) {
+		return (GetBridgeDeckTrackBits(tile) & TrackToTrackBits(TrackdirToTrack(trackdir))) != TRACK_BIT_NONE;
 	}
 
 	TrackdirBits trackdirbits = GetTileTrackdirBits(tile, TransportType::Rail, 0);
@@ -1485,23 +1372,6 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 	return ftoti.res;
 }
 
-bool ReservationChainVisitsBridgeJunctionTrack(const Train *v, TileIndex junction_tile, Track track)
-{
-	if (v == nullptr || v->Primary() != v) return false;
-	const Train *front = v->GetMovingFront();
-	if (front == nullptr || !IsValidTile(front->tile) || !IsValidTrackdir(front->GetVehicleTrackdir())) return false;
-	bool found = false;
-	FollowReservationEnumerate(v, v->owner, v->GetIndirectCompatibleRailTypes(), front->tile, front->GetVehicleTrackdir(), FRF_NONE,
-			[&](TileIndex tile, Trackdir td) -> bool {
-				if (tile == junction_tile && TrackdirToTrack(td) == track) {
-					found = true;
-					return true;
-				}
-				return false;
-			});
-	return found;
-}
-
 /** Ordinary track geometry can distinguish disjoint paths on the same tile. */
 static bool OccupiesRequestedTrack(const Train *part, TileIndex tile, Track track)
 {
@@ -1533,10 +1403,10 @@ Train *FindForeignTrainOnReservation(const Train *v)
 	Train *result = nullptr;
 	FollowReservationEnumerate(v, v->owner, v->GetIndirectCompatibleRailTypes(), front->tile, front->GetVehicleTrackdir(), FRF_NONE,
 			[&](TileIndex tile, Trackdir td) -> bool {
-				if (HasBridgeSignal(tile) || HasBridgeJunction(tile)) {
+				if (IsBridgeDeckRailTile(tile)) {
 					/* Wormhole trains are indexed at their ramp, so inspect deck
-					 * occupancy at the floating node's elevation. */
-					const uint8_t height = HasBridgeSignal(tile) ? GetBridgeSignalConst(tile)->height : GetBridgeJunctionConst(tile)->height;
+					 * occupancy at the bridge elevation. */
+					const uint8_t height = GetBridgeHeight(GetNorthernBridgeEnd(tile));
 					const int z = height * static_cast<int>(TILE_HEIGHT);
 					for (Train *u : Train::Iterate()) {
 						if (u->vehstatus.Test(VehState::Hidden) || u->IsVirtualOrCarried() || !(u->track & TRACK_BIT_WORMHOLE)) continue;
@@ -3037,7 +2907,7 @@ bool IsRailDepotImpassableForTrain(const Train *v, TileIndex tile)
 
 bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bool include_line_end, bool forbid_90deg)
 {
-	if (HasBridgeSignalOnTrackdir(tile, trackdir)) return true;
+	if (IsBridgeDeckRailTile(tile) && HasBridgeOnewaySignalBlockingTrackdir(tile, trackdir)) return include_line_end;
 	if (IsRailDepotTile(tile)) return !IsRailDepotImpassableForTrain(v, tile);
 
 	/* A train going to couple may stop on its partner's platform: the tile
@@ -3104,12 +2974,13 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 	if (IsRailDepotImpassableForTrain(v, ft.new_tile)) return include_line_end;
 
 	/* Check for reachable tracks. */
-	if (ft.tiles_skipped == 0 && Rail90DegTurnDisallowedTilesFromTrackdir(ft.old_tile, ft.new_tile, ft.old_td, forbid_90deg)) ft.new_td_bits &= ~TrackdirCrossesTrackdirs(trackdir);
+	if (ft.tiles_skipped == 0 && !IsBridgeDeckRailTile(ft.old_tile) && !IsBridgeDeckRailTile(ft.new_tile) &&
+			Rail90DegTurnDisallowedTilesFromTrackdir(ft.old_tile, ft.new_tile, ft.old_td, forbid_90deg)) ft.new_td_bits &= ~TrackdirCrossesTrackdirs(trackdir);
 	if (ft.new_td_bits == TRACKDIR_BIT_NONE) return include_line_end;
 
 	if (ft.new_td_bits != TRACKDIR_BIT_NONE && KillFirstBit(ft.new_td_bits) == TRACKDIR_BIT_NONE) {
 		Trackdir td = FindFirstTrackdir(ft.new_td_bits);
-		if (ft.is_bridge_junction && HasBridgeSignal(ft.new_tile)) {
+		if (IsBridgeDeckRailTile(ft.new_tile)) {
 			if (HasBridgeSignalOnTrackdir(ft.new_tile, td)) return true;
 			if (HasBridgeOnewaySignalBlockingTrackdir(ft.new_tile, td)) return include_line_end;
 			return false;
@@ -3284,33 +3155,28 @@ static bool WouldFoulPointsAtOccupiedEntrance(const Train *v, TileIndex entrance
  */
 bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bool forbid_90deg, PBSWaitingPositionRestrictedSignalState *restricted_signal_state, bool extend_from_own_track)
 {
-	/* Floating bridge deck nodes hold their own reservations and sub-segment
-	 * flags; the ground tile underneath carries no related state. */
-	if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
-		if (TrackdirToTrack(trackdir) != AxisToTrack(s->axis)) return false;
-		if (HasTrainOnBridgeTile(tile, s->height)) return false;
-		const DiagDirection enter_edge = ReverseDiagDir(TrackdirToExitdir(trackdir));
-		if (!IsValidDiagDirection(enter_edge)) return false;
-		if (IsBridgeSignalSegmentReserved(tile, enter_edge)) {
-			/* A train extending its own booking up to this deck signal already owns
-			 * the approach sub-segment; any other holder blocks the waiting position. */
-			const bool own_approach = extend_from_own_track && v != nullptr && v->lookahead != nullptr &&
-					v->lookahead->flags.Test(TrainReservationLookAheadFlag::BridgeDeckEnd) &&
-					v->lookahead->reservation_end_tile == tile &&
-					v->lookahead->reservation_end_trackdir == trackdir;
-			if (!own_approach) return false;
-		}
-		const TileIndex prev_end = GetBridgeRailSegmentEnd(tile, enter_edge);
-		return IsBridgeRailSegmentFree(prev_end, tile);
-	}
-	if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
+	/* Bridge deck middle tiles are ledger-backed virtual rail tiles: plain,
+	 * junction, signal and platform tiles all obey the same ground-like rules. */
+	if (IsBridgeDeckRailTile(tile)) {
 		const Track track = TrackdirToTrack(trackdir);
-		if (!HasTrack(j->tracks, track) || HasTrainOnBridgeTile(tile, j->height)) return false;
-		if (TrackOverlapsTracks(j->reserved, track)) return false;
-		const DiagDirection enter_edge = ReverseDiagDir(TrackdirToExitdir(trackdir));
-		if (!IsValidDiagDirection(enter_edge)) return false;
-		if (DiagDirToAxis(enter_edge) == j->axis &&
-				!IsBridgeRailSegmentFree(GetBridgeRailSegmentEnd(tile, enter_edge), tile)) return false;
+		if ((GetBridgeDeckTrackBits(tile) & TrackToTrackBits(track)) == TRACK_BIT_NONE) return false;
+		if (HasBridgeOnewaySignalBlockingTrackdir(tile, trackdir)) return false;
+		if (HasTrainOnBridgeTile(tile, GetBridgeHeight(GetNorthernBridgeEnd(tile)))) return false;
+		TrackBits reserved = GetBridgeDeckReservedTrackBits(tile);
+		if (extend_from_own_track) {
+			if (HasForeignConsistOnTile(v, tile, track)) return false;
+			if (v != nullptr && GetBridgeDeckReservationOwner(tile) == v->Primary()->index &&
+					HasBit(GetBridgeDeckReservedDirs(tile), to_underlying(TrackdirToExitdir(trackdir)))) {
+				reserved &= ~TrackToTrackBits(track);
+			}
+		}
+		if (TrackOverlapsTracks(reserved, track)) return false;
+		CFollowTrackRail ft(v);
+		if (FollowWaitingPosition(ft, tile, trackdir) && ft.new_td_bits != TRACKDIR_BIT_NONE) {
+			if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits))) {
+				if (!(v != nullptr && v->current_order.IsType(OT_GOTO_COUPLE))) return false;
+			}
+		}
 		return true;
 	}
 
@@ -3406,7 +3272,8 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 	}
 
 	/* Check for reachable tracks. */
-	if (Rail90DegTurnDisallowedTilesFromTrackdir(ft.old_tile, ft.new_tile, ft.old_td, forbid_90deg)) ft.new_td_bits &= ~TrackdirCrossesTrackdirs(trackdir);
+	if (!IsBridgeDeckRailTile(ft.old_tile) && !IsBridgeDeckRailTile(ft.new_tile) &&
+			Rail90DegTurnDisallowedTilesFromTrackdir(ft.old_tile, ft.new_tile, ft.old_td, forbid_90deg)) ft.new_td_bits &= ~TrackdirCrossesTrackdirs(trackdir);
 
 	if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits))) {
 		/* A tile of the claimed couple partner's platform is the contact point:

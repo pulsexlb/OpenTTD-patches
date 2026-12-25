@@ -12,6 +12,7 @@
 #include "../newgrf_newsignals.h"
 #include <set>
 #include "../tunnel_base.h"
+#include "../bridge_deck_rail.h"
 #include "../bridge_junction.h"
 #include "../bridge_signal.h"
 #include "../bridge_map.h"
@@ -587,6 +588,9 @@ static void Load_BRJN()
 	while (SlIterateArray() != -1) {
 		BridgeJunction j{};
 		SlObjectLoadFiltered(&j, table);
+		/* Reservation mirrors are derived from the BDRL ledger chunk; ignore legacy persisted bits. */
+		j.reserved = TRACK_BIT_NONE;
+		j.seg_reserved = 0;
 		if (const char *err = InsertLoadedBridgeJunction(j); err != nullptr) {
 			SlErrorCorrupt(err);
 		}
@@ -627,6 +631,9 @@ static void Load_BRSG()
 	while (SlIterateArray() != -1) {
 		BridgeSignal s{};
 		SlObjectLoadFiltered(&s, table);
+		/* Signal lamps and reservation mirrors are derived from the BDRL ledger chunk. */
+		s.states = 0;
+		s.seg_reserved = 0;
 		if (const char *err = InsertLoadedBridgeSignal(s); err != nullptr) {
 			SlErrorCorrupt(err);
 		}
@@ -636,6 +643,62 @@ static void Load_BRSG()
 static ChunkSaveLoadSpecialOpResult Special_BRSG(uint32_t, ChunkSaveLoadSpecialOp op)
 {
 	if (op == CSLSO_SHOULD_SAVE_CHUNK && _bridge_signals.empty()) return CSLSOR_DONT_SAVE_CHUNK;
+	return CSLSOR_NONE;
+}
+
+struct SavedBridgeDeckRail {
+	TileIndex tile = INVALID_TILE;
+	TrackBits tracks = TRACK_BIT_NONE;
+	TrackBits reserved = TRACK_BIT_NONE;
+	uint8_t reserved_dirs = 0;
+	VehicleID owner = VehicleID::Invalid();
+};
+
+static const NamedSaveLoad _bridge_deck_rail_desc[] = {
+	NSL("tile",          SLE_VAR(SavedBridgeDeckRail, tile,          SLE_UINT32)),
+	NSL("tracks",        SLE_VAR(SavedBridgeDeckRail, tracks,        SLE_UINT8)),
+	NSL("reserved",      SLE_VAR(SavedBridgeDeckRail, reserved,      SLE_UINT8)),
+	NSL("reserved_dirs", SLE_VAR(SavedBridgeDeckRail, reserved_dirs, SLE_UINT8)),
+	NSL("owner",         SLE_VAR(SavedBridgeDeckRail, owner,         SLE_UINT32)),
+};
+
+static void Save_BDRL()
+{
+	auto table = SlTableHeader(_bridge_deck_rail_desc);
+	int index = 0;
+	for (const auto &[tile, rail] : _bridge_deck_rail) {
+		SavedBridgeDeckRail rec{tile, rail.tracks, rail.reserved, rail.reserved_dirs, rail.owner};
+		SlSetArrayIndex(index++);
+		SlObjectSaveFiltered(&rec, table);
+	}
+}
+
+static void Load_BDRL()
+{
+	auto table = SlTableHeaderOrRiff(_bridge_deck_rail_desc);
+	_bridge_deck_rail.clear();
+	while (SlIterateArray() != -1) {
+		SavedBridgeDeckRail rec{};
+		SlObjectLoadFiltered(&rec, table);
+		if (!IsBridgeDeckRailTile(rec.tile) || (rec.reserved & ~rec.tracks) != 0 || TracksOverlap(rec.reserved)) {
+			SlErrorCorrupt("Invalid bridge deck rail reservation record");
+		}
+		const TileIndex tile = rec.tile;
+		_bridge_deck_rail.emplace(tile, BridgeDeckRail{rec.tracks, rec.reserved, rec.reserved_dirs, rec.owner});
+		SyncBridgeDeckNodeMirrors(tile);
+	}
+	/* Old saves without BDRL carry no deck reservations; ensure all mirrors start clean. */
+	for (const auto &[tile, j] : _bridge_junctions) {
+		if (!_bridge_deck_rail.contains(tile)) SyncBridgeDeckNodeMirrors(tile);
+	}
+	for (const auto &[tile, s] : _bridge_signals) {
+		if (!_bridge_deck_rail.contains(tile)) SyncBridgeDeckNodeMirrors(tile);
+	}
+}
+
+static ChunkSaveLoadSpecialOpResult Special_BDRL(uint32_t, ChunkSaveLoadSpecialOp op)
+{
+	if (op == CSLSO_SHOULD_SAVE_CHUNK && _bridge_deck_rail.empty()) return CSLSOR_DONT_SAVE_CHUNK;
 	return CSLSOR_NONE;
 }
 
@@ -651,6 +714,7 @@ extern const ChunkHandler tunnel_chunk_handlers[] = {
 	{ 'BRPT', Save_BRPT, Load_BRPT, nullptr, nullptr, ChunkType::Table },
 	{ 'BRJN', Save_BRJN, Load_BRJN, nullptr, nullptr, ChunkType::Table, Special_BRJN },
 	{ 'BRSG', Save_BRSG, Load_BRSG, nullptr, nullptr, ChunkType::Table, Special_BRSG },
+	{ 'BDRL', Save_BDRL, Load_BDRL, nullptr, nullptr, ChunkType::Table, Special_BDRL },
 };
 
 extern const ChunkHandlerTable _tunnel_chunk_handlers(tunnel_chunk_handlers);

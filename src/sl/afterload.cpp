@@ -8,6 +8,7 @@
 /** @file afterload.cpp Code updating data after game load. */
 
 #include "../stdafx.h"
+#include "../bridge_deck_rail.h"
 #include "../pbs_air.h"
 #include "../cargopacket.h"
 #include "../order_base.h"
@@ -5145,6 +5146,7 @@ bool AfterLoadGame()
 		if (SlXvIsFeatureMissing(XSLFI_UNDERGROUND_RAIL, 15)) RestoreLegacyPortalExitRecords();
 		ReconcileLoadedPortalExitReservations();
 	}
+	ReconcileLoadedBridgeDeckReservations();
 	/* Existing native tunnels stay native. Loading a save does not authorize migration. */
 
 	/* This needs to be done after conversion. */

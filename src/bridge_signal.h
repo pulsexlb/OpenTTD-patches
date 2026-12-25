@@ -66,11 +66,13 @@ SignalState GetBridgeSignalStateByTrackdir(TileIndex tile, Trackdir td);
 /** Set current signal state (Red/Green) on a bridge deck signal facing `td`. */
 void SetBridgeSignalStateByTrackdir(TileIndex tile, Trackdir td, SignalState state);
 
-/** Check or set the logical sub-segment reservation flag leaving a bridge signal along `dir`. */
+/** Check or set the logical sub-segment reservation flag leaving a bridge signal along `dir`.
+ * Setter is a deprecated compatibility shim backed by the bridge deck reservation ledger. */
 bool IsBridgeSignalSegmentReserved(TileIndex from, DiagDirection dir);
 void SetBridgeSignalSegmentReserved(TileIndex from, DiagDirection dir, bool reserved);
 
-/** Reserve/unreserve the approach or exit side of a physical bridge deck PBS signal. */
+/** Reserve/unreserve the approach or exit side of a physical bridge deck PBS signal.
+ * Ground-aligned: the signal tile itself is one track; approach has no separate reservation. */
 bool TryReserveBridgeSignalApproach(TileIndex tile, Trackdir td);
 void UnreserveBridgeSignalApproach(TileIndex tile, Trackdir td);
 bool TryReserveBridgeSignalExit(TileIndex tile, Trackdir td);

@@ -21,6 +21,8 @@
 #include "../../debug.h"
 #include "../../underground_reservation.h"
 #include "../../underground_detector.h"
+#include "../../bridge_deck_rail.h"
+#include "../../bridge_map.h"
 #include "../../scope.h"
 #include "../../misc/dbg_helpers.h"
 
@@ -28,7 +30,6 @@
 
 /* Station platform reservation repair, defined in train_cmd.cpp. */
 bool TryClearOrphanedStationPlatform(TileIndex tile);
-bool TryClearOrphanedBridgeJunctionReservation(TileIndex tile, Track track);
 
 #if defined(UNIX) && defined(__GLIBC__)
 #include <unistd.h>
@@ -102,19 +103,9 @@ private:
 	TileIndex res_fail_tile;   ///< The tile where the reservation failed
 	Trackdir res_fail_td;      ///< The trackdir where the reservation failed
 	TileIndex origin_tile;     ///< Tile our reservation will originate from
-	bool res_on_bridge_junction = false; ///< Current reservation node is a floating bridge junction.
-	bool res_allow_deck_signal_target = true; ///< Whether a bridge signal on this node may be the safe target.
 
 	bool FindSafePositionProc(TileIndex tile, Trackdir td)
 	{
-		if (this->res_on_bridge_junction) {
-			if (HasBridgeSignalOnTrackdir(tile, td) && this->res_allow_deck_signal_target) {
-				this->res_dest_tile = tile;
-				this->res_dest_td = td;
-				return false;
-			}
-			return true;
-		}
 		if (IsSafeWaitingPosition(Yapf().GetVehicle(), tile, td, true, !TrackFollower::Allow90degTurns())) {
 			this->res_dest_tile = tile;
 			this->res_dest_td = td;
@@ -279,52 +270,29 @@ private:
 	bool ReserveSingleTrack(TileIndex tile, Trackdir td)
 	{
 		const Train *v = Yapf().GetVehicle();
-		if (this->res_on_bridge_junction) {
-			if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
-				const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(td));
-				const TileIndex prev_end = GetBridgeRailSegmentEnd(tile, enter_edge);
-				if (HasTrainOnBridgeTile(tile, s->height) || !IsBridgeRailSegmentFree(prev_end, tile) ||
-						!TryReserveBridgeSignalApproach(tile, td)) {
-					this->res_fail_tile = tile;
-					this->res_fail_td = td;
-					return false;
-				}
-				if (tile == this->res_dest_tile && td == this->res_dest_td) {
-					return false;
-				}
-				if (!TryReserveBridgeSignalExit(tile, td)) {
-					UnreserveBridgeSignalApproach(tile, td);
-					this->res_fail_tile = tile;
-					this->res_fail_td = td;
-					return false;
-				}
-				return true;
-			}
-			if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
-				const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(td));
-				bool track_reserved = TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td));
-				if (!track_reserved && !HasTrainOnBridgeTile(tile, j->height) &&
-						(DiagDirToAxis(enter_edge) != j->axis || IsBridgeRailSegmentFree(GetBridgeRailSegmentEnd(tile, enter_edge), tile))) {
-					static uint32_t last_orphan_scan = 0;
-					const uint32_t now = (uint32_t)_tick_counter;
-					if (now - last_orphan_scan >= 150) {
-						last_orphan_scan = now;
-						TryClearOrphanedBridgeJunctionReservation(tile, TrackdirToTrack(td));
-						track_reserved = TryReserveBridgeJunctionTrack(tile, TrackdirToTrack(td));
+		if (IsBridgeDeckRailTile(tile)) {
+			/* Bridge deck middle tiles (plain, signal, junction, platform) are
+			 * booked trackdir-by-trackdir in the virtual ledger, matching ground. */
+			const Station *st = GetBridgePlatform(tile);
+			if (st != nullptr) {
+				const TileIndexDiff step = TileOffsByDiagDir(TrackdirToExitdir(td));
+				TileIndex first = tile, last = tile;
+				while (IsValidTile(first - step) && GetBridgePlatform(first - step) == st) first -= step;
+				while (IsValidTile(last + step) && GetBridgePlatform(last + step) == st) last += step;
+				for (TileIndex t = first; ; t += step) {
+					if (!TryReserveBridgeDeckTrackdir(v, t, td)) {
+						this->res_fail_tile = t;
+						this->res_fail_td = td;
+						return false;
 					}
+					if (t == last) break;
 				}
-				if (HasTrainOnBridgeTile(tile, j->height) ||
-						(DiagDirToAxis(enter_edge) == j->axis && !IsBridgeRailSegmentFree(GetBridgeRailSegmentEnd(tile, enter_edge), tile)) ||
-						!track_reserved) {
-					this->res_fail_tile = tile;
-					this->res_fail_td = td;
-					return false;
-				}
-				return tile != this->res_dest_tile || td != this->res_dest_td;
+			} else if (!TryReserveBridgeDeckTrackdir(v, tile, td)) {
+				this->res_fail_tile = tile;
+				this->res_fail_td = td;
+				return false;
 			}
-			this->res_fail_tile = tile;
-			this->res_fail_td = td;
-			return false;
+			return tile != this->res_dest_tile || td != this->res_dest_td;
 		}
 		if (IsRailBridgeHeadTile(tile) && TrackdirExitsTunnelBridge(tile, td)) {
 			const TileIndex prev_end = GetBridgeRailSegmentEnd(tile, GetTunnelBridgeDirection(tile));
@@ -371,18 +339,20 @@ private:
 	 */
 	bool UnreserveSingleTrack(TileIndex tile, Trackdir td)
 	{
-		if (this->res_on_bridge_junction) {
-			if (HasBridgeSignal(tile)) {
-				if (tile != this->res_fail_tile || td != this->res_fail_td) {
-					UnreserveBridgeSignalApproach(tile, td);
-					if (tile != this->res_dest_tile || td != this->res_dest_td) {
-						UnreserveBridgeSignalExit(tile, td);
-					}
+		if (IsBridgeDeckRailTile(tile)) {
+			const Station *st = GetBridgePlatform(tile);
+			if (st != nullptr) {
+				const TileIndexDiff step = TileOffsByDiagDir(TrackdirToExitdir(td));
+				TileIndex first = tile, last = tile;
+				while (IsValidTile(first - step) && GetBridgePlatform(first - step) == st) first -= step;
+				while (IsValidTile(last + step) && GetBridgePlatform(last + step) == st) last += step;
+				for (TileIndex t = last; ; t -= step) {
+					if (t == this->res_fail_tile && td == this->res_fail_td) return false;
+					UnreserveBridgeDeckTrackdir(t, td);
+					if (t == first) break;
 				}
-				return (tile != this->res_dest_tile || td != this->res_dest_td) && (tile != this->res_fail_tile || td != this->res_fail_td);
-			}
-			if (tile != this->res_fail_tile || td != this->res_fail_td) {
-				UnreserveBridgeJunctionTrack(tile, TrackdirToTrack(td));
+			} else if (tile != this->res_fail_tile || td != this->res_fail_td) {
+				UnreserveBridgeDeckTrackdir(tile, td);
 			}
 			return (tile != this->res_dest_tile || td != this->res_dest_td) && (tile != this->res_fail_tile || td != this->res_fail_td);
 		}
@@ -423,16 +393,6 @@ public:
 	{
 		dbg_assert(node->parent != nullptr);
 
-		/* When a reservation is extended from a tile before a bridge signal,
-		 * the signal node itself only represents the approach sub-segment
-		 * (stopping before the signal). That is already covered by the
-		 * origin's safe position, so continue to the next safe position and
-		 * let the extension reserve through the signal. When the origin is
-		 * itself a bridge signal, targeting the following signal's approach
-		 * is the useful next waiting position. */
-		const bool first_node = node->parent->parent == nullptr;
-		this->res_allow_deck_signal_target = !(first_node && !HasBridgeSignal(node->parent->GetLastTile()));
-		this->res_on_bridge_junction = node->flags_u.flags_s.on_bridge_junction;
 		if (!node->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::FindSafePositionProc)) {
 			this->res_dest_node = node;
 			return true;
@@ -454,7 +414,6 @@ public:
 	{
 		this->res_fail_tile = INVALID_TILE;
 		for (Node *un = this->res_dest_node; un->parent != nullptr; un = un->parent) {
-			this->res_on_bridge_junction = un->flags_u.flags_s.on_bridge_junction;
 			un->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::UnreserveSingleTrack);
 		}
 	}
@@ -606,13 +565,7 @@ public:
 		restricted_signal_state.defer_test_if_slot_conditional = true;
 		const TileIndex wait_tile = outlet_stop != INVALID_TILE ? outlet_stop : this->res_dest_tile;
 		const Trackdir wait_td = outlet_stop != INVALID_TILE ? outlet_td : this->res_dest_td;
-		const bool wait_on_bridge_deck = (outlet_stop == INVALID_TILE && this->res_dest_node->flags_u.flags_s.on_bridge_junction);
-		if (!unsafe_pos && wait_on_bridge_deck) {
-			const auto *s = GetBridgeSignalConst(wait_tile);
-			if (s == nullptr || !HasBridgeSignalOnTrackdir(wait_tile, wait_td)) return false;
-			const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(wait_td));
-			if (IsBridgeSignalSegmentReserved(wait_tile, enter_edge) || HasTrainOnBridgeTile(wait_tile, s->height)) return false;
-		} else if (!unsafe_pos && !IsWaitingPositionFree(train, wait_tile, wait_td, false, &restricted_signal_state, extend_from_own_track)) {
+		if (!unsafe_pos && !IsWaitingPositionFree(train, wait_tile, wait_td, false, &restricted_signal_state, extend_from_own_track)) {
 			/* The tile in front of the waiting position is reserved. If that is a
 			 * station platform whose reservation no train can reach any more - the
 			 * train holding it left without passing the platform end - release it
@@ -640,10 +593,9 @@ public:
 
 		for (Node *node = this->res_dest_node; node->parent != nullptr; node = node->parent) {
 			const size_t intermediary_restricted_signals_current_size = intermediary_restricted_signals.size();
-			this->res_on_bridge_junction = node->flags_u.flags_s.on_bridge_junction;
 			node->template IterateTiles<CYapfReserveTrack>(Yapf().GetVehicle(), Yapf(), [&](TileIndex tile, Trackdir td) -> bool {
 				/* Cheapest tests first */
-				if (!this->res_on_bridge_junction && HasSignals(tile) && IsRestrictedSignal(tile) && HasSignalOnTrack(tile, TrackdirToTrack(td))) {
+				if (HasSignals(tile) && IsRestrictedSignal(tile) && HasSignalOnTrack(tile, TrackdirToTrack(td))) {
 					const bool front_side = HasSignalOnTrackdir(tile, td);
 
 					TraceRestrictProgramActionsUsedFlags au_flags = TRPAUF_SLOT_ACQUIRE;
@@ -671,7 +623,6 @@ public:
 				do {
 					/* If this is the node that failed, stop at the failed tile. */
 					this->res_fail_tile = fail_node == node ? stop_tile : INVALID_TILE;
-					this->res_on_bridge_junction = fail_node->flags_u.flags_s.on_bridge_junction;
 					fail_node->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::UnreserveSingleTrack);
 				} while (fail_node != node && (fail_node = fail_node->parent) != nullptr);
 
@@ -682,7 +633,6 @@ public:
 
 		auto undo_reservation = [&]() {
 			for (Node *node = this->res_dest_node; node->parent != nullptr; node = node->parent) {
-				this->res_on_bridge_junction = node->flags_u.flags_s.on_bridge_junction;
 				node->IterateTiles(Yapf().GetVehicle(), Yapf(), *this, &CYapfReserveTrack<Types>::UnreserveSingleTrack);
 			}
 			if (temporary_slot_state.IsActive()) temporary_slot_state.PopFromChangeStackRevertTemporaryChanges(Yapf().GetVehicle()->index);
@@ -1409,16 +1359,9 @@ public:
 
 		if (prev == nullptr) return false;
 
-		if (IsBridgeSignalSegmentReserved(sig_tile, TrackdirToExitdir(td))) return false;
-
 		PBSTileInfo target;
 		if (!this->TryReservePath(&target, sig_tile, false, true)) return false;
 
-		if (!TryReserveBridgeSignalExit(sig_tile, td)) {
-			/* Signal exit became reserved concurrently; rollback the newly reserved path. */
-			this->UndoReservedPath();
-			return false;
-		}
 		return true;
 	}
 

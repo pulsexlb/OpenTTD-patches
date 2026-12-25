@@ -99,6 +99,8 @@ add_files(
     bootstrap_gui.cpp
     bridge.h
     bridge_gui.cpp
+    bridge_deck_rail.cpp
+    bridge_deck_rail.h
     bridge_junction.cpp
     bridge_junction.h
     bridge_signal.cpp

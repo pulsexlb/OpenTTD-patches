@@ -348,6 +348,10 @@ public:
 		const TileIndex to = n.GetTile();
 		const Trackdir from_td = n.parent->GetLastTrackdir();
 		if (!IsValidTile(from) || !IsValidTile(to) || from == to || !IsValidTrackdir(from_td)) return false;
+		if (IsBridgeAbove(to) && !IsBridgeTile(to)) {
+			if (station_bridge && GetBridgePlatform(to) == st) return true;
+			if (waypoint_bridge && GetBridgeWaypoint(to) == wp) return true;
+		}
 		const DiagDirection dir = TrackdirToExitdir(from_td);
 		if (!IsValidDiagDirection(dir)) return false;
 
@@ -390,6 +394,18 @@ public:
 		if (!this->HasDestination()) return false;
 		if (this->dest_depot_id != DepotID::Invalid()) return false;
 		if (this->dest_station_id != StationID::Invalid()) {
+			if (IsBridgeAbove(tile) && !IsBridgeTile(tile) && !this->couple_station_dest) {
+				const Station *st = Station::GetIfValid(this->dest_station_id);
+				if (st != nullptr && st->platform_bridge != INVALID_TILE && GetBridgePlatform(tile) == st) {
+					const DiagDirection bridge_dir = GetTunnelBridgeDirection(st->platform_bridge);
+					return TrackdirToExitdir(td) == bridge_dir || TrackdirToExitdir(td) == ReverseDiagDir(bridge_dir);
+				}
+				const Waypoint *wp = Waypoint::GetIfValid(this->dest_station_id);
+				if (wp != nullptr && wp->bridge_ramp != INVALID_TILE && GetBridgeWaypoint(tile) == wp) {
+					const DiagDirection bridge_dir = GetTunnelBridgeDirection(wp->bridge_ramp);
+					return TrackdirToExitdir(td) == bridge_dir || TrackdirToExitdir(td) == ReverseDiagDir(bridge_dir);
+				}
+			}
 			if (IsTileType(tile, TileType::TunnelBridge) && !this->couple_station_dest) {
 				const auto *wp = Waypoint::GetIfValid(this->dest_station_id);
 				if (wp != nullptr && wp->IsInUse() && wp->bridge_ramp != INVALID_TILE && IsRailBridgeHeadTile(tile) &&

@@ -199,7 +199,6 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res = null
 
 /** Find a foreign consist standing on the train's reserved path. */
 Train *FindForeignTrainOnReservation(const Train *v);
-bool ReservationChainVisitsBridgeJunctionTrack(const Train *v, TileIndex junction_tile, Track track);
 void ApplyAvailableFreeTunnelBridgeTiles(TrainReservationLookAhead *lookahead, int free_tiles, TileIndex tile, TileIndex end);
 int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_position);
 int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);

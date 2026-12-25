@@ -27,16 +27,17 @@
  */
 static TileIndex GetBridgeEnd(TileIndex tile, DiagDirection dir)
 {
-	TileIndexDiff delta = TileOffsByDiagDir(dir);
-
-	dir = ReverseDiagDir(dir);
-	do {
-		tile += delta;
-	} while (!IsBridgeTile(tile) || GetTunnelBridgeDirection(tile) != dir);
-
-	return tile;
+	const TileIndex start = tile;
+	const TileIndexDiff delta = TileOffsByDiagDir(dir);
+	const DiagDirection ramp_dir = ReverseDiagDir(dir);
+	for (uint i = 0; i < 4096; ++i) {
+		const TileIndex next = tile + delta;
+		if (!IsValidTile(next) || next == tile) break;
+		tile = next;
+		if (IsBridgeTile(tile) && GetTunnelBridgeDirection(tile) == ramp_dir) return tile;
+	}
+	return start;
 }
-
 
 /**
  * Finds the northern end of a bridge starting at a middle tile

@@ -22,6 +22,7 @@
  */
 inline bool IsBridge(TileIndex t)
 {
+	if (!IsValidTile(t)) return false;
 	assert_tile(IsTileType(t, TileType::TunnelBridge), t);
 	return HasBit(_m[t].m5, 7);
 }
@@ -33,7 +34,7 @@ inline bool IsBridge(TileIndex t)
  */
 inline bool IsBridgeTile(TileIndex t)
 {
-	return IsTileType(t, TileType::TunnelBridge) && IsBridge(t);
+	return IsValidTile(t) && IsTileType(t, TileType::TunnelBridge) && IsBridge(t);
 }
 
 /**
@@ -43,7 +44,7 @@ inline bool IsBridgeTile(TileIndex t)
  */
 inline bool IsBridgeAbove(TileIndex t)
 {
-	return GB(_m[t].type, 2, 2) != 0;
+	return IsValidTile(t) && GB(_m[t].type, 2, 2) != 0;
 }
 
 /**

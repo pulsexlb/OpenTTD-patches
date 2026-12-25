@@ -55,6 +55,7 @@ TrackBits GetBridgeJunctionTrackBits(TileIndex tile);
 TrackBits GetBridgeJunctionReservedTrackBits(TileIndex tile);
 uint8_t GetBridgeJunctionHeight(TileIndex tile);
 bool IsBridgeJunctionSegmentReserved(TileIndex from, DiagDirection dir);
+/** Deprecated compatibility shim backed by the bridge deck reservation ledger. */
 void SetBridgeJunctionSegmentReserved(TileIndex from, DiagDirection dir, bool reserved);
 bool TryReserveBridgeJunctionTrack(TileIndex tile, Track track);
 void UnreserveBridgeJunctionTrack(TileIndex tile, Track track);
