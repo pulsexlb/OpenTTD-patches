@@ -6140,10 +6140,10 @@ void Train::PlayLeaveStationSound(bool force) const
  * the signal tile. This mirrors the normal PBS look-ahead extension and keeps
  * realistic-braking lookahead aware of the reserved path beyond the signal.
  */
-static bool TryExtendBridgeSignalReservation(Train *consist)
+static bool TryExtendBridgeSignalReservation(Train *consist, bool stuck_retry = false)
 {
 	if (_bridge_signals.empty()) return false;
-	if (_settings_game.pf.path_backoff_interval == 255) return false;
+	if (!stuck_retry && _settings_game.pf.path_backoff_interval == 255) return false;
 	/* Loading and waiting orders, or a train still resolving its departure
 	 * direction, have no settled forward destination to reserve towards. */
 	if (consist->current_order.IsAnyLoadingType() || consist->current_order.IsType(OT_WAITING) ||
@@ -6176,6 +6176,33 @@ static bool TryExtendBridgeSignalReservation(Train *consist)
 	const TrackdirBits bits = ft.new_td_bits & DiagdirReachesTrackdirs(ft.exitdir);
 	if (bits == TRACKDIR_BIT_NONE || KillFirstBit(bits) != TRACKDIR_BIT_NONE) return false;
 	return try_signal(ft.new_tile, FindFirstTrackdir(bits));
+}
+
+/**
+ * Retry the reservation of the branch a stopped train selected on a bridge
+ * deck junction. Junction waits are treated as stuck like blocked PBS trains,
+ * and their retry has to reserve on the deck because the surface follower
+ * cannot extend a reservation anchored at a floating junction.
+ */
+static bool TryRetryBridgeJunctionReservation(Train *consist, TileIndex tile)
+{
+	const BridgeJunction *j = GetBridgeJunctionConst(tile);
+	if (j == nullptr) return false;
+	const Train *front = consist->GetMovingFront();
+	if (front->track != TRACK_BIT_WORMHOLE || IsTrainOnBuriedRail(front)) return false;
+	if (TileVirtXY(front->x_pos, front->y_pos) != tile) return false;
+
+	const DiagDirection enterdir = DirToDiagDir(front->GetMovingDirection());
+	if (!IsValidDiagDirection(enterdir)) return false;
+	Trackdir td = ChooseBridgeJunctionTrackdir(consist, tile, enterdir);
+	if (td == INVALID_TRACKDIR) {
+		const DiagDirection axial = DirToDiagDirAlongAxis(front->GetMovingDirection(), j->axis);
+		if (!IsValidDiagDirection(axial)) return false;
+		td = DiagDirToDiagTrackdir(axial);
+	}
+	const Track tr = TrackdirToTrack(td);
+	if (HasBit(j->reserved, tr)) return true;
+	return TryReserveBridgeJunctionTrack(tile, tr);
 }
 
 static void CheckNextTrainTile(Train *moving_front)
@@ -9040,7 +9067,8 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 			return TPRRF_NONE;
 		}
 	}
-	if (origin.okay && (moving_front->tile != origin.tile || first_tile_okay)) {
+	const bool on_waiting_bridge_deck_node = origin.on_bridge_deck && (HasBridgeSignal(origin.tile) || HasBridgeJunction(origin.tile));
+	if (origin.okay && (moving_front->tile != origin.tile || first_tile_okay) && !on_waiting_bridge_deck_node) {
 		/* The chain ahead may carry a foreign consist: a decouple or
 		 * turnaround can leave a part facing its former partner's still-live
 		 * reservation, and adopting that chain departs without the part ever
@@ -9063,10 +9091,27 @@ TryPathReserveResultFlags TryPathReserveWithResultFlags(Train *consist, bool mar
 		return TPRRF_RESERVATION_OK;
 	}
 
-	/* Floating bridge deck origins cannot be extended with surface TileAddByDiagDir/ChooseTrainTrack:
-	 * bridge deck PBS signals reserve via TryReserveBridgeSignalProceed when approached. */
+	/* Floating bridge deck origins cannot be extended with surface TileAddByDiagDir/ChooseTrainTrack.
+	 * A train waiting at a bridge deck signal or junction retries its deck reservation here so the
+	 * ordinary stuck retry can clear the Stuck flag once the way ahead becomes free. */
 	if (origin.on_bridge_deck) {
-		return TPRRF_NONE;
+		bool reserved = false;
+		if (HasBridgeSignal(origin.tile)) {
+			reserved = TryExtendBridgeSignalReservation(consist, true);
+		} else if (HasBridgeJunction(origin.tile)) {
+			reserved = TryRetryBridgeJunctionReservation(consist, origin.tile);
+		}
+		if (!reserved) {
+			if (mark_as_stuck) MarkTrainAsStuck(consist);
+			return TPRRF_NONE;
+		}
+		if (consist->flags.Test(VehicleRailFlag::Stuck)) {
+			consist->wait_counter = 0;
+			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+		}
+		consist->flags.Reset(VehicleRailFlag::Stuck);
+		if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) FillTrainReservationLookAhead(consist);
+		return TPRRF_RESERVATION_OK;
 	}
 
 	/* If we are in a depot, tentatively reserve the depot. */
@@ -14816,6 +14861,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						if (!TryReserveBridgeJunctionTrack(cur_tile, tr) && consist->force_proceed == TFP_NONE) {
 							consist->cur_speed = 0;
 							consist->wait_counter++;
+							MarkTrainAsStuck(consist);
 							return false;
 						}
 					}
@@ -14923,6 +14969,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 									++consist->wait_counter;
 									if (!HasBridgeSignalOnTrackdir(gp.new_tile, ReverseTrackdir(td))) {
 										if (!_settings_game.pf.reverse_at_signals || consist->wait_counter < _settings_game.pf.wait_oneway_signal * DAY_TICKS * 2) {
+											MarkTrainAsStuck(consist);
 											release_bridge_tail();
 											return false;
 										}
@@ -14945,6 +14992,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 
 													return true;
 												})) {
+												MarkTrainAsStuck(consist);
 												release_bridge_tail();
 												return false;
 											}
