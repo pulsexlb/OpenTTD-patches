@@ -294,7 +294,9 @@ void UnreserveRailTrackdir(TileIndex tile, Trackdir td)
 void UnreserveRailTrack(TileIndex tile, Track t)
 {
 	if (IsBridgeDeckRailTile(tile)) {
-		UnreserveBridgeDeckTrackdir(tile, TrackToTrackdir(t));
+		const Trackdir tdir = TrackToTrackdir(t);
+		UnreserveBridgeDeckTrackdir(tile, tdir);
+		UnreserveBridgeDeckTrackdir(tile, ReverseTrackdir(tdir));
 		return;
 	}
 	assert_msg_tile(TrackdirBitsToTrackBits(GetTileTrackdirBits(tile, TransportType::Rail, 0)) & TrackToTrackBits(t), tile, "track: {:X}", t);
@@ -735,7 +737,7 @@ static BridgeDeckAnchor AnchorFollowOnBridgeDeck(const Train *v, TileIndex &tile
 /** True when a bridge deck middle tile holds the reservation needed to start a walk there. */
 static bool IsBridgeDeckNodeReserved(TileIndex tile, Trackdir trackdir, FollowReservationFlags flags)
 {
-	if (!IsBridgeDeckRailTile(tile) || !IsValidTrackdir(trackdir)) return false;
+	if (!IsBridgeDeckRailTile(tile) || !IsValidTrackdir(trackdir) || TrackdirToTrack(trackdir) >= TRACK_END) return false;
 	if (!(flags & FRF_IGNORE_ONEWAY) && HasBridgeOnewaySignalBlockingTrackdir(tile, trackdir)) return false;
 	return TrackOverlapsTracks(GetBridgeDeckReservedTrackBits(tile), TrackdirToTrack(trackdir));
 }
@@ -760,6 +762,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 	 * is not ours in this case, so exit. */
 	const bool buried_origin = v != nullptr && v->lookahead && v->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
 			_unfinished_portals.contains(tile) && v->lookahead->reservation_end_tile == tile && v->lookahead->reservation_end_trackdir == trackdir;
+	if (!IsValidTile(tile) || !IsValidTrackdir(trackdir) || TrackdirToTrack(trackdir) >= TRACK_END) return PBSTileInfo(IsValidTile(tile) ? tile : INVALID_TILE, trackdir, false);
 	if (!start_on_bridge_deck && !buried_origin && !(flags & FRF_TB_EXIT_FREE) && !HasReservedTracks(tile, TrackToTrackBits(TrackdirToTrack(trackdir)))) return PBSTileInfo(tile, trackdir, false);
 
 	RailType rt = INVALID_RAILTYPE;
@@ -863,7 +866,8 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		return true;
 	};
 	uint buried_length = 0;
-	while (check_tunnel_bridge() && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length))) {
+	while (IsValidTile(tile) && IsValidTrackdir(trackdir) && check_tunnel_bridge() && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length))) {
+		if (!IsValidTile(ft.new_tile) || ft.new_td_bits == TRACKDIR_BIT_NONE) break;
 		if (buried_length != 0 && stopped_at_portal != nullptr) {
 			*stopped_at_portal = true;
 			break;
@@ -1316,6 +1320,7 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 			(_settings_game.vehicle.train_braking_model == TBM_REALISTIC || v->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach))) {
 		tile = v->lookahead->reservation_end_tile;
 		trackdir = v->lookahead->reservation_end_trackdir;
+		if (!IsValidTile(tile) || !IsValidTrackdir(trackdir)) return PBSTileInfo(IsValidTile(tile) ? tile : v->tile, trackdir, false);
 		start_on_bridge_deck = v->lookahead->flags.Test(TrainReservationLookAheadFlag::BridgeDeckEnd);
 		if (v->lookahead->flags.Test(TrainReservationLookAheadFlag::DepotEnd)) return PBSTileInfo(tile, trackdir, false);
 		if (v->lookahead->flags.Test(TrainReservationLookAheadFlag::TunnelBridgeExitFree)) {
@@ -1349,7 +1354,15 @@ PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res, Follo
 	ftoti.res = FollowReservation(v->owner, v->GetIndirectCompatibleRailTypes(), tile, trackdir, FRF_NONE, v, nullptr, nullptr, start_on_bridge_deck);
 	ftoti.res.okay = flags.Test(FollowTrainReservationFlag::OkayUnused) ? false : IsSafeWaitingPosition(v, ftoti.res.tile, ftoti.res.trackdir, true, _settings_game.pf.forbid_90_deg);
 	if (train_on_res != nullptr) {
-		CheckTrainsOnTrack(ftoti, ftoti.res.tile, v);
+		if (IsBridgeDeckRailTile(ftoti.res.tile)) {
+			for (Train *u : Train::Iterate()) {
+				if (u->vehstatus.Test(VehState::Hidden) || u->IsVirtualOrCarried() || !(u->track & TRACK_BIT_WORMHOLE)) continue;
+				if (u->Primary() == v->Primary()) continue;
+				if (TileVirtXY(u->x_pos, u->y_pos) == ftoti.res.tile) { ftoti.best = u->Primary(); break; }
+			}
+		} else {
+			CheckTrainsOnTrack(ftoti, ftoti.res.tile, v);
+		}
 		if (ftoti.best != nullptr) *train_on_res = ftoti.best->Primary();
 		if (*train_on_res == nullptr && IsRailStationTile(ftoti.res.tile)) {
 			/* The follower skips platform tiles. Check back towards the entry,
@@ -1931,6 +1944,11 @@ static Train *FindReservationEndpointTrain(TileIndex tile, Track track, bool *st
  */
 Train *GetTrainForReservation(TileIndex tile, Track track)
 {
+	if (IsBridgeDeckRailTile(tile)) {
+		const VehicleID owner = GetBridgeDeckReservationOwner(tile);
+		Train *t = Train::GetIfValid(owner);
+		return t != nullptr ? t->Primary() : nullptr;
+	}
 	/* A surface approach may run into an already signed underground passage.
 	 * Prefer its local endpoint over a train waiting in the opposite direction
 	 * beyond the other mouth. Keep the full walk for cars still underground. */
@@ -2568,6 +2586,14 @@ bool IsCouplePartnerVehicleTile(const Train *v, TileIndex tile, Track track)
  */
 bool HasForeignConsistOnTile(const Train *v, TileIndex tile, Track track)
 {
+	if (IsBridgeDeckRailTile(tile)) {
+		const int z = GetBridgePixelHeight(GetNorthernBridgeEnd(tile));
+		for (const Train *u : Train::Iterate()) {
+			if (u->vehstatus.Test(VehState::Hidden) || u->IsVirtualOrCarried() || !(u->track & TRACK_BIT_WORMHOLE)) continue;
+			if (u->Primary() == v->Primary()) continue;
+			if (TileVirtXY(u->x_pos, u->y_pos) == tile && std::abs(u->z_pos - z) < 2 * static_cast<int>(TILE_HEIGHT)) return true;
+		}
+	}
 	const Train *mover = v->Primary();
 	const Train *partner = nullptr;
 	if (v->current_order.IsType(OT_GOTO_COUPLE)) {
@@ -3161,7 +3187,23 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 		const Track track = TrackdirToTrack(trackdir);
 		if ((GetBridgeDeckTrackBits(tile) & TrackToTrackBits(track)) == TRACK_BIT_NONE) return false;
 		if (HasBridgeOnewaySignalBlockingTrackdir(tile, trackdir)) return false;
-		if (HasTrainOnBridgeTile(tile, GetBridgeHeight(GetNorthernBridgeEnd(tile)))) return false;
+			const bool occupied_by_self = v != nullptr && [&]() {
+			const int z = GetBridgeHeight(GetNorthernBridgeEnd(tile)) * static_cast<int>(TILE_HEIGHT);
+			for (const Train *u : Train::Iterate()) {
+				if (u->vehstatus.Test(VehState::Hidden) || u->IsVirtualOrCarried() || !(u->track & TRACK_BIT_WORMHOLE)) continue;
+				if (u->Primary() != v->Primary()) continue;
+				if (TileVirtXY(u->x_pos, u->y_pos) == tile && std::abs(u->z_pos - z) < 2 * static_cast<int>(TILE_HEIGHT)) return true;
+			}
+			return false;
+		}();
+		if (!occupied_by_self) {
+			const int z = GetBridgeHeight(GetNorthernBridgeEnd(tile)) * static_cast<int>(TILE_HEIGHT);
+			for (const Train *u : Train::Iterate()) {
+				if (u->vehstatus.Test(VehState::Hidden) || u->IsVirtualOrCarried() || !(u->track & TRACK_BIT_WORMHOLE)) continue;
+				if (v != nullptr && u->Primary() == v->Primary()) continue;
+				if (TileVirtXY(u->x_pos, u->y_pos) == tile && std::abs(u->z_pos - z) < 2 * static_cast<int>(TILE_HEIGHT)) return false;
+			}
+		}
 		TrackBits reserved = GetBridgeDeckReservedTrackBits(tile);
 		if (extend_from_own_track) {
 			if (HasForeignConsistOnTile(v, tile, track)) return false;
@@ -3174,7 +3216,8 @@ bool IsWaitingPositionFree(const Train *v, TileIndex tile, Trackdir trackdir, bo
 		CFollowTrackRail ft(v);
 		if (FollowWaitingPosition(ft, tile, trackdir) && ft.new_td_bits != TRACKDIR_BIT_NONE) {
 			if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits))) {
-				if (!(v != nullptr && v->current_order.IsType(OT_GOTO_COUPLE))) return false;
+				const bool own_next = v != nullptr && GetBridgeDeckReservationOwner(ft.new_tile) == v->Primary()->index;
+				if (!own_next && !(v != nullptr && v->current_order.IsType(OT_GOTO_COUPLE))) return false;
 			}
 		}
 		return true;

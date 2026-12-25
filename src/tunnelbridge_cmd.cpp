@@ -6137,13 +6137,13 @@ static VehicleEnterTileStates VehicleEnterTile_TunnelBridge(Vehicle *v, TileInde
 		}
 	} else { // IsBridge(tile)
 		if (v->vehstatus.Test(VehState::Hidden)) return {}; // Building bridges between chunnel portals allowed.
-		if (v->type != VehicleType::Ship) {
-			/* modify speed of vehicle */
-			uint16_t spd = GetBridgeSpec(GetBridgeType(tile))->speed;
-
-			if (v->type == VehicleType::Road) spd *= 2;
-			Vehicle *first = v->Primary();
-			first->cur_speed = std::min(first->cur_speed, spd);
+		if (v->type == VehicleType::Road) {
+			/* Road vehicles apply bridge speed via road max_speed cache; trains apply
+			 * it smoothly through ConsistSpeedReduction in GetCurrentMaxSpeedInfo so
+			 * realistic braking decelerates ahead of the bridge instead of slamming
+			 * cur_speed down for every wagon that crosses the ramp. */
+			uint16_t spd = GetBridgeSpec(GetBridgeType(tile))->speed * 2;
+			v->Primary()->cur_speed = std::min(v->Primary()->cur_speed, spd);
 		}
 
 		const Direction bridge_dir = DiagDirToDir(dir);

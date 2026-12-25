@@ -8,9 +8,12 @@
 #include "bridge_junction.h"
 #include "bridge_signal.h"
 #include "bridge_map.h"
+#include "tile_map.h"
+#include "track_func.h"
 #include "direction_func.h"
 #include "rail_map.h"
 #include "settings_type.h"
+#include "date_func.h"
 #include "signal_func.h"
 #include "station_base.h"
 #include "train.h"
@@ -74,42 +77,71 @@ void SyncBridgeDeckNodeMirrors(TileIndex tile)
 	}
 
 	if (auto *s = GetBridgeSignal(tile); s != nullptr) {
-		uint8_t states = 0;
+		/* Only clear lamp bits whose direction lost its booking; setting green is
+		 * done by TryReserveBridgeDeckTrackdir so a front-passed red aspect (tail
+		 * still on the signal tile) is never overwritten back to green. */
+		uint8_t allowed = 0;
 		const Trackdir base = DiagDirToDiagTrackdir(AxisToDiagDir(s->axis));
 		for (Trackdir td : {base, ReverseTrackdir(base)}) {
 			const DiagDirection exit_d = TrackdirToExitdir(td);
 			if ((dirs & (1u << to_underlying(exit_d))) != 0 && (res & TrackToTrackBits(TrackdirToTrack(td))) != TRACK_BIT_NONE) {
-				states |= SignalAlongTrackdir(td);
+				allowed |= SignalAlongTrackdir(td);
 			}
 		}
 		s->seg_reserved = dirs;
-		s->states = states;
+		s->states &= allowed;
 		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 	}
 }
 
 bool TryReserveBridgeDeckTrackdir(const Train *v, TileIndex tile, Trackdir td)
 {
-	if (!IsBridgeDeckRailTile(tile) || !IsValidTrackdir(td)) return false;
+	if (!IsBridgeDeckRailTile(tile) || !IsValidTrackdir(td) || TrackdirToTrack(td) >= TRACK_END) {
+		return false;
+	}
 	const Track track = TrackdirToTrack(td);
 	const TrackBits bits = TrackToTrackBits(track);
-	if ((GetBridgeDeckTrackBits(tile) & bits) == TRACK_BIT_NONE) return false;
-	if (HasBridgeOnewaySignalBlockingTrackdir(tile, td)) return false;
+	if ((GetBridgeDeckTrackBits(tile) & bits) == TRACK_BIT_NONE) {
+		return false;
+	}
+	if (HasBridgeOnewaySignalBlockingTrackdir(tile, td)) {
+		return false;
+	}
 
+	const VehicleID owner = v != nullptr ? (v->Primary() != nullptr ? v->Primary()->index : v->index) : VehicleID::Invalid();
+	const uint8_t dir_mask = static_cast<uint8_t>(1u << to_underlying(TrackdirToExitdir(td)));
 	auto it = _bridge_deck_rail.find(tile);
 	if (it != _bridge_deck_rail.end()) {
 		const TrackBits next = it->second.reserved | bits;
-		if (TracksOverlap(next)) return false;
+		if (TracksOverlap(next)) {
+			return false;
+		}
+		if ((it->second.reserved & bits) != TRACK_BIT_NONE) {
+			/* Same track already booked: only idempotent re-entry by the same owner
+			 * along the exact same exit direction is allowed (ground TryReserveTrack
+			 * rejects any already-reserved track bit outright). */
+			if ((it->second.reserved_dirs & dir_mask) == 0) {
+				return false;
+			}
+			if (it->second.owner != owner && owner != VehicleID::Invalid() && it->second.owner != VehicleID::Invalid()) {
+				return false;
+			}
+		} else if (it->second.reserved != TRACK_BIT_NONE && owner != VehicleID::Invalid() &&
+				it->second.owner != VehicleID::Invalid() && it->second.owner != owner) {
+			/* Ledger carries one owner per tile; never mix two consists on one tile. */
+			return false;
+		}
 	} else {
 		it = _bridge_deck_rail.emplace(tile, BridgeDeckRail{GetBridgeDeckTrackBits(tile), TRACK_BIT_NONE, 0, VehicleID::Invalid()}).first;
 	}
 	it->second.tracks = GetBridgeDeckTrackBits(tile);
 	it->second.reserved |= bits;
-	it->second.reserved_dirs |= static_cast<uint8_t>(1u << to_underlying(TrackdirToExitdir(td)));
-	if (v != nullptr) {
-		it->second.owner = (v->Primary() != nullptr ? v->Primary()->index : v->index);
-	}
+	it->second.reserved_dirs |= dir_mask;
+	if (owner != VehicleID::Invalid() || it->second.owner == VehicleID::Invalid()) it->second.owner = owner;
 	SyncBridgeDeckNodeMirrors(tile);
+	if (const auto *s = GetBridgeSignalConst(tile); s != nullptr) {
+		SetBridgeSignalStateByTrackdir(tile, td, SignalState::Green);
+	}
 	RefreshDeckTile(tile);
 	return true;
 }
@@ -131,6 +163,7 @@ void UnreserveBridgeDeckTrackdir(TileIndex tile, Trackdir td)
 		if (it->second.reserved == TRACK_BIT_NONE) it->second.owner = VehicleID::Invalid();
 		SyncBridgeDeckNodeMirrors(tile);
 	}
+	SetBridgeSignalStateByTrackdir(tile, td, SignalState::Red);
 	RefreshDeckTile(tile);
 }
 

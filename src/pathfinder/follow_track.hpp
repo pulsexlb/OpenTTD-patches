@@ -590,6 +590,11 @@ protected:
 				}
 			} else { // IsBridge(this->new_tile)
 				DiagDirection ramp_enderdir = GetTunnelBridgeDirection(this->new_tile);
+				const bool from_deck = IsRailTT() && IsBridgeDeckRailTile(this->old_tile) &&
+						DiagDirToAxis(ramp_enderdir) == DiagDirToAxis(this->exitdir);
+				if (from_deck) {
+					return true;
+				}
 				if (!this->is_bridge && ramp_enderdir == ReverseDiagDir(this->exitdir)) {
 					this->err = ErrorCode::NoWay;
 					return false;
