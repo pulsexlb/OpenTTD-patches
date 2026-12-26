@@ -14,7 +14,6 @@
 #include <queue>
 #include "debug.h"
 #include "pbs.h"
-#include "bridge_junction.h"
 #include "underground_rail.h"
 #include "underground_reservation.h"
 #include "viewport_func.h"
@@ -343,19 +342,6 @@ bool TryClearUnsignalledRailTunnelBridgeReservation(TileIndex tile, const Train 
 {
 	const TileIndex end = GetOtherTunnelBridgeEnd(tile);
 	if (IsTunnelBridgeWithSignalSimulation(tile) || IsTunnelBridgeWithSignalSimulation(end)) return false;
-	if (IsBridge(tile) && BridgeHasJunctions(std::min(tile, end), std::max(tile, end))) {
-		/* A bridge split by mid-bridge junctions releases each ramp's logical sub-segment independently. */
-		const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, GetTunnelBridgeDirection(tile));
-		if (!IsBridgeRailSegmentFree(tile, seg_end)) return false;
-		for (const Train *u : VehiclesOnTile<VehicleType::Train>(tile)) {
-			if (u->Primary() == (leaving != nullptr ? leaving->Primary() : nullptr)) continue;
-			if (!u->vehstatus.Test(VehState::Hidden) && !u->IsVirtualOrCarried()) return false;
-		}
-		if (!HasAcrossTunnelBridgeReservation(tile)) return true;
-		UnreserveAcrossRailTunnelBridge(tile);
-		MarkBridgeOrTunnelDirtyOnReservationChange(tile, VMDF_NOT_MAP_MODE);
-		return true;
-	}
 	/* Wormhole vehicles are indexed at their entrance. Test the real crossing
 	 * and both ramps, not surface tiles along its projected map coordinates. */
 	if (TunnelBridgeIsFree(tile, end, leaving, TBIFM_ACROSS_ONLY).Failed()) return false;
@@ -408,7 +394,6 @@ bool TryClearDetachedRailBridgeReservation(TileIndex tile)
 
 	const TileIndex other_end = GetOtherBridgeEnd(tile);
 	if (HasAcrossBridgeReservation(other_end)) return false;
-	if (BridgeHasJunctions(std::min(tile, other_end), std::max(tile, other_end))) return false;
 
 	if (IsTunnelBridgeWithSignalSimulation(tile) || IsTunnelBridgeWithSignalSimulation(other_end)) {
 		/* A one-way entrance may legitimately be the end of a reservation
@@ -606,7 +591,6 @@ static void AddSignalToLookAhead(TrainReservationLookAhead *lookahead, uint16_t 
 
 /** Add platform intervals in deck order among the simulated signals. */
 class BridgePlatformLookAhead {
-	TileIndex start_tile;
 	TileIndex ramp;
 	TileIndexDiff step;
 	int first_offset;
@@ -614,24 +598,16 @@ class BridgePlatformLookAhead {
 	int next = 0;
 
 public:
-	BridgePlatformLookAhead(TileIndex start_tile, DiagDirection dir, int first_offset, int length) :
-			start_tile(start_tile),
-			ramp(IsBridgeTile(start_tile) ? start_tile : (IsBridgeAbove(start_tile) ? GetNorthernBridgeEnd(start_tile) : INVALID_TILE)),
-			step(this->ramp != INVALID_TILE ? TileOffsByDiagDir(dir) : 0),
-			first_offset(first_offset),
-			length(step != 0 && (GetBridgePlatformByRamp(this->ramp) != nullptr || GetBridgeWaypointByRamp(this->ramp) != nullptr) ? length : 0)
-	{
-	}
-
 	BridgePlatformLookAhead(TileIndex ramp, int first_offset, int length) :
-			BridgePlatformLookAhead(ramp, IsBridgeTile(ramp) ? GetTunnelBridgeDirection(ramp) : DiagDirection::Begin, first_offset, length)
+			ramp(ramp), step(IsBridgeTile(ramp) ? TileOffsByDiagDir(GetTunnelBridgeDirection(ramp)) : 0),
+			first_offset(first_offset), length(step != 0 && (GetBridgePlatformByRamp(ramp) != nullptr || GetBridgeWaypointByRamp(ramp) != nullptr) ? length : 0)
 	{
 	}
 
 	void AddBefore(TrainReservationLookAhead &ahead, int offset)
 	{
 		while (this->next < this->length && this->first_offset + this->next * int(TILE_SIZE) <= offset) {
-			const TileIndex tile = this->start_tile + (this->next + 1) * this->step;
+			const TileIndex tile = this->ramp + (this->next + 1) * this->step;
 			const auto *station = GetBridgePlatform(tile);
 			const auto *waypoint = GetBridgeWaypoint(tile);
 			if (station == nullptr && waypoint == nullptr) {
@@ -792,8 +768,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		return true;
 	};
 	uint buried_length = 0;
-	bool on_bridge_junction = false;
-	while ((on_bridge_junction || check_tunnel_bridge()) && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length, on_bridge_junction))) {
+	while (check_tunnel_bridge() && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length))) {
 		if (buried_length != 0 && stopped_at_portal != nullptr) {
 			*stopped_at_portal = true;
 			break;
@@ -804,7 +779,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 		}
 		buried_length = 0;
 		flags &= ~FRF_TB_EXIT_FREE;
-		TrackdirBits reserved = ft.new_td_bits & TrackBitsToTrackdirBits(ft.is_bridge_junction ? GetBridgeJunctionReservedTrackBits(ft.new_tile) : GetReservedTrackbits(ft.new_tile));
+		TrackdirBits reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(ft.new_tile));
 
 		/* No reservation --> path end found */
 		if (reserved == TRACKDIR_BIT_NONE) {
@@ -832,19 +807,10 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 
 		/* One-way signal against us. The reservation can't be ours as it is not
 		 * a safe position from our direction and we can never pass the signal. */
-		if (!ft.is_bridge_junction && !(flags & FRF_IGNORE_ONEWAY) && HasOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir)) break;
+		if (!(flags & FRF_IGNORE_ONEWAY) && HasOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir)) break;
 
 		tile = ft.new_tile;
 		trackdir = new_trackdir;
-		on_bridge_junction = ft.is_bridge_junction;
-		if (on_bridge_junction) {
-			if (lookahead != nullptr) {
-				lookahead->reservation_end_position += ft.tiles_skipped * TILE_SIZE + (IsDiagonalTrackdir(trackdir) ? 16 : 8);
-				check_direction(TrackdirToDirection(trackdir), 0, tile);
-			}
-			first_loop = false;
-			continue;
-		}
 
 		if (lookahead != nullptr) {
 			const RailPlatformPosition end{tile, trackdir};
@@ -871,10 +837,7 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 				}
 				const int start_offset = (IsDiagonalTrackdir(trackdir) ? 16 : 8);
 				const Tunnel *tunnel = IsTunnel(tile) ? Tunnel::GetByTile(tile) : nullptr;
-				const TileIndex other_end = IsTunnel(tile) ? tunnel->GetOtherEnd(tile) : GetOtherBridgeEnd(tile);
-				const TileIndex end = (IsBridge(tile) && BridgeHasJunctions(std::min(tile, other_end), std::max(tile, other_end)))
-						? GetBridgeRailSegmentEnd(tile, GetTunnelBridgeDirection(tile))
-						: other_end;
+				const TileIndex end = IsTunnel(tile) ? tunnel->GetOtherEnd(tile) : GetOtherBridgeEnd(tile);
 				const int length = GetTunnelBridgeLength(tile, end);
 				BridgePlatformLookAhead platforms(tile, start_offset, length);
 				if (IsTunnelBridgeSignalSimulationEntrance(tile)) {
@@ -935,19 +898,6 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 					update_z(tile, trackdir, false);
 					if (length > 1) {
 						check_direction(DiagDirToDir(GetTunnelBridgeDirection(tile)), start_offset, tile);
-					}
-				}
-			} else if (on_bridge_junction) {
-				if (const auto *j = GetBridgeJunctionConst(tile); j != nullptr) {
-					const DiagDirection exit_dir = TrackdirToExitdir(trackdir);
-					if (DiagDirToAxis(exit_dir) == j->axis) {
-						const TileIndex seg_end = GetBridgeRailSegmentEnd(tile, exit_dir);
-						if (IsValidTile(seg_end)) {
-							const int start_offset = (IsDiagonalTrackdir(trackdir) ? 16 : 8);
-							const int length = GetTunnelBridgeLength(tile, seg_end);
-							BridgePlatformLookAhead platforms(tile, exit_dir, start_offset, length);
-							platforms.AddBefore(*lookahead, start_offset + TILE_SIZE * length);
-						}
 					}
 				}
 			}
@@ -1071,12 +1021,11 @@ static void FollowReservationEnumerate(const Train *train, Owner o, RailTypes rt
 		return true;
 	};
 	uint buried_length = 0;
-	bool on_bridge_junction = false;
-	while ((on_bridge_junction || check_tunnel_bridge()) && ft.FollowReservationStep(tile, trackdir, train, &buried_length, on_bridge_junction)) {
+	while (check_tunnel_bridge() && ft.FollowReservationStep(tile, trackdir, train, &buried_length)) {
 		if (buried_length != 0 && IsForeignReservedPortalApproach(train, ft)) break;
 		buried_length = 0;
 		flags &= ~FRF_TB_EXIT_FREE;
-		TrackdirBits reserved = ft.new_td_bits & TrackBitsToTrackdirBits(ft.is_bridge_junction ? GetBridgeJunctionReservedTrackBits(ft.new_tile) : GetReservedTrackbits(ft.new_tile));
+		TrackdirBits reserved = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(ft.new_tile));
 
 		if (ft.is_station) {
 			/* Check skipped station tiles as well, maybe our reservation ends inside the station. */
@@ -1099,15 +1048,10 @@ static void FollowReservationEnumerate(const Train *train, Owner o, RailTypes rt
 
 		/* One-way signal against us. The reservation can't be ours as it is not
 		 * a safe position from our direction and we can never pass the signal. */
-		if (!ft.is_bridge_junction && !(flags & FRF_IGNORE_ONEWAY) && HasOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir)) break;
+		if (!(flags & FRF_IGNORE_ONEWAY) && HasOnewaySignalBlockingTrackdir(ft.new_tile, new_trackdir)) break;
 
 		tile = ft.new_tile;
 		trackdir = new_trackdir;
-		on_bridge_junction = ft.is_bridge_junction;
-		if (on_bridge_junction) {
-			first_loop = false;
-			continue;
-		}
 
 		if (handler(tile, trackdir)) return;
 

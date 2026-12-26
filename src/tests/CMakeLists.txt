@@ -6,7 +6,6 @@ add_test_files(
     bitmath_func.cpp
     command.cpp
     blueprint.cpp
-    bridge_junctions.cpp
     enum_over_optimisation.cpp
     flatset_type.cpp
     format_target.cpp

@@ -105,7 +105,6 @@
 #include "viewport_kdtree.h"
 #include "town_kdtree.h"
 #include "viewport_sprite_sorter.h"
-#include "bridge_junction.h"
 #include "bridge_map.h"
 #include "company_base.h"
 #include "command_func.h"
@@ -1100,13 +1099,17 @@ static Point GetTileFromScreenXY(int x, int y, int zoom_x, int zoom_y)
 	return { -1, -1 };
 }
 
-BridgeDeckHit GetBridgeDeckPointBelowCursor(TransportType transport_type, bool allow_underground)
+/**
+ * Pick a bridge deck at its displayed height, independent of the ground under the cursor.
+ * @param transport_type Kind of bridge to pick.
+ */
+TileIndex GetBridgeDeckBelowCursor(TransportType transport_type, bool allow_underground)
 {
-	if ((_underground_rail_view && !allow_underground) || IsInvisibilitySet(TransparencyOption::Bridges)) return {};
+	if ((_underground_rail_view && !allow_underground) || IsInvisibilitySet(TransparencyOption::Bridges)) return INVALID_TILE;
 	Window *window = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
-	if (window == nullptr) return {};
+	if (window == nullptr) return INVALID_TILE;
 	const Viewport *vp = IsPtInWindowViewport(window, _cursor.pos.x, _cursor.pos.y);
-	if (vp == nullptr || vp->zoom >= ZoomLevel::DrawMap) return {};
+	if (vp == nullptr || vp->zoom >= ZoomLevel::DrawMap) return INVALID_TILE;
 	const int sx = ScaleByZoom(_cursor.pos.x - vp->left, vp->zoom) + vp->virtual_left;
 	const int sy = ScaleByZoom(_cursor.pos.y - vp->top, vp->zoom) + vp->virtual_top;
 	for (int height = MAX_TILE_HEIGHT + 1; height > 0; --height) {
@@ -1117,42 +1120,9 @@ BridgeDeckHit GetBridgeDeckPointBelowCursor(TransportType transport_type, bool a
 		const TileIndex ramp = GetNorthernBridgeEnd(tile);
 		if (GetTunnelBridgeTransportType(ramp) != transport_type || GetBridgeHeight(ramp) != height) continue;
 		if (transport_type == TransportType::Rail && !IsRailBridgeHeadTile(ramp)) continue;
-		return {tile, p};
+		return tile;
 	}
-	return {};
-}
-
-BridgeDeckHit GetBridgeDeckPointAtHeightBelowCursor(TransportType transport_type, int height)
-{
-	if (height <= 0 || _underground_rail_view || IsInvisibilitySet(TransparencyOption::Bridges)) return {};
-	Window *window = FindWindowFromPt(_cursor.pos.x, _cursor.pos.y);
-	if (window == nullptr) return {};
-	const Viewport *vp = IsPtInWindowViewport(window, _cursor.pos.x, _cursor.pos.y);
-	if (vp == nullptr || vp->zoom >= ZoomLevel::DrawMap) return {};
-	const int sx = ScaleByZoom(_cursor.pos.x - vp->left, vp->zoom) + vp->virtual_left;
-	const int sy = ScaleByZoom(_cursor.pos.y - vp->top, vp->zoom) + vp->virtual_top;
-	const auto p = InverseRemapCoords(sx, sy + height * int(TILE_HEIGHT * ZOOM_BASE));
-	if (!IsInsideMM(p.x, 0, Map::MaxX() * TILE_SIZE) || !IsInsideMM(p.y, 0, Map::MaxY() * TILE_SIZE)) return {};
-	const TileIndex tile = TileVirtXY(p.x, p.y);
-	if (!IsBridgeAbove(tile)) return {};
-	const TileIndex ramp = GetNorthernBridgeEnd(tile);
-	if (GetTunnelBridgeTransportType(ramp) != transport_type || GetBridgeHeight(ramp) != height) return {};
-	if (transport_type == TransportType::Rail && !IsRailBridgeHeadTile(ramp)) return {};
-	return {tile, p};
-}
-
-BridgeDeckHit GetRailBridgeDeckPointBelowCursor()
-{
-	return GetBridgeDeckPointBelowCursor(TransportType::Rail, false);
-}
-
-/**
- * Pick a bridge deck at its displayed height, independent of the ground under the cursor.
- * @param transport_type Kind of bridge to pick.
- */
-TileIndex GetBridgeDeckBelowCursor(TransportType transport_type, bool allow_underground)
-{
-	return GetBridgeDeckPointBelowCursor(transport_type, allow_underground).tile;
+	return INVALID_TILE;
 }
 
 TileIndex GetBridgeDeckBelowCursor(TransportType transport_type)
@@ -1717,35 +1687,12 @@ static HighLightStyle GetPartOfAutoLine(int px, int py, const Point &selstart, c
  * @param highlight_style Highlight to draw
  * @param pal Palette to use, -1 to autodetect
  */
-static PaletteID GetRailBridgeDeckHoverPalette(TileIndex tile, Track track)
-{
-	if (_thd.square_palette == PALETTE_SEL_TILE_RED) return PALETTE_SEL_TILE_RED;
-	if (!IsBridgeAbove(tile) || !IsValidTrack(track)) return PALETTE_SEL_TILE_RED;
-	const TileIndex ramp_n = GetNorthernBridgeEnd(tile);
-	const TileIndex ramp_s = GetSouthernBridgeEnd(tile);
-	if (GetTunnelBridgeTransportType(ramp_n) != TransportType::Rail) return PALETTE_SEL_TILE_RED;
-	if (GetBridgePlatform(tile) != nullptr || GetBridgeWaypoint(tile) != nullptr) return PALETTE_SEL_TILE_RED;
-	if (IsTunnelBridgeWithSignalSimulation(ramp_n) || IsTunnelBridgeWithSignalSimulation(ramp_s)) return PALETTE_SEL_TILE_RED;
-	const BridgeJunction *j = GetBridgeJunctionConst(tile);
-	if (j != nullptr ? HasTrack(j->tracks, track) : track == AxisToTrack(GetBridgeAxis(tile))) return PALETTE_SEL_TILE_RED;
-	return PALETTE_SEL_TILE_BLUE;
-}
-
-static void DrawAutorailSelection(const TileInfo *ti, HighLightStyle highlight_style, PaletteID pal = -1, int bridge_z = -1)
+static void DrawAutorailSelection(const TileInfo *ti, HighLightStyle highlight_style, PaletteID pal = -1)
 {
 	SpriteID image;
 	FoundationPart foundation_part = FoundationPart::Normal;
 	int offset;
 	bool bridge_head_mode = false;
-
-	if (bridge_z >= 0) {
-		offset = _autorail_slope_sprite_offsets[SLOPE_FLAT][highlight_style & HT_DIR_MASK];
-		image = SPR_AUTORAIL_BASE + (offset >= 0 ? offset : -offset);
-		if (pal == (PaletteID)-1) pal = GetRailBridgeDeckHoverPalette(ti->tile, static_cast<Track>(highlight_style & HT_DIR_MASK));
-		AddSortableSpriteToDraw(SPR_SELECT_TILE, pal, ti->x, ti->y, bridge_z + 7, {{0, 0, 44}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, -44}});
-		AddSortableSpriteToDraw(image, pal, ti->x, ti->y, bridge_z + 7, {{0, 0, 45}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, -45}});
-		return;
-	}
 
 	if (IsFlatRailBridgeHeadTile(ti->tile)) {
 		extern bool IsValidFlatRailBridgeHeadTrackBits(Slope normalised_slope, DiagDirection bridge_direction, TrackBits tracks);
@@ -2070,26 +2017,18 @@ static void DrawTileSelection(const TileInfo *ti)
 		case HT_RAIL:
 			if (ti->tile == TileVirtXY(_thd.pos.x, _thd.pos.y)) {
 				assert((_thd.drawstyle & HT_DIR_MASK) < HT_DIR_END);
-				if (_thd.bridge_selection != INVALID_TILE && IsRailBridgeHeadTile(_thd.bridge_selection)) {
-					DrawAutorailSelection(ti, _thd.drawstyle & HT_DIR_MASK, -1, GetBridgePixelHeight(_thd.bridge_selection));
-				} else {
-					DrawAutorailSelection(ti, _thd.drawstyle & HT_DIR_MASK);
-				}
+				DrawAutorailSelection(ti, _thd.drawstyle & HT_DIR_MASK);
 			}
 			break;
 
 		case HT_LINE: {
 			HighLightStyle type = GetPartOfAutoLine(ti->x, ti->y, _thd.selstart, _thd.selend, _thd.drawstyle & HT_DIR_MASK);
 			if (type < HT_DIR_END) {
-				if (_thd.bridge_selection != INVALID_TILE && IsRailBridgeHeadTile(_thd.bridge_selection)) {
-					DrawAutorailSelection(ti, type, -1, GetBridgePixelHeight(_thd.bridge_selection));
+				const bool removing_platforms = _thd.select_proc == DDSP_DIAGONAL_STATION && _thd.square_palette == PALETTE_SEL_TILE_RED;
+				if (removing_platforms && !HasBit(GetRailStationPlatformBits(ti->tile), static_cast<Track>(type))) {
+					DrawAutorailSelection(ti, type, PAL_NONE);
 				} else {
-					const bool removing_platforms = _thd.select_proc == DDSP_DIAGONAL_STATION && _thd.square_palette == PALETTE_SEL_TILE_RED;
-					if (removing_platforms && !HasBit(GetRailStationPlatformBits(ti->tile), static_cast<Track>(type))) {
-						DrawAutorailSelection(ti, type, PAL_NONE);
-					} else {
-						DrawAutorailSelection(ti, type);
-					}
+					DrawAutorailSelection(ti, type);
 				}
 			} else if (_thd.dir2 < HT_DIR_END) {
 				type = GetPartOfAutoLine(ti->x, ti->y, _thd.selstart2, _thd.selend2, _thd.dir2);
@@ -6385,7 +6324,7 @@ void SetTileSelectBigSize(int ox, int oy, int sx, int sy)
  * @param y The map Y-coordinate.
  * @return The best highlight style.
  */
-HighLightStyle GetAutorailHT(int x, int y)
+static HighLightStyle GetAutorailHT(int x, int y)
 {
 	return HT_RAIL | _autorail_piece[x & TILE_UNIT_MASK][y & TILE_UNIT_MASK];
 }
@@ -6500,7 +6439,6 @@ void UpdateTileSelection()
 		}
 	} else if ((_thd.place_mode & HT_DRAG_MASK) != HT_NONE) {
 		Point pt = GetTileBelowCursor();
-		bool deck_ramp_pick = false;
 		if (_thd.prefer_bridge_deck && (_thd.place_mode & HT_DRAG_MASK) == HT_RECT) {
 			/* Road stop tools must still find a surface bridge deck while the
 			 * underground layer is shown; rail keeps the old slice behaviour. */
@@ -6509,32 +6447,11 @@ void UpdateTileSelection()
 				new_bridge = GetNorthernBridgeEnd(tile);
 				pt = {int(TileX(tile) * TILE_SIZE), int(TileY(tile) * TILE_SIZE)};
 			}
-		} else if (_thd.prefer_bridge_deck && ((_thd.place_mode & HT_DRAG_MASK) == HT_RAIL || (_thd.place_mode & HT_DRAG_MASK) == HT_LINE) && (_thd.place_mode & HT_POLY) == 0) {
-			/* Explicit bridge-deck rail mode:
-			 * 1) Hovering any railway bridge ramp shows a tile rect to indicate clicking locks its elevation.
-			 * 2) Otherwise, strictly project onto the locked absolute elevation (no fallback to ground or other bridge layers). */
-			const TileIndex ground_tile = (pt.x >= 0 && pt.y >= 0) ? TileVirtXY(pt.x, pt.y) : INVALID_TILE;
-			if (IsValidTile(ground_tile) && IsRailBridgeHeadTile(ground_tile)) {
-				deck_ramp_pick = true;
-				pt = {int(TileX(ground_tile) * TILE_SIZE), int(TileY(ground_tile) * TILE_SIZE)};
-			} else if (const int target_h = GetRailBridgeDeckEditHeight(); target_h >= 0) {
-				const BridgeDeckHit hit = GetBridgeDeckPointAtHeightBelowCursor(_thd.bridge_deck_type, target_h);
-				if (hit.tile != INVALID_TILE) {
-					new_bridge = GetNorthernBridgeEnd(hit.tile);
-					pt = hit.pos;
-				} else {
-					pt = {-1, -1};
-				}
-			} else {
-				pt = {-1, -1};
-			}
 		}
 		x1 = pt.x;
 		y1 = pt.y;
 		if (x1 != -1) {
-			if (deck_ramp_pick) {
-				new_drawstyle = HT_RECT;
-			} else switch (_thd.place_mode & HT_DRAG_MASK) {
+			switch (_thd.place_mode & HT_DRAG_MASK) {
 				case HT_RECT:
 					new_drawstyle = HT_RECT;
 					break;
