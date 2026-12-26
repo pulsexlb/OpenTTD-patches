@@ -14,6 +14,7 @@
 #include "core/arena_alloc.hpp"
 #include "core/math_func.hpp"
 #include "sprite_id_type.h"
+#include "spritecache.h"
 #include "spriteloader/sprite_file_type.hpp"
 #include "3rdparty/robin_hood/robin_hood.h"
 
@@ -283,5 +284,6 @@ inline bool IsMapgenSpriteID(SpriteID sprite)
 }
 
 SpriteCache *AllocateSpriteCache(uint index);
+void RestoreGroundSpriteCoverage(SpriteID id, SpriteLoader::SpriteCollection &sprites, LowZoomLevels loaded, LowZoomLevels requested);
 
 #endif /* SPRITECACHE_INTERNAL_H */
