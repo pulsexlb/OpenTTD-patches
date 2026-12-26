@@ -2161,9 +2161,51 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Vehicle tile hash - carried trains stay 
 	CHECK_FALSE(ValidateVehicleTileHash(carried));
 	carried->UpdatePosition();
 	CHECK(carried->hash_tile_current == carried->tile);
-	CHECK(GetFirstVehicleOnTile(carried->tile, VehicleType::Train) == carried);
+	/* Tile hash lists are sorted by ascending VehicleID, so the earlier carrier stays first. */
+	CHECK(GetFirstVehicleOnTile(carried->tile, VehicleType::Train) == carrier);
+	CHECK(carrier->HashTileNext() == carried);
 	CHECK(ValidateVehicleTileHash(carried));
 	CHECK(ValidateVehicleTileHash(carrier));
+	_vehicle_pool.CleanPool();
+	DeallocateMap();
+}
+
+TEST_CASE_METHOD(TrainDecoupleFixture, "Vehicle tile hash - ascending VehicleID order independent of insertion order")
+{
+	AllocateMap(64, 64);
+	TileIndex tile = TileXY(10, 10);
+	Train *a = MakeTrain();
+	Train *b = MakeTrain();
+	Train *c = MakeTrain();
+	REQUIRE(a->index < b->index);
+	REQUIRE(b->index < c->index);
+
+	/* Insert in reverse ID order. */
+	for (Train *v : {c, b, a}) {
+		v->tile = tile;
+		UpdateVehicleTileHash(v, false);
+	}
+	CHECK(GetFirstVehicleOnTile(tile, VehicleType::Train) == a);
+	CHECK(a->HashTileNext() == b);
+	CHECK(b->HashTileNext() == c);
+	CHECK(c->HashTileNext() == nullptr);
+	for (Train *v : {a, b, c}) CHECK(ValidateVehicleTileHash(v));
+	uint64_t digest = ComputeVehicleTileHashOrderDigest();
+
+	/* Remove and reinsert in forward ID order: the resulting order and digest must match. */
+	for (Train *v : {a, b, c}) UpdateVehicleTileHash(v, true);
+	CHECK(GetFirstVehicleOnTile(tile, VehicleType::Train) == nullptr);
+	for (Train *v : {a, b, c}) {
+		v->tile = tile;
+		UpdateVehicleTileHash(v, false);
+	}
+	CHECK(GetFirstVehicleOnTile(tile, VehicleType::Train) == a);
+	CHECK(a->HashTileNext() == b);
+	CHECK(b->HashTileNext() == c);
+	CHECK(c->HashTileNext() == nullptr);
+	for (Train *v : {a, b, c}) CHECK(ValidateVehicleTileHash(v));
+	CHECK(ComputeVehicleTileHashOrderDigest() == digest);
+
 	_vehicle_pool.CleanPool();
 	DeallocateMap();
 }

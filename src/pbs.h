@@ -11,6 +11,7 @@
 #define PBS_H
 
 #include <vector>
+#include <functional>
 #include "tile_type.h"
 #include "direction_type.h"
 #include "track_type.h"
@@ -196,7 +197,7 @@ bool ValidateLookAhead(const Train *v);
 PBSTileInfo FollowTrainReservation(const Train *v, Vehicle **train_on_res = nullptr, FollowTrainReservationFlags flags = {});
 
 /** Find a foreign consist standing on the train's reserved path. */
-Train *FindForeignTrainOnReservation(const Train *v);
+Train *FindForeignTrainOnReservation(const Train *v, const std::function<bool(const Train *)> &is_allowed = {});
 void ApplyAvailableFreeTunnelBridgeTiles(TrainReservationLookAhead *lookahead, int free_tiles, TileIndex tile, TileIndex end);
 int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_position);
 int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);

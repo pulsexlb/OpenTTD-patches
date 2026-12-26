@@ -84,6 +84,7 @@
 #include "table/strings.h"
 
 #include <algorithm>
+#include <vector>
 
 #include "passenger_journey.h"
 #include "underground_rail.h"
@@ -564,7 +565,7 @@ static VehicleTypeIndexArray<VehicleTypeTileHash> _vehicle_tile_hashes;
 
 /**
  * Returns the first vehicle on a specific location, this should be iterated using Vehicle::HashTileNext.
- * @note Use #GetFirstVehicleOnPos when you have the intention that all vehicles should be iterated over using Vehicle::HashTileNext. The iteration order is non-deterministic.
+ * @note Use #GetFirstVehicleOnPos when you have the intention that all vehicles should be iterated over using Vehicle::HashTileNext. The iteration order is deterministic: vehicles on a tile are ordered by ascending VehicleID.
  * @param tile The location on the map
  * @param type The vehicle type
  * @return First vehicle or nullptr.
@@ -945,20 +946,33 @@ void UpdateVehicleTileHash(Vehicle *v, bool remove)
 		}
 	}
 
-	/* Insert vehicle at beginning of the new position in the hash table */
+	/* Insert vehicle into the new tile's list in ascending VehicleID order. */
 	if (new_hash_tile != INVALID_TILE) {
 		auto res = vhash.insert({ new_hash_tile, v->index });
 		if (res.second) {
-			/* Insert took place */
+			/* Insert took place; this is the only vehicle on the tile. */
 			v->hash_tile_next = nullptr;
 			v->hash_tile_prev = nullptr;
 		} else {
-			/* Key already existed */
+			/* Key already existed: find the first vehicle with a higher ID. */
 			Vehicle *next = Vehicle::Get(res.first->second);
-			next->hash_tile_prev = v;
-			v->hash_tile_next = next;
-			v->hash_tile_prev = nullptr;
-			res.first->second = v->index;
+			if (v->index < next->index) {
+				/* New head of the tile list. */
+				next->hash_tile_prev = v;
+				v->hash_tile_next = next;
+				v->hash_tile_prev = nullptr;
+				res.first->second = v->index;
+			} else {
+				Vehicle *prev = nullptr;
+				while (next != nullptr && next->index < v->index) {
+					prev = next;
+					next = next->hash_tile_next;
+				}
+				v->hash_tile_prev = prev;
+				v->hash_tile_next = next;
+				prev->hash_tile_next = v;
+				if (next != nullptr) next->hash_tile_prev = v;
+			}
 		}
 	}
 
@@ -977,11 +991,51 @@ bool ValidateVehicleTileHash(const Vehicle *v)
 	auto iter = _vehicle_tile_hashes[v->type].find(v->hash_tile_current);
 	if (iter == _vehicle_tile_hashes[v->type].end()) return false;
 
-	for (const Vehicle *u = Vehicle::GetIfValid(iter->second); u != nullptr; u = u->hash_tile_next) {
+	const Vehicle *prev = nullptr;
+	for (const Vehicle *u = Vehicle::GetIfValid(iter->second); u != nullptr; prev = u, u = u->hash_tile_next) {
+		if (u->hash_tile_prev != prev) return false;
+		if (prev != nullptr && u->index <= prev->index) return false;
+		if (u->hash_tile_current != v->hash_tile_current) return false;
 		if (u == v) return true;
 	}
+	if (prev != nullptr && prev->hash_tile_next != nullptr) return false;
 
 	return false;
+}
+
+/**
+ * Compute a deterministic digest of the tile-hash iteration order across all
+ * vehicle types. Tiles are sorted before hashing because unordered_map iteration
+ * is not deterministic; within a tile, vehicles are hashed in linked-list order.
+ * @return FNV-1a 64-bit digest of the tile hash order.
+ */
+uint64_t ComputeVehicleTileHashOrderDigest()
+{
+	uint64_t digest = 14695981039346656037ULL;
+	auto feed = [&digest](uint64_t value) {
+		for (uint i = 0; i < sizeof(value); ++i) {
+			digest ^= (value >> (i * 8)) & 0xFF;
+			digest *= 1099511628211ULL;
+		}
+	};
+
+	for (VehicleType type = VehicleType::Begin; type < VehicleType::CompanyEnd; ++type) {
+		const VehicleTypeTileHash &vhash = _vehicle_tile_hashes[type];
+		std::vector<TileIndex> tiles;
+		tiles.reserve(vhash.size());
+		for (const auto &pair : vhash) tiles.push_back(pair.first);
+		std::sort(tiles.begin(), tiles.end());
+
+		for (TileIndex tile : tiles) {
+			feed(static_cast<uint64_t>(type));
+			feed(tile.base());
+			auto iter = vhash.find(tile);
+			for (const Vehicle *v = Vehicle::GetIfValid(iter->second); v != nullptr; v = v->hash_tile_next) {
+				feed(v->index.base());
+			}
+		}
+	}
+	return digest;
 }
 
 static std::array<Vehicle *, 1 << (GEN_HASHX_BITS + GEN_HASHY_BITS)> _vehicle_viewport_hash{};

@@ -1231,9 +1231,10 @@ static bool OccupiesRequestedTrack(const Train *part, TileIndex tile, Track trac
  * Find a foreign consist physically occupying the track of the reservation
  * chain that starts at the given train's moving front.
  * @param v The train whose reserved path is inspected.
+ * @param is_allowed Predicate for foreign trains that may share the path.
  * @return a vehicle of the first foreign consist found on the chain, or nullptr.
  */
-Train *FindForeignTrainOnReservation(const Train *v)
+Train *FindForeignTrainOnReservation(const Train *v, const std::function<bool(const Train *)> &is_allowed)
 {
 	const Train *front = v->GetMovingFront();
 	if (!HasReservedTracks(front->tile, front->track) && !IsRailStationTile(front->tile)) return nullptr;
@@ -1249,10 +1250,13 @@ Train *FindForeignTrainOnReservation(const Train *v)
 					if (u->track == TRACK_BIT_DEPOT) continue;
 					if (IsDecoupledPartBehindDeparture(v, u)) continue;
 					if (!OccupiesRequestedTrack(u, tile, TrackdirToTrack(td))) continue;
-					/* The geometric split-part check above is authoritative: even on
-					 * the cut tile, a real vehicle ahead must block the reservation. */
-					result = u;
-					return true;
+					/* Scan the entire chain and keep the lowest foreign primary
+					 * that is not allowed; first-match order depends on tile
+					 * enumeration and can miss a blocking train behind an
+					 * allowed couple partner. */
+					if (is_allowed && is_allowed(u)) continue;
+					Train *primary = u->Primary();
+					if (result == nullptr || primary->index < result->Primary()->index) result = primary;
 				}
 				return false;
 			});

@@ -1116,6 +1116,14 @@ void AfterLoadVehiclesPhase2(bool part_of_load)
 			t->unitnumber = Company::Get(t->owner)->freeunits[t->type].UseID(GetFreeUnitNumber(t->type, t->owner));
 		}
 	}
+
+	/* Recompute the conservative speed-reduction flag on every consist after
+	 * the chains, primary carriers and tile hashes are rebuilt. Older saves and
+	 * network snapshots can retain a missing primary flag after mid-chain
+	 * primary surgery (couple/decouple/depot rebuild). */
+	for (Train *t : Train::IterateFrontOnly()) {
+		if (t->Primary() != nullptr) t->Primary()->RefreshConsistSpeedReductionFlag();
+	}
 }
 
 void AfterLoadVehiclesRemoveAnyFoundInvalid()

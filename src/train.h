@@ -362,6 +362,10 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	void UpdateAcceleration();
 
 	bool ConsistNeedsRepair() const;
+	/** Whether any part of this consist triggers the depot/bridge speed reduction. */
+	bool ConsistNeedsSpeedReduction() const;
+	/** Refresh the ConsistSpeedReduction flag on this consist's primary. */
+	void RefreshConsistSpeedReductionFlag();
 
 private:
 	MaxSpeedInfo GetCurrentMaxSpeedInfoInternal(bool update_state) const;

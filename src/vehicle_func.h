@@ -61,6 +61,7 @@ void VehicleLengthChanged(const Vehicle *u);
 
 void ResetVehicleHash();
 void ResetVehicleColourMap();
+uint64_t ComputeVehicleTileHashOrderDigest();
 
 uint8_t GetBestFittingSubType(const Vehicle *v_from, Vehicle *v_for, CargoType dest_cargo_type);
 

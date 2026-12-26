@@ -32,6 +32,8 @@
 #include "cargopacket.h"
 #include "passenger_journey.h"
 #include "video/video_driver_base.hpp"
+#include "vehicle_base.h"
+#include "pathfinder/yapf/yapf_cache.h"
 
 #include "table/strings.h"
 
@@ -256,6 +258,9 @@ CommandCost CmdSyncJoinCaches(DoCommandFlags flags)
 		/* Derived from the saved cargo packets; the joining client rebuilds it lazily. */
 		CargoPacket::InvalidateWaitingTicketIndex();
 		PassengerServices::ClearTickTimetable(false);
+		/* Drop tick and YAPF segment cost caches so the snapshot and all peers match a fresh join. */
+		InvalidateVehicleTickCaches();
+		YapfNotifyTrackLayoutChange(INVALID_TILE, INVALID_TRACK);
 	}
 	return CommandCost();
 }

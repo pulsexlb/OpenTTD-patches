@@ -46,6 +46,7 @@
 extern void AfterLoadCompanyStats();
 extern void RebuildTownCaches(bool cargo_update_required);
 extern void WriteVehicleInfo(format_target &buffer, const Vehicle *u, const Vehicle *v, uint length);
+extern uint64_t ComputeVehicleTileHashOrderDigest();
 
 /** Check each part against the controller, which need not be the physical chain head. */
 VehicleRailFlags GetMissingTrainConsistFlags(const Train *part)
@@ -441,7 +442,8 @@ void CheckCaches(bool force_check, std::function<void(std::string_view)> log, Ch
 						CCLOGV("VehicleRailFlag::ConsistBreakdown incorrectly not set");
 					}
 					if (missing.Test(VehicleRailFlag::ConsistSpeedReduction)) {
-						CCLOGV("VehicleRailFlag::ConsistSpeedReduction incorrectly not set");
+						const Vehicle *prim = u->Primary();
+						CCLOGV("VehicleRailFlag::ConsistSpeedReduction incorrectly not set (primary {})", prim != nullptr ? prim->index.base() : UINT32_MAX);
 					}
 				}
 			}
@@ -857,7 +859,7 @@ void AddGoodsEntry(DigestAccumulator &digest, const GoodsEntry &ge)
 
 std::array<uint64_t, DerivedStateDigest::FIELD_COUNT> DerivedStateDigest::ToArray() const
 {
-	return { this->triggers, this->stations, this->roadstops, this->orders, this->cargo, this->vehicles, this->passengers };
+	return { this->triggers, this->stations, this->roadstops, this->orders, this->cargo, this->vehicles, this->passengers, this->tile_order };
 }
 
 DerivedStateDigest DerivedStateDigest::FromArray(const std::array<uint64_t, FIELD_COUNT> &values)
@@ -870,6 +872,7 @@ DerivedStateDigest DerivedStateDigest::FromArray(const std::array<uint64_t, FIEL
 	digest.cargo = values[4];
 	digest.vehicles = values[5];
 	digest.passengers = values[6];
+	digest.tile_order = values[7];
 	return digest;
 }
 
@@ -888,6 +891,7 @@ std::string DerivedStateDigest::DifferenceSummary(const DerivedStateDigest &othe
 	add("cargo", this->cargo != other.cargo);
 	add("vehicles", this->vehicles != other.vehicles);
 	add("passengers", this->passengers != other.passengers);
+	add("tile order", this->tile_order != other.tile_order);
 	return result.empty() ? "none" : result;
 }
 
@@ -1064,7 +1068,9 @@ DerivedStateDigest ComputeDerivedStateDigest()
 		vehicles.Add(v->vehstatus.base());
 		vehicles.Add(v->cargo_type);
 		vehicles.Add(v->cargo_cap);
-
+		vehicles.Add(v->Primary() != nullptr ? v->Primary()->index.base() : UINT32_MAX);
+		vehicles.Add(v->First() != nullptr ? v->First()->index.base() : UINT32_MAX);
+		vehicles.Add(v->Last() != nullptr ? v->Last()->index.base() : UINT32_MAX);
 		cargo.Add(v->index.base());
 		cargo.Add(v->cargo.TotalCount());
 		cargo.Add(v->cargo.CargoPeriodsInTransit());
@@ -1088,5 +1094,6 @@ DerivedStateDigest ComputeDerivedStateDigest()
 	digest.cargo = cargo.Finish();
 	digest.vehicles = vehicles.Finish();
 	digest.passengers = passengers.Finish();
+	digest.tile_order = ComputeVehicleTileHashOrderDigest();
 	return digest;
 }
