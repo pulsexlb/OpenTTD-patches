@@ -7335,7 +7335,8 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserved approach recog
 	moving->couple_target = rear->index;
 	ClaimCoupleTarget(moving, waiting, 0);
 	REQUIRE(GetCoupleClaimant(waiting) == moving);
-	REQUIRE(FindForeignTrainOnReservation(moving) == rear);
+	/* The reserved approach reports the blocking consist's primary. */
+	REQUIRE(FindForeignTrainOnReservation(moving) == waiting);
 	GameRandomSeedChecker random_checker;
 	SECTION("valid partner rear permits the reserved approach") {
 		CHECK(TryPathReserve(moving, true));

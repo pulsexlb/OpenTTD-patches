@@ -2512,7 +2512,9 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 				if (link_portal->second != label || prev_rail->second.label != link_portal->second ||
 						after_rail->second.label != link_portal->second ||
 						prev_rail->second.owner != after_rail->second.owner) result.has_junction = true;
-				const uint64_t link_cost = node.cost + 2 * YAPF_TILE_LENGTH;
+				/* The exit portal's signal program still applies when the rail
+				 * continues directly into an adjacent entrance. */
+				const uint64_t link_cost = node.cost + exit_penalty + 2 * YAPF_TILE_LENGTH;
 				const auto [best_link, fresh_link] = best_cost.try_emplace(successor, link_cost);
 				const bool better_link = fresh_link || link_cost < best_link->second;
 				if (better_link) {
@@ -2828,6 +2830,12 @@ bool WaitForBuriedWaypointRoute(const Train *train)
 		const auto tr = FindBuriedTile(pc.entry_level, pc.tile);
 		return tr != _buried_tracks.end() && tr->second.facility == target.station.base();
 	})) return false;
+	/* Stuck trains are re-examined from the 20-tick PBS retry; its phase may
+	 * never hit this 16-tick modulo, so allow the retry tick through. */
+	const bool stuck_retry = train->flags.Test(VehicleRailFlag::Stuck) && train->wait_counter != 0 &&
+			_settings_game.pf.path_backoff_interval != 0 &&
+			train->wait_counter % _settings_game.pf.path_backoff_interval == 0;
+	if ((train->tick_counter & 15) != 0 && !stuck_retry) return true;
 	const auto pivot = std::next(head) == end ? head : std::next(head);
 	std::vector<UndergroundRouteStep> route;
 	FindBuriedFacilityRoute(train, front->tile, target, &*pivot, route);
@@ -2835,12 +2843,6 @@ bool WaitForBuriedWaypointRoute(const Train *train)
 	 * without surfacing, do not hold the train at the waypoint platform: let
 	 * it continue to the portal and replan on the surface. */
 	if (route.empty()) return false;
-	/* Stuck trains are re-examined from the 20-tick PBS retry; its phase may
-	 * never hit this 16-tick modulo, so allow the retry tick through. */
-	const bool stuck_retry = train->flags.Test(VehicleRailFlag::Stuck) && train->wait_counter != 0 &&
-			_settings_game.pf.path_backoff_interval != 0 &&
-			train->wait_counter % _settings_game.pf.path_backoff_interval == 0;
-	if ((train->tick_counter & 15) != 0 && !stuck_retry) return true;
 	return !_underground_reservations.RedirectAhead(train->index, pivot - path.route.begin(), route);
 }
 
