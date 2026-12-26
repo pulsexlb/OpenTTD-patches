@@ -12203,6 +12203,15 @@ static int CoupleJointOffset(uint8_t front_len, uint8_t back_len, bool front_dri
 	return (front_len + rounding) / 2 + (back_len + 1 - rounding) / 2;
 }
 
+/** Get the physical tile for cargo payment; buried and bridge trains keep tile as an anchor. */
+TileIndex Train::GetCargoTile() const
+{
+	if (IsTrainOnBuriedRail(this) || (this->track & TRACK_BIT_WORMHOLE) != 0) {
+		return TileVirtXY(this->x_pos, this->y_pos);
+	}
+	return this->tile;
+}
+
 /**
  * Get the location of the next station to visit.
  * @param station Next station to visit.

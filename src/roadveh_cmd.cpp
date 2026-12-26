@@ -786,6 +786,13 @@ static bool RoadVehCheckTrainCrash(RoadVehicle *v)
 	return false;
 }
 
+/** A road vehicle on a bridge deck keeps tile at the ramp; payment needs the deck tile. */
+TileIndex RoadVehicle::GetCargoTile() const
+{
+	if (this->state == RVSB_WORMHOLE) return TileVirtXY(this->x_pos, this->y_pos);
+	return this->tile;
+}
+
 TileIndex RoadVehicle::GetOrderStationLocation(StationID station)
 {
 	if (station == this->last_station_visited) this->last_station_visited = StationID::Invalid();

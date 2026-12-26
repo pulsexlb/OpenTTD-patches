@@ -323,6 +323,7 @@ struct Train final : public GroundVehicle<Train, VehicleType::Train> {
 	uint Crash(bool flooded = false) override;
 	Money CalculateCurrentOverallValue() const;
 	Trackdir GetVehicleTrackdir() const override;
+	TileIndex GetCargoTile() const override;
 	TileIndex GetOrderStationLocation(StationID station) override;
 	ClosestDepot FindClosestDepot() const override;
 
