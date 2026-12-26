@@ -8,7 +8,6 @@
 /** @file train_cmd.cpp Handling of trains. */
 
 #include "stdafx.h"
-#include "bridge_junction.h"
 #include "depot_func.h"
 #include "passenger_journey.h"
 #include "depot_base.h"
@@ -7023,8 +7022,7 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 	}
 
 	CFollowTrackRail ft(consist, consist->GetIndirectCompatibleRailTypes());
-	bool on_bridge_junction = false;
-	while (releasing_buried_exit ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(td)) : ft.FollowReservationStep(tile, td, consist, nullptr, on_bridge_junction)) {
+	while (releasing_buried_exit ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(td)) : ft.FollowReservationStep(tile, td, consist)) {
 		if (releasing_buried_exit) _underground_reservations.ForgetJoinedExit(consist->index, tile);
 		releasing_buried_exit = false;
 		const auto owned = _underground_reservations.Claims().find(consist->index);
@@ -7033,28 +7031,12 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 			_underground_reservations.ReleaseThrough(consist->index, owned->second.route.size());
 		}
 		tile = ft.new_tile;
-		TrackdirBits bits = ft.new_td_bits & TrackBitsToTrackdirBits(ft.is_bridge_junction ? GetBridgeJunctionReservedTrackBits(tile) : GetReservedTrackbits(tile));
+		TrackdirBits bits = ft.new_td_bits & TrackBitsToTrackdirBits(GetReservedTrackbits(tile));
 		if (bits == TRACKDIR_BIT_NONE || KillFirstBit(bits) != TRACKDIR_BIT_NONE) break;
 		td = FindFirstTrackdir(bits);
-		if (ft.is_bridge_junction) {
-			UnreserveBridgeJunctionTrack(tile, TrackdirToTrack(td));
-			on_bridge_junction = true;
-			free_tile = true;
-			continue;
-		}
-		on_bridge_junction = false;
 
 		if (IsTileType(tile, TileType::TunnelBridge) && !IsTunnelBridgeWithSignalSimulation(tile) &&
 				IsTrackAcrossTunnelBridge(tile, TrackdirToTrack(td))) {
-			const TileIndex other_end = GetOtherTunnelBridgeEnd(tile);
-			if (IsBridge(tile) && BridgeHasJunctions(std::min(tile, other_end), std::max(tile, other_end))) {
-				if (free_tile && HasAcrossBridgeReservation(tile)) {
-					UnreserveAcrossRailTunnelBridge(tile);
-					MarkBridgeOrTunnelDirtyOnReservationChange(tile, VMDF_NOT_MAP_MODE);
-				}
-				free_tile = true;
-				continue;
-			}
 			/* Do not clear just the exit when the walk started on the crossing.
 			 * Its reservations are held until the tail leaves. */
 			if (TrackdirEntersTunnelBridge(tile, td) && !ReleaseUnsignalledCrossing(consist, tile, td)) break;
@@ -7453,13 +7435,8 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			}
 		}
 
-		/* Station, depot or waypoint are a possible target. Entering a bridge with
-		 * mid-bridge junctions must also be delegated to YAPF from the real ramp tile. */
-		const bool bridge_with_junctions = IsRailBridgeHeadTile(ft.new_tile) &&
-				TrackdirEntersTunnelBridge(ft.new_tile, FindFirstTrackdir(ft.new_td_bits)) &&
-				BridgeHasJunctions(std::min(ft.new_tile, GetOtherBridgeEnd(ft.new_tile)), std::max(ft.new_tile, GetOtherBridgeEnd(ft.new_tile)));
-		bool target_seen = ft.is_station || ft.is_bridge_junction || bridge_with_junctions ||
-				(IsTileType(ft.new_tile, TileType::Railway) && !IsPlainRail(ft.new_tile)) ||
+		/* Station, depot or waypoint are a possible target. */
+		bool target_seen = ft.is_station || (IsTileType(ft.new_tile, TileType::Railway) && !IsPlainRail(ft.new_tile)) ||
 				(ft.is_bridge && (GetBridgePlatformByRamp(ft.old_tile) != nullptr || GetBridgeWaypointByRamp(ft.old_tile) != nullptr));
 		if (target_seen || KillFirstBit(ft.new_td_bits) != TRACKDIR_BIT_NONE) {
 			/* Choice found or possible target encountered.
@@ -7468,11 +7445,8 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			 * orders, so we might cause pathfinding to fail later on if we find a choice.
 			 * This failure would cause a bogus call to TryReserveSafePath which might reserve
 			 * a wrong path not leading to our next destination. */
-			const bool has_res = ft.is_bridge_junction
-					? (GetBridgeJunctionReservedTrackBits(ft.new_tile) & TrackdirBitsToTrackBits(ft.new_td_bits)) != TRACK_BIT_NONE
-					: HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits));
-			if (has_res) {
-				if (ft.is_bridge_junction || !IsCouplePartnerTile(v, ft.new_tile, FindFirstTrack(TrackdirBitsToTrackBits(ft.new_td_bits)))) {
+			if (HasReservedTracks(ft.new_tile, TrackdirBitsToTrackBits(ft.new_td_bits))) {
+				if (!IsCouplePartnerTile(v, ft.new_tile, FindFirstTrack(TrackdirBitsToTrackBits(ft.new_td_bits)))) {
 					/* Stop here, like every other order does, and wait.
 					 *
 					 * A goto-couple train used to be handed the choice instead
@@ -14768,79 +14742,6 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					gp.x = v->x_pos + (x_axis ? 0 : step);
 					gp.y = v->y_pos + (x_axis ? step : 0);
 					gp.new_tile = TileVirtXY(gp.x, gp.y);
-				}
-			}
-		}
-		if (v->track == TRACK_BIT_WORMHOLE && !_bridge_junctions.empty() && IsBridgeTile(v->tile)) {
-			const TileIndex cur_tile = TileVirtXY(v->x_pos, v->y_pos);
-			if (BridgeJunction *j = GetBridgeJunction(cur_tile); j != nullptr) {
-				const Direction moving_dir = v->GetMovingDirection();
-				auto angle_dist = [](Direction d1, Direction d2) {
-					const int d = to_underlying(DirDifference(d1, d2));
-					return std::min(d, 8 - d);
-				};
-				DiagDirection moving_diag = DiagDirection::Invalid;
-				const int lx = v->x_pos & TILE_UNIT_MASK;
-				const int ly = v->y_pos & TILE_UNIT_MASK;
-				if (lx == 0 && angle_dist(moving_dir, DiagDirToDir(DiagDirection::SW)) <= 1) moving_diag = DiagDirection::SW;
-				else if (lx == TILE_SIZE - 1 && angle_dist(moving_dir, DiagDirToDir(DiagDirection::NE)) <= 1) moving_diag = DiagDirection::NE;
-				else if (ly == 0 && angle_dist(moving_dir, DiagDirToDir(DiagDirection::SE)) <= 1) moving_diag = DiagDirection::SE;
-				else if (ly == TILE_SIZE - 1 && angle_dist(moving_dir, DiagDirToDir(DiagDirection::NW)) <= 1) moving_diag = DiagDirection::NW;
-				Trackdir td = moving_diag != DiagDirection::Invalid ? ChooseBridgeJunctionTrackdir(consist, cur_tile, moving_diag) : INVALID_TRACKDIR;
-				if (td == INVALID_TRACKDIR) {
-					/* Fallback when already halfway across a diagonal track on the junction tile. */
-					const TrackBits active = j->reserved != TRACK_BIT_NONE ? j->reserved : j->tracks;
-					int best_dist = 9;
-					for (Track tr : SetTrackBitIterator(active)) {
-						for (Trackdir cand : {TrackToTrackdir(tr), ReverseTrackdir(TrackToTrackdir(tr))}) {
-							const int dist = angle_dist(TrackdirToDirection(cand), moving_dir);
-							if (dist < best_dist) {
-								best_dist = dist;
-								td = cand;
-							}
-						}
-						if (j->reserved != TRACK_BIT_NONE) break;
-					}
-				}
-				if (td != INVALID_TRACKDIR) {
-					const Track tr = TrackdirToTrack(td);
-					if (v->IsMovingFront() && !HasBit(j->reserved, tr)) {
-						TryReserveBridgeJunctionTrack(cur_tile, tr);
-					}
-					const DiagDirection exitdir = TrackdirToExitdir(td);
-					const TileIndexDiffC delta = TileIndexDiffCByDiagDir(exitdir);
-					const int tx = static_cast<int>(TileX(cur_tile) * TILE_SIZE + TILE_SIZE / 2) + delta.x * (static_cast<int>(TILE_SIZE / 2) + (delta.x < 0));
-					const int ty = static_cast<int>(TileY(cur_tile) * TILE_SIZE + TILE_SIZE / 2) + delta.y * (static_cast<int>(TILE_SIZE / 2) + (delta.y < 0));
-					gp.x = v->x_pos + (tx > v->x_pos) - (tx < v->x_pos);
-					gp.y = v->y_pos + (ty > v->y_pos) - (ty < v->y_pos);
-					gp.new_tile = TileVirtXY(gp.x, gp.y);
-					/* When leaving a junction along the bridge axis, snap direction back to the axial
-					 * bridge direction so vanilla wormhole movement stays on the deck instead of flying off. */
-					const bool exiting_axial = (gp.new_tile != cur_tile && DiagDirToAxis(exitdir) == j->axis);
-					const Direction new_dir = exiting_axial ? DiagDirToDir(exitdir) : TrackdirToDirection(td);
-					v->direction = v->IsDrivingBackwards() ? ReverseDir(new_dir) : new_dir;
-					direction_changed |= old_direction != v->direction;
-					v->z_pos = j->height * static_cast<int>(TILE_HEIGHT);
-					if (gp.new_tile != cur_tile) {
-						if (HasBridgeJunction(gp.new_tile) || IsBridgeAbove(gp.new_tile)) {
-							v->tile = GetNorthernBridgeEnd(gp.new_tile);
-						} else if (IsRailBridgeHeadTile(gp.new_tile)) {
-							v->tile = gp.new_tile;
-						}
-						if (v->GetMovingNext() == nullptr) {
-							UnreserveBridgeJunctionTrack(cur_tile, tr);
-							/* Also release the entry bridge ramp's reservation if the tail just left
-							 * the axial sub-segment entering this junction (e.g. when crossing to a parallel bridge). */
-							const DiagDirection enter_edge = TrackdirToExitdir(ReverseTrackdir(td));
-							if (DiagDirToAxis(enter_edge) == j->axis) {
-								const TileIndex prev_end = GetBridgeRailSegmentEnd(cur_tile, enter_edge);
-								if (IsRailBridgeHeadTile(prev_end) && HasAcrossBridgeReservation(prev_end) && IsBridgeRailSegmentFree(prev_end, cur_tile)) {
-									UnreserveAcrossRailTunnelBridge(prev_end);
-									MarkBridgeOrTunnelDirtyOnReservationChange(prev_end, VMDF_NOT_MAP_MODE);
-								}
-							}
-						}
-					}
 				}
 			}
 		}

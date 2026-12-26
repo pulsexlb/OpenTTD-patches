@@ -36,9 +36,6 @@ enum RailToolbarWidgets : WidgetID {
 	WID_RAT_CONVERT_RAIL_TRACK, ///< Convert other rail to this type (track).
 	WID_RAT_VIEW_SURFACE,
 	WID_RAT_PICK_HEIGHT, ///< Pick a tile or portal to open the underground view at its elevation.
-	WID_RAT_BRIDGE_DECK, ///< Toggle explicit rail bridge-deck placement mode (vs ground below).
-	WID_RAT_BRIDGE_DECK_SURFACE,   ///< Exit bridge-deck mode back to surface/ground.
-	WID_RAT_BRIDGE_DECK_ELEVATION, ///< Displays the currently locked bridge-deck absolute elevation.
 };
 
 /** Widgets of the #BuildRailStationWindow class. */

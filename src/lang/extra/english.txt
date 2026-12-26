@@ -3065,12 +3065,6 @@ STR_ERROR_BRIDGE_ROAD_STOP_TOO_SHORT                            :{WHITE}The brid
 STR_ERROR_BRIDGE_ROAD_STOP_WRONG_TYPE                           :{WHITE}Another kind of stop already stands on this bridge
 STR_BUILD_BRIDGE_ROAD_STOP                                      :{BLACK}Bridge deck platform
 STR_BUILD_BRIDGE_ROAD_STOP_TIP                                  :{BLACK}With this selected, bus and lorry stops are built on the deck of a road bridge instead of on the ground below it. Drag along the deck; deck stops stay drive-through and do not use NewGRF stop graphics
-STR_BUILD_RAIL_ON_BRIDGE_DECK                                   :{BLACK}Deck
-STR_BUILD_RAIL_ON_BRIDGE_DECK_TIP                               :{BLACK}Open the bridge deck editor panel (hotkey J). Click any railway bridge ramp to lock its elevation (50m steps) and highlight all editable decks at that height; rail placement and removal then target only that elevation.
-STR_BRIDGE_DECK_MODE                                            :{WHITE}Bridge deck
-STR_BRIDGE_DECK_PICK_RAMP                                       :{BLACK}Click bridge ramp
-STR_BRIDGE_DECK_SURFACE_TIP                                     :{BLACK}Return to normal ground rail construction
-STR_BRIDGE_DECK_ELEVATION_TIP                                   :{BLACK}Currently locked bridge deck elevation. Click any railway bridge ramp while in a rail build tool to switch elevation.
 ##end-after
 
 ##after STR_STATION_VIEW_CARGO_SUPPLY_RATING

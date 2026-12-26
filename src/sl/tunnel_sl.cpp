@@ -12,8 +12,6 @@
 #include "../newgrf_newsignals.h"
 #include <set>
 #include "../tunnel_base.h"
-#include "../bridge_junction.h"
-#include "../bridge_map.h"
 #include "../legacy_tunnel_migration.h"
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
@@ -561,43 +559,6 @@ static void Load_BRPT()
 	}
 }
 
-static const NamedSaveLoad _bridge_junction_desc[] = {
-	NSL("tile",         SLE_VAR(BridgeJunction, tile,         SLE_UINT32)),
-	NSL("height",       SLE_VAR(BridgeJunction, height,       SLE_UINT8)),
-	NSL("axis",         SLE_VAR(BridgeJunction, axis,         SLE_UINT8)),
-	NSL("tracks",       SLE_VAR(BridgeJunction, tracks,       SLE_UINT8)),
-	NSL("reserved",     SLE_VAR(BridgeJunction, reserved,     SLE_UINT8)),
-	NSL("seg_reserved", SLE_VAR(BridgeJunction, seg_reserved, SLE_UINT8)),
-};
-
-static void Save_BRJN()
-{
-	auto table = SlTableHeader(_bridge_junction_desc);
-	int index = 0;
-	for (auto &[tile, junction] : _bridge_junctions) {
-		SlSetArrayIndex(index++);
-		SlObjectSaveFiltered(&junction, table);
-	}
-}
-
-static void Load_BRJN()
-{
-	auto table = SlTableHeaderOrRiff(_bridge_junction_desc);
-	while (SlIterateArray() != -1) {
-		BridgeJunction j{};
-		SlObjectLoadFiltered(&j, table);
-		if (const char *err = InsertLoadedBridgeJunction(j); err != nullptr) {
-			SlErrorCorrupt(err);
-		}
-	}
-}
-
-static ChunkSaveLoadSpecialOpResult Special_BRJN(uint32_t, ChunkSaveLoadSpecialOp op)
-{
-	if (op == CSLSO_SHOULD_SAVE_CHUNK && _bridge_junctions.empty()) return CSLSOR_DONT_SAVE_CHUNK;
-	return CSLSOR_NONE;
-}
-
 extern const ChunkHandler tunnel_chunk_handlers[] = {
 	{ 'UGDA', Save_UGDA, Load_UGDA, nullptr, nullptr, ChunkType::Table, Special_UGDA },
 	{ 'UGRS', Save_UGRS, Load_UGRS, nullptr, nullptr, ChunkType::Table, Special_UGRS },
@@ -608,7 +569,6 @@ extern const ChunkHandler tunnel_chunk_handlers[] = {
 	{ 'UTMR', Save_UTMR, Load_UTMR, nullptr, nullptr, ChunkType::Table, Special_UTMR },
 	{ 'BRSR', Save_BRSR, Load_BRSR, nullptr, nullptr, ChunkType::Table },
 	{ 'BRPT', Save_BRPT, Load_BRPT, nullptr, nullptr, ChunkType::Table },
-	{ 'BRJN', Save_BRJN, Load_BRJN, nullptr, nullptr, ChunkType::Table, Special_BRJN },
 };
 
 extern const ChunkHandlerTable _tunnel_chunk_handlers(tunnel_chunk_handlers);

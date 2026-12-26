@@ -27,7 +27,6 @@
 #include "autoslope.h"
 #include "tunnelbridge_map.h"
 #include "tunnelbridge_cmd.h"
-#include "bridge_junction.h"
 #include "bridge_signal_map.h"
 #include "tunnel_base.h"
 #include "strings_func.h"
@@ -4006,10 +4005,6 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 
 	ret = TunnelBridgeIsFree(tile, endtile);
 	if (ret.Failed()) return ret;
-	if (GetTunnelBridgeTransportType(tile) == TransportType::Rail) {
-		ret = EnsureBridgeJunctionsFreeForDemolish(std::min(tile, endtile), std::max(tile, endtile));
-		if (ret.Failed()) return ret;
-	}
 
 	DiagDirection direction = GetTunnelBridgeDirection(tile);
 	TileIndexDiff delta = TileOffsByDiagDir(direction);
@@ -4103,7 +4098,6 @@ static CommandCost DoClearBridge(TileIndex tile, DoCommandFlags flags)
 
 		/* Update company infrastructure counts. */
 		if (rail) {
-			ClearBridgeJunctionsOnSpan(std::min(tile, endtile), std::max(tile, endtile));
 			SubtractRailTunnelBridgeInfrastructure(tile, endtile);
 			if (IsTunnelBridgeWithSignalSimulation(tile)) {
 				TraceRestrictNotifySignalRemoval(tile, FindFirstTrack(GetAcrossTunnelBridgeTrackBits(tile)));
@@ -5377,17 +5371,9 @@ void DrawBridgeMiddle(const TileInfo *ti)
 	/* Draw Trambits as SpriteCombine */
 	if (transport_type == TransportType::Road || transport_type == TransportType::Rail) StartSpriteCombine();
 
-	const BridgeJunction *junction = (transport_type == TransportType::Rail) ? GetBridgeJunctionConst(ti->tile) : nullptr;
-	const DiagDirection near_side = (axis == Axis::X) ? DiagDirection::SE : DiagDirection::SW;
-	const DiagDirection far_side = ReverseDiagDir(near_side);
-	const bool hide_far_rail = (junction != nullptr) && IsBridgeJunctionConnectionSide(*junction, far_side);
-	const bool hide_near_rail = (junction != nullptr) && IsBridgeJunctionConnectionSide(*junction, near_side);
-
 	/* Draw floor and far part of bridge*/
 	if (!IsInvisibilitySet(TransparencyOption::Bridges)) {
-		if (junction != nullptr && (hide_far_rail || hide_near_rail)) {
-			AddSortableSpriteToDraw(SPR_FLAT_BARE_LAND, PAL_NONE, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
-		} else if (axis == Axis::X) {
+		if (axis == Axis::X) {
 			AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 0, BRIDGE_Z_START}, {TILE_SIZE, 1, 40}, {0, 0, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges));
 		} else {
 			AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 0, BRIDGE_Z_START}, {1, TILE_SIZE, 40}, {0, 0, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges));
@@ -5403,50 +5389,24 @@ void DrawBridgeMiddle(const TileInfo *ti)
 		DrawBridgeRoadBits(rampsouth, x, y, bridge_z, to_underlying(OtherAxis(axis)), false, is_custom_layout, show_stop ? ti : nullptr);
 	} else if (transport_type == TransportType::Rail) {
 		const RailTypeInfo *rti = GetRailTypeInfo(GetRailType(rampsouth));
-		if (junction != nullptr) {
-			if (!IsInvisibilitySet(TransparencyOption::Bridges)) {
-				const SpriteID track_sprites[] = {
-					rti->base_sprites.single_x, rti->base_sprites.single_y,
-					rti->base_sprites.single_n, rti->base_sprites.single_s,
-					rti->base_sprites.single_w, rti->base_sprites.single_e,
-				};
-				const TrackBits res_bits = (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation) ? junction->reserved : TRACK_BIT_NONE;
-				const bool transparent = IsTransparencySet(TransparencyOption::Bridges);
-				for (uint i = 0; i < 6; ++i) {
-					if (!HasBit(junction->tracks, i)) continue;
-					const PaletteID pal = HasBit(res_bits, i) ? PALETTE_CRASH : PAL_NONE;
-					AddSortableSpriteToDraw(track_sprites[i], pal, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, transparent);
-				}
+		if ((is_custom_layout || rti->UsesOverlay()) && !IsInvisibilitySet(TransparencyOption::Bridges)) {
+			SpriteID surface = rti->UsesOverlay() ? GetCustomRailSprite(rti, rampsouth, RailSpriteType::Bridge, TileContext::OnBridge) : rti->base_sprites.bridge_deck;
+			if (surface != 0) {
+				AddSortableSpriteToDraw(surface + to_underlying(axis), PAL_NONE, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
 			}
-		} else {
-			if ((is_custom_layout || rti->UsesOverlay()) && !IsInvisibilitySet(TransparencyOption::Bridges)) {
-				SpriteID surface = rti->UsesOverlay() ? GetCustomRailSprite(rti, rampsouth, RailSpriteType::Bridge, TileContext::OnBridge) : rti->base_sprites.bridge_deck;
-				if (surface != 0) {
-					AddSortableSpriteToDraw(surface + to_underlying(axis), PAL_NONE, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
-				}
-			}
+		}
 
-			if (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation && !IsInvisibilitySet(TransparencyOption::Bridges)
-					&& !IsTunnelBridgeWithSignalSimulation(rampnorth) && IsBridgeRailMiddleTileReserved(ti->tile, rampnorth, rampsouth)) {
-				if (rti->UsesOverlay()) {
-					SpriteID overlay = GetCustomRailSprite(rti, rampnorth, RailSpriteType::Overlay, TileContext::OnBridge);
-					AddSortableSpriteToDraw(overlay + RTO_X + to_underlying(axis), PALETTE_CRASH, ti->x, ti->y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
-				} else {
-					AddSortableSpriteToDraw(axis == Axis::X ? rti->base_sprites.single_x : rti->base_sprites.single_y, PALETTE_CRASH, ti->x, ti->y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
-				}
+		if (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation && !IsInvisibilitySet(TransparencyOption::Bridges)
+				&& !IsTunnelBridgeWithSignalSimulation(rampnorth) && (HasAcrossBridgeReservation(rampnorth) || HasAcrossBridgeReservation(rampsouth))) {
+			if (rti->UsesOverlay()) {
+				SpriteID overlay = GetCustomRailSprite(rti, rampnorth, RailSpriteType::Overlay, TileContext::OnBridge);
+				AddSortableSpriteToDraw(overlay + RTO_X + to_underlying(axis), PALETTE_CRASH, ti->x, ti->y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
+			} else {
+				AddSortableSpriteToDraw(axis == Axis::X ? rti->base_sprites.single_x : rti->base_sprites.single_y, PALETTE_CRASH, ti->x, ti->y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, IsTransparencySet(TransparencyOption::Bridges));
 			}
 		}
 
 		EndSpriteCombine();
-
-		if (IsRailBridgeDeckBuildMode() && !IsInvisibilitySet(TransparencyOption::Bridges) &&
-				GetRailBridgeDeckEditHeight() == static_cast<int>(GetBridgeHeight(rampnorth)) &&
-				GetTileOwner(rampnorth) == _local_company &&
-				GetBridgePlatform(ti->tile) == nullptr && GetBridgeWaypoint(ti->tile) == nullptr &&
-				!IsTunnelBridgeWithSignalSimulation(rampnorth) && !IsTunnelBridgeWithSignalSimulation(rampsouth)) {
-			const PaletteID zone_pal = IsRailBridgeDeckFlashPhase() ? SPR_ZONING_INNER_HIGHLIGHT_GREEN : SPR_ZONING_INNER_HIGHLIGHT_LIGHT_BLUE;
-			AddSortableSpriteToDraw(SPR_SELECT_TILE, zone_pal, x, y, bridge_z + 7, {{0, 0, 44}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, -44}});
-		}
 
 		if (!IsInvisibilitySet(TransparencyOption::Bridges) && !IsInvisibilitySet(TransparencyOption::Buildings)) {
 			if (auto *wp = GetBridgeWaypoint(ti->tile); wp != nullptr) {
@@ -5486,10 +5446,10 @@ void DrawBridgeMiddle(const TileInfo *ti)
 	if (!IsInvisibilitySet(TransparencyOption::Bridges)) {
 		if (axis == Axis::X) {
 			y += 12;
-			if (!hide_near_rail && (psid->sprite & SPRITE_MASK)) AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 3, BRIDGE_Z_START}, {TILE_SIZE, 1, 40}, {0, -3, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges));
+			if (psid->sprite & SPRITE_MASK) AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 3, BRIDGE_Z_START}, {TILE_SIZE, 1, 40}, {0, -3, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges));
 		} else {
 			x += 12;
-			if (!hide_near_rail && (psid->sprite & SPRITE_MASK)) AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{3, 0, BRIDGE_Z_START}, {1, TILE_SIZE, 40}, {-3, 0, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges));
+			if (psid->sprite & SPRITE_MASK) AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{3, 0, BRIDGE_Z_START}, {1, TILE_SIZE, 40}, {-3, 0, -BRIDGE_Z_START}}, IsTransparencySet(TransparencyOption::Bridges));
 		}
 	}
 

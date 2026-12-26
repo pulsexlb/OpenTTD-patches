@@ -951,7 +951,6 @@ enum class WindowClass : uint16_t {
 	PassengerTicketQuery,
 
 	UndergroundView,  ///< Cut plane and elevation controls.
-	BridgeDeckView,   ///< Bridge deck elevation lock and highlight controls.
 	End,              ///< End sentinel.
 	Invalid = 0xFFFF, ///< Invalid window.
 };

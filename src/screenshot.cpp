@@ -203,14 +203,6 @@ static const char *MakeScreenshotName(std::string_view default_fn, std::string_v
 	return _full_screenshot_path.c_str();
 }
 
-bool SaveCurrentScreenToPNG(const std::string &path)
-{
-	auto provider = GetScreenshotProvider();
-	if (provider == nullptr || _screen.dst_ptr == nullptr) return false;
-	return provider->MakeImage(path.c_str(), CurrentScreenCallback, nullptr, _screen.width, _screen.height,
-			BlitterFactory::GetCurrentBlitter()->GetScreenDepth(), _cur_palette.palette);
-}
-
 /**
  * Make a screenshot of the current screen.
  * @param crashlog Whether this is called in the context of a crashlog, for the file name.
