@@ -449,6 +449,33 @@ public:
 				target->trackdir = this->res_dest_td;
 			}
 		};
+		auto at_entrance = [&](TileIndex entrance) {
+			return train->lookahead && IsValidTrackdir(train->lookahead->reservation_end_trackdir) &&
+					train->lookahead->reservation_end_tile == origin &&
+					FindExtraplanarPortalApproach(origin, train->lookahead->reservation_end_trackdir) == entrance;
+		};
+		/* Both through paths and destination platforms can follow a previous
+		 * crossing. The first admission must start on the train's actual path. */
+		auto can_follow = [&](const auto &path, TileIndex entrance, const Node *node, bool first) {
+			if (path.end != path.route.size() || path.first >= path.end || !IsExtraplanarPortalExit(path.route.back())) return false;
+			if (std::any_of(path.route.begin() + path.first, path.route.end(), [&](const auto &step) {
+				return step.tile == entrance && IsExtraplanarPortal(step) && !IsExtraplanarPortalExit(step);
+			})) return false;
+			if (!first || at_entrance(entrance)) return true;
+			const auto &exit = path.route.back();
+			if (train->lookahead && train->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
+					train->lookahead->reservation_end_tile == origin && exit.tile == origin &&
+					train->lookahead->reservation_end_trackdir == exit.direction && !path.HasJoinedExit(origin)) return true;
+
+			/* A retry after a red signal can have lost its lookahead. Prove
+			 * continuity to the front in that case, then check the search root
+			 * against the end of the directed native reservation as usual. */
+			if (train->lookahead ? !BuriedReservationReachesLookAhead(train, exit.tile) :
+					!ExtraplanarReservationReachesSurfaceFront(train, exit.tile)) return false;
+			while (node->parent != nullptr) node = node->parent;
+			const auto end = FollowTrainReservation(train, nullptr, FollowTrainReservationFlag::OkayUnused);
+			return end.tile == origin && end.trackdir == node->GetLastTrackdir();
+		};
 		/* YAPF stores edges backwards. Acquire every crossing in travel
 		 * order, retaining a single rollback boundary for the whole path. */
 		std::vector<Node *> crossings;
@@ -460,32 +487,10 @@ public:
 			const bool first = it == crossings.rbegin();
 			TileIndex required_outlet = INVALID_TILE;
 			const auto claim = GetExtraplanarReservations().Claims().find(train->index);
-			const bool at_entry = train->lookahead && IsValidTrackdir(train->lookahead->reservation_end_trackdir) &&
-					train->lookahead->reservation_end_tile == origin &&
-					GetUndergroundApproach(origin, train->lookahead->reservation_end_trackdir) == node->underground_entrance;
+			const bool at_entry = at_entrance(node->underground_entrance);
 			const bool fully_booked = claim != GetExtraplanarReservations().Claims().end() &&
 					claim->second.end == claim->second.route.size() && IsBuriedPortalExit(claim->second.route.back());
-			/* A signal inside the previous tunnel may be reserving a new
-			 * block from its outlet. Require the exact directed origin of
-			 * that transaction, not just an existing underground claim. */
-			const bool from_exit = fully_booked && train->lookahead &&
-					train->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
-					train->lookahead->reservation_end_tile == origin && claim->second.route.back().tile == origin &&
-					train->lookahead->reservation_end_trackdir == claim->second.route.back().direction &&
-					!claim->second.HasJoinedExit(origin);
-			/* ExtendTrainReservation may have reserved a prefix after the last
-			 * signal. Prove both the joined outlet up to that signal and the
-			 * directed native reservation from there to this search's origin. */
-			const auto from_joined_exit = [&]() {
-				if (!BuriedReservationReachesLookAhead(train, claim->second.route.back().tile)) return false;
-				const Node *root = node;
-				while (root->parent != nullptr) root = root->parent;
-				const auto end = FollowTrainReservation(train, nullptr, FollowTrainReservationFlag::OkayUnused);
-				return end.tile == origin && end.trackdir == root->GetLastTrackdir();
-			};
-			const bool following = fully_booked && (!first || at_entry || from_exit || from_joined_exit()) && std::none_of(
-					claim->second.route.begin() + claim->second.first, claim->second.route.end(),
-					[&](const auto &step) { return step.tile == node->underground_entrance && IsBuriedPortal(step) && !IsBuriedPortalExit(step); });
+			const bool following = fully_booked && can_follow(claim->second, node->underground_entrance, node, first);
 			const bool same_exit = first && fully_booked && claim->second.route.back().tile == node->underground_exit;
 			if (claim != GetExtraplanarReservations().Claims().end() && !following && !same_exit) {
 				return false;
@@ -558,13 +563,29 @@ public:
 				outlets.push_back({route.back().tile, follower.new_tile, follower.new_td_bits});
 			}
 		}
-		if (acquired == 0 && !GetExtraplanarReservations().Claims().contains(train->index)) {
+		/* A station or waypoint inside the next tunnel is represented by
+		 * its surface approach. Book its next block in this transaction,
+		 * even when the previous crossing is still occupied. */
+		const auto prior = GetExtraplanarReservations().Claims().find(train->index);
+		const bool append = prior != GetExtraplanarReservations().Claims().end();
+		const bool next_approach = append && train->current_order.IsBaseStationOrder() && this->res_dest_node != nullptr &&
+				prior->second.end == prior->second.route.size() && prior->second.first < prior->second.end &&
+				IsExtraplanarPortalExit(prior->second.route.back()) && outlet_stop == INVALID_TILE &&
+				(acquired == 0 || !outlets.empty()) && IsValidTrackdir(this->res_dest_td) &&
+				FindExtraplanarPortalApproach(this->res_dest_tile, this->res_dest_td) != INVALID_TILE;
+		if (!append || next_approach) {
 			auto route = UndergroundStationApproach(train, this->res_dest_tile, this->res_dest_td);
 			if (!route.empty()) {
+				if (append && !can_follow(prior->second, route.front().tile, this->res_dest_node, acquired == 0)) return false;
 				if (!buried_slots) buried_slots.emplace(train->index);
-				if (!GetExtraplanarReservations().TryReserve(train->index, route)) return false;
-				admissions.push_back(0);
-				acquired = route.size();
+				if (append) {
+					if (!GetExtraplanarReservations().TryReserveFollowingPortal(train->index, route)) return false;
+					if (acquired == 0) appended = true;
+				} else if (!GetExtraplanarReservations().TryReserve(train->index, route)) {
+					return false;
+				}
+				admissions.push_back(acquired);
+				acquired += route.size();
 			}
 		}
 		if (require_safe_end &&

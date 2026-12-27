@@ -7259,6 +7259,28 @@ static bool ReservationEndsAtBuriedSignal(const Train *train, TileIndex tile, Tr
 	return it != claims.end() && FindBuriedSignalApproach(train, it->second, tile, td).has_value();
 }
 
+/** The surface pathfinder reports the approach tile for an underground
+ * destination. Only a booked stopping platform beyond that exact entrance
+ * completes the order's reservation. An empty ramp is never a safe end. */
+static bool ReservationReachesExtraplanarStop(const Train *train, TileIndex tile, Trackdir td)
+{
+	if (!train->current_order.IsType(OT_GOTO_STATION) || !IsValidTrackdir(td)) return false;
+	const auto &claims = GetExtraplanarReservations().Claims();
+	const auto it = claims.find(train->index);
+	if (it == claims.end()) return false;
+	const auto &path = it->second;
+	if (path.first >= path.end || path.end != path.route.size()) return false;
+	const TileIndex mouth = FindExtraplanarPortalApproach(tile, td);
+	if (mouth == INVALID_TILE) return false;
+	const auto station = train->current_order.GetDestination().ToStationID();
+	if (!GetBuriedPlatformPosition(path.route.back(), station.base()) || !train->current_order.ShouldStopAtStation(train, station, false)) return false;
+	for (size_t i = path.end; i > path.first; --i) {
+		const auto &step = path.route[i - 1];
+		if (IsExtraplanarPortal(step)) return !IsExtraplanarPortalExit(step) && MatchesBuriedEntrance(step, mouth, td);
+	}
+	return false;
+}
+
 /** Only an unentered, unshared first block attached to this approach can be cancelled. */
 static size_t CancellableBuriedApproachLength(const Train *consist, TileIndex tile, Trackdir direction)
 {
@@ -9291,7 +9313,8 @@ static ChooseTrainTrackResult ChooseTrainTrackImpl(Train *consist, const TileInd
 
 	/* Reservation target found and free, check if it is safe. */
 	while (!IsSafeWaitingPosition(consist, res_dest.tile, res_dest.trackdir, true, _settings_game.pf.forbid_90_deg) &&
-			!ReservationEndsAtBuriedSignal(consist, res_dest.tile, res_dest.trackdir)) {
+			!ReservationEndsAtBuriedSignal(consist, res_dest.tile, res_dest.trackdir) &&
+			!ReservationReachesExtraplanarStop(consist, res_dest.tile, res_dest.trackdir)) {
 		/* Extend reservation until we have found a safe position. */
 		DiagDirection exitdir = TrackdirToExitdir(res_dest.trackdir);
 		TileIndex     next_tile = TileAddByDiagDir(res_dest.tile, exitdir);

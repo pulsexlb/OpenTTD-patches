@@ -4417,9 +4417,9 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
 		}
 	};
-	enum class Request { Station, EntrySignal, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, SignalBack, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks };
+	enum class Request { Station, EntrySignal, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, SignalBack, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks, StoppedLink, BuriedStop };
 	const auto request = GENERATE(Request::Station, Request::EntrySignal, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::SignalBack, Request::OrderedSignal, Request::ContinueInside,
-			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting, Request::ShortBlocks);
+			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting, Request::ShortBlocks, Request::StoppedLink, Request::BuriedStop);
 	const uint origin = request == Request::AtEntry ? 13 : 11;
 	Place(slow, origin, 24);
 	slow->gcache.cached_weight = 100;
@@ -4622,6 +4622,110 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		CHECK(HasReservedTracks(at(19), TRACK_BIT_X) == (protection == Protection::Clear));
 		CHECK(HasReservedTracks(at(35), TRACK_BIT_X) == (protection == Protection::Clear));
 		if (protection == Protection::Occupied) CHECK(GetTrainForReservation(medium->tile, TRACK_X) == medium);
+		return;
+	}
+	if (request == Request::StoppedLink) {
+		/* The front stopped before a red signal while the tail was still
+		 * underground. A retry no longer has a braking preview. */
+		const bool gap = GENERATE(false, true);
+		crossing(14);
+		crossing(25);
+		signal_at(22);
+		signal_at(32);
+		order_station();
+		UnreserveRailTrack(at(origin), TRACK_X);
+		Place(slow, 21, 24);
+		std::vector<ExtraplanarRouteStep> route;
+		for (uint x = 14; x <= 18; ++x) route.push_back({at(x), TRACKDIR_X_SW, 0, 0});
+		REQUIRE(GetExtraplanarReservations().Restore(slow->index, route, 0));
+		GetExtraplanarReservations().SetJoinedExit(slow->index, at(18));
+		for (uint x = 19; x <= 21; ++x) {
+			if (gap && x == 20) continue;
+			REQUIRE(TryReserveRailTrack(at(x), TRACK_X));
+		}
+		REQUIRE_FALSE(slow->lookahead);
+		REQUIRE(ExtraplanarReservationReachesSurfaceFront(slow, at(18)) == !gap);
+		REQUIRE(TryReserveRailTrack(at(30), TRACK_X));
+		auto book = [&]() {
+			bool found = false;
+			PBSTileInfo end;
+			YapfTrainChooseTrack(slow, at(22), DiagDirection::SW, TRACK_BIT_X, found, true, &end, nullptr);
+			return end.okay;
+		};
+		CHECK_FALSE(book());
+		CHECK(HasReservedTracks(at(30), TRACK_BIT_X));
+		CHECK(GetExtraplanarReservations().Claims().at(slow->index).end == 5);
+		UnreserveRailTrack(at(30), TRACK_X);
+		CHECK(book() == !gap);
+		const auto &path = GetExtraplanarReservations().Claims().at(slow->index);
+		CHECK(path.end == (gap ? 5U : 10U));
+		CHECK(path.HasJoinedExit(at(18)));
+		CHECK(HasReservedTracks(at(31), TRACK_BIT_X) == !gap);
+		return;
+	}
+	if (request == Request::BuriedStop) {
+		/* The next facility is in a second tunnel. A waypoint is not a
+		 * platform stop. Its first facing signal still protects admission. */
+		crossing(14);
+		crossing(25);
+		_buried_tracks.at({0, at(17)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		const bool waypoint = GENERATE(false, true);
+		if (waypoint) {
+			auto *marker = Waypoint::Create(at(27));
+			marker->owner = _current_company;
+			marker->facilities.Set(StationFacility::Train);
+			marker->train_station = TileArea(marker->xy, 1, 1);
+			marker->buried_level = 0;
+			marker->buried_levels.insert(0);
+			_buried_tracks.at({0, at(26)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+			_buried_tracks.at({0, at(27)}).facility = marker->index.base();
+			slow->current_order.MakeGoToWaypoint(marker->index);
+			slow->dest_tile = marker->xy;
+			REQUIRE(TryPathReserve(slow));
+			const auto &path = GetExtraplanarReservations().Claims().at(slow->index);
+			REQUIRE(path.end == 3);
+			REQUIRE(GetExtraplanarReservations().ExtendAtSignal(slow->index));
+			CHECK(path.HasJoinedExit(at(18)));
+			REQUIRE(path.end < path.route.size());
+			CHECK(path.route[path.end].tile == at(26));
+			CHECK(path.route.back().tile == marker->xy);
+			return;
+		}
+		Station *target = Station::Create(at(27));
+		target->owner = _current_company;
+		target->facilities = {StationFacility::Train};
+		target->train_station = TileArea(target->xy, 1, 1);
+		target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
+		target->buried_level = 0;
+		target->buried_levels.insert(0);
+		_buried_tracks.at({0, target->xy}).facility = target->index.base();
+		slow->current_order.MakeGoToStation(target->index);
+		slow->dest_tile = target->xy;
+		REQUIRE(TryPathReserve(slow));
+		REQUIRE(GetExtraplanarReservations().Claims().at(slow->index).end == 3);
+		const bool platform = GENERATE(false, true);
+		if (platform) {
+			REQUIRE(GetExtraplanarReservations().Restore(fast->index, {{target->xy, TRACKDIR_X_SW, 0, 0}}, 0));
+		} else {
+			REQUIRE(TryReserveRailTrack(at(22), TRACK_X));
+		}
+		CHECK_FALSE(GetExtraplanarReservations().ExtendAtSignal(slow->index));
+		const auto &path = GetExtraplanarReservations().Claims().at(slow->index);
+		CHECK(path.end == 3);
+		CHECK(path.route.size() == 5);
+		CHECK_FALSE(path.HasJoinedExit(at(18)));
+		for (uint x = 19; x < 25; ++x) CHECK(HasReservedTracks(at(x), TRACK_BIT_X) == (!platform && x == 22));
+		if (platform) {
+			REQUIRE(GetExtraplanarReservations().Claims().at(fast->index).end == 1);
+			GetExtraplanarReservations().ReleaseThrough(fast->index, 1);
+		} else {
+			UnreserveRailTrack(at(22), TRACK_X);
+		}
+		REQUIRE(GetExtraplanarReservations().ExtendAtSignal(slow->index));
+		CHECK(path.HasJoinedExit(at(18)));
+		REQUIRE(path.end == path.route.size());
+		CHECK(path.route.back().tile == target->xy);
+		for (uint x = 19; x < 25; ++x) CHECK(HasReservedTracks(at(x), TRACK_BIT_X));
 		return;
 	}
 	if (request == Request::ExitStart || request == Request::ExitLink) {

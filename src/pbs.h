@@ -215,6 +215,7 @@ bool TrainReservationPassesThroughTrackdir(const Train *v, TileIndex search_tile
 /** Check the committed surface path of a train that has not yet left a physical portal. */
 bool BuriedExitReservationPassesThroughTrackdir(const Train *v, TileIndex search_tile, Trackdir search_trackdir, TileIndex outlet = INVALID_TILE);
 bool BuriedReservationReachesLookAhead(const Train *v, TileIndex outlet);
+bool ExtraplanarReservationReachesSurfaceFront(const Train *v, TileIndex outlet);
 /** Read a bounded continuous owned prefix; failure never returns a partial path. */
 bool GetTrainReservationPathTo(const Train *v, TileIndex tile, Trackdir td, size_t max_steps,
 		std::vector<std::pair<TileIndex, Trackdir>> &path);

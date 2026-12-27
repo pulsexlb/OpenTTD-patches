@@ -2283,11 +2283,10 @@ bool BuriedExitReservationPassesThroughTrackdir(const Train *v, TileIndex search
 	return false;
 }
 
-/** Follow a committed outlet and all subsequent bookings belonging to this train. */
-bool BuriedReservationReachesLookAhead(const Train *v, TileIndex outlet)
+/** Follow a committed outlet to an exact directed point on the same reservation. */
+static bool FollowJoinedExtraplanarOutlet(const Train *v, TileIndex outlet, TileIndex target, Trackdir target_td)
 {
-	const auto *ahead = v->lookahead.get();
-	if (ahead == nullptr || !IsValidTrackdir(ahead->reservation_end_trackdir)) return false;
+	if (!IsValidTrackdir(target_td)) return false;
 	const auto claim = _underground_reservations.Claims().find(v->index);
 	if (claim == _underground_reservations.Claims().end() || !claim->second.HasJoinedExit(outlet)) return false;
 	const auto &path = claim->second;
@@ -2307,10 +2306,27 @@ bool BuriedReservationReachesLookAhead(const Train *v, TileIndex outlet)
 	bool reached = false;
 	FollowReservationEnumerate(v, v->owner, v->GetIndirectCompatibleRailTypes(), ft.new_tile, td, FRF_PROVE_CONTIGUOUS,
 			[&](TileIndex tile, Trackdir direction) {
-				reached = tile == ahead->reservation_end_tile && direction == ahead->reservation_end_trackdir;
+				reached = tile == target && direction == target_td;
 				return reached || HasBlockSignalOnTrackdir(tile, direction);
 			});
 	return reached;
+}
+
+bool BuriedReservationReachesLookAhead(const Train *v, TileIndex outlet)
+{
+	const auto *ahead = v->lookahead.get();
+	return ahead != nullptr && FollowJoinedExtraplanarOutlet(v, outlet, ahead->reservation_end_tile, ahead->reservation_end_trackdir);
+}
+
+/** A non-lookahead retry can still have its tail in the previous tunnel.
+ * Prove the link up to the physical front before extending from there. */
+bool ExtraplanarReservationReachesSurfaceFront(const Train *v, TileIndex outlet)
+{
+	const Train *front = v->GetMovingFront();
+	if (v->lookahead || IsTrainInExtraplanarLayer(front) || !IsPlainRailTile(front->tile)) return false;
+	const Trackdir td = front->GetVehicleTrackdir();
+	if (!IsValidTrackdir(td) || GetTrainForReservation(front->tile, TrackdirToTrack(td)) != v->Primary()) return false;
+	return FollowJoinedExtraplanarOutlet(v, outlet, front->tile, td);
 }
 
 bool GetTrainReservationPathTo(const Train *v, TileIndex tile, Trackdir td, size_t max_steps,
