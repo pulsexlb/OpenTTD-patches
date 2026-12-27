@@ -8,6 +8,7 @@
 #include <cmath>
 #include "company_func.h"
 #include "direction_func.h"
+#include "extraplanar_infra.h"
 #include "infrastructure_func.h"
 #include "rail.h"
 #include "rail_map.h"
@@ -72,30 +73,50 @@ bool HasExtraplanarRailPiece(int level, TileIndex tile)
 std::optional<ExtraplanarPortalInfo> GetExtraplanarPortalInfo(TileIndex tile)
 {
 	if (!IsValidTile(tile)) return std::nullopt;
-	const auto found = _unfinished_portals.find(tile);
-	if (found == _unfinished_portals.end()) return std::nullopt;
-	const auto inward = GetInclinedSlopeDirection(GetTileSlope(tile));
-	if (inward == DiagDirection::Invalid) return std::nullopt;
-	return ExtraplanarPortalInfo{
-		tile,
-		static_cast<int16_t>(GetTileZ(tile)),
-		inward,
-		ReverseDiagDir(inward),
-		found->second,
-		GetTileOwner(tile),
-		ExtraplanarPortalKind::UndergroundTunnel,
-		true,
-	};
+	if (const auto found = _unfinished_portals.find(tile); found != _unfinished_portals.end()) {
+		const auto inward = GetInclinedSlopeDirection(GetTileSlope(tile));
+		if (inward == DiagDirection::Invalid) return std::nullopt;
+		const auto z = static_cast<int16_t>(GetTileZ(tile));
+		return ExtraplanarPortalInfo{
+			tile,
+			z,
+			z,
+			inward,
+			ReverseDiagDir(inward),
+			found->second,
+			GetTileOwner(tile),
+			ExtraplanarPortalKind::UndergroundTunnel,
+			true,
+			false,
+		};
+	}
+	if (const auto *head = FindExtraplanarBridgeHead(tile); head != nullptr && head->portal_inward != DiagDirection::Invalid) {
+		const bool is_ramp = head->kind == ExtraplanarInfraKind::BridgeHeadRamp;
+		const auto *rail = GetExtraplanarRailPieceExact(head->level, tile);
+		return ExtraplanarPortalInfo{
+			tile,
+			head->level,
+			static_cast<int16_t>(is_ramp ? head->level - 1 : head->level),
+			head->portal_inward,
+			ReverseDiagDir(head->portal_inward),
+			rail != nullptr ? rail->label : 0,
+			head->owner,
+			is_ramp ? ExtraplanarPortalKind::BridgeHeadRamp : ExtraplanarPortalKind::BridgeHeadFlat,
+			false,
+			is_ramp,
+		};
+	}
+	return std::nullopt;
 }
 
 bool HasExtraplanarPortal(TileIndex tile)
 {
-	return IsValidTile(tile) && _unfinished_portals.contains(tile);
+	return IsValidTile(tile) && (_unfinished_portals.contains(tile) || FindExtraplanarBridgeHead(tile) != nullptr);
 }
 
 bool HasAnyExtraplanarPortals()
 {
-	return !_unfinished_portals.empty();
+	return !_unfinished_portals.empty() || HasAnyExtraplanarBridgeHeads();
 }
 
 DiagDirection GetExtraplanarPortalInwardDir(TileIndex tile)
@@ -112,7 +133,7 @@ DiagDirection GetExtraplanarPortalOutwardDir(TileIndex tile)
 
 TileIndex FindExtraplanarPortalApproach(TileIndex from, Trackdir direction)
 {
-	if (_unfinished_portals.empty()) return INVALID_TILE;
+	if (!HasAnyExtraplanarPortals()) return INVALID_TILE;
 	const auto into = TrackdirToExitdir(direction);
 	/* A depot is connected only at its door. A reservation ending at
 	 * the back wall cannot continue into an adjacent extraplanar portal. */
@@ -126,7 +147,7 @@ std::optional<ExtraplanarRouteStep> GetExtraplanarPortalStep(TileIndex tile)
 {
 	const auto info = GetExtraplanarPortalInfo(tile);
 	if (!info.has_value()) return std::nullopt;
-	return ExtraplanarRouteStep{tile, DiagDirToDiagTrackdir(info->inward_dir), info->level, info->level};
+	return ExtraplanarRouteStep{tile, DiagDirToDiagTrackdir(info->inward_dir), info->surface_level, info->level};
 }
 
 std::optional<ExtraplanarRouteStep> GetExtraplanarRailStep(const ExtraplanarRailPiece &rail, int level, Trackdir direction)
@@ -152,15 +173,22 @@ std::optional<ExtraplanarRouteStep> GetExtraplanarRailStep(const ExtraplanarRail
 
 RailType GetExtraplanarPortalRailType(TileIndex portal)
 {
-	const auto found = _unfinished_portals.find(portal);
-	if (found == _unfinished_portals.end()) return INVALID_RAILTYPE;
-	return GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(found->second));
+	const auto info = GetExtraplanarPortalInfo(portal);
+	if (!info.has_value() || info->rail_label == 0) return INVALID_RAILTYPE;
+	return GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(info->rail_label));
 }
 
 bool IsExtraplanarPortal(const ExtraplanarRouteStep &step)
 {
-	if (step.entry_level != step.exit_level) return false;
-	return _unfinished_portals.contains(step.tile) && step.entry_level == GetTileZ(step.tile);
+	const auto info = GetExtraplanarPortalInfo(step.tile);
+	if (!info.has_value()) return false;
+	if (!info->is_ramp) {
+		return step.entry_level == info->level && step.exit_level == info->level;
+	}
+	const auto travel = TrackdirToExitdir(step.direction);
+	if (travel == info->inward_dir) return step.entry_level == info->surface_level && step.exit_level == info->level;
+	if (travel == info->outward_dir) return step.entry_level == info->level && step.exit_level == info->surface_level;
+	return false;
 }
 
 bool IsExtraplanarPortalExit(const ExtraplanarRouteStep &step)
@@ -173,7 +201,8 @@ bool IsExtraplanarPortalExit(const ExtraplanarRouteStep &step)
 bool CanUseExtraplanarEntrance(const Train *train, TileIndex entrance)
 {
 	const auto info = GetExtraplanarPortalInfo(entrance);
-	if (!info.has_value() || !IsInfraTileUsageAllowed(VehicleType::Train, train->owner, entrance)) return false;
+	if (!info.has_value() || info->rail_label == 0) return false;
+	if (!IsInfraUsageAllowed(VehicleType::Train, train->owner, info->owner)) return false;
 	const auto rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(info->rail_label));
 	return rt != INVALID_RAILTYPE && train->GetIndirectCompatibleRailTypes().Test(rt);
 }
@@ -181,17 +210,20 @@ bool CanUseExtraplanarEntrance(const Train *train, TileIndex entrance)
 bool IsExtraplanarPortalExitMatch(TileIndex tile, int level, DiagDirection travel, Owner owner, const Train *train, const RailTypes *compatible)
 {
 	const auto info = GetExtraplanarPortalInfo(tile);
-	if (!info.has_value() || info->level != level || info->outward_dir != travel) return false;
+	if (!info.has_value() || info->level != level || info->outward_dir != travel || info->rail_label == 0) return false;
 	const RailType type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(info->rail_label));
 	if (type == INVALID_RAILTYPE || (compatible != nullptr && !compatible->Test(type))) return false;
-	return train != nullptr ? IsInfraTileUsageAllowed(VehicleType::Train, train->owner, tile) : info->owner == owner;
+	return train != nullptr ? IsInfraUsageAllowed(VehicleType::Train, train->owner, info->owner) : info->owner == owner;
 }
 
 bool ShouldExtraplanarHideVehicle(TileIndex tile, int level)
 {
-	const auto info = GetExtraplanarPortalInfo(tile);
-	if (info.has_value() && info->level == level) return info->hides_vehicle;
-	/* Phase 1 only has the underground backend; future aerial pieces will return false. */
+	if (const auto info = GetExtraplanarPortalInfo(tile); info.has_value() && (info->level == level || info->surface_level == level)) {
+		return info->hides_vehicle;
+	}
+	if (const auto *cell = FindExtraplanarInfraCell(level, tile); cell != nullptr && cell->IsBridge()) {
+		return false;
+	}
 	return true;
 }
 

@@ -7,6 +7,7 @@ add_test_files(
     command.cpp
     blueprint.cpp
     enum_over_optimisation.cpp
+    extraplanar_infra.cpp
     flatset_type.cpp
     format_target.cpp
     history_func.cpp

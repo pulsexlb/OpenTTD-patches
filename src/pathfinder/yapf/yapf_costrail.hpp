@@ -895,10 +895,10 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 
 			if (!follower_local.Follow(cur.tile, cur.td)) {
 				dbg_assert(follower_local.err != TrackFollower::ErrorCode::None);
-				/* A branching underground passage is expanded into separate surface
+				/* A branching extraplanar passage is expanded into separate surface
 				 * successors by the normal station pathfinder. */
-				if constexpr (requires { Yapf().CanExpandUnderground(); }) {
-					if (Yapf().CanExpandUnderground() && GetUndergroundApproach(cur.tile, cur.td) != INVALID_TILE) {
+				if constexpr (requires { Yapf().CanExpandExtraplanar(); }) {
+					if (Yapf().CanExpandExtraplanar() && FindExtraplanarPortalApproach(cur.tile, cur.td) != INVALID_TILE) {
 						end_segment_reason.Set(EndSegmentReason::ChoiceFollows);
 						break;
 					}
@@ -1069,17 +1069,17 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 
 	inline bool CanUseGlobalCache(Node &n)
 	{
-		/* A segment may start on plain rail and finish at a buried mouth.
+		/* A segment may start on plain rail and finish at an extraplanar portal.
 		 * Orders that cannot expand it see a dead end there. Never share that
 		 * local answer with station, waypoint or depot searches. */
-		if constexpr (requires { Yapf().CanExpandUnderground(); }) {
-			if (!_unfinished_portals.empty() && !Yapf().CanExpandUnderground()) return false;
+		if constexpr (requires { Yapf().CanExpandExtraplanar(); }) {
+			if (HasAnyExtraplanarPortals() && !Yapf().CanExpandExtraplanar()) return false;
 		}
 		return !this->disable_cache && !this->rail_route_filter && this->rail_route_target == INVALID_TILE && this->rail_route_required_point == INVALID_TILE
 			&& (n.parent != nullptr)
 			&& (n.parent->num_signals_passed >= this->sig_look_ahead_costs.size())
 			&& !n.flags_u.flags_s.reverse_pending && n.underground_entrance == INVALID_TILE
-			&& (_unfinished_portals.empty() || GetUndergroundApproach(n.GetTile(), n.GetTrackdir()) == INVALID_TILE);
+			&& (!HasAnyExtraplanarPortals() || FindExtraplanarPortalApproach(n.GetTile(), n.GetTrackdir()) == INVALID_TILE);
 	}
 
 	inline void ConnectNodeToCachedData(Node &n, CachedData &ci)
