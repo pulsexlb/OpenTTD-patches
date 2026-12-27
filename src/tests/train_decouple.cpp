@@ -4417,9 +4417,9 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
 		}
 	};
-	enum class Request { Station, EntrySignal, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, SignalBack, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks, StoppedLink, BuriedStop };
+	enum class Request { Station, EntrySignal, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, SignalBack, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks, StoppedLink, BuriedStop, ViaOutlet };
 	const auto request = GENERATE(Request::Station, Request::EntrySignal, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::SignalBack, Request::OrderedSignal, Request::ContinueInside,
-			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting, Request::ShortBlocks, Request::StoppedLink, Request::BuriedStop);
+			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting, Request::ShortBlocks, Request::StoppedLink, Request::BuriedStop, Request::ViaOutlet);
 	const uint origin = request == Request::AtEntry ? 13 : 11;
 	Place(slow, origin, 24);
 	slow->gcache.cached_weight = 100;
@@ -4661,6 +4661,79 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		CHECK(path.end == (gap ? 5U : 10U));
 		CHECK(path.HasJoinedExit(at(18)));
 		CHECK(HasReservedTracks(at(31), TRACK_BIT_X) == !gap);
+		return;
+	}
+	if (request == Request::ViaOutlet) {
+		/* A non-stop waypoint must not split an unsignalled crossing.
+		 * Refusing the outlet must also roll back the approach and the marker. */
+		signal_at(12);
+		SetSignalStateByTrackdir(at(12), TRACKDIR_X_SW, SignalState::Red);
+		crossing(14, 8);
+		signal_at(26);
+		const bool stop_inside = GENERATE(false, true);
+		if (stop_inside) {
+			Station *target = Station::Create(at(20));
+			target->owner = _current_company;
+			target->facilities = {StationFacility::Train};
+			target->train_station = TileArea(target->xy, 1, 1);
+			target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
+			target->buried_level = 0;
+			target->buried_levels.insert(0);
+			_buried_tracks.at({0, target->xy}).facility = target->index.base();
+			slow->current_order.MakeGoToStation(target->index);
+		} else {
+			order_station();
+		}
+		auto *marker = Waypoint::Create(at(18));
+		marker->owner = _current_company;
+		marker->facilities.Set(StationFacility::Train);
+		marker->train_station = TileArea(marker->xy, 1, 1);
+		marker->buried_level = 0;
+		marker->buried_levels.insert(0);
+		_buried_tracks.at({0, marker->xy}).facility = marker->index.base();
+		Order via;
+		via.MakeGoToWaypoint(marker->index);
+		via.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+		slow->orders = OrderList::Create(Order(via), slow);
+		slow->orders->InsertOrderAt(Order(slow->current_order), 1);
+		slow->primary_order = slow->orders->index;
+		slow->cur_real_order_index = 0;
+		slow->current_order = via;
+		slow->dest_tile = marker->xy;
+
+		const auto &claims = GetExtraplanarReservations().Claims();
+		if (stop_inside) {
+			/* Book the real stop after the via, retaining the whole approach. */
+			REQUIRE(TryPathReserve(slow));
+			REQUIRE(claims.contains(slow->index));
+			const auto &path = claims.at(slow->index);
+			REQUIRE(path.end == path.route.size());
+			REQUIRE(path.end > path.first);
+			CHECK(path.route.front().tile == at(14));
+			CHECK(path.route.back().tile == at(20));
+			for (uint x : {12, 13}) CHECK(HasReservedTracks(at(x), TRACK_BIT_X));
+			CHECK_FALSE(HasReservedTracks(at(23), TRACK_BIT_X));
+			CHECK(slow->current_order.GetDestination() == marker->index);
+			CHECK(slow->cur_real_order_index == 0);
+			return;
+		}
+		REQUIRE(TryReserveRailTrack(at(27), TRACK_X));
+		REQUIRE(TryReserveRailTrack(at(24), TRACK_X));
+		CHECK_FALSE(TryPathReserve(slow, false));
+		CHECK_FALSE(claims.contains(slow->index));
+		CHECK(GetSignalStateByTrackdir(at(12), TRACKDIR_X_SW) == SignalState::Red);
+		for (uint x : {12, 13, 23, 25}) CHECK_FALSE(HasReservedTracks(at(x), TRACK_BIT_X));
+		REQUIRE(HasReservedTracks(at(24), TRACK_BIT_X));
+		UnreserveRailTrack(at(24), TRACK_X);
+		REQUIRE(TryPathReserve(slow));
+		REQUIRE(claims.contains(slow->index));
+		const auto &path = claims.at(slow->index);
+		CHECK(path.end == path.route.size());
+		CHECK(path.HasJoinedExit(at(22)));
+		for (uint x : {12, 13, 23, 24, 25, 27}) CHECK(HasReservedTracks(at(x), TRACK_BIT_X));
+		CHECK_FALSE(HasReservedTracks(at(26), TRACK_BIT_X));
+		CHECK(slow->current_order.GetDestination() == marker->index);
+		CHECK(slow->cur_real_order_index == 0);
 		return;
 	}
 	if (request == Request::BuriedStop) {
@@ -10273,6 +10346,89 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train finishes a waypoint r
 	REQUIRE(position.has_value());
 	CHECK(position->tile == tile);
 	CHECK(position->direction == TRACKDIR_X_NE);
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "YAPF can look past an underground order to a surface waypoint", "[waypoint-route-override]")
+{
+	const auto origin = TileXY(20, 20), marker = TileXY(24, 20);
+	for (uint x = 20; x < 24; ++x) MakeRailNormal(TileXY(x, 20), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	auto *via = Waypoint::Create(marker);
+	via->owner = _current_company;
+	via->facilities.Set(StationFacility::Train);
+	via->train_station = TileArea(marker, 1, 1);
+	MakeRailWaypoint(marker, _current_company, via->index, Axis::X, 0, RAILTYPE_RAIL);
+	moving->current_order.MakeGoToStation(station->index);
+	const auto planned = YapfTrainPlanRoute(moving, origin, TRACKDIR_X_SW, 100, {}, INVALID_TILE, INVALID_TRACKDIR,
+			100, std::nullopt, {}, via->index);
+	REQUIRE(planned.complete);
+	REQUIRE_FALSE(planned.path.empty());
+	CHECK(planned.path.back().tile == marker);
+	CHECK(moving->current_order.GetDestination() == station->index);
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Underground via orders do not end a route or grant the signal beyond it", "[underground-movement][buried-waypoint]")
+{
+	const TileIndex here = PlaceBuried(moving, 24, TILE_SIZE / 2);
+	const TileIndex marker = TileXY(25, 10);
+	const TileIndex boundary = TileXY(27, 10);
+	const TileIndex destination = TileXY(30, 10);
+	const auto label = _buried_tracks.at({level, here}).label;
+	for (uint x = 25; x <= 30; ++x) {
+		const auto tile = TileXY(x, 10);
+		_buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()});
+	}
+	_buried_tracks.at({level, boundary}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+	Waypoint *waypoint = Waypoint::Create(marker);
+	waypoint->owner = _current_company;
+	waypoint->facilities.Set(StationFacility::Train);
+	waypoint->train_station = TileArea(marker, 1, 1);
+	waypoint->buried_level = level;
+	waypoint->buried_levels.insert(level);
+	_buried_tracks.at({level, marker}).facility = waypoint->index.base();
+	station->buried_level = level;
+	station->buried_levels.insert(level);
+	station->train_station.Add(destination);
+	_buried_tracks.at({level, destination}).facility = station->index.base();
+
+	Order via;
+	via.MakeGoToWaypoint(waypoint->index);
+	via.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+	auto expected = destination;
+	SECTION("follow the next order, including the signal in the unbooked route") {}
+	SECTION("keep the explicit stop") {
+		via.SetWaypointFlags({OrderWaypointFlag::Stop});
+		expected = marker;
+	}
+	SECTION("keep the timetabled wait") {
+		via.SetWaitTime(20);
+		via.SetWaitTimetabled(true);
+		expected = marker;
+	}
+	SECTION("reserve room to reverse, not the next order") {
+		via.SetWaypointFlags({OrderWaypointFlag::Reverse});
+		moving->gcache.cached_total_length = TILE_SIZE;
+		expected = TileXY(26, 10);
+	}
+	Order next;
+	next.MakeGoToStation(station->index);
+	moving->orders = OrderList::Create(Order(via), moving);
+	moving->orders->InsertOrderAt(Order(next), 1);
+	moving->primary_order = moving->orders->index;
+	moving->cur_real_order_index = 0;
+	moving->current_order = via;
+	moving->dest_tile = marker;
+	PlaceBuried(waiting, 28, TILE_SIZE / 2);
+	REQUIRE(ExtendUndergroundStationJourney(moving));
+	const auto &claims = GetExtraplanarReservations().Claims();
+	const auto &claim = claims.at(moving->index);
+	REQUIRE(claim.route.size() >= 2);
+	CHECK(claim.route[1].tile == marker);
+	CHECK(claim.route.back().tile == expected);
+	CHECK(claim.end == 1);
+	CHECK(claims.at(waiting->index).route.front().tile == TileXY(28, 10));
+	CHECK(moving->cur_real_order_index == 0);
+	CHECK(moving->current_order.GetDestination() == waypoint->index);
+	CHECK(moving->dest_tile == marker);
 }
 
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried reverse waypoint runs and continues the timetable", "[underground-movement]")

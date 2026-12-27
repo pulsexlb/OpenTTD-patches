@@ -510,7 +510,17 @@ public:
 					if (!network.exits.contains(node->underground_exit) || route.size() + 2 != node->underground_distance) return false;
 					AddUndergroundPortalSteps(route, node->underground_entrance, node->underground_exit);
 				}
-				if (same_exit && !at_entry) {
+				/* Continuing past a via order can start another native search before
+				 * the previous signal's lookahead is refreshed. Only the actual
+				 * reserved root of this search can stand in for that cached end.
+				 * The exact directed crossing must still match the held path below. */
+				const bool via_entry = same_exit && !at_entry && selected_route && !unsafe_pos &&
+						!claim->second.HasJoinedExit(node->underground_exit) && parent != nullptr && parent->parent == nullptr &&
+						parent->GetLastTile() == origin && IsValidTrackdir(parent->GetLastTrackdir()) &&
+						FindExtraplanarPortalApproach(origin, parent->GetLastTrackdir()) == node->underground_entrance &&
+						HasReservedTracks(origin, TrackToTrackBits(TrackdirToTrack(parent->GetLastTrackdir()))) &&
+						TrainReservationPassesThroughTrackdir(train, origin, parent->GetLastTrackdir());
+				if (same_exit && !at_entry && !via_entry) {
 					if (unsafe_pos || !CanRejoinBookedCrossing(train, origin, route) ||
 							!IsSafeWaitingPosition(train, route.back().tile, route.back().direction, false, !TrackFollower::Allow90degTurns())) return false;
 				} else if (same_exit) {
@@ -1736,7 +1746,7 @@ static YapfRailRoute YapfPlanRailRoute(const Train *v, TileIndex origin, Trackdi
 	pf.SetOrigin(origin, td, INVALID_TILE, INVALID_TRACKDIR, 1);
 	pf.SetTreatFirstRedTwoWaySignalAsEOL(first_red_eol);
 	if (station_override != StationID::Invalid()) {
-		pf.SetDestinationStation(v, station_override, origin, StationType::Rail);
+		pf.SetDestinationStation(v, station_override, origin, Waypoint::IsValidID(station_override) ? StationType::RailWaypoint : StationType::Rail);
 	} else if (exact_target != INVALID_TILE) {
 		pf.SetDestinationTile(v, exact_target, exact_td);
 		pf.SetRailRouteTarget(exact_target, exact_td);
@@ -1777,7 +1787,7 @@ YapfRailRoute YapfTrainPlanRoute(const Train *v, TileIndex origin, Trackdir td, 
 	YapfRailRoute result;
 	if (v == nullptr || max_nodes == 0 || max_nodes > uint(std::numeric_limits<int>::max()) || max_path_steps == 0 ||
 			!IsValidTile(origin) || !IsValidTrackdir(td) || !HasTrackdir(GetTileTrackdirBits(origin, TransportType::Rail, 0), td)) return result;
-	if (station_override != StationID::Invalid() && !Station::IsValidID(station_override)) return result;
+	if (station_override != StationID::Invalid() && !Station::IsValidID(station_override) && !Waypoint::IsValidID(station_override)) return result;
 	if (required_point && (!IsValidTile(required_point->first) || !IsValidTrackdir(required_point->second) ||
 			!HasTrackdir(GetTileTrackdirBits(required_point->first, TransportType::Rail, 0), required_point->second))) return result;
 	if (station_override != StationID::Invalid()) {

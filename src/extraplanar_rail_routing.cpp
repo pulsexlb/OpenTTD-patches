@@ -21,6 +21,7 @@
 #include "direction_func.h"
 #include "infrastructure_func.h"
 #include "newgrf_railtype.h"
+#include "order_func.h"
 #include "pathfinder/pathfinder_type.h"
 #include "pathfinder/yapf/yapf.h"
 #include "pbs.h"
@@ -604,17 +605,102 @@ static BuriedRouteTarget GetBuriedRouteTarget(const Train *train)
 	return GetBuriedRouteTarget(train->current_order);
 }
 
-/** A reversing train needs a legal block beyond the waypoint for its trailing end. */
+static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route,
+		const UndergroundRouteStep *from, int64_t *total_cost = nullptr, const std::function<bool(const UndergroundRouteStep &)> *allow_step = nullptr,
+		bool force_route = false, bool surface_orders = false, StationID station_override = StationID::Invalid(), bool safe_only = false,
+		TraceRestrictPreviousSignal previous = {});
+
+/** Follow the current schedule without changing the active order, slots or counters.
+ * Stop at operations whose outcome cannot be predicted from the route. */
+const Order *NextBuriedViaOrder(const Train *train, const Order &via, VehicleOrderID &index, uint &remaining)
+{
+	const auto count = train->GetNumOrders();
+	if (remaining <= 1 || index >= count || !via.IsType(OT_GOTO_WAYPOINT) || via.GetWaypointFlags().Test(OrderWaypointFlag::Reverse) ||
+			via.ShouldStopAtStation(train, via.GetDestination().ToStationID(), true)) return nullptr;
+	const auto *listed = train->GetOrder(index);
+	if (listed == nullptr || !listed->IsType(OT_GOTO_WAYPOINT) || listed->GetDestination() != via.GetDestination()) return nullptr;
+
+	while (remaining != 0) {
+		--remaining;
+		if (++index >= count) index = 0;
+		if (index == train->cur_real_order_index) return nullptr;
+		const Order *order = train->GetOrder(index);
+		if (order == nullptr) return nullptr;
+		switch (order->GetType()) {
+			case OT_GOTO_WAYPOINT:
+			case OT_GOTO_STATION:
+				return order->GetDestination() == via.GetDestination() ? nullptr : order;
+			case OT_GOTO_DEPOT:
+				if (order->GetDepotOrderType().Test(OrderDepotTypeFlag::Service) && !train->NeedsServicing()) break;
+				return GetOrderedBuriedRailDepot(*order) == nullptr ? nullptr : order;
+			case OT_CONDITIONAL: {
+				const auto jump = ProcessConditionalOrder(order, train, PCO_DRY_RUN);
+				if (jump != INVALID_VEH_ORDER_ID) index = jump == 0 ? count - 1 : jump - 1;
+				break;
+			}
+			case OT_IMPLICIT:
+			case OT_DUMMY:
+			case OT_LABEL:
+				break;
+			default:
+				return nullptr;
+		}
+	}
+	return nullptr;
+}
+
+/** A via order is not a block boundary. Plan its onward path, but leave actual
+ * ownership, signal checks and braking distance to the normal PBS transaction. */
 static void FindBuriedFacilityRoute(const Train *train, TileIndex entrance, const BuriedRouteTarget &target, const UndergroundRouteStep *from,
-		std::vector<UndergroundRouteStep> &route, const std::function<bool(const UndergroundRouteStep &)> *allow_step = nullptr)
+		std::vector<UndergroundRouteStep> &route, const std::function<bool(const UndergroundRouteStep &)> *allow_step = nullptr, bool look_ahead = true)
 {
 	SearchUnderground(entrance, INVALID_TILE, &route, train, target.station, from, false, 0, false, nullptr, nullptr, {}, nullptr, allow_step,
 			nullptr, nullptr, false, target.depot);
-	if (route.empty() || !train->current_order.IsType(OT_GOTO_WAYPOINT) || !train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return;
-	std::vector<UndergroundRouteStep> runout;
-	SearchUnderground(entrance, INVALID_TILE, &runout, train, StationID::Invalid(), &route.back(), false, train->gcache.cached_total_length,
-			false, nullptr, nullptr, {}, nullptr, allow_step);
-	route.insert(route.end(), runout.begin(), runout.end());
+	if (route.empty() || !train->current_order.IsType(OT_GOTO_WAYPOINT)) return;
+
+	const Order *order = &train->current_order;
+	VehicleOrderID index = train->cur_real_order_index;
+	uint remaining = train->GetNumOrders();
+	TraceRestrictPreviousSignal previous{};
+	size_t checked = 0;
+	while (order->IsType(OT_GOTO_WAYPOINT)) {
+		if (order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) {
+			/* Reserve room to clear the marker, never the return path. */
+			std::vector<UndergroundRouteStep> runout;
+			SearchUnderground(entrance, INVALID_TILE, &runout, train, StationID::Invalid(), &route.back(), false, train->gcache.cached_total_length,
+					false, nullptr, nullptr, previous, nullptr, allow_step);
+			route.insert(route.end(), runout.begin(), runout.end());
+			return;
+		}
+		if (!look_ahead) return;
+		order = NextBuriedViaOrder(train, *order, index, remaining);
+		if (order == nullptr) return;
+
+		/* Keep the previous facing signal across the via point, including on
+		 * the approach to a surface outlet. Do not execute signal actions here. */
+		for (; checked < route.size(); ++checked) {
+			const auto &step = route[checked];
+			const auto *rail = FindExtraplanarRailPiece(step);
+			if (rail != nullptr && HasBit(rail->signals, step.direction)) previous = {step.tile, step.direction, rail->level};
+		}
+		const auto next = GetBuriedRouteTarget(*order);
+		const auto *st = next.station == StationID::Invalid() ? nullptr : BaseStation::GetIfValid(next.station);
+		std::vector<UndergroundRouteStep> suffix;
+		if (st != nullptr && st->buried_level == INT16_MIN) {
+			const auto exit = PlanUndergroundExitFrom(train, entrance, suffix, &route.back(), nullptr, allow_step, false, true, next.station, false, previous);
+			if (exit == INVALID_TILE) return;
+			const auto portal = GetExtraplanarPortalInfo(exit);
+			if (!portal) return;
+			route.insert(route.end(), suffix.begin(), suffix.end());
+			route.push_back({exit, DiagDirToDiagTrackdir(portal->outward_dir), portal->level, portal->level});
+			return;
+		}
+		if (st == nullptr && next.depot == DepotID::Invalid()) return;
+		SearchUnderground(entrance, INVALID_TILE, &suffix, train, next.station, &route.back(), false, 0, false, nullptr, nullptr,
+				previous, nullptr, allow_step, nullptr, nullptr, false, next.depot);
+		if (suffix.empty()) return;
+		route.insert(route.end(), suffix.begin(), suffix.end());
+	}
 }
 
 /** A previously booked through route can lead past the wrong branch after
@@ -734,10 +820,6 @@ std::vector<UndergroundRouteStep> UndergroundStationApproach(const Train *train,
 	return route;
 }
 
-static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route,
-		const UndergroundRouteStep *from, int64_t *total_cost = nullptr, const std::function<bool(const UndergroundRouteStep &)> *allow_step = nullptr,
-		bool force_route = false, bool surface_orders = false, StationID station_override = StationID::Invalid(), bool safe_only = false);
-
 /** Compare paths from the two physical ends of a stopped consist. The portal
  * stored in Vehicle::tile is not the location of either driving cab. */
 bool ShouldReverseForBuriedStation(const Train *train)
@@ -758,8 +840,8 @@ bool ShouldReverseForBuriedStation(const Train *train)
 	reversed.direction = ReverseTrackdir(reversed.direction);
 	std::swap(reversed.entry_level, reversed.exit_level);
 	if (target.depot != DepotID::Invalid() || (st != nullptr && st->buried_level != INT16_MIN)) {
-		FindBuriedFacilityRoute(train, front->tile, target, &*head, forward);
-		FindBuriedFacilityRoute(train, front->tile, target, &reversed, reverse);
+		FindBuriedFacilityRoute(train, front->tile, target, &*head, forward, nullptr, false);
+		FindBuriedFacilityRoute(train, front->tile, target, &reversed, reverse, nullptr, false);
 		if (!forward.empty() || !reverse.empty()) return !reverse.empty() && (forward.empty() || reverse.size() < forward.size());
 	}
 	/* A surface destination may only be reachable through a portal behind
@@ -1331,7 +1413,8 @@ std::vector<TileIndex> PreferredUndergroundExits(const Train *train, TileIndex e
 /** Compare the actual onward station routes from the reachable portals. This is a read-only search. */
 static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route,
 		const UndergroundRouteStep *from, int64_t *total_cost, const std::function<bool(const UndergroundRouteStep &)> *allow_step,
-		bool force_route, bool surface_orders, StationID station_override, bool safe_only)
+		bool force_route, bool surface_orders, StationID station_override, bool safe_only,
+		TraceRestrictPreviousSignal previous)
 {
 	route.clear();
 	const auto portal = from == nullptr ? GetExtraplanarPortalInfo(entrance) :
@@ -1358,7 +1441,7 @@ static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance,
 	const RailTypes compatible = train->GetIndirectCompatibleRailTypes();
 	if (rt == INVALID_RAILTYPE || !compatible.Test(rt)) return INVALID_TILE;
 	const auto network = SearchUnderground(entrance, INVALID_TILE, nullptr, train, StationID::Invalid(), from, false, 0,
-			false, nullptr, nullptr, {}, nullptr, allow_step);
+			false, nullptr, nullptr, previous, nullptr, allow_step);
 	TileIndex best = INVALID_TILE;
 	int64_t best_cost = INT64_MAX;
 	const auto preferred = from == nullptr && !override_valid ? PreferredUndergroundExits(train, entrance, network) : std::vector<TileIndex>{};
@@ -1414,7 +1497,7 @@ static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance,
 	if (total_cost != nullptr) *total_cost = best_cost;
 	if (best != INVALID_TILE && (total_cost == nullptr || force_route)) {
 		SearchUnderground(entrance, best, &route, train, StationID::Invalid(), from, false, 0, false,
-				nullptr, nullptr, {}, nullptr, allow_step);
+				nullptr, nullptr, previous, nullptr, allow_step);
 	}
 	return best;
 }
@@ -1547,12 +1630,12 @@ std::vector<UndergroundRouteStep> PlanBuriedRailDepotDeparture(const Train &trai
 			couple_target) {
 		const auto target = GetBuriedRouteTarget(&train);
 		if (target.depot != DepotID::Invalid()) {
-			FindBuriedFacilityRoute(&train, tile, target, &start, route);
+			FindBuriedFacilityRoute(&train, tile, target, &start, route, nullptr, cost == nullptr);
 			estimated_cost = uint64_t(route.size()) * YAPF_TILE_LENGTH;
 		} else {
 			const auto *station = BaseStation::GetIfValid(target.station);
 			if (station != nullptr && station->buried_level != INT16_MIN) {
-				FindBuriedFacilityRoute(&train, tile, target, &start, route);
+				FindBuriedFacilityRoute(&train, tile, target, &start, route, nullptr, cost == nullptr);
 				estimated_cost = uint64_t(route.size()) * YAPF_TILE_LENGTH;
 			}
 		}

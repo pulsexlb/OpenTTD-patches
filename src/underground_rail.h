@@ -9,6 +9,7 @@
 #include "tile_map.h"
 #include "direction_func.h"
 #include "extraplanar_rail.h"
+#include "order_type.h"
 #include "rail_type.h"
 #include "track_type.h"
 #include "tunnel_base.h"
@@ -96,6 +97,7 @@ RailType GetBuriedPortalRailType(TileIndex portal);
 bool BuriedRail90DegTurnDisallowed(Trackdir previous_direction, RailType previous_type, const BuriedTrack &next, bool forbid_90_deg);
 
 struct Train;
+struct Order;
 struct FindDepotData;
 /** Resolve the actual directed underground piece occupied by an individual train part. */
 std::optional<UndergroundRouteStep> GetTrainBuriedPosition(const Train *part);
@@ -137,6 +139,7 @@ bool ShouldReverseAtBuriedDeadEnd(const Train *train);
 bool ExtendUndergroundStationJourney(Train *train);
 bool ReplanBuriedSuffix(Train *train, bool immediate = false);
 bool ReplanBlockedUndergroundSignal(const Train *train);
+const Order *NextBuriedViaOrder(const Train *train, const Order &via, VehicleOrderID &index, uint &remaining);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
 /** Static reachability probe for a surface station/waypoint from a portal.
  * Ignores temporary red signals and returns true when the answer is unknown. */

@@ -2421,9 +2421,9 @@ static int GetBuriedPieceProgress(const Train *front, Trackdir td)
 }
 
 /** Offset of the ordered stopping point from the platform start, in pixels. */
-static int GetPlatformStopOffset(const Train *front, const BaseStation *st, int platform_length)
+static int GetPlatformStopOffset(const Train *front, const BaseStation *st, int platform_length, const Order *order)
 {
-	int stop = PredictStationStoppingLocation(front->Primary(), &front->Primary()->current_order, platform_length, st->index);
+	int stop = PredictStationStoppingLocation(front->Primary(), order, platform_length, st->index);
 	/* The recorded position of a vehicle is its nose, the stop point is the
 	 * centre of the leading vehicle. */
 	if (!front->IsArticulatedPart() && !front->IsRearDualheaded() && front->gcache.cached_veh_length <= VEHICLE_LENGTH) {
@@ -2453,7 +2453,7 @@ static std::optional<int> LayeredStationStopDistance(const Train *front)
 		const int ahead = GetBuriedPlatformLengthAhead(level, *pos, facility);
 		const int length = GetBuriedPlatformLength(level, *pos, facility);
 		const int progress = GetBuriedPieceProgress(front, pos->td);
-		return ahead - progress - (length - GetPlatformStopOffset(front, st, length));
+		return ahead - progress - (length - GetPlatformStopOffset(front, st, length, &train->current_order));
 	}
 
 	/* Bridge decks are straight runs of full tiles, so the deck rectangle is exact. */
@@ -2863,6 +2863,25 @@ static void ExtendBuriedEntryLookAhead(Train *train)
 	}
 }
 
+/** Follow only via points actually booked in this direction. Start the
+ * platform search after the last such point, not on an earlier visit. */
+static const Order *GetBuriedApproachOrder(const Train *train, auto &first, const auto end)
+{
+	const Order *order = &train->current_order;
+	VehicleOrderID index = train->cur_real_order_index;
+	uint remaining = train->GetNumOrders();
+	while (order->IsType(OT_GOTO_WAYPOINT)) {
+		const auto id = order->GetDestination().ToStationID();
+		if (order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse) || order->ShouldStopAtStation(train, id, true)) break;
+		first = std::find_if(first, end, [&](const auto &step) { return GetBuriedPlatformPosition(step, id.base()).has_value(); });
+		if (first == end) return nullptr;
+		++first;
+		order = NextBuriedViaOrder(train, *order, index, remaining);
+		if (order == nullptr || !order->IsBaseStationOrder()) return nullptr;
+	}
+	return order;
+}
+
 static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_surface = false, bool stop_at_exit = true, int *strict_limit = nullptr)
 {
 	const Train *front = train->GetMovingFront();
@@ -2911,10 +2930,13 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 		return true;
 	}
 	int lowest_z = front->z_pos;
-	const BaseStation *station = train->current_order.IsType(OT_GOTO_COUPLE) ? nullptr :
-			(HasBuriedRailStationOrder(train) ? BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID()) : nullptr);
-	if (station != nullptr && ((train->current_order.IsType(OT_GOTO_WAYPOINT) && train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) ||
-			!train->current_order.ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
+	/* At most two half-tile steps per tile of the braking horizon below. */
+	auto first_stop = here;
+	const auto *order = GetBuriedApproachOrder(train, first_stop, here + std::min<size_t>(end - here, 1 + 2 * 64));
+	const BaseStation *station = order == nullptr || order->IsType(OT_GOTO_COUPLE) ? nullptr :
+			(HasBuriedRailStationOrder(*order, train) ? BaseStation::GetIfValid(order->GetDestination().ToStationID()) : nullptr);
+	if (station != nullptr && ((order->IsType(OT_GOTO_WAYPOINT) && order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) ||
+			!order->ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
 			LayeredStationStopDistance(front).has_value())) station = nullptr;
 	int stop_distance = INT_MAX;
 	const TrainDecelerationStats stats(train, front->z_pos);
@@ -2955,7 +2977,7 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 			prog->Execute(train, input, out);
 			if ((out.flags & TRPRF_SPEED_RESTRICTION_SET) && out.speed_restriction != 0) LimitSpeedFromLookAhead(limit, stats, 0, distance, out.speed_restriction, lowest_z - front->z_pos);
 		}
-		if (station != nullptr) {
+		if (station != nullptr && it >= first_stop) {
 			/* Same platform walk as the arrival test: braking aims at the point
 			 * where the nose will have to stop, not at a tile rectangle. */
 			const uint16_t facility = station->index.base();
@@ -2963,7 +2985,7 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 			if (IsBuriedPlatformPosition(level, entry, facility)) {
 				const int ahead = GetBuriedPlatformLengthAhead(level, entry, facility);
 				const int length = GetBuriedPlatformLength(level, entry, facility);
-				const int stop = GetPlatformStopOffset(front, station, length);
+				const int stop = GetPlatformStopOffset(front, station, length, order);
 				/* The nose enters this piece at progress 0. */
 				stop_distance = distance + ahead - (length - stop);
 				station = nullptr;
@@ -7264,7 +7286,7 @@ static bool ReservationEndsAtBuriedSignal(const Train *train, TileIndex tile, Tr
  * completes the order's reservation. An empty ramp is never a safe end. */
 static bool ReservationReachesExtraplanarStop(const Train *train, TileIndex tile, Trackdir td)
 {
-	if (!train->current_order.IsType(OT_GOTO_STATION) || !IsValidTrackdir(td)) return false;
+	if (!train->current_order.IsBaseStationOrder() || !IsValidTrackdir(td)) return false;
 	const auto &claims = GetExtraplanarReservations().Claims();
 	const auto it = claims.find(train->index);
 	if (it == claims.end()) return false;
@@ -7272,11 +7294,15 @@ static bool ReservationReachesExtraplanarStop(const Train *train, TileIndex tile
 	if (path.first >= path.end || path.end != path.route.size()) return false;
 	const TileIndex mouth = FindExtraplanarPortalApproach(tile, td);
 	if (mouth == INVALID_TILE) return false;
-	const auto station = train->current_order.GetDestination().ToStationID();
-	if (!GetBuriedPlatformPosition(path.route.back(), station.base()) || !train->current_order.ShouldStopAtStation(train, station, false)) return false;
 	for (size_t i = path.end; i > path.first; --i) {
 		const auto &step = path.route[i - 1];
-		if (IsExtraplanarPortal(step)) return !IsExtraplanarPortalExit(step) && MatchesBuriedEntrance(step, mouth, td);
+		if (!IsExtraplanarPortal(step)) continue;
+		if (IsExtraplanarPortalExit(step) || !MatchesBuriedEntrance(step, mouth, td)) return false;
+		auto first = path.route.begin() + i;
+		const auto *order = GetBuriedApproachOrder(train, first, path.route.end());
+		if (order == nullptr || !order->IsType(OT_GOTO_STATION) || first == path.route.end()) return false;
+		const auto station = order->GetDestination().ToStationID();
+		return GetBuriedPlatformPosition(path.route.back(), station.base()).has_value() && order->ShouldStopAtStation(train, station, false);
 	}
 	return false;
 }
@@ -7439,9 +7465,17 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 		if (IsBridgeTile(approach)) {
 			if (!use_moving_front || !IsTunnelBridgeSignalSimulationExit(approach) ||
 					direction != GetTunnelBridgeExitTrackdir(approach) || HasAcrossTunnelBridgeReservation(approach)) return;
-		} else if (HasReservedTracks(approach, TrackToTrackBits(TrackdirToTrack(direction))) ||
-				!ReservationEndsAtBuriedSignal(consist, approach, direction)) {
-			return;
+		} else {
+			if (HasReservedTracks(approach, TrackToTrackBits(TrackdirToTrack(direction)))) return;
+			/* A via order may have booked the whole crossing before the
+			 * next search failed on the far side. Undo this unentered claim
+			 * with its approach, even without an interior signal. */
+			const auto &claims = GetExtraplanarReservations().Claims();
+			const auto it = claims.find(consist->index);
+			if (it == claims.end()) return;
+			const auto &path = it->second;
+			if (!(path.end != 0 && path.end == path.route.size() && IsBuriedPortalExit(path.route.back())) &&
+					!ReservationEndsAtBuriedSignal(consist, approach, direction)) return;
 		}
 		const size_t length = CancellableBuriedApproachLength(consist, approach, direction);
 		if (length != 0) GetExtraplanarReservations().ReleaseThrough(consist->index, length);
