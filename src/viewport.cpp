@@ -4955,7 +4955,9 @@ static void FollowUndergroundLayer(const Vehicle *v)
 {
 	/* A road vehicle on buried road changes layer just like a train entering a tunnel. */
 	const bool road_inside = v != nullptr && v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN;
-	const bool inside = (v != nullptr && v->type == VehicleType::Train && IsTrainInsideRailTunnel(Train::From(v))) || road_inside;
+	/* A sheltered train uses TRACK_BIT_DEPOT and no longer needs a route claim. */
+	const Train *train = v != nullptr && v->type == VehicleType::Train ? Train::From(v) : nullptr;
+	const bool inside = road_inside || (train != nullptr && (train->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) || IsTrainInsideRailTunnel(train)));
 	if (!inside && !_following_underground) return;
 	if (inside && !_following_underground) {
 		_previous_slice_enabled = _underground_rail_view;
