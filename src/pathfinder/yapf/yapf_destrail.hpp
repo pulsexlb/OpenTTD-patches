@@ -107,7 +107,7 @@ public:
 			if (ahead && ahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) &&
 					ahead->reservation_end_tile == n.GetLastTile() && ahead->reservation_end_trackdir == n.GetLastTrackdir()) return false;
 		}
-		return n.underground_signal_end != 0 || this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
+		return n.extraplanar_signal_end != 0 || this->PfDetectDestination(n.GetLastTile(), n.GetLastTrackdir());
 	}
 
 	/** @copydoc CYapfBaseT::PfDetectDestinationTileFunc */

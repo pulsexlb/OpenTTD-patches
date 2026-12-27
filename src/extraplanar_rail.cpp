@@ -14,6 +14,8 @@
 #include "tile_map.h"
 #include "track_func.h"
 #include "train.h"
+#include "tunnel_map.h"
+#include "tunnelbridge_map.h"
 #include "underground_rail.h"
 #include "underground_reservation.h"
 
@@ -67,6 +69,23 @@ const ExtraplanarRailPiece *GetExtraplanarRailPieceExact(int level, TileIndex ti
 bool HasExtraplanarRailPiece(int level, TileIndex tile)
 {
 	return FindExtraplanarRailPieceConst(level, tile) != nullptr;
+}
+
+int ExtraplanarTrackLength(const ExtraplanarRouteStep &step)
+{
+	return IsDiagonalTrackdir(step.direction) ? TILE_SIZE : TILE_SIZE / 2;
+}
+
+std::optional<ExtraplanarRailSpan> GetExtraplanarRailSpan(TileIndex tile)
+{
+	if (!IsValidTile(tile) || !IsRailTunnelBridgeTile(tile)) return std::nullopt;
+	const DiagDirection dir = GetTunnelBridgeDirection(tile);
+	return ExtraplanarRailSpan{tile, GetOtherTunnelBridgeEnd(tile), dir, ReverseDiagDir(dir), IsTunnel(tile)};
+}
+
+bool IsTrainPartInsideRailSpan(const Train *part)
+{
+	return !part->IsVirtualOrCarried() && (part->track & TRACK_BIT_WORMHOLE);
 }
 
 std::optional<ExtraplanarPortalInfo> GetExtraplanarPortalInfo(TileIndex tile)

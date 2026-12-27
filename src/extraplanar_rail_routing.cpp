@@ -1207,7 +1207,7 @@ TileIndex GetReservedUndergroundExit(TileIndex from, Trackdir direction, const T
 				return IsBuriedPortal(step) && !IsBuriedPortalExit(step);
 			});
 			if (entry == end) break;
-			const auto exit = FindBuriedSurfaceExit(route, std::next(entry), end);
+			const auto exit = FindExtraplanarSurfaceExit(route, std::next(entry), end);
 			if (exit == end) break;
 			if (claim.HasJoinedExit(exit->tile) && entry->tile == mouth && TrackdirToExitdir(entry->direction) == TrackdirToExitdir(direction)) {
 				length = static_cast<uint>(exit - entry + 1);

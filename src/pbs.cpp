@@ -2141,7 +2141,7 @@ TraceRestrictPreviousSignal VehiclePosTraceRestrictPreviousSignalCallback(const 
 			if (rail != _buried_tracks.end() && HasBit(rail->second.signals, first->direction)) {
 				return {first->tile, first->direction, rail->second.level};
 			}
-			if (IsBuriedPortalExit(*first) && (std::next(first) == end || !ContinuesBuriedRoute(*first, *std::next(first)))) break;
+			if (IsBuriedPortalExit(*first) && (std::next(first) == end || !ContinuesExtraplanarRoute(*first, *std::next(first)))) break;
 		}
 		return {};
 	};
@@ -2160,7 +2160,7 @@ TraceRestrictPreviousSignal VehiclePosTraceRestrictPreviousSignalCallback(const 
 			});
 			if (first == end) return {};
 			if (mode == TRPESAF_RES_END) {
-				if (end == path.route.end() || !ContinuesBuriedRoute(*std::prev(end), *end)) return {};
+				if (end == path.route.end() || !ContinuesExtraplanarRoute(*std::prev(end), *end)) return {};
 				return buried_signal(end, std::next(end));
 			}
 			return buried_signal(first, end);

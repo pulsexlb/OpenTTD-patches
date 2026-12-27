@@ -680,8 +680,8 @@ public:
 
 		/* A protected underground end is terminal. Its key is the outlet
 		 * identifying the route, never a surface tile to traverse or charge. */
-		if (n.underground_signal_end != 0) {
-			const int64_t cost = parent_cost + int64_t{n.underground_signal_end} * YAPF_TILE_LENGTH + static_cast<int64_t>(n.underground_penalty);
+		if (n.extraplanar_signal_end != 0) {
+			const int64_t cost = parent_cost + int64_t{n.extraplanar_signal_end} * YAPF_TILE_LENGTH + static_cast<int64_t>(n.underground_penalty);
 			if (!std::in_range<int>(cost)) return false;
 			n.cost = static_cast<int>(cost);
 			n.SetLastTileTrackdir(n.key.tile, n.key.td);

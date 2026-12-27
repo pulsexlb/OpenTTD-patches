@@ -158,13 +158,6 @@ void AnnounceBuriedPortalReservation(const Train *train, const ExtraplanarRouteS
 	if (ReserveBuriedSignalProgram(train->index, entry)) _underground_reservations.MarkEntryAnnounced(train->index, entry.tile);
 }
 
-bool IsChainedExtraplanarPortalExit(const std::vector<ExtraplanarRouteStep> &route, size_t index)
-{
-	return index + 1 < route.size() && IsExtraplanarPortalExit(route[index]) &&
-			IsExtraplanarPortal(route[index + 1]) && !IsExtraplanarPortalExit(route[index + 1]) &&
-			route[index + 1].Continues(route[index]);
-}
-
 bool StageExtraplanarSignalPass(const Train *train, const ExtraplanarRouteStep &step)
 {
 	const auto *program = ExtraplanarProgramFacing(step);
@@ -382,7 +375,7 @@ bool ExtraplanarReservations::CanAppendTo(VehicleID owner, std::span<const Extra
 
 /** A signal on an interior outlet still protects its block and slots,
  * but has no surface rail to book. The surrounding transaction owns the slots. */
-static bool ReserveBuriedBlockSignal(VehicleID owner, const std::vector<ExtraplanarRouteStep> &route, size_t index)
+static bool ReserveExtraplanarBlockSignal(VehicleID owner, const std::vector<ExtraplanarRouteStep> &route, size_t index)
 {
 	if (!IsChainedExtraplanarPortalExit(route, index)) return ReserveBuriedSignalProgram(owner, route[index]);
 	const auto *train = Train::GetIfValid(owner);
@@ -443,7 +436,7 @@ std::optional<ExtraplanarReservations::BlockPlan> ExtraplanarReservations::PlanB
 			const auto *rail = FindExtraplanarRailPiece(piece);
 			if (rail == nullptr || !(rail->bits & TrackToTrackBits(TrackdirToTrack(piece.direction)))) return reject("missing-track", i);
 		}
-		if (!ReserveBuriedBlockSignal(owner, route, end)) return reject("signal-program", end);
+		if (!ReserveExtraplanarBlockSignal(owner, route, end)) return reject("signal-program", end);
 		end = next;
 	}
 	/* Protect the facing signal track too, as IsWaitingPositionFree does
@@ -466,7 +459,7 @@ std::optional<size_t> ExtraplanarReservations::ProbeSignalEnd(const Train &train
 		return plan->end;
 	}
 	uint length = 0;
-	for (const auto &step : std::span(route).first(plan->end)) length += BuriedTrackLength(step);
+	for (const auto &step : std::span(route).first(plan->end)) length += ExtraplanarTrackLength(step);
 	return length >= train.gcache.cached_total_length ? plan->end : 0;
 }
 
@@ -608,7 +601,7 @@ bool ExtraplanarReservations::ExtendAtSignal(VehicleID owner)
 	const auto &start = claim.route[claim.end];
 	TraceRestrictSlotReservation slots(owner);
 	const bool outlet = IsExtraplanarPortalExit(start) && !IsChainedExtraplanarPortalExit(claim.route, claim.end);
-	if (!outlet && !ReserveBuriedBlockSignal(owner, claim.route, claim.end)) {
+	if (!outlet && !ReserveExtraplanarBlockSignal(owner, claim.route, claim.end)) {
 		this->DebugBlockRejection(owner, "signal-program", start, claim.end);
 		return false;
 	}

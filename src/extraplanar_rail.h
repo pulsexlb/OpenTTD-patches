@@ -10,6 +10,7 @@
 #include <optional>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include "company_type.h"
 #include "direction_type.h"
 #include "extraplanar_rail_type.h"
@@ -106,6 +107,23 @@ const ExtraplanarRailPiece *FindExtraplanarRailPieceConst(int level, TileIndex t
 const ExtraplanarRailPiece *FindExtraplanarRailPiece(const ExtraplanarRouteStep &step);
 const ExtraplanarRailPiece *GetExtraplanarRailPieceExact(int level, TileIndex tile);
 bool HasExtraplanarRailPiece(int level, TileIndex tile);
+/** Movement length of one directed extraplanar rail piece. */
+int ExtraplanarTrackLength(const ExtraplanarRouteStep &step);
+
+/** A physical surfaced rail span (native tunnel or bridge) between two portal tiles.
+ * Its interior leaves the normal track-tile plane, like a layered rail. */
+struct ExtraplanarRailSpan {
+	TileIndex tile = INVALID_TILE;      ///< The portal or ramp tile.
+	TileIndex other_end = INVALID_TILE; ///< The opposite portal or ramp tile.
+	DiagDirection inward_dir = DiagDirection::Invalid;  ///< Travel direction entering the span at this tile.
+	DiagDirection outward_dir = DiagDirection::Invalid; ///< Travel direction exiting onto the surface at this tile.
+	bool tunnel = false;                ///< True for a tunnel, false for a bridge.
+};
+
+/** Describe a native rail tunnel or bridge portal; layered portals use GetExtraplanarPortalInfo. */
+std::optional<ExtraplanarRailSpan> GetExtraplanarRailSpan(TileIndex tile);
+/** Whether this part is physically inside a native tunnel or bridge span. */
+bool IsTrainPartInsideRailSpan(const Train *part);
 
 /* Unified portal boundary primitives. */
 std::optional<ExtraplanarPortalInfo> GetExtraplanarPortalInfo(TileIndex tile);
@@ -119,6 +137,32 @@ std::optional<ExtraplanarRouteStep> GetExtraplanarRailStep(const ExtraplanarRail
 RailType GetExtraplanarPortalRailType(TileIndex portal);
 bool IsExtraplanarPortal(const ExtraplanarRouteStep &step);
 bool IsExtraplanarPortalExit(const ExtraplanarRouteStep &step);
+
+/** Only a facing, physically contiguous entrance can follow an outlet
+ * without an intervening surface reservation. */
+inline bool ContinuesExtraplanarRoute(const ExtraplanarRouteStep &previous, const ExtraplanarRouteStep &next)
+{
+	return next.Continues(previous) && (!IsExtraplanarPortalExit(previous) || (IsExtraplanarPortal(next) && !IsExtraplanarPortalExit(next)));
+}
+
+/** An exit portal immediately followed by its facing entrance is an interior
+ * link between two layered sections, not a surface outlet. */
+inline bool IsChainedExtraplanarPortalExit(const std::vector<ExtraplanarRouteStep> &route, size_t index)
+{
+	return index + 1 < route.size() && IsExtraplanarPortalExit(route[index]) && ContinuesExtraplanarRoute(route[index], route[index + 1]);
+}
+
+/** Only a surface outlet hands the route back to the native rail follower.
+ * Inspect the next planned step even if the current search window is shorter. */
+template <typename Iterator>
+Iterator FindExtraplanarSurfaceExit(const std::vector<ExtraplanarRouteStep> &route, Iterator first, Iterator end)
+{
+	for (; first != end; ++first) {
+		if (IsExtraplanarPortalExit(*first) && !IsChainedExtraplanarPortalExit(route, first - route.begin())) break;
+	}
+	return first;
+}
+
 bool CanUseExtraplanarEntrance(const Train *train, TileIndex entrance);
 bool IsExtraplanarPortalExitMatch(TileIndex tile, int level, DiagDirection travel, Owner owner, const Train *train, const RailTypes *compatible);
 bool ShouldExtraplanarHideVehicle(TileIndex tile, int level);

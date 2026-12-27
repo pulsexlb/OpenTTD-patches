@@ -466,7 +466,7 @@ void Vehicle::UpdateIsDrawn()
 			/* Underground parts retain their individual track and direction.
 			 * Use the normal shadow sprite, except inside a closed depot. */
 			const Train *part = Train::From(this);
-			drawn = part->track == TRACK_BIT_WORMHOLE ||
+			drawn = IsTrainPartInsideRailSpan(part) ||
 					(!part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && IsTrainOnBuriedRail(part));
 		} else if (this->type == VehicleType::Road) {
 			drawn = RoadVehicle::From(this)->state == RVSB_WORMHOLE;

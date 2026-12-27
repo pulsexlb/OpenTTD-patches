@@ -37,7 +37,6 @@ std::optional<uint8_t> ExtraplanarSignalStyle(const ExtraplanarRouteStep &step);
 const TraceRestrictProgram *ExtraplanarProgramFacing(const ExtraplanarRouteStep &step);
 bool IsExtraplanarReservationDetector(const TraceRestrictProgram *program, const ExtraplanarRouteStep &entry);
 std::optional<uint16_t> ExtraplanarSignalSpeedTrack(const ExtraplanarRouteStep &step);
-bool IsChainedExtraplanarPortalExit(const std::vector<ExtraplanarRouteStep> &route, size_t index);
 bool StageExtraplanarSignalPass(const Train *train, const ExtraplanarRouteStep &step);
 bool ReserveBuriedPortalExitSignal(VehicleID id, const ExtraplanarRouteStep &step, bool must_join = false);
 bool ReserveBuriedExitAhead(Train *train, const ExtraplanarRouteStep *here, const ExtraplanarRouteStep *mouth,

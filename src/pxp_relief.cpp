@@ -28,8 +28,7 @@
 #include "command_func.h"
 #include "train_cmd.h"
 #include "vehicle_cmd.h"
-#include "tunnel_map.h"
-#include "tunnelbridge_map.h"
+#include "extraplanar_rail.h"
 #include "rail_map.h"
 #include "road_map.h"
 #include "station_map.h"
@@ -62,18 +61,19 @@ static bool Waiting(const Train *v)
 	 * without setting Stuck. Find and Advance still require the full cycle. */
 	if (!v->lookahead || v->current_order.IsAnyLoadingType() || v->flags.Test(VehicleRailFlag::WaitingRestriction)) return false;
 	const auto &la = *v->lookahead;
-	if (la.current_position < la.reservation_end_position || !IsValidTile(la.reservation_end_tile) ||
-			!IsRailTunnelTile(la.reservation_end_tile)) return false;
+	if (la.current_position < la.reservation_end_position) return false;
+	const auto span = GetExtraplanarRailSpan(la.reservation_end_tile);
+	if (!span || !span->tunnel) return false;
 	const Train *head = v->GetMovingFront();
-	if (head->track == TRACK_BIT_WORMHOLE) return head->tile == la.reservation_end_tile;
-	const auto dir = GetTunnelBridgeDirection(la.reservation_end_tile);
-	return head->GetMovingDirection() == DiagDirToDir(dir) && TileAddByDiagDir(head->tile, dir) == la.reservation_end_tile;
+	if (IsTrainPartInsideRailSpan(head)) return head->tile == la.reservation_end_tile;
+	return head->GetMovingDirection() == DiagDirToDir(span->inward_dir) &&
+			TileAddByDiagDir(head->tile, span->inward_dir) == la.reservation_end_tile;
 }
 
-static bool Contains(const Train *v, TileIndex t, bool tunnel)
+static bool Contains(const Train *v, TileIndex t, bool in_span)
 {
 	for (auto *u = v; u; u = u->Next()) {
-		if (TileVirtXY(u->x_pos, u->y_pos) == t && ((u->track & TRACK_BIT_WORMHOLE) != 0) == tunnel) return true;
+		if (TileVirtXY(u->x_pos, u->y_pos) == t && IsTrainPartInsideRailSpan(u) == in_span) return true;
 	}
 	return false;
 }
@@ -120,14 +120,15 @@ struct Plan {
 static void CheckRetreat(const Plan &plan, const Train *yield, const Train *hold)
 {
 	const int stop = plan.Distance(hold->GetMovingFront()->tile);
-	if (!IsRailTunnelTile(plan.mouth) || !IsRailStationTile(plan.end) || !IsRailStationTile(plan.edge)) Reject("layout changed");
+	const auto span = GetExtraplanarRailSpan(plan.mouth);
+	if (!span || !span->tunnel || !IsRailStationTile(plan.end) || !IsRailStationTile(plan.edge)) Reject("layout changed");
 	if (plan.Distance(hold->GetMovingFront()->tile) <= plan.Distance(plan.end) + 1) Reject("no room");
-	const auto axis = DiagDirToAxis(GetTunnelBridgeDirection(plan.mouth));
+	const auto axis = DiagDirToAxis(span->inward_dir);
 	if ((axis == Axis::Y) != plan.y || !IsTileOwner(plan.end, yield->owner)) Reject("platform changed");
 	const auto track = AxisToTrack(axis);
 	const auto bits = TrackToTrackBits(track);
 	auto t = plan.end;
-	const auto back = ReverseDiagDir(GetTunnelBridgeDirection(plan.mouth));
+	const auto back = span->outward_dir;
 	for (int i = plan.Distance(plan.end) + 1; i < stop; ++i) {
 		const auto next = TileAddByDiagDir(t, back);
 		if (!IsPlainRailTile(next) || GetTrackBits(next) != bits) {
@@ -159,8 +160,9 @@ static std::optional<Plan> Find()
 		const auto dir = DirToDiagDir(head->GetMovingDirection());
 		if (DiagDirToDir(dir) != head->GetMovingDirection()) continue;
 		const auto mouth = TileAddByDiagDir(head->tile, dir);
-		if (!IsRailTunnelTile(mouth) || GetTunnelBridgeDirection(mouth) != dir) continue;
-		const auto far_mouth = GetOtherTunnelEnd(mouth);
+		const auto span = GetExtraplanarRailSpan(mouth);
+		if (!span || !span->tunnel || span->inward_dir != dir) continue;
+		const auto far_mouth = span->other_end;
 		const auto back = ReverseDiagDir(dir);
 		const auto axis = DiagDirToAxis(dir);
 		const auto track = AxisToTrackBits(axis);
@@ -188,7 +190,7 @@ static std::optional<Plan> Find()
 		}
 		bool safe = true;
 		for (auto *u = yield; u; u = u->Next()) {
-			if ((!IsPlainRailTile(u->tile) && !platform(u->tile)) || u->track == TRACK_BIT_WORMHOLE ||
+			if ((!IsPlainRailTile(u->tile) && !platform(u->tile)) || IsTrainPartInsideRailSpan(u) ||
 					(GetReservedTrackbits(u->tile) & u->track) == TRACK_BIT_NONE) safe = false;
 		}
 		for (auto t = tail->tile; t != end;) {
@@ -204,8 +206,9 @@ static std::optional<Plan> Find()
 				const auto entry = queue->GetMovingFront()->tile;
 				if ((!IsPlainRailTile(entry) && !IsLevelCrossingTile(entry)) || queue->GetMovingFront()->GetMovingDirection() != DiagDirToDir(back)) continue;
 				const auto second = TileAddByDiagDir(entry, back);
-				if (!IsRailTunnelTile(second) || GetTunnelBridgeDirection(second) != back || DistanceManhattan(far_mouth, second) != 1) continue;
-				const auto opposite = GetOtherTunnelEnd(second);
+				const auto second_span = GetExtraplanarRailSpan(second);
+				if (!second_span || !second_span->tunnel || second_span->inward_dir != back || DistanceManhattan(far_mouth, second) != 1) continue;
+				const auto opposite = second_span->other_end;
 				if (DistanceManhattan(mouth, opposite) != 1 || TileHeight(mouth) != TileHeight(opposite)) continue;
 				bool conflict = false;
 				for (auto *u = queue; u; u = u->Next()) {

@@ -2128,7 +2128,7 @@ static void ViewportAddLandscape()
 			};
 			if (_underground_rail_view || tile_type == TileType::Void) std::tie(_cur_ti.tileh, _cur_ti.z) = read_slope();
 			const int plane = _rail_slice_level * int(TILE_HEIGHT);
-			const bool portal = _underground_rail_view && _cur_ti.z == plane && ((tile_type == TileType::TunnelBridge && IsTunnelTile(_cur_ti.tile)) || (tile_type == TileType::Object && (_unfinished_portals.contains(_cur_ti.tile) || _unfinished_road_portals.contains(_cur_ti.tile))));
+			const bool portal = _underground_rail_view && _cur_ti.z == plane && ((tile_type == TileType::TunnelBridge && IsTunnelTile(_cur_ti.tile)) || (tile_type == TileType::Object && (HasExtraplanarPortal(_cur_ti.tile) || _unfinished_road_portals.contains(_cur_ti.tile))));
 			const bool cut = !portal && _underground_rail_view && tile_type != TileType::Void && _cur_ti.z + GetSlopeMaxPixelZ(_cur_ti.tileh) > plane;
 			if (cut) {
 				const auto [slope, height] = GetUndergroundGround(_rail_slice_level, _cur_ti.tile);
@@ -3828,7 +3828,7 @@ static inline uint32_t ViewportMapGetColourRoutes(const TileIndex tile, TileType
 			}
 
 		case TileType::Railway: {
-			const auto type = IsTileType(tile, TileType::Object) ? GetBuriedPortalRailType(tile) : GetRailType(tile);
+			const auto type = IsTileType(tile, TileType::Object) ? GetExtraplanarPortalRailType(tile) : GetRailType(tile);
 			colour = type == INVALID_RAILTYPE ? PC_BLACK : GetRailTypeInfo(type)->map_colour;
 			break;
 		}
@@ -3879,7 +3879,7 @@ static inline void ViewportMapStoreBridgeAboveTile(const Viewport * const vp, co
 static TileType ViewportMapTileType(TileIndex tile)
 {
 	const auto type = GetTileType(tile);
-	return type == TileType::Object && _unfinished_portals.contains(tile) ? TileType::Railway : type;
+	return type == TileType::Object && HasExtraplanarPortal(tile) ? TileType::Railway : type;
 }
 
 static inline TileIndex ViewportMapGetMostSignificantTileType(const Viewport * const vp, const TileIndex from_tile, TileType * const tile_type)

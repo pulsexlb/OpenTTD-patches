@@ -48,7 +48,7 @@ static bool CanRejoinBookedCrossing(const Train *train, TileIndex origin, const 
 	const auto &ahead = train->lookahead;
 	if (!ahead || !ahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) ||
 			ahead->reservation_end_tile != origin || route.empty()) return false;
-	const auto &claims = _underground_reservations.Claims();
+	const auto &claims = GetExtraplanarReservations().Claims();
 	const auto it = claims.find(train->index);
 	if (it == claims.end()) return false;
 	const auto &path = it->second;
@@ -63,8 +63,8 @@ static bool CanRejoinBookedCrossing(const Train *train, TileIndex origin, const 
 		const auto &held = path.route[start + i];
 		if (step.tile != held.tile || step.direction != held.direction ||
 				step.entry_level != held.entry_level || step.exit_level != held.exit_level) return false;
-		const auto rail = FindBuriedTile(std::min(step.entry_level, step.exit_level), step.tile);
-		if (rail != _buried_tracks.end() && HasBit(rail->second.signals, step.direction)) return false;
+		const auto *rail = FindExtraplanarRailPiece(step);
+		if (rail != nullptr && HasBit(rail->signals, step.direction)) return false;
 	}
 	return true;
 }
@@ -266,7 +266,7 @@ private:
 			 * platform still occupied by a reversing train. Its body is an
 			 * obstacle even if its old forward reservation was released. */
 			const bool check_foreign = couple ? (seen_partner || !partner_strip) && (!on_partner || !approach_clear) :
-					_underground_reservations.Claims().contains(v->index);
+					GetExtraplanarReservations().Claims().contains(v->index);
 			if (check_foreign && HasForeignConsistOnTile(v, p.tile, occupancy_track)) {
 				this->res_fail_tile = p.tile;
 				this->res_fail_td = p.Reverse().td;
@@ -384,7 +384,7 @@ public:
 	{
 		const auto &safe_position_nodes = CYapfReserveTrackSafePositionNodes<Node>::safe_position_nodes;
 		for (auto it = safe_position_nodes.rbegin(); it != safe_position_nodes.rend(); ++it) {
-			if ((*it)->underground_signal_end == 0 && this->FindSafePositionOnNode(*it)) return;
+			if ((*it)->extraplanar_signal_end == 0 && this->FindSafePositionOnNode(*it)) return;
 		}
 	}
 
@@ -437,8 +437,8 @@ public:
 		bool committed = false;
 		auto underground_guard = scope_guard([&] {
 			if (committed || acquired == 0) return;
-			if (appended) _underground_reservations.RollbackFollowingPortal(train->index, acquired);
-			else _underground_reservations.ReleaseThrough(train->index, acquired);
+			if (appended) GetExtraplanarReservations().RollbackFollowingPortal(train->index, acquired);
+			else GetExtraplanarReservations().ReleaseThrough(train->index, acquired);
 		});
 		auto set_reservation_end = [&](Node *node) {
 			this->res_dest_node = node;
@@ -459,11 +459,11 @@ public:
 			Node *node = *it;
 			const bool first = it == crossings.rbegin();
 			TileIndex required_outlet = INVALID_TILE;
-			const auto claim = _underground_reservations.Claims().find(train->index);
+			const auto claim = GetExtraplanarReservations().Claims().find(train->index);
 			const bool at_entry = train->lookahead && IsValidTrackdir(train->lookahead->reservation_end_trackdir) &&
 					train->lookahead->reservation_end_tile == origin &&
 					GetUndergroundApproach(origin, train->lookahead->reservation_end_trackdir) == node->underground_entrance;
-			const bool fully_booked = claim != _underground_reservations.Claims().end() &&
+			const bool fully_booked = claim != GetExtraplanarReservations().Claims().end() &&
 					claim->second.end == claim->second.route.size() && IsBuriedPortalExit(claim->second.route.back());
 			/* A signal inside the previous tunnel may be reserving a new
 			 * block from its outlet. Require the exact directed origin of
@@ -487,7 +487,7 @@ public:
 					claim->second.route.begin() + claim->second.first, claim->second.route.end(),
 					[&](const auto &step) { return step.tile == node->underground_entrance && IsBuriedPortal(step) && !IsBuriedPortalExit(step); });
 			const bool same_exit = first && fully_booked && claim->second.route.back().tile == node->underground_exit;
-			if (claim != _underground_reservations.Claims().end() && !following && !same_exit) {
+			if (claim != GetExtraplanarReservations().Claims().end() && !following && !same_exit) {
 				return false;
 			} else {
 				std::vector<UndergroundRouteStep> route;
@@ -515,8 +515,8 @@ public:
 									a.entry_level == b.entry_level && a.exit_level == b.exit_level; })) return false;
 				} else {
 					if (!buried_slots) buried_slots.emplace(train->index);
-					const bool reserved = following ? _underground_reservations.TryReserveFollowingPortal(train->index, route, &required_outlet) :
-							_underground_reservations.TryReserve(train->index, route, &required_outlet);
+					const bool reserved = following ? GetExtraplanarReservations().TryReserveFollowingPortal(train->index, route, &required_outlet) :
+							GetExtraplanarReservations().TryReserve(train->index, route, &required_outlet);
 					if (!reserved) {
 						if (selected_route) RecordBlockedDetectorApproach(train, route);
 						return false;
@@ -525,11 +525,11 @@ public:
 					admissions.push_back(acquired);
 					acquired += route.size();
 				}
-				const auto &booked = _underground_reservations.Claims().at(train->index);
+				const auto &booked = GetExtraplanarReservations().Claims().at(train->index);
 				/* Never use a preview to authorise a different block, even if
 				 * a conditional restriction changed during the transaction. */
-				if (node->underground_signal_end != 0 && (required_outlet != INVALID_TILE ||
-						booked.end != booked.route.size() - route.size() + node->underground_signal_end)) return false;
+				if (node->extraplanar_signal_end != 0 && (required_outlet != INVALID_TILE ||
+						booked.end != booked.route.size() - route.size() + node->extraplanar_signal_end)) return false;
 				if (terminal || booked.end < booked.route.size()) {
 					set_reservation_end(node->parent);
 					/* The stopping point is inside the protected edge. Keep the
@@ -558,11 +558,11 @@ public:
 				outlets.push_back({route.back().tile, follower.new_tile, follower.new_td_bits});
 			}
 		}
-		if (acquired == 0 && !_underground_reservations.Claims().contains(train->index)) {
+		if (acquired == 0 && !GetExtraplanarReservations().Claims().contains(train->index)) {
 			auto route = UndergroundStationApproach(train, this->res_dest_tile, this->res_dest_td);
 			if (!route.empty()) {
 				if (!buried_slots) buried_slots.emplace(train->index);
-				if (!_underground_reservations.TryReserve(train->index, route)) return false;
+				if (!GetExtraplanarReservations().TryReserve(train->index, route)) return false;
 				admissions.push_back(0);
 				acquired = route.size();
 			}
@@ -698,9 +698,9 @@ public:
 
 		restricted_signal_state.TraceRestrictExecuteResEndSlot(Yapf().GetVehicle());
 
-		for (const auto &outlet : outlets) _underground_reservations.SetJoinedExit(train->index, outlet.exit);
+		for (const auto &outlet : outlets) GetExtraplanarReservations().SetJoinedExit(train->index, outlet.exit);
 		if (acquired != 0) {
-			const auto &route = _underground_reservations.Claims().at(train->index).route;
+			const auto &route = GetExtraplanarReservations().Claims().at(train->index).route;
 			for (size_t offset : admissions) AnnounceBuriedPortalReservation(train, route[route.size() - acquired + offset]);
 		}
 		if (buried_slots) buried_slots->Commit(train);
@@ -949,7 +949,7 @@ static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bo
 			const auto path = FindUndergroundConnectionsWithSignals(entrance, exit, &route, v, previous);
 			if (!path.exits.contains(exit) || route.size() + 1 != distance) continue;
 			AddUndergroundPortalSteps(route, entrance, exit);
-			auto end = _underground_reservations.ProbeSignalEnd(*v, route);
+			auto end = GetExtraplanarReservations().ProbeSignalEnd(*v, route);
 			if (!end && v->lookahead && CanRejoinBookedCrossing(v, v->lookahead->reservation_end_tile, route) &&
 					IsSafeWaitingPosition(v, exit, out_td, false, !Tpf::TrackFollower::Allow90degTurns()) &&
 					IsWaitingPositionFree(v, exit, out_td, !Tpf::TrackFollower::Allow90degTurns())) end = route.size();
@@ -962,7 +962,7 @@ static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bo
 					n.underground_exit = exit;
 					n.underground_distance = distance + 1;
 					n.underground_penalty = network.exit_penalty.at(exit);
-					n.underground_signal_end = static_cast<uint>(*end);
+					n.extraplanar_signal_end = static_cast<uint>(*end);
 				});
 				continue;
 			}
@@ -1151,7 +1151,7 @@ protected:
 	}
 
 public:
-	bool CanExpandUnderground() const { return !_unfinished_portals.empty(); }
+	bool CanExpandUnderground() const { return HasAnyExtraplanarPortals(); }
 
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
 	inline void PfFollowNode(Node &old_node)
