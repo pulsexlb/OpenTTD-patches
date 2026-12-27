@@ -10,8 +10,9 @@
 #ifndef PBS_H
 #define PBS_H
 
-#include <vector>
 #include <functional>
+#include <vector>
+#include "extraplanar_rail_type.h"
 #include "tile_type.h"
 #include "direction_type.h"
 #include "track_type.h"
@@ -29,6 +30,7 @@ struct PortalExitReservationAttempt {
 	void Commit() { this->committed = true; }
 	static void Record(const Train *owner, TileIndex tile, Trackdir td);
 	static void Forget(TileIndex tile, Track track);
+	static bool IsActive() { return current != nullptr; }
 
 private:
 	static PortalExitReservationAttempt *current;
@@ -203,7 +205,8 @@ int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_positi
 int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);
 uint16_t GetSignalLookAheadFlags(uint8_t style);
 void SetTrainReservationLookaheadEnd(Train *v);
-int AddBookedUndergroundLookAhead(TrainReservationLookAhead &ahead, const Train *train, TileIndex tile, Trackdir td, uint length);
+void AddBookedUndergroundLookAhead(TrainReservationLookAhead &ahead, const Train *train, TileIndex tile, Trackdir td, uint length,
+		const std::function<void(const UndergroundRouteStep &)> &visit);
 void FillTrainReservationLookAhead(Train *v);
 bool TrainReservationPassesThroughTile(const Train *v, TileIndex search_tile, Track search_track = INVALID_TRACK);
 void RestoreLegacyPortalExitRecords();
@@ -212,6 +215,7 @@ bool TrainReservationPassesThroughTrackdir(const Train *v, TileIndex search_tile
 /** Check the committed surface path of a train that has not yet left a physical portal. */
 bool BuriedExitReservationPassesThroughTrackdir(const Train *v, TileIndex search_tile, Trackdir search_trackdir, TileIndex outlet = INVALID_TILE);
 bool BuriedReservationReachesLookAhead(const Train *v, TileIndex outlet);
+bool ExtraplanarReservationReachesSurfaceFront(const Train *v, TileIndex outlet);
 /** Read a bounded continuous owned prefix; failure never returns a partial path. */
 bool GetTrainReservationPathTo(const Train *v, TileIndex tile, Trackdir td, size_t max_steps,
 		std::vector<std::pair<TileIndex, Trackdir>> &path);

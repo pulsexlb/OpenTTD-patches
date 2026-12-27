@@ -14,6 +14,8 @@
 #include "tile_map.h"
 #include "track_func.h"
 #include "train.h"
+#include "tunnel_map.h"
+#include "tunnelbridge_map.h"
 #include "underground_rail.h"
 #include "underground_reservation.h"
 
@@ -67,6 +69,37 @@ const ExtraplanarRailPiece *GetExtraplanarRailPieceExact(int level, TileIndex ti
 bool HasExtraplanarRailPiece(int level, TileIndex tile)
 {
 	return FindExtraplanarRailPieceConst(level, tile) != nullptr;
+}
+
+int ExtraplanarTrackLength(const ExtraplanarRouteStep &step)
+{
+	return IsDiagonalTrackdir(step.direction) ? TILE_SIZE : TILE_SIZE / 2;
+}
+
+std::optional<ExtraplanarRailSpan> GetExtraplanarRailSpan(TileIndex tile)
+{
+	if (!IsValidTile(tile) || !IsRailTunnelBridgeTile(tile)) return std::nullopt;
+	const DiagDirection dir = GetTunnelBridgeDirection(tile);
+	return ExtraplanarRailSpan{tile, GetOtherTunnelBridgeEnd(tile), dir, ReverseDiagDir(dir), IsTunnel(tile)};
+}
+
+bool IsTrainPartInsideRailSpan(const Train *part)
+{
+	return !part->IsVirtualOrCarried() && (part->track & TRACK_BIT_WORMHOLE);
+}
+
+bool HasExtraplanarRailBeyondPortal(TileIndex entrance)
+{
+	const auto portal = GetExtraplanarPortalInfo(entrance);
+	if (!portal) return false;
+	const TileIndex next = AddTileIndexDiffCWrap(entrance, TileIndexDiffCByDiagDir(portal->inward_dir));
+	if (!IsValidTile(next)) return false;
+	const auto *rail = FindExtraplanarRailPieceConst(portal->level, next);
+	if (rail == nullptr) return false;
+	for (const Track track : SetTrackBitIterator(static_cast<TrackBits>(rail->bits & DiagdirReachesTracks(portal->inward_dir)))) {
+		if (GetExtraplanarRailStep(*rail, portal->level, TrackEnterdirToTrackdir(track, portal->inward_dir))) return true;
+	}
+	return false;
 }
 
 std::optional<ExtraplanarPortalInfo> GetExtraplanarPortalInfo(TileIndex tile)
@@ -202,7 +235,7 @@ bool IsTrainOnExtraplanarRail(const Train *part)
 	if (part->flags.Test(VehicleRailFlag::OnBuriedTrack)) return true;
 	/* Legacy savegame fallback: older underground saves predating OnBuriedTrack marked buried parts via Hidden. */
 	if (!part->vehstatus.Test(VehState::Hidden)) return false;
-	return _unfinished_portals.contains(part->tile) || _underground_reservations.Claims().contains(part->Primary()->index);
+	return _unfinished_portals.contains(part->tile) || GetExtraplanarReservations().Claims().contains(part->Primary()->index);
 }
 
 bool IsTrainInExtraplanarLayer(const Train *part)

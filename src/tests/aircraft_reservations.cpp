@@ -67,6 +67,17 @@ static Station *MakeReservationAirport(TrackBits tracks = TRACK_BIT_CROSS, uint 
 	return st;
 }
 
+TEST_CASE("Aircraft auxiliary parts start with deterministic network range caches")
+{
+	auto cleanup = scope_guard([] { _vehicle_pool.CleanPool(); });
+	for (auto type : {AIR_SHADOW, AIR_ROTOR}) {
+		Aircraft *part = Aircraft::Create();
+		part->subtype = type;
+		CHECK(part->acache.cached_max_range == 0);
+		CHECK(part->acache.cached_max_range_sqr == 0);
+	}
+}
+
 TEST_CASE("Aircraft rolling reservations - exclusive current and one tile ahead")
 {
 	AllocateMap(64, 64);

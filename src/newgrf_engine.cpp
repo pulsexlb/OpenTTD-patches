@@ -433,36 +433,38 @@ static uint32_t PositionHelper(const Vehicle *v, bool consecutive)
 	return chain_before | chain_after << 8 | (chain_before + chain_after + consecutive) << 16;
 }
 
-/** Number of same-ID parts in a base-last articulated locomotive. Some sets use two such
- * locomotives and var 41 to draw the outward-facing cabs of a pair. */
-static uint ReversedLocomotiveSize(const Train *part, EngineID type)
+/** Size of a uniformly flipped articulated locomotive for sprite variable 41.
+ * A loaded consist can retain base-first order even when its artwork is flipped.
+ * Use the same facing as Train::GetImage, independently of the physical part
+ * order handled by PositionHelper. Single engines and wagons are not mirrored. */
+static uint FlippedLocomotiveSize(const Train *part, EngineID type)
 {
 	const Train *base = Train::From(part->GetUnitMain());
-	if (!base->IsEngine() || base->IsMultiheaded() || base->Previous() == nullptr || base->Previous()->GetUnitMain() != base) return 0;
+	if (!base->IsEngine() || base->IsMultiheaded() || !base->flags.Test(VehicleRailFlag::Flipped)) return 0;
 
 	uint size = 0;
-	for (const Train *member = base; member != nullptr && member->GetUnitMain() == base; member = member->Previous()) {
-		if (member->engine_type != type) return 0;
+	for (const Train *member = base->GetUnitChainFront(); member != nullptr && member->GetUnitMain() == base; member = member->Next()) {
+		if (member->engine_type != type || !member->flags.Test(VehicleRailFlag::Flipped)) return 0;
 		++size;
 	}
-	return size;
+	return size > 1 ? size : 0;
 }
 
-/** Mirror the order of complete locomotives within a reversed block, preserving the
+/** Mirror the order of complete locomotives within a flipped block, preserving the
  * base-first position of each articulated member calculated by PositionHelper. */
 static uint8_t GetSpritePositionDelta(const Vehicle *v)
 {
 	if (v->type != VehicleType::Train) return 0;
 	const Train *part = Train::From(v);
-	if (ReversedLocomotiveSize(part, v->engine_type) == 0) return 0;
+	if (FlippedLocomotiveSize(part, v->engine_type) == 0) return 0;
 	int delta = 0;
 	for (const Train *unit = part->GetUnitChainFront()->Previous(); unit != nullptr; unit = unit->GetUnitChainFront()->Previous()) {
-		const uint size = ReversedLocomotiveSize(unit, v->engine_type);
+		const uint size = FlippedLocomotiveSize(unit, v->engine_type);
 		if (size == 0) break;
 		delta -= static_cast<int>(size);
 	}
 	for (const Train *unit = part->GetUnitChainLast()->Next(); unit != nullptr; unit = unit->GetUnitChainLast()->Next()) {
-		const uint size = ReversedLocomotiveSize(unit, v->engine_type);
+		const uint size = FlippedLocomotiveSize(unit, v->engine_type);
 		if (size == 0) break;
 		delta += static_cast<int>(size);
 	}

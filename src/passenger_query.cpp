@@ -314,7 +314,7 @@ PathTiming TimeCandidatePath(const Snapshot &snapshot, const std::vector<Forecas
 }
 
 PassengerQueryResult FindRoutes(const Snapshot &snapshot, const std::vector<Forecast> &forecasts, const PassengerQueryTopology &topology,
-		bool use_topology, const std::atomic<bool> &cancelled)
+		bool use_topology, int64_t departure_end, int64_t horizon, const std::atomic<bool> &cancelled)
 {
 	PassengerQueryResult result{snapshot.clock, snapshot.ticks_per_minute, snapshot.selling, snapshot.limited, false, {}};
 	using Slot = std::tuple<StationID, size_t, uint, int, int64_t>;
@@ -355,10 +355,27 @@ PassengerQueryResult FindRoutes(const Snapshot &snapshot, const std::vector<Fore
 	using RouteKey = std::vector<std::tuple<VehicleID, uint, int64_t, StationID>>;
 	std::set<RouteKey> seen;
 	uint timed_offers = 0, pending_offers = 0;
+	/* Preserve one later direct departure per carrier and boarding number for
+	 * the collapsed section. Long journeys are bounded only at first boarding. */
+	std::map<std::pair<size_t, std::string>, size_t> later_direct;
 	auto remember = [&](const std::vector<Leg> &legs) {
 		const bool complete = HasCompleteTiming(legs);
 		if (!complete && pending_offers >= QueryPendingOfferLimit) {
 			result.limited = true;
+			return;
+		}
+		const auto &first = legs.front();
+		if (first.departure >= horizon) return;
+		if (first.departure >= departure_end) {
+			if (legs.size() != 1 || !complete) return;
+			const auto &call = forecasts[first.start.carrier].calls[first.start.call];
+			const auto [it, added] = later_direct.try_emplace(std::pair{first.start.carrier, call.number}, result.routes.size());
+			if (added) {
+				if (later_direct.size() > QueryOfferLimit) { later_direct.erase(it); result.limited = true; return; }
+				result.routes.push_back(MakeRoute(snapshot, forecasts, legs));
+			} else if (first.departure < result.routes[it->second].legs.front().departure) {
+				result.routes[it->second] = MakeRoute(snapshot, forecasts, legs);
+			}
 			return;
 		}
 		RouteKey key;
@@ -476,6 +493,8 @@ PassengerQueryResult FindRoutes(const Snapshot &snapshot, const std::vector<Fore
 			const auto timing = MatchDeparture(forecast, board, count, earliest, root == 0);
 			if (!timing) continue;
 			const auto [timed, shift, wait] = *timing;
+			if (root == 0 && timed && board.departure + shift + wait >= horizon) continue;
+			const bool later_boarding = root == 0 && timed && board.departure + shift + wait >= departure_end;
 			for (size_t i = boarding.call + 1; i < forecast.calls.size() && work != 0; ++i) {
 				--work;
 				const Call &call = forecast.calls[i];
@@ -496,7 +515,7 @@ PassengerQueryResult FindRoutes(const Snapshot &snapshot, const std::vector<Fore
 							result.limited = result.offer_limit = true;
 							return result;
 						}
-					} else if (!repeat_station && call.station != snapshot.to &&
+					} else if (!later_boarding && !repeat_station && call.station != snapshot.to &&
 							(!use_topology || topology.Remaining(call.station) != PassengerQueryTopology::Unreachable)) {
 						auto &pair = best[{call.station, incoming.rides + 1}];
 						const bool first = pair[0] == 0 || labels[pair[0]].leg.start.carrier == boarding.carrier;
@@ -546,6 +565,7 @@ std::vector<StationID> FindPassengerLinkPath(const Snapshot &snapshot, const std
 
 struct PassengerQueryJob {
 	const PassengerQuerySnapshot snapshot;
+	const int64_t departure_end, horizon;
 	PassengerQueryTopology topology;
 	std::vector<StationID> link_path;
 	std::vector<size_t> candidates;
@@ -555,7 +575,7 @@ struct PassengerQueryJob {
 	std::atomic<size_t> remaining{0};
 	PassengerQueryResult result;
 
-	explicit PassengerQueryJob(PassengerQuerySnapshot snapshot) : snapshot(std::move(snapshot)), forecasts(this->snapshot.carriers.size()),
+	PassengerQueryJob(PassengerQuerySnapshot snapshot, int64_t end, int64_t horizon) : snapshot(std::move(snapshot)), departure_end(end), horizon(horizon), forecasts(this->snapshot.carriers.size()),
 			result{this->snapshot.clock, this->snapshot.ticks_per_minute, this->snapshot.selling, this->snapshot.limited, false, {}} {}
 };
 
@@ -667,7 +687,7 @@ class PassengerQueryWorkers {
 			}
 			/* The last worker acquires the previous batches before reading them. */
 			if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1 && !job.cancelled.load(std::memory_order_relaxed)) {
-				Finish(job, FindRoutes(job.snapshot, job.forecasts, job.topology, job.use_topology, job.cancelled));
+				Finish(job, FindRoutes(job.snapshot, job.forecasts, job.topology, job.use_topology, job.departure_end, job.horizon, job.cancelled));
 			}
 		}
 	}
@@ -719,9 +739,9 @@ PassengerQueryWorkers _passenger_query_workers;
 
 } // namespace
 
-std::shared_ptr<PassengerQueryJob> StartPassengerQuery(PassengerQuerySnapshot snapshot)
+std::shared_ptr<PassengerQueryJob> StartPassengerQuery(PassengerQuerySnapshot snapshot, int64_t departure_end, int64_t horizon)
 {
-	auto job = std::make_shared<PassengerQueryJob>(std::move(snapshot));
+	auto job = std::make_shared<PassengerQueryJob>(std::move(snapshot), departure_end, horizon);
 	_passenger_query_workers.Submit(job);
 	return job;
 }

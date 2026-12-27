@@ -709,6 +709,83 @@ void IterateVehicleAndOrderListOrders(F func)
 }
 
 /**
+ * Before underground_rail 23, DEPT held the order destination, but BTRK
+ * pointed at a one-tile waypoint and encoded the door as (direction << 1) | 1.
+ * Resolve the entire set before retiring any of these waypoint proxies.
+ */
+bool MigrateLegacyBuriedRailDepots()
+{
+	struct Workshop {
+		BuriedTrack *rail;
+		DepotID id;
+		DiagDirection facing;
+	};
+	std::map<uint16_t, Workshop> workshops;
+	for (const Depot *d : Depot::Iterate()) {
+		if (!d->IsBuried() || FindBuriedRoadDepot(d->xy, d->buried_level) == d) continue;
+		const auto it = _buried_tracks.find({d->buried_level, d->xy});
+		if (it == _buried_tracks.end() || d->is_external_connection) return false;
+		auto &rail = it->second;
+		if (rail.IsDepot()) continue; // Already linked. Native validation still runs afterwards.
+		if (rail.facility == UINT16_MAX || !HasBit(rail.style, 0) || (rail.style >> 1) >= to_underlying(DiagDirection::End)) return false;
+		const auto facing = static_cast<DiagDirection>(rail.style >> 1);
+		const auto *wp = Waypoint::GetIfValid(StationID{rail.facility});
+		if (wp == nullptr || wp->xy != d->xy || wp->buried_level != d->buried_level || wp->owner.base() != rail.owner ||
+				!wp->IsSingleTile() || wp->train_station.tile != d->xy || HasBit(wp->waypoint_flags, WPF_ROAD) ||
+				wp->bridge_ramp != INVALID_TILE || rail.portal_mouth || rail.uphill != DiagDirection::Invalid ||
+				rail.signals != 0 || rail.platform_bits != 0 || rail.bits != TrackToTrackBits(DiagDirToDiagTrack(facing))) return false;
+		if (!workshops.emplace(rail.facility, Workshop{&rail, d->index, facing}).second) return false;
+	}
+	if (workshops.empty()) return true;
+
+	/* Never remove a shared facility or let the waypoint destructor invalidate
+	 * a player's orders or signal program. Depot orders already use DepotID. */
+	for (const auto &[key, rail] : _buried_tracks) {
+		const auto it = workshops.find(rail.facility);
+		if (it != workshops.end() && it->second.rail != &rail) return false;
+	}
+	/* Older service orders used a stopping waypoint instead of the DepotID.
+	 * Through, reverse and label references have no equivalent depot action. */
+	std::vector<std::pair<Order *, DepotID>> visits;
+	bool ambiguous = false;
+	IterateVehicleAndOrderListOrders([&](Order *order) {
+		if (!order->IsType(OT_GOTO_WAYPOINT) && !(order->IsType(OT_LABEL) && IsDestinationOrderLabelSubType(order->GetLabelSubType()))) return;
+		const auto it = workshops.find(order->GetDestination().base());
+		if (it == workshops.end()) return;
+		if (!order->IsType(OT_GOTO_WAYPOINT) || order->GetWaypointFlags() != OrderWaypointFlags{OrderWaypointFlag::Stop}) {
+			ambiguous = true;
+			return;
+		}
+		visits.emplace_back(order, it->second.id);
+	});
+	if (ambiguous) return false;
+	for (const TraceRestrictProgram *program : TraceRestrictProgram::Iterate()) {
+		for (auto iter : program->IterateInstructions()) {
+			const auto item = iter.Instruction();
+			if ((item.GetType() == TRIT_COND_CURRENT_ORDER || item.GetType() == TRIT_COND_NEXT_ORDER || item.GetType() == TRIT_COND_LAST_STATION) &&
+					item.GetAuxField() == TROCAF_WAYPOINT && workshops.contains(item.GetValue())) return false;
+		}
+	}
+	for (auto [order, depot] : visits) {
+		/* Bit 3 is the waypoint wait flag but a depot action bit. Move it to
+		 * the depot's extended flags without replacing the timetable. */
+		const bool timed = order->IsWaitTimetabled();
+		order->MakeGoToDepot(depot, {OrderDepotTypeFlag::PartOfOrders}, order->GetNonStopType());
+		order->SetDepotExtraFlags({});
+		order->SetWaitTimetabled(timed);
+	}
+	for (const auto &[id, workshop] : workshops) {
+		auto &rail = *workshop.rail;
+		rail.facility = UINT16_MAX;
+		rail.style = 0;
+		rail.depot = workshop.id.base();
+		rail.depot_facing = workshop.facing;
+		delete Waypoint::Get(StationID{id});
+	}
+	return true;
+}
+
+/**
  * Whether the airport tiles of the game are stored in the original format, i.e. with the airport
  * tile gfx in m5 instead of in m4.
  *
@@ -2234,6 +2311,10 @@ bool AfterLoadGame()
 		c->avail_roadtypes = GetCompanyRoadTypes(c->index);
 	}
 
+	/* Convert before station bounds and company infrastructure are rebuilt. */
+	if (SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 7, 22) && !MigrateLegacyBuriedRailDepots()) {
+		SlErrorCorrupt("Invalid or ambiguous legacy buried rail depot");
+	}
 	AfterLoadStations();
 
 	/* Station blocked, wires and pylon flags need to be stored in the map. */

@@ -136,6 +136,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 
 	TileIndex underground_entrance, underground_exit;
 	uint underground_distance;
+	uint extraplanar_signal_end; ///< Nonzero only for an edge ending before a real layered signal.
 	uint64_t underground_penalty;
 	CYapfRailSegment  *segment;
 	uint16_t          num_signals_passed;
@@ -163,7 +164,7 @@ struct CYapfRailNodeT : CYapfNodeT<NodeKey, CYapfRailNodeT<NodeKey>> {
 		}
 		this->segment = nullptr;
 		this->underground_entrance = this->underground_exit = INVALID_TILE;
-		this->underground_distance = 0;
+		this->underground_distance = this->extraplanar_signal_end = 0;
 		this->underground_penalty = 0;
 		if (parent == nullptr) {
 			this->num_signals_passed                   = 0;

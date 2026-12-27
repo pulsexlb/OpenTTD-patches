@@ -206,4 +206,6 @@ struct Sorting {
 	Listing train;
 };
 
+void LocateTrainDepot(TileIndex tile, int level, bool extra_viewport);
+
 #endif /* VEHICLE_GUI_BASE_H */

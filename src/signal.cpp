@@ -1222,6 +1222,10 @@ static SigSegState UpdateSignalsInBuffer(Owner owner)
 		assert(_tbuset.IsEmpty());
 		assert(_tbdset.IsEmpty());
 
+		/* A queued structure centre has no adjacent side. If the structure
+		 * was replaced, discard this entry before indexing any direction table. */
+		if (dir == DiagDirection::Invalid && !IsRailTunnelBridgeTile(tile) && !IsRailDepotTile(tile)) continue;
+
 		/* After updating signal, data stored are always TileType::Railway with signals.
 		 * Other situations happen when data are from outside functions -
 		 * modification of railbits (including both rail building and removal),
@@ -1266,9 +1270,6 @@ static SigSegState UpdateSignalsInBuffer(Owner owner)
 				[[fallthrough]];
 
 			default:
-				/* A structure-centre update has no adjacent side. The structure
-				 * may have been removed or replaced before the buffer is drained. */
-				if (dir == DiagDirection::Invalid) continue;
 				/* jump to next tile */
 				tile = tile + TileOffsByDiagDir(dir);
 				dir = ReverseDiagDir(dir);

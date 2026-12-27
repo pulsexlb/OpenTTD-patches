@@ -159,6 +159,7 @@ void SetUndergroundRailView(bool enabled, int level);
 bool IsBuriedPortal(const UndergroundRouteStep &step);
 /** A layered route step whose travel direction leads out onto the surface. */
 bool IsBuriedPortalExit(const UndergroundRouteStep &step);
+
 /** Resolve the native signal face for this physical portal and travel direction. */
 BuriedLegacySignal GetBuriedLegacySignal(const UndergroundRouteStep &step);
 bool CanPassBuriedLegacyOutlet(const Train *train, const UndergroundRouteStep &step);
