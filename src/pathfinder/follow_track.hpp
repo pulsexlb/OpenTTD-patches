@@ -138,10 +138,12 @@ struct CFollowTrackT {
 		this->old_td = old_td;
 		this->err = ErrorCode::None;
 		if constexpr (Ttr_type_ == TransportType::Rail) {
-			if (IsTileType(old_tile, TileType::Object) && this->veh != nullptr && this->veh->Primary()->lookahead &&
-					this->veh->Primary()->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach) && _unfinished_portals.contains(old_tile) &&
-					old_td == DiagDirToDiagTrackdir(ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(old_tile))))) {
-				return this->FollowFromUndergroundExit(old_tile, TrackdirToExitdir(old_td));
+			if (this->veh != nullptr && this->veh->Primary()->lookahead &&
+					this->veh->Primary()->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) {
+				const auto portal = GetExtraplanarPortalInfo(old_tile);
+				if (portal.has_value() && old_td == DiagDirToDiagTrackdir(portal->outward_dir)) {
+					return this->FollowFromUndergroundExit(old_tile, portal->outward_dir);
+				}
 			}
 		}
 
@@ -243,7 +245,8 @@ struct CFollowTrackT {
 		uint length = 0;
 		const TileIndex exit = GetReservedUndergroundExit(tile, td, owner, length);
 		if (exit == INVALID_TILE) return false;
-		if (!this->FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) return false;
+		const auto outward = GetExtraplanarPortalOutwardDir(exit);
+		if (outward == DiagDirection::Invalid || !this->FollowFromUndergroundExit(exit, outward)) return false;
 		if (buried_length != nullptr) *buried_length = length;
 		return true;
 	}

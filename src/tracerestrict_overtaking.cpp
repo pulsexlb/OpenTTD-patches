@@ -443,7 +443,8 @@ std::optional<uint> RouteToRole(const Area &area, const Train *v, TileIndex star
 						})) continue;
 					}
 					AutoYieldTrack onward(v);
-					if (!onward.FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) continue;
+					const auto outward = GetExtraplanarPortalOutwardDir(exit);
+					if (outward == DiagDirection::Invalid || !onward.FollowFromUndergroundExit(exit, outward)) continue;
 					for (const Trackdir td : SetTrackdirBitIterator(onward.new_td_bits)) queue.push({onward.new_tile, td, current.distance + distance + 2});
 				}
 				continue;
@@ -1735,7 +1736,8 @@ OutletProof ComputeOutlet(const Area &area, const Train *v, TileIndex start = IN
 					}
 					if (unknown) break;
 					AutoYieldTrack onward(v);
-					if (!onward.FollowFromUndergroundExit(exit, ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit))))) { unknown = true; break; }
+					const auto outward = GetExtraplanarPortalOutwardDir(exit);
+					if (outward == DiagDirection::Invalid || !onward.FollowFromUndergroundExit(exit, outward)) { unknown = true; break; }
 					for (Trackdir next : SetTrackdirBitIterator(onward.new_td_bits)) self(self, onward.new_tile, next, distance + length + 2);
 				}
 				visited[key] = 2;
@@ -3083,7 +3085,8 @@ static bool HasConnectedYieldMarkers(const Area &area)
 			});
 			if (found_all_needed()) return;
 			for (const auto &[mouth, length] : network.exits) {
-				const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(mouth)));
+				const auto outward = GetExtraplanarPortalOutwardDir(mouth);
+				if (outward == DiagDirection::Invalid) continue;
 				AutoYieldTrack follower(area.owner, topology_types);
 				if (!follower.FollowFromUndergroundExit(mouth, outward)) continue;
 				for (const Trackdir td : SetTrackdirBitIterator(follower.new_td_bits)) surface.emplace(follower.new_tile, td);

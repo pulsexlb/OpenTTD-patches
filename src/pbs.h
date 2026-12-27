@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <vector>
+#include "extraplanar_rail_type.h"
 #include "tile_type.h"
 #include "direction_type.h"
 #include "track_type.h"
@@ -204,7 +205,6 @@ int AdvanceTrainReservationLookaheadEnd(const Train *v, int lookahead_end_positi
 int AdvanceTrainReservationLookaheadEnd(const TrainReservationLookAhead &ahead, int lookahead_end_position, bool in_depot);
 uint16_t GetSignalLookAheadFlags(uint8_t style);
 void SetTrainReservationLookaheadEnd(Train *v);
-struct UndergroundRouteStep;
 void AddBookedUndergroundLookAhead(TrainReservationLookAhead &ahead, const Train *train, TileIndex tile, Trackdir td, uint length,
 		const std::function<void(const UndergroundRouteStep &)> &visit);
 void FillTrainReservationLookAhead(Train *v);

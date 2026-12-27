@@ -1487,7 +1487,8 @@ bool TraceRestrictRemoveProgramMapping(TraceRestrictRefId ref);
 
 TraceRestrictProgram *GetTraceRestrictProgram(TraceRestrictRefId ref, bool create_new);
 
-struct BuriedTrack;
+#include "extraplanar_rail_type.h"
+
 TraceRestrictProgram *GetBuriedSignalProgram(const BuriedTrack &rail, Track track);
 void RemoveBuriedSignalProgram(BuriedTrack &rail, Track track);
 void TraceRestrictNotifySignalRemoval(TileIndex tile, Track track);
