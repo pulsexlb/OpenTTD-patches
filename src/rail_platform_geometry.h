@@ -11,6 +11,7 @@
 #define RAIL_PLATFORM_GEOMETRY_H
 
 #include <optional>
+#include "extraplanar_rail_type.h"
 #include "station_map.h"
 
 std::vector<RailPlatformPosition> GetDiagonalStationDrag(TileIndex start, TileIndex end, Track track);
@@ -31,9 +32,7 @@ bool AdvanceRailPlatform(RailPlatformPosition &p);
 int GetRailPlatformLengthAhead(RailPlatformPosition origin);
 
 /** Buried platforms use the same piece lengths as surface platforms, but live in per-level rail records. */
-struct BuriedTrack;
 struct Train;
-struct UndergroundRouteStep;
 
 /** Tracks of a buried rail record that actually carry platforms. */
 TrackBits GetBuriedPlatformTrackBits(const BuriedTrack &rail);

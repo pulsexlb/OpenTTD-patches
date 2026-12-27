@@ -13,12 +13,12 @@
 #include <vector>
 #include "company_type.h"
 #include "depot_type.h"
+#include "extraplanar_rail_type.h"
 #include "map_type.h"
 
 struct Order;
 struct Vehicle;
 struct Train;
-struct UndergroundRouteStep;
 
 /** Resolve a buried workshop from an order destination DepotID. */
 const Depot *GetOrderedBuriedRailDepot(const Order &order);

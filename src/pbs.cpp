@@ -2657,9 +2657,8 @@ bool IsCoupleApproachPathClear(const Train *v)
 /** At a layered outlet the first surface signal can protect the mouth itself. */
 static bool FollowWaitingPosition(CFollowTrackRail &ft, TileIndex tile, Trackdir td)
 {
-	if (IsTileType(tile, TileType::Object) && _unfinished_portals.contains(tile)) {
-		const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(tile)));
-		return td == DiagDirToDiagTrackdir(outward) && ft.FollowFromUndergroundExit(tile, outward);
+	if (const auto portal = GetExtraplanarPortalInfo(tile); portal.has_value()) {
+		return td == DiagDirToDiagTrackdir(portal->outward_dir) && ft.FollowFromUndergroundExit(tile, portal->outward_dir);
 	}
 	return ft.Follow(tile, td);
 }
@@ -2874,10 +2873,10 @@ static bool HasOccupiedPlatformBeyondShortPortal(const Train *v, TileIndex tile,
 	const auto network = FindUndergroundConnections(entrance);
 	if (network.has_junction || network.exits.size() != 1) return false;
 	const auto [exit, distance] = *network.exits.begin();
-	const auto outward = ReverseDiagDir(GetInclinedSlopeDirection(GetTileSlope(exit)));
+	const auto outward = GetExtraplanarPortalOutwardDir(exit);
 	/* Limit this check to straight passages. The distance returned by the
 	 * connectivity search counts internal rail pieces and the exit. */
-	if (TrackdirToExitdir(td) != outward || distance != DistanceManhattan(entrance, exit)) return false;
+	if (outward == DiagDirection::Invalid || TrackdirToExitdir(td) != outward || distance != DistanceManhattan(entrance, exit)) return false;
 	uint used = (distance + 1) * TILE_SIZE;
 	CFollowTrackRail follower(v);
 	if (!follower.FollowFromUndergroundExit(exit, outward)) return false;

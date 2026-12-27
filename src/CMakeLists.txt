@@ -230,6 +230,12 @@ add_files(
     error_gui.cpp
     event_logs.cpp
     event_logs.h
+    extraplanar_rail.cpp
+    extraplanar_rail.h
+    extraplanar_rail_routing.cpp
+    extraplanar_rail_type.h
+    extraplanar_reservation.cpp
+    extraplanar_reservation.h
     fileio.cpp
     fileio_func.h
     fileio_type.h

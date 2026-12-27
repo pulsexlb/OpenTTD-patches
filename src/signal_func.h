@@ -175,7 +175,8 @@ void SetSignalsOnBothDir(TileIndex tile, Track track, Owner owner);
 void AddTrackToSignalBuffer(TileIndex tile, Track track, Owner owner);
 void AddSideToSignalBuffer(TileIndex tile, DiagDirection side, Owner owner);
 void RemoveTileFromSignalBuffer(TileIndex tile);
-struct UndergroundRouteStep;
+#include "extraplanar_rail_type.h"
+
 void AddBuriedTrackToSignalBuffer(const UndergroundRouteStep &step);
 void InvalidateBuriedSignalBlocks();
 void ResetBuriedSignalBlocks();

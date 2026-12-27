@@ -8,6 +8,7 @@
 #include <tuple>
 #include "tile_map.h"
 #include "direction_func.h"
+#include "extraplanar_rail.h"
 #include "rail_type.h"
 #include "track_type.h"
 #include "tunnel_base.h"
@@ -58,48 +59,15 @@ inline bool HasTunnelBends(TileIndex a, TileIndex b)
 	return TileX(a) != TileX(b) && TileY(a) != TileY(b);
 }
 
-enum class BuriedLegacySignal : uint8_t {
-	None,
-	EntranceEnd,
-	PbsOutlet,
-	Bidirectional, ///< Entrance and PBS outlet on opposite faces of the same track.
-};
-
-struct BuriedTrack {
-	TileIndex tile;
-	int16_t level;
-	uint32_t label;
-	uint8_t bits;
-	uint8_t owner;
-	DiagDirection uphill = DiagDirection::Invalid;
-	uint16_t signals = 0; ///< Directed signal heads on this tile.
-	uint8_t one_way = 0; ///< Tracks whose signal prohibits reverse travel.
-	uint8_t semaphore = 0;
-	uint16_t facility = UINT16_MAX; ///< Station or waypoint occupying this rail at this level.
-	uint16_t style = 0; ///< Station spec and even layout.
-	uint8_t platform_bits = 0; ///< Tracks used as platform on a diagonal underground station; 0 for ordinary facilities.
-	bool portal_mouth = false; ///< Entrance at an underground change of level.
-	uint32_t signal_programs[6]{}; ///< Pool index plus one, zero denotes no restriction.
-	uint8_t signal_styles[6]{}; ///< NewGRF style per track.
-	BuriedLegacySignal legacy_signal = BuriedLegacySignal::None; ///< Execution context of a transferred native signal.
-	uint16_t auto_green = 0; ///< Derived aspects for unreserved one-way signals in a free block.
-	uint16_t depot = UINT16_MAX; ///< Buried workshop DepotID occupying this rail at this level.
-	DiagDirection depot_facing = DiagDirection::Invalid; ///< Workshop door direction when depot is valid.
-
-	/** Whether this piece carries a buried workshop instead of an ordinary facility. */
-	bool IsDepot() const { return this->depot != UINT16_MAX; }
-	/** Whether a station, waypoint or workshop occupies this piece. */
-	bool HasFacility() const { return this->facility != UINT16_MAX || this->depot != UINT16_MAX; }
-};
-
-using BuriedTrackMap = std::map<std::pair<int, TileIndex>, BuriedTrack>;
+using BuriedLegacySignal = ExtraplanarLegacySignal;
+using BuriedTrack = ExtraplanarRailPiece;
+using BuriedTrackMap = ExtraplanarRailMap;
 extern BuriedTrackMap _buried_tracks;
 
 /** Speed adaptation keys must distinguish vertically stacked signals. */
 inline uint16_t GetBuriedSignalSpeedKey(int level, Track track)
 {
-	assert(level >= -2048 && level <= 2047);
-	return 0x8000 | ((level + 2048) << 3) | track;
+	return GetExtraplanarSignalSpeedKey(level, track);
 }
 extern std::map<std::pair<int, TileIndex>, int16_t> _underground_corners;
 std::pair<Slope, int> GetTileSlopeGivenHeight(int north, int west, int east, int south);
@@ -115,23 +83,8 @@ inline auto FindBuriedTile(int level, TileIndex tile)
 }
 
 extern std::map<TileIndex, uint32_t> _unfinished_portals;
-struct UndergroundConnections {
-	std::map<TileIndex, uint> exits; ///< Reachable portals and shortest distance along laid rail, in tiles.
-	std::map<TileIndex, uint64_t> exit_penalty; ///< Additional cost of programmed path restrictions.
-	bool has_junction = false;
-};
-
-/** A directed rail piece; a ramp occupies both endpoint levels. */
-struct UndergroundRouteStep {
-	TileIndex tile;
-	Trackdir direction;
-	int16_t entry_level;
-	int16_t exit_level;
-
-	bool MatchesPosition(TileIndex physical_tile, int pixel_z) const;
-	bool ConflictsWith(const UndergroundRouteStep &other) const;
-	bool Continues(const UndergroundRouteStep &previous) const;
-};
+using UndergroundConnections = ExtraplanarConnections;
+using UndergroundRouteStep = ExtraplanarRouteStep;
 
 /** The inward face of a surface mouth, independent of rail type or reservations. */
 std::optional<UndergroundRouteStep> GetBuriedRailPortal(TileIndex tile);
@@ -152,7 +105,7 @@ FindDepotData FindClosestDepotFromBuried(const Train *train, int max_distance);
 std::vector<const Train *> GetBuriedCoupleContactEnds(const Train *moving);
 bool ClaimBuriedCoupleTarget(Train *moving, const Train *contact, uint32_t cost);
 UndergroundConnections FindUndergroundConnections(TileIndex entrance, TileIndex destination = INVALID_TILE, std::vector<UndergroundRouteStep> *route = nullptr, const Train *train = nullptr);
-using UndergroundPathSignal = std::tuple<TileIndex, Trackdir, int16_t>;
+using UndergroundPathSignal = ExtraplanarPathSignal;
 /** Continue an any-depot search from an outward mouth, including the first surface step. */
 FindDepotData YapfTrainFindDepotFromBuriedExit(const Train *train, TileIndex exit, int max_cost, UndergroundPathSignal previous);
 UndergroundConnections FindUndergroundConnectionsWithSignals(TileIndex entrance, TileIndex destination,

@@ -10,11 +10,11 @@
 #ifndef ELRAIL_FUNC_H
 #define ELRAIL_FUNC_H
 
+#include "extraplanar_rail_type.h"
 #include "rail.h"
 #include "settings_type.h"
 #include "transparency.h"
 
-struct BuriedTrack;
 struct TileInfo;
 
 /**
