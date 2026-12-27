@@ -26,6 +26,7 @@ enum class CoupleReferenceKind : uint8_t {
 	Slot,
 	SlotGroup,
 	Station,
+	Waypoint,
 };
 void ClearCoupleConditionReferences(CoupleReferenceKind kind, uint16_t id);
 void InvalidateVehicleOrder(const Vehicle *v, int data);

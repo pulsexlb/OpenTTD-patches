@@ -869,6 +869,47 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Station removal clears optional coupling
 	}
 }
 
+TEST_CASE_METHOD(ScheduleGroupFixture, "Waypoint removal clears stored and live couple checkpoints")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] { _order_backup_pool.CleanPool(); _vehicle_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	const StationID removed{123};
+	const StationID kept_station{124};
+	Order couple;
+	couple.MakeGoToCouple();
+	couple.SetCoupleCheckPoint(removed);
+	couple.SetCoupleStation(kept_station);
+	Order wait;
+	wait.MakeWaitCouple();
+	wait.SetWaitCoupleStation(kept_station);
+	OrderList *list = Create("Checkpoint orders", OrderListID::Invalid(), false);
+	list->GetOrderVector() = {couple, wait};
+	list->RecalculateDerivedCounters();
+	Train *v = AttachTrain(list);
+	v->tile = TileXY(11, 11);
+	v->current_order = couple;
+	OrderBackup::Backup(v, ClientID::Server);
+	REQUIRE(OrderBackup::GetNumItems() == 1);
+
+	RemoveOrderFromAllVehicles(OT_GOTO_WAYPOINT, removed);
+	CHECK(v->current_order.IsType(OT_GOTO_COUPLE));
+	CHECK_FALSE(v->current_order.HasCoupleCheckPoint());
+	CHECK(v->current_order.GetCoupleStation() == kept_station);
+	CHECK(list->GetOrderAt(0)->IsType(OT_GOTO_COUPLE));
+	CHECK_FALSE(list->GetOrderAt(0)->HasCoupleCheckPoint());
+	CHECK(list->GetOrderAt(0)->GetCoupleStation() == kept_station);
+	CHECK(list->GetOrderAt(1)->GetWaitCoupleStation() == kept_station);
+	REQUIRE(OrderBackup::GetNumItems() == 1);
+	for (const Order *order : (*OrderBackup::Iterate().begin())->Orders()) {
+		if (order->IsType(OT_GOTO_COUPLE)) {
+			CHECK_FALSE(order->HasCoupleCheckPoint());
+			CHECK(order->GetCoupleStation() == kept_station);
+		} else if (order->IsType(OT_WAIT_COUPLE)) {
+			CHECK(order->GetWaitCoupleStation() == kept_station);
+		}
+	}
+}
+
 TEST_CASE_METHOD(ScheduleGroupFixture, "Afterload repairs only dormant order station references")
 {
 	AllocateMap(64, 64);

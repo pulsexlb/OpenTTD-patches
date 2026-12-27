@@ -1372,6 +1372,8 @@ static void GetCustomEngineSprite(EngineID engine, const Vehicle *v, Direction d
 {
 	VehicleResolverObject object(engine, v, VehicleResolverObject::WagonOverride::Cached, false, CBID_NO_CALLBACK);
 	object.self_scope.resolving_sprite = true;
+	object.parent_scope.resolving_sprite = true;
+	object.relative_scope.resolving_sprite = true;
 	result->Clear();
 
 	bool sprite_stack = EngInfo(engine)->misc_flags.Test(EngineMiscFlag::SpriteStack);

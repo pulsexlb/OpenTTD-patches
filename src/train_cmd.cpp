@@ -11464,6 +11464,47 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		}
 	}
 
+	/* A failed non-buried contact must restore both consists to the state they
+	 * had before the trial flips. The chain backup restores order/direction
+	 * bookkeeping; the geometry and simulation records restore the rest. */
+	struct CoupleSnapshot {
+		Train *t;
+		TileIndex tile;
+		int32_t x_pos, y_pos, z_pos;
+		TrackBits track;
+		Direction direction;
+		VehicleRailFlags flags;
+		GroundVehicleFlags gv_flags;
+		bool driving_backwards;
+		bool flipped;
+		StationID last_loading_station;
+		StateTicks last_loading_tick;
+		uint16_t cur_speed;
+		uint8_t subspeed;
+		uint8_t progress;
+		std::vector<uint32_t> early_route;
+	};
+	TrainList pre_couple_v, pre_couple_u;
+	std::vector<CoupleSnapshot> pre_couple_state;
+	SavedRandomSeeds pre_couple_seeds;
+	if (!buried) {
+		SaveRandomSeeds(&pre_couple_seeds);
+		MakeTrainBackup(pre_couple_v, v->First());
+		MakeTrainBackup(pre_couple_u, u->First());
+		auto capture = [&](Train *head) {
+			for (Train *t = head; t != nullptr; t = t->Next()) {
+				pre_couple_state.push_back({t, t->tile, t->x_pos, t->y_pos, t->z_pos, t->track,
+						t->direction, t->flags, t->gv_flags,
+						t->vehicle_flags.Test(VehicleFlag::DrivingBackwards),
+						t->flags.Test(VehicleRailFlag::Flipped),
+						t->last_loading_station, t->last_loading_tick,
+						t->cur_speed, t->subspeed, t->progress, t->early_route});
+			}
+		};
+		capture(v->First());
+		capture(u->First());
+	}
+
 	/* Stop the order/speed carrier before processing successor orders. The
 	 * moving endpoint can be a wagon, especially after a previous coupling.
 	 * A wait-at-station successor must see a stopped train; otherwise it
@@ -11477,40 +11518,6 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 	const std::string waiting_service_number = u->GetActiveServiceNumber();
 	const bool moving_has_service_number = !v->service_number_suppressed && !v->GetActiveServiceNumber().empty();
 	bool adopt_waiting_schedule = v->current_order.IsType(OT_GOTO_COUPLE) && v->current_order.GetCoupleUseWaitingSchedule();
-
-	/* A failed non-buried contact must restore both consists to the state they
-	 * had before the trial flips. The chain backup restores order/direction
-	 * bookkeeping; the geometry records restore the positions and track bits. */
-	struct CoupleSnapshot {
-		Train *t;
-		TileIndex tile;
-		int32_t x_pos, y_pos, z_pos;
-		TrackBits track;
-		Direction direction;
-		VehicleRailFlags flags;
-		GroundVehicleFlags gv_flags;
-		bool driving_backwards;
-		bool flipped;
-		StationID last_loading_station;
-		StateTicks last_loading_tick;
-	};
-	TrainList pre_couple_v, pre_couple_u;
-	std::vector<CoupleSnapshot> pre_couple_state;
-	if (!buried) {
-		MakeTrainBackup(pre_couple_v, v->First());
-		MakeTrainBackup(pre_couple_u, u->First());
-		auto capture = [&](Train *head) {
-			for (Train *t = head; t != nullptr; t = t->Next()) {
-				pre_couple_state.push_back({t, t->tile, t->x_pos, t->y_pos, t->z_pos, t->track,
-						t->direction, t->flags, t->gv_flags,
-						t->vehicle_flags.Test(VehicleFlag::DrivingBackwards),
-						t->flags.Test(VehicleRailFlag::Flipped),
-						t->last_loading_station, t->last_loading_tick});
-			}
-		};
-		capture(v->First());
-		capture(u->First());
-	}
 
 	/*
 	 * Orientation phase: v will stay the front of the merged consist
@@ -11583,6 +11590,15 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		}
 		if (!pre_couple_v.empty()) pre_couple_v.front()->ConsistChanged(CCF_COUPLE);
 		if (!pre_couple_u.empty()) pre_couple_u.front()->ConsistChanged(CCF_COUPLE);
+		/* ConsistChanged(CCF_COUPLE) drops the saved route plan; restore the
+		 * exact pre-trial simulation state after the caches are rebuilt. */
+		for (const CoupleSnapshot &snap : pre_couple_state) {
+			snap.t->cur_speed = snap.cur_speed;
+			snap.t->subspeed = snap.subspeed;
+			snap.t->progress = snap.progress;
+			snap.t->early_route = snap.early_route;
+		}
+		RestoreRandomSeeds(pre_couple_seeds);
 		InvalidateVehicleTickCaches();
 		return;
 	}

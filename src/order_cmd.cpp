@@ -5631,6 +5631,9 @@ void RemoveOrderFromAllVehicles(OrderType type, DestinationID destination, bool 
 		/* Coupling target and check point references also point at the station;
 		 * clear them before its numeric ID can be reused. */
 		ClearCoupleConditionReferences(CoupleReferenceKind::Station, removed_station.base());
+	} else if (type == OT_GOTO_WAYPOINT) {
+		/* Couple check points may target waypoints in the shared station ID pool. */
+		ClearCoupleConditionReferences(CoupleReferenceKind::Waypoint, destination.ToStationID().base());
 	}
 
 	if (_remove_order_from_all_vehicles_batch && type == OT_GOTO_DEPOT && !hangar) {
@@ -5701,6 +5704,12 @@ static bool ClearCoupleConditionReferencesInOrder(Order &order, CoupleReferenceK
 					changed = true;
 				}
 				break;
+			case CoupleReferenceKind::Waypoint:
+				if (order.HasCoupleCheckPoint() && order.GetCoupleCheckPoint() == StationID{id}) {
+					order.SetCoupleCheckPoint(StationID::Invalid());
+					changed = true;
+				}
+				break;
 		}
 	} else if (order.IsType(OT_WAIT_COUPLE)) {
 		switch (kind) {
@@ -5727,6 +5736,8 @@ static bool ClearCoupleConditionReferencesInOrder(Order &order, CoupleReferenceK
 					order.SetWaitCoupleStation(StationID::Invalid());
 					changed = true;
 				}
+				break;
+			case CoupleReferenceKind::Waypoint:
 				break;
 		}
 	}
