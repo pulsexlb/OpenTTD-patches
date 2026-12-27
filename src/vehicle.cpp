@@ -2245,9 +2245,9 @@ static bool IsRoadVehicleVisibleInCut(const Vehicle *v)
 /** A PXP train changes simulation layer at the tile edge. On the surface,
  * keep drawing the exposed part of the train up to the native tunnel mask.
  * Use the physical position: the train's tile can still be the entry anchor. */
-static const SubSprite *GetTrainPortalClip(const Vehicle *v)
+static const SubSprite *GetSurfaceTrainPortalClip(const Vehicle *v)
 {
-	if (_underground_rail_view || v->type != VehicleType::Train || !v->vehstatus.Test(VehState::Hidden)) return nullptr;
+	if (v->type != VehicleType::Train || !v->vehstatus.Test(VehState::Hidden)) return nullptr;
 	const Train *part = Train::From(v);
 	if (!IsTrainOnBuriedRail(part) || part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return nullptr;
 	const auto portal = GetBuriedRailPortal(TileVirtXY(part->x_pos, part->y_pos));
@@ -2322,7 +2322,7 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 
 			while (v != nullptr) {
 
-				const SubSprite *portal_clip = GetTrainPortalClip(v);
+				const SubSprite *portal_clip = _underground_rail_view ? nullptr : GetSurfaceTrainPortalClip(v);
 				const bool tunnel_train = portal_clip != nullptr || IsTrainVisibleInCut(v);
 				const bool road_cut = IsRoadVehicleVisibleInCut(v);
 				/* Like a train on buried rail: a buried road vehicle is only shown at its own cut plane. */
@@ -2400,11 +2400,10 @@ void ViewportMapDrawVehicles(DrawPixelInfo *dpi, Viewport *vp)
 					const Vehicle *v = _vehicle_viewport_hash[x + y]; // already masked & 0xFFF
 
 					while (v != nullptr) {
-						/* Buried cars become hidden at the tile boundary, before reaching
-						 * the native tunnel mask. Match the sprite pass at either mouth
-						 * and in the selected cutaway, without changing simulation flags. */
+						/* Map zooms share the surface tunnel mask even with a depth
+						 * selected. Show only the exposed part at either mouth. */
 						if (v->type != VehicleType::Effect && !v->vehstatus.Test(VehState::Unclickable) &&
-								(!v->vehstatus.Test(VehState::Hidden) || GetTrainPortalClip(v) != nullptr || IsTrainVisibleInCut(v))) {
+								(!v->vehstatus.Test(VehState::Hidden) || GetSurfaceTrainPortalClip(v) != nullptr)) {
 							Point pt = { v->coord.left, v->coord.top };
 							if (pt.x >= l && pt.x < r && pt.y >= t && pt.y < b) {
 								const int pixel_x = UnScaleByZoomLower(pt.x - l, dpi->zoom);
@@ -2473,7 +2472,7 @@ Vehicle *CheckClickOnVehicle(const Viewport *vp, int x, int y)
 			Vehicle *v = _vehicle_viewport_hash[hx + hy]; // already masked & 0xFFF
 
 			while (v != nullptr) {
-				const SubSprite *portal_clip = GetTrainPortalClip(v);
+				const SubSprite *portal_clip = _underground_rail_view ? nullptr : GetSurfaceTrainPortalClip(v);
 				if (!v->vehstatus.Test(VehState::Unclickable) &&
 					((IsRoadVehicleVisibleInCut(v) || v->type != VehicleType::Road || RoadVehicle::From(v)->buried_level == INT16_MIN) &&
 					(portal_clip != nullptr || IsTrainVisibleInCut(v) || IsRoadVehicleVisibleInCut(v) || (v->IsDrawn() && IsVehicleAtViewDepth(v)))) &&
