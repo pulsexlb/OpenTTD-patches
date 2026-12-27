@@ -2128,6 +2128,16 @@ static bool MayRetryBuriedBlock(const Train *train, const auto &path, size_t fir
 
 static bool ExtendBuriedSignalBlocks(Train *train);
 
+/** Reversing keeps only the footprint. A lost or unassigned train
+ * must book the new direction before it can move off a portal. */
+static void ReverseAtBuriedBoundary(Train *train)
+{
+	const bool was_reversed = train->flags.Test(VehicleRailFlag::Reversed);
+	ReverseTrainDirection(train);
+	if (train->flags.Test(VehicleRailFlag::Reversed) == was_reversed) return;
+	if (train->current_order.IsType(OT_NOTHING) || train->current_order.IsBaseStationOrder()) ReplanBuriedSuffix(train, true);
+}
+
 /** Build the next underground block on simulation ticks, even when a train
  * is at rest at its last reserved pixel. Speed/UI queries remain read-only. */
 static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
@@ -2248,7 +2258,10 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 			const bool unassigned = train->current_order.IsType(OT_NOTHING) && train->GetNumOrders() == 0;
 			const auto &prior = claims.at(train->index);
 			const auto last = prior.route.back();
-			const bool suffix_retry = prior.suffix_discarded;
+			/* If a signal on the first interior tile changed after booking,
+			 * an approach ending on the entrance has no stored suffix. */
+			const bool suffix_retry = prior.suffix_discarded ||
+					((base_order || unassigned) && IsBuriedPortal(last) && !IsBuriedPortalExit(last));
 			if (train->reverse_distance > 1 && train->cur_speed == 0 && prior.end == prior.route.size() && !IsBuriedPortal(last)) {
 				if (FinishBuriedWaypointRunoutAtBoundary(train)) return true;
 				ReplanBuriedSuffix(train);
@@ -2269,14 +2282,12 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 			const auto &updated = claims.at(train->index);
 			if (updated.end < updated.route.size()) {
 				if (needs_following_block && !ExtendBuriedSignalBlocks(train)) ReplanBlockedUndergroundSignal(train);
-			} else if (train->reverse_distance == 0 && train->cur_speed == 0 && here == updated.route.back().tile && !IsBuriedPortal(updated.route.back()) &&
+			} else if (train->reverse_distance == 0 && train->cur_speed == 0 && here == updated.route.back().tile &&
+					!IsBuriedPortalExit(updated.route.back()) &&
 					!train->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending})) {
 				const bool want_reverse = base_order ? ShouldReverseForBuriedStation(train) : ShouldReverseAtBuriedDeadEnd(train);
 				if (want_reverse) {
-					const bool was_reversed = train->flags.Test(VehicleRailFlag::Reversed);
-					ReverseTrainDirection(train);
-					if (train->current_order.IsType(OT_NOTHING) && train->GetNumOrders() == 0 && claims.contains(train->index) &&
-							train->flags.Test(VehicleRailFlag::Reversed) != was_reversed) ReplanBuriedSuffix(train);
+					ReverseAtBuriedBoundary(train);
 					return true;
 				}
 			}
@@ -2314,7 +2325,7 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 				const bool want_reverse = HasBuriedRailStationOrder(train) ?
 						ShouldReverseForBuriedStation(train) : ShouldReverseAtBuriedDeadEnd(train);
 				if (want_reverse) {
-					ReverseTrainDirection(train);
+					ReverseAtBuriedBoundary(train);
 					return true;
 				}
 			}
@@ -2566,8 +2577,10 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 	/* An unassigned train can already be standing at a portal, or
 	 * inherit a reservation ending immediately before it on load. Use
 	 * the same directed safe-position search as on ordinary track. */
-	if (train->current_order.IsType(OT_NOTHING) && CanUseUndergroundEntrance(train, mouth) &&
-			!FindUndergroundConnections(mouth).exits.empty()) {
+	if (CanUseUndergroundEntrance(train, mouth) && HasBuriedRailBeyondPortal(mouth) &&
+			(train->current_order.IsType(OT_NOTHING) || (train->current_order.IsBaseStationOrder() &&
+			train->vehicle_flags.Test(VehicleFlag::PathfinderLost) && FindUndergroundConnections(mouth).exits.empty())) &&
+			UndergroundStationApproach(train, tile, td).empty()) {
 		if (approaching && (!HasReservedTracks(tile, TrackToTrackBits(track)) ||
 				!TrainReservationPassesThroughTrackdir(train, tile, td) || FindForeignTrainOnReservation(train) != nullptr)) return false;
 		if (!YapfTrainFindNearestSafeTile(train, tile, td, false)) return false;
@@ -7893,13 +7906,13 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 		cur_td = FindFirstTrackdir(ft.new_td_bits);
 
 		/* Let the normal route search or its nearest-safe-position fallback
-		 * handle through portals before the surface follower reports NoWay. */
+		 * handle connected portals, even when no surface outlet is reachable. */
 		if (v->current_order.IsBaseStationOrder() || v->current_order.IsType(OT_GOTO_DEPOT) || v->current_order.IsType(OT_NOTHING)) {
 			const auto portal = GetUndergroundApproach(tile, cur_td);
 			const auto owned = _underground_reservations.Claims().find(v->Primary()->index);
 			const bool has_entry = portal != INVALID_TILE && owned != _underground_reservations.Claims().end() && owned->second.first == 0 &&
 					owned->second.route.front().tile == portal && TrackdirToExitdir(owned->second.route.front().direction) == TrackdirToExitdir(cur_td);
-			if (portal != INVALID_TILE && !has_entry && CanUseUndergroundEntrance(v, portal) && !FindUndergroundConnections(portal).exits.empty()) {
+			if (portal != INVALID_TILE && !has_entry && CanUseUndergroundEntrance(v, portal) && HasBuriedRailBeyondPortal(portal)) {
 				if (new_tracks != nullptr) *new_tracks = TrackdirBitsToTrackBits(ft.new_td_bits);
 				if (enterdir != nullptr) *enterdir = ft.exitdir;
 				return PBSTileInfo(tile, ft.old_td, false);
@@ -14395,7 +14408,9 @@ static bool IsScheduledBuriedDepotStop(const Train &train, TileIndex tile, int16
 		return depot != nullptr && IsInfraUsageAllowed(VehicleType::Train, train.owner, GetDepotOwner(*depot)) &&
 				depot->xy == tile && depot->buried_level == level;
 	}
-	if (train.current_order.IsType(OT_NOTHING) && train.GetNumOrders() == 0) {
+	if ((train.current_order.IsType(OT_NOTHING) && train.GetNumOrders() == 0) ||
+			(train.current_order.IsBaseStationOrder() && train.vehicle_flags.Test(VehicleFlag::PathfinderLost) &&
+			!_settings_game.vehicle.train_no_depot_temporary_stop)) {
 		const auto it = _underground_reservations.Claims().find(train.index);
 		if (it == _underground_reservations.Claims().end()) return false;
 		const auto &path = it->second.route;
@@ -14561,7 +14576,6 @@ bool CompleteBuriedRailDepotArrival(Train &train, TileIndex tile, int16_t level)
 	if (FindBuriedRailDepot(tile, level) == nullptr || !IsScheduledBuriedDepotStop(train, tile, level) ||
 			!IsEntireConsistShelteredAt(train, tile, level) || !HasBuriedDepotApproach(train, tile, level)) return false;
 	const size_t release_end = _underground_reservations.Claims().at(train.index).end;
-	if (!train.current_order.IsType(OT_GOTO_DEPOT) && !train.current_order.IsType(OT_NOTHING)) return false;
 	_underground_reservations.ReleaseThrough(train.index, release_end);
 	ClearStraySurfaceReservation(tile);
 	/* Mirror surface depot entry so a following through-depot relocation keeps
@@ -16746,7 +16760,14 @@ static bool StayInBuriedWorkshop(Train &train, bool mode)
 		return true;
 	}
 	if (!_underground_reservations.TryReserveDepotDeparture(train, tile, level)) return true;
-	LeaveBuriedWorkshop(*front, _underground_reservations.Claims().at(train.index).route.front());
+	const auto &route = _underground_reservations.Claims().at(train.index).route;
+	if (train.current_order.IsBaseStationOrder() && !IsBuriedPortalExit(route.back())) {
+		const auto id = train.current_order.GetDestination().ToStationID();
+		train.HandlePathfindingResult(std::ranges::any_of(route, [id](const auto &step) {
+			return GetBuriedPlatformPosition(step, id.base()).has_value();
+		}));
+	}
+	LeaveBuriedWorkshop(*front, route.front());
 	train.wait_counter = 0;
 	train.progress = 0;
 	return false;

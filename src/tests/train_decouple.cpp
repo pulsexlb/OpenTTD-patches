@@ -4417,8 +4417,8 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
 		}
 	};
-	enum class Request { Station, EntrySignal, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks };
-	const auto request = GENERATE(Request::Station, Request::EntrySignal, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::OrderedSignal, Request::ContinueInside,
+	enum class Request { Station, EntrySignal, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, SignalBack, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks };
+	const auto request = GENERATE(Request::Station, Request::EntrySignal, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::SignalBack, Request::OrderedSignal, Request::ContinueInside,
 			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting, Request::ShortBlocks);
 	const uint origin = request == Request::AtEntry ? 13 : 11;
 	Place(slow, origin, 24);
@@ -4864,6 +4864,40 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		}
 		if (signal > 19) CHECK(HasReservedTracks(at(signal - 1), TRACK_BIT_X));
 		CHECK_FALSE(HasReservedTracks(at(signal), TRACK_BIT_X));
+		return;
+	}
+	if (request == Request::SignalBack) {
+		const bool enabled = GENERATE(false, true);
+		const bool crossing_layers = GENERATE(false, true);
+		const uint signal = GENERATE(15U, 16U, 17U, 19U, 20U);
+		AutoRestoreBackup allow_back(_settings_game.pf.back_of_one_way_pbs_waiting_point, enabled);
+		CAPTURE(enabled, crossing_layers, signal);
+		if (crossing_layers) crossing(14);
+		if (crossing_layers && signal < 18) {
+			auto &rail = _buried_tracks.at({0, at(signal)});
+			rail.signals = TrackdirToTrackdirBits(TRACKDIR_X_NE);
+			rail.one_way = TRACK_BIT_X;
+		} else {
+			signal_at(signal);
+			SetPresentSignals(at(signal), SignalAlongTrackdir(TRACKDIR_X_NE));
+			SetSignalType(at(signal), TRACK_X, SignalType::PathOneWay);
+		}
+		REQUIRE(TryReserveRailTrack(at(23), TRACK_X));
+		REQUIRE(slow->current_order.IsType(OT_NOTHING));
+		const bool booked = YapfTrainFindNearestSafeTile(slow, at(origin), TRACKDIR_X_SW, false);
+		CHECK(booked == enabled);
+		CHECK(HasReservedTracks(at(23), TRACK_BIT_X));
+		CHECK(HasReservedTracks(at(origin), TRACK_BIT_X));
+		CHECK(HasReservedTracks(at(13), TRACK_BIT_X) == enabled);
+		CHECK(_underground_reservations.Claims().contains(slow->index) == (enabled && crossing_layers));
+		if (!crossing_layers || signal > 19) CHECK(HasReservedTracks(at(signal - 1), TRACK_BIT_X) == enabled);
+		if (!crossing_layers || signal >= 19) CHECK_FALSE(HasReservedTracks(at(signal), TRACK_BIT_X));
+		if (enabled && crossing_layers) {
+			const auto &path = _underground_reservations.Claims().at(slow->index);
+			REQUIRE(path.end > 0);
+			CHECK(path.route[path.end - 1].tile == at(std::min(signal - 1, 18U)));
+			CHECK(path.HasJoinedExit(at(18)) == (signal > 19));
+		}
 		return;
 	}
 	if (request == Request::InsideSignal) {
@@ -10687,6 +10721,20 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried workshop is not a waypoint const
 	CHECK(ValidateBuriedRailDepots());
 }
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "PBS - straight extensions respect the back of one-way signal setting", "[buried-no-route]")
+{
+	const bool enabled = GENERATE(false, true);
+	AutoRestoreBackup setting(_settings_game.pf.back_of_one_way_pbs_waiting_point, enabled);
+	const auto last = TileXY(32, 12);
+	MakeRailNormal(last, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	BackSignal(33, SignalType::PathOneWay);
+	CHECK(IsSafeWaitingPosition(slow, last, TRACKDIR_X_SW, true) == enabled);
+	CHECK_FALSE(IsSafeWaitingPosition(slow, last, TRACKDIR_X_SW, false));
+	CHECK(HasOnewaySignalBlockingTrackdir(TileXY(33, 12), TRACKDIR_X_SW));
+	SetPresentSignals(TileXY(33, 12), SignalAlongTrackdir(TRACKDIR_X_SW));
+	CHECK(IsSafeWaitingPosition(slow, last, TRACKDIR_X_SW, true));
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans from the depot layer and facing", "[buried-depot-departure]")
 {
 	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
@@ -10791,6 +10839,34 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Legacy buried depot departure plans fro
 		CHECK(GetReservedTrackbits(center) == TRACK_BIT_Y);
 	}
 
+	SECTION("A disconnected order keeps its identity and can use a real turnaround") {
+		slow->current_order.MakeGoToWaypoint(targets[1]);
+		_buried_tracks.at({0, goals[0]}).facility = UINT16_MAX;
+		for (int x = 28; x <= 42; ++x) add_rail(TileXY(x, 25), 0);
+		uint64_t cost = 0;
+		CHECK(PlanBuriedRailDepotDeparture(*slow, center, 0, &cost).empty());
+		CHECK(cost == UINT64_MAX);
+		const auto buffer = PlanBuriedRailDepotDeparture(*slow, center, 0);
+		REQUIRE_FALSE(buffer.empty());
+		CHECK(buffer.back().tile == TileXY(42, 25));
+		AutoRestoreBackup back(_settings_game.pf.back_of_one_way_pbs_waiting_point, false);
+		auto &reverse = _buried_tracks.at({0, TileXY(39, 25)});
+		reverse.one_way = TRACK_BIT_X;
+		reverse.signals = TrackdirToTrackdirBits(TRACKDIR_X_NE);
+		CHECK(PlanBuriedRailDepotDeparture(*slow, center, 0).empty());
+		_settings_game.pf.back_of_one_way_pbs_waiting_point = true;
+		const auto allowed = PlanBuriedRailDepotDeparture(*slow, center, 0);
+		REQUIRE_FALSE(allowed.empty());
+		CHECK(allowed.back().tile == TileXY(38, 25));
+		_settings_game.pf.back_of_one_way_pbs_waiting_point = false;
+		_buried_tracks.at({0, TileXY(34, 25)}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+		const auto head = PlanBuriedRailDepotDeparture(*slow, center, 0);
+		REQUIRE_FALSE(head.empty());
+		CHECK(head.back().tile == TileXY(33, 25));
+		CHECK(slow->current_order.GetDestination().ToStationID() == targets[1]);
+		CHECK(_underground_reservations.Claims().empty());
+		CHECK(GetReservedTrackbits(center) == TRACK_BIT_Y);
+	}
 	SECTION("A blocked first signal does not leave a depot-only claim") {
 		slow->current_order.MakeGoToWaypoint(targets[0]);
 		slow->tile = center;

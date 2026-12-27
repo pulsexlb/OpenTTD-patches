@@ -2763,8 +2763,7 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 		 * missing braking preview or a change of order does not turn the
 		 * approach into a line end. Explicit end rules were handled above. */
 		const auto mouth = GetUndergroundApproach(tile, trackdir);
-		if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth) &&
-				!FindUndergroundConnections(mouth).exits.empty()) return false;
+		if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth) && HasBuriedRailBeyondPortal(mouth)) return false;
 		/* Last tile of a terminus station is a safe position. */
 		if (include_line_end) return true;
 	}
@@ -2780,9 +2779,16 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 	if (ft.new_td_bits != TRACKDIR_BIT_NONE && KillFirstBit(ft.new_td_bits) == TRACKDIR_BIT_NONE) {
 		Trackdir td = FindFirstTrackdir(ft.new_td_bits);
 		/* PBS signal on next trackdir? Conditionally safe position. */
+		const auto allow_signal_back = [&]() {
+			/* Layer transitions probe for a real signal with bare line ends
+			 * excluded. A one-way head immediately beyond an exit is still
+			 * a physical signal, subject to exactly the same user setting. */
+			return _settings_game.pf.back_of_one_way_pbs_waiting_point &&
+					(include_line_end || GetExtraplanarPortalInfo(tile).has_value());
+		};
 		if (HasPbsSignalOnTrackdir(ft.new_tile, td)) {
 			const Track track = TrackdirToTrack(td);
-			if (GetSignalType(ft.new_tile, track) == SignalType::NoEntry) return include_line_end;
+			if (GetSignalType(ft.new_tile, track) == SignalType::NoEntry) return allow_signal_back();
 			if (GetSignalAlwaysReserveThrough(ft.new_tile, track)) return false;
 			if (GetSignalSpecialPropagationFlag(ft.new_tile, track)) {
 				const TraceRestrictProgram *prog = GetExistingTraceRestrictProgram(ft.new_tile, track);
@@ -2796,15 +2802,16 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 			}
 			return true;
 		}
-		/* One-way PBS signal against us? Safe if end-of-line is allowed. */
+		/* Match YAPF on straight extensions too. The option concerns a
+		 * waiting place on this side, never permission to pass the signal. */
 		if (HasSignalOnTrackdir(ft.new_tile, ReverseTrackdir(td)) &&
 				GetSignalType(ft.new_tile, TrackdirToTrack(td)) == SignalType::PathOneWay) {
-			return include_line_end;
+			return allow_signal_back();
 		}
 		if (IsRailTunnelBridgeTile(ft.new_tile) &&
 				IsTrackAcrossTunnelBridge(ft.new_tile, TrackdirToTrack(td)) &&
 				IsTunnelBridgeSignalSimulationExitOnly(ft.new_tile) && IsTunnelBridgeEffectivelyPBS(ft.new_tile)) {
-			return include_line_end;
+			return allow_signal_back();
 		}
 	}
 

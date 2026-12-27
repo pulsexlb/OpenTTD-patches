@@ -131,6 +131,10 @@ int GetUndergroundDisplayLevel(int pixel_height);
 TileIndex GetUndergroundApproach(TileIndex from, Trackdir direction);
 TileIndex GetReservedUndergroundExit(TileIndex from, Trackdir direction, const Train *owner, uint &length);
 bool CanUseUndergroundEntrance(const Train *train, TileIndex entrance);
+/** A surface follower ending here does not imply that the track ends here. */
+bool HasBuriedRailBeyondPortal(TileIndex entrance);
+/** A terminal branch for YAPF's nearest-safe search, never a route to an order. */
+std::vector<UndergroundRouteStep> PlanBuriedWaitingApproach(const Train &train, TileIndex entrance, UndergroundPathSignal previous, uint64_t &penalty);
 std::vector<TileIndex> PreferredUndergroundExits(const Train *train, TileIndex entrance, const UndergroundConnections &network);
 bool UndergroundRouteVisits(TileIndex entrance, TileIndex exit, uint16_t id, const Train *train = nullptr);
 bool WaitForBuriedWaypointRoute(const Train *train);

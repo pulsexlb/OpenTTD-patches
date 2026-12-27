@@ -495,9 +495,16 @@ public:
 				const auto previous = parent != nullptr ? UndergroundPathSignal{parent->last_non_reserve_through_signal_tile,
 						parent->last_non_reserve_through_signal_td, parent->last_non_reserve_through_signal_level} :
 						UndergroundPathSignal{INVALID_TILE, INVALID_TRACKDIR, INT16_MIN};
-				const auto network = FindUndergroundConnectionsWithSignals(node->underground_entrance, node->underground_exit, &route, train, previous);
-				if (!network.exits.contains(node->underground_exit) || route.size() + 2 != node->underground_distance) return false;
-				AddUndergroundPortalSteps(route, node->underground_entrance, node->underground_exit);
+				const bool terminal = node->underground_signal_end != 0 && node->underground_exit == INVALID_TILE;
+				if (terminal) {
+					uint64_t penalty = 0;
+					route = PlanBuriedWaitingApproach(*train, node->underground_entrance, previous, penalty);
+					if (route.empty() || route.size() != node->underground_distance || penalty != node->underground_penalty) return false;
+				} else {
+					const auto network = FindUndergroundConnectionsWithSignals(node->underground_entrance, node->underground_exit, &route, train, previous);
+					if (!network.exits.contains(node->underground_exit) || route.size() + 2 != node->underground_distance) return false;
+					AddUndergroundPortalSteps(route, node->underground_entrance, node->underground_exit);
+				}
 				if (same_exit && !at_entry) {
 					if (unsafe_pos || !CanRejoinBookedCrossing(train, origin, route) ||
 							!IsSafeWaitingPosition(train, route.back().tile, route.back().direction, false, !TrackFollower::Allow90degTurns())) return false;
@@ -523,10 +530,10 @@ public:
 				 * a conditional restriction changed during the transaction. */
 				if (node->underground_signal_end != 0 && (required_outlet != INVALID_TILE ||
 						booked.end != booked.route.size() - route.size() + node->underground_signal_end)) return false;
-				if (booked.end < booked.route.size()) {
+				if (terminal || booked.end < booked.route.size()) {
 					set_reservation_end(node->parent);
-					/* The first buried signal is the new stopping point. The
-					 * surface origin is already reserved up to the portal. */
+					/* The stopping point is inside the protected edge. Keep the
+					 * surface prefix anchored at the parent, never at a fictitious outlet. */
 					extend_from_own_track = acquired != 0 && this->res_dest_node->parent == nullptr &&
 							this->res_dest_tile == origin && GetUndergroundApproach(origin, this->res_dest_td) == route.front().tile;
 					break;
@@ -901,6 +908,26 @@ static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bo
 	const UndergroundPathSignal previous{old_node.last_non_reserve_through_signal_tile,
 			old_node.last_non_reserve_through_signal_td, old_node.last_non_reserve_through_signal_level};
 	const auto network = FindUndergroundConnectionsWithSignals(entrance, INVALID_TILE, nullptr, v, previous, &exit_signals, workshop);
+	/* An underground line can end before there is any surface successor.
+	 * Compete with other branches in the native nearest-safe search only.
+	 * The entrance keys the edge, it is not the stopping position. */
+	if (Tpf::TrackFollower::DoTrackMasking() && network.exits.empty()) {
+		uint64_t penalty = 0;
+		const auto route = PlanBuriedWaitingApproach(*v, entrance, previous, penalty);
+		if (route.empty()) return;
+		const auto end = _underground_reservations.ProbeSignalEnd(*v, route);
+		if (!end) return;
+		typename Tpf::TrackFollower terminal(v, pf.GetCompatibleRailTypes());
+		terminal.new_tile = entrance;
+		terminal.new_td_bits = TrackdirToTrackdirBits(route.front().direction);
+		pf.AddMultipleNodes(&old_node, terminal, [&](auto &n) {
+			n.underground_entrance = entrance;
+			n.underground_distance = static_cast<uint>(route.size());
+			n.underground_penalty = penalty;
+			n.underground_signal_end = static_cast<uint>(*end == 0 ? route.size() : *end);
+		});
+		return;
+	}
 	const auto preferred = prefer_ordered_facilities ? PreferredUndergroundExits(v, entrance, network) : std::vector<TileIndex>{};
 	for (const auto &[exit, distance] : network.exits) {
 		if (!preferred.empty() && std::ranges::find(preferred, exit) == preferred.end()) continue;
