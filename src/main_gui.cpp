@@ -456,23 +456,15 @@ struct MainWindow : Window
 				break;
 
 			case GHK_CHANGE_MAP_MODE_PREV:
-				if (_focused_window && _focused_window->viewport && _focused_window->viewport->zoom >= ZoomLevel::DrawMap) {
-					ChangeRenderMode(_focused_window->viewport, true);
-					_focused_window->SetDirty();
-				} else if (this->viewport->zoom >= ZoomLevel::DrawMap) {
-					ChangeRenderMode(this->viewport, true);
-					this->SetDirty();
-				}
+			case GHK_CHANGE_MAP_MODE_NEXT: {
+				/* At normal zoom leave the key available to the height slice controls. */
+				Window *map = this;
+				if (_focused_window && _focused_window->viewport && _focused_window->viewport->zoom >= ZoomLevel::DrawMap) map = _focused_window;
+				if (map->viewport->zoom < ZoomLevel::DrawMap) return EventState::NotHandled;
+				ChangeRenderMode(map->viewport, hotkey == GHK_CHANGE_MAP_MODE_PREV);
+				map->SetDirty();
 				break;
-			case GHK_CHANGE_MAP_MODE_NEXT:
-				if (_focused_window && _focused_window->viewport && _focused_window->viewport->zoom >= ZoomLevel::DrawMap) {
-					ChangeRenderMode(_focused_window->viewport, false);
-					_focused_window->SetDirty();
-				} else if (this->viewport->zoom >= ZoomLevel::DrawMap) {
-					ChangeRenderMode(this->viewport, false);
-					this->SetDirty();
-				}
-				break;
+			}
 			case GHK_SWITCH_VIEWPORT_ROUTE_OVERLAY_MODE:
 				if (_settings_client.gui.show_vehicle_route_mode != 0) {
 					_settings_client.gui.show_vehicle_route_mode ^= 3;
