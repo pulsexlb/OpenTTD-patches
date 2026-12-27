@@ -2,17 +2,43 @@
 
 #include "../stdafx.h"
 #include "../3rdparty/catch2/catch.hpp"
+#include "../blueprint_cmd.h"
 #include "../bridge.h"
-#include "../company_type.h"
+#include "../command_func.h"
+#include "../company_base.h"
+#include "../company_func.h"
+#include "../core/backup_type.hpp"
+#include "../core/pool_func.hpp"
+#include "../economy_func.h"
+#include "../engine_base.h"
 #include "../extraplanar_infra.h"
 #include "../extraplanar_rail.h"
+#include "../extraplanar_reservation.h"
 #include "../map_func.h"
+#include "../network/network.h"
+#include "../order_base.h"
+#include "../order_func.h"
+#include "../pbs.h"
 #include "../rail.h"
+#include "../rail_cmd.h"
+#include "../rail_map.h"
 #include "../scope.h"
+#include "../settings_type.h"
+#include "../signal_func.h"
+#include "../station_base.h"
+#include "../station_map.h"
+#include "../table/strings.h"
 #include "../tile_map.h"
+#include "../train.h"
+#include "../tunnelbridge_cmd.h"
 #include "../underground_rail.h"
+#include "../underground_road.h"
+#include "../vehicle_func.h"
 
 #include "../safeguards.h"
+
+extern VehicleRailFlags GetMissingTrainConsistFlags(const Train *part);
+extern void UpdateVehicleTileHash(Vehicle *v, bool remove);
 
 static void SetFlatMapHeight(uint height)
 {
@@ -259,4 +285,399 @@ TEST_CASE("ExtraplanarInfra - tunnel portal enforces normal track restriction", 
 	CHECK(CanExtraplanarVoxelAcceptTrack(q, DiagDirToDiagTrack(inward)));
 	CHECK_FALSE(CanExtraplanarVoxelAcceptTrack(q, TRACK_UPPER));
 	CHECK_FALSE(CanExtraplanarVoxelAcceptTrack(q, TRACK_LOWER));
+}
+
+namespace {
+
+class ExtraplanarBridgeE2EFixture {
+protected:
+	AutoRestoreBackup<bool> headless{_network_dedicated, true};
+	AutoRestoreBackup<CompanyID> current{_current_company, AutoRestoreBackupNoNewValueTag{}};
+	AutoRestoreBackup<CompanyID> local{_local_company, AutoRestoreBackupNoNewValueTag{}};
+	AutoRestoreBackup<uint8_t> max_height{_settings_game.construction.map_height_limit, 15};
+	AutoRestoreBackup<uint8_t> length_limit{_settings_game.vehicle.max_train_length, uint8_t{8}};
+	AutoRestoreBackup<uint8_t> backoff{_settings_game.pf.path_backoff_interval, 20};
+	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
+	AutoRestoreBackup<bool> forbid_90{_settings_game.pf.forbid_90_deg, true};
+	AutoRestoreBackup<bool> reserve_paths{_settings_game.pf.reserve_paths, true};
+	AutoRestoreBackup<AccelerationModel> accel_model{_settings_game.vehicle.train_acceleration_model, AccelerationModel::Realistic};
+	AutoRestoreBackup<uint8_t> braking_model{_settings_game.vehicle.train_braking_model, TBM_REALISTIC};
+	AutoRestoreBackup<uint8_t> acc_braking{_settings_game.vehicle.train_acc_braking_percent, 100};
+	AutoRestoreBackup<uint8_t> slope_steepness{_settings_game.vehicle.train_slope_steepness, 3};
+	AutoRestoreBackup<uint32_t> yapf_nodes{_settings_game.pf.yapf.max_search_nodes, 10000};
+	AutoRestoreBackup<BridgeSpec> bridge_spec_0{_bridge[0], AutoRestoreBackupNoNewValueTag{}};
+	AutoRestoreBackup<RailTypes> rail_direct{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->compatible_railtypes, RailTypes{RAILTYPE_RAIL}};
+	AutoRestoreBackup<RailTypes> rail_power{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->powered_railtypes, RailTypes{RAILTYPE_RAIL}};
+	AutoRestoreBackup<RailTypes> rail_compat{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->indirect_compatible_railtypes, RailTypes{RAILTYPE_RAIL}};
+
+	Company *company = nullptr;
+	Engine *engine = nullptr;
+
+	ExtraplanarBridgeE2EFixture()
+	{
+		REQUIRE(Company::GetNumItems() == 0);
+		REQUIRE(Station::GetNumItems() == 0);
+		REQUIRE(Vehicle::GetNumItems() == 0);
+		REQUIRE(Engine::GetNumItems() == 0);
+
+		ResetVehicleHash();
+		AllocateMap(64, 64);
+		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
+		auto *rti = const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL));
+		rti->compatible_railtypes = RailTypes{RAILTYPE_RAIL};
+		rti->powered_railtypes = RailTypes{RAILTYPE_RAIL};
+		rti->indirect_compatible_railtypes = RailTypes{RAILTYPE_RAIL};
+		ResetBridges();
+		ClearBlueprintUndoStack();
+		ClearExtraplanarInfra();
+		_buried_tracks.clear();
+		_buried_roads.clear();
+		_underground_corners.clear();
+		_unfinished_portals.clear();
+		_underground_reservations = {};
+
+		company = Company::Create();
+		_current_company = _local_company = company->index;
+		company->money = 100000000;
+		company->avail_railtypes.Set(RAILTYPE_RAIL);
+
+		_bridge[0].avail_year = CalTime::MIN_YEAR;
+		_bridge[0].min_length = 1;
+		_bridge[0].max_length = 32;
+		_bridge[0].speed = 32;
+
+		engine = Engine::Create(VehicleType::Train, 0);
+	}
+
+	~ExtraplanarBridgeE2EFixture()
+	{
+		_vehicle_pool.CleanPool();
+		ResetVehicleHash();
+		_orderlist_pool.CleanPool();
+		_station_pool.CleanPool();
+		_engine_pool.CleanPool();
+		_company_pool.CleanPool();
+		ClearOrderDestinationRefcountMap();
+		ClearBlueprintUndoStack();
+		ClearExtraplanarInfra();
+		_buried_tracks.clear();
+		_buried_roads.clear();
+		_underground_corners.clear();
+		_unfinished_portals.clear();
+		_underground_reservations = {};
+		DeallocateMap();
+	}
+
+	Station *BuildSurfaceStation(TileIndex tile)
+	{
+		Station *st = Station::Create(tile);
+		st->owner = _current_company;
+		st->facilities = {StationFacility::Train};
+		st->train_station = TileArea(tile, 1, 1);
+		st->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
+		MakeRailStation(tile, _current_company, st->index, Axis::X, 0, RAILTYPE_RAIL);
+		return st;
+	}
+
+	Train *SpawnTrain(uint x, uint y, int z_level, StationID destination, uint16_t max_speed = 120)
+	{
+		Train *v = Train::Create();
+		v->SetEngine();
+		v->SetFrontEngine();
+		v->owner = _current_company;
+		v->engine_type = engine->index;
+		v->track = TRACK_BIT_X;
+		v->direction = Direction::SW;
+		v->compatible_railtypes.Set(RAILTYPE_RAIL);
+		v->railtypes.Set(RAILTYPE_RAIL);
+		v->tile = TileXY(x, y);
+		v->x_pos = static_cast<int>(x * TILE_SIZE + TILE_SIZE / 2);
+		v->y_pos = static_cast<int>(y * TILE_SIZE + TILE_SIZE / 2);
+		v->z_pos = z_level * int(TILE_HEIGHT);
+		v->vcache.cached_max_speed = max_speed;
+		v->gcache.cached_max_track_speed = max_speed;
+		v->tcache.cached_max_curve_speed = max_speed;
+		v->gcache.cached_veh_length = VEHICLE_LENGTH;
+		v->gcache.cached_total_length = VEHICLE_LENGTH;
+		v->gcache.cached_power = 2000;
+		v->gcache.cached_weight = 40;
+		v->gcache.cached_max_te = 40000;
+		v->tcache.cached_veh_weight = 40;
+		v->UpdateAcceleration();
+		UpdateVehicleTileHash(v, false);
+
+		Order order{};
+		order.MakeGoToStation(destination);
+		order.SetStopLocation(OrderStopLocation::FarEnd);
+		v->orders = OrderList::Create(Order(order), v);
+		v->primary_order = v->orders->index;
+		v->current_order = order;
+		v->dest_tile = Station::Get(destination)->xy;
+		REQUIRE(TryReserveRailTrack(v->tile, TRACK_X));
+		return v;
+	}
+};
+
+} /* namespace */
+
+TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - CmdBuriedTrack and CmdBuriedSignal enforce Infra constraints and billing", "[extraplanar-infra][extraplanar-bridge]")
+{
+	SetFlatMapHeight(3);
+
+	/* Elevated bridge at deck_level=4 over z=3 terrain: north flat head, south ramp head. */
+	ExtraplanarBridgeSpan span{};
+	span.north_end = TileXY(10, 10);
+	span.south_end = TileXY(15, 10);
+	span.deck_level = 4;
+	span.axis = Axis::X;
+	span.bridge_type = 0;
+	span.owner = _current_company;
+	span.north_flat = true;
+	span.south_flat = false;
+	const uint32_t span_id = AddExtraplanarBridgeSpan(span);
+	REQUIRE(span_id != 0);
+
+	/* Unsupported empty air rejects rail construction. */
+	const TileIndex empty_air = TileXY(12, 12);
+	CHECK(CmdBuriedTrack(DoCommandFlag::Execute, empty_air, empty_air, RAILTYPE_RAIL, TRACK_X, 4, false).Failed());
+
+	/* BridgeDeck accepts all 6 tracks (mid-bridge junctions/crossovers) with rail-only billing (no tunnel excavation). */
+	const TileIndex deck = TileXY(12, 10);
+	const auto deck_x = CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_X, 4, false);
+	REQUIRE(deck_x.Succeeded());
+	CHECK(deck_x.GetCost() == RailBuildCost(RAILTYPE_RAIL));
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_RIGHT, 4, false).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_Y, 4, false).Succeeded());
+
+	/* BridgeHeadFlat accepts both straight and diagonal tracks. */
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, span.north_end, span.north_end, RAILTYPE_RAIL, TRACK_X, 4, false).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, span.north_end, span.north_end, RAILTYPE_RAIL, TRACK_UPPER, 4, false).Succeeded());
+
+	/* BridgeHeadRamp accepts only normal inward track (TRACK_X) and rejects diagonal/perpendicular tracks. */
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, span.south_end, span.south_end, RAILTYPE_RAIL, TRACK_X, 4, false).Succeeded());
+	CHECK(CmdBuriedTrack(DoCommandFlag::Execute, span.south_end, span.south_end, RAILTYPE_RAIL, TRACK_UPPER, 4, false).GetErrorMessage() == STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
+	CHECK(CmdBuriedTrack(DoCommandFlag::Execute, span.south_end, span.south_end, RAILTYPE_RAIL, TRACK_Y, 4, false).GetErrorMessage() == STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
+
+	/* PBS signal allowed on BridgeDeck (place, cycle/flip, remove) and rejected on BridgeHeadRamp. */
+	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, deck, deck, 4, TRACK_X, to_underlying(SignalType::Path), to_underlying(SignalVariant::Electric), 1, false, 0, false, {}).Succeeded());
+	const uint16_t sig_before = GetExtraplanarRailPieceExact(4, deck)->signals;
+	CHECK(sig_before != 0);
+	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, deck, deck, 4, TRACK_X, to_underlying(SignalType::Path), to_underlying(SignalVariant::Electric), 1, false, 0, false, {}).Succeeded());
+	CHECK(GetExtraplanarRailPieceExact(4, deck)->signals != sig_before);
+	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, deck, deck, 4, TRACK_X, to_underlying(SignalType::Path), to_underlying(SignalVariant::Electric), 1, true, 0, false, {}).Succeeded());
+	CHECK(GetExtraplanarRailPieceExact(4, deck)->signals == 0);
+	CHECK(CmdBuriedSignal(DoCommandFlag::Execute, span.south_end, span.south_end, 4, TRACK_X, to_underlying(SignalType::Path), to_underlying(SignalVariant::Electric), 1, false, 0, false, {}).GetErrorMessage() == STR_ERROR_CAN_T_BUILD_SIGNALS_HERE);
+
+	/* Removing all rails from BridgeDeck leaves Infra shell intact and charges clear-rail only (no clear-tunnel). */
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_RIGHT, 4, true).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_Y, 4, true).Succeeded());
+	const auto clear_last = CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_X, 4, true);
+	REQUIRE(clear_last.Succeeded());
+	CHECK(clear_last.GetCost() == _price[Price::ClearRail]);
+	CHECK(GetExtraplanarRailPieceExact(4, deck) == nullptr);
+	CHECK(FindExtraplanarInfraCell(4, deck) != nullptr);
+	CHECK(FindExtraplanarInfraCell(4, deck)->span_id == span_id);
+}
+
+TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - E2E train crosses parallel bridges via mid-bridge crossover with speed cap", "[extraplanar-infra][extraplanar-bridge]")
+{
+	/* Valley at x=11..16 (z=1) flanked by embankments at z=3. */
+	SetFlatMapHeight(3);
+	for (uint x = 11; x <= 16; ++x) {
+		for (uint y = 8; y <= 14; ++y) {
+			SetTileHeight(TileXY(x, y), 1);
+		}
+	}
+
+	/* Two parallel elevated bridges at deck_level=3, bridge speed cap = 32 km/h. */
+	ExtraplanarBridgeSpan span_a{};
+	span_a.north_end = TileXY(10, 10);
+	span_a.south_end = TileXY(17, 10);
+	span_a.deck_level = 3;
+	span_a.axis = Axis::X;
+	span_a.bridge_type = 0;
+	span_a.owner = _current_company;
+	span_a.north_flat = true;
+	span_a.south_flat = true;
+	REQUIRE(AddExtraplanarBridgeSpan(span_a) != 0);
+
+	ExtraplanarBridgeSpan span_b = span_a;
+	span_b.north_end = TileXY(10, 11);
+	span_b.south_end = TileXY(17, 11);
+	REQUIRE(AddExtraplanarBridgeSpan(span_b) != 0);
+
+	/* Surface approach on y=10 (x=6..9), surface exit ONLY on y=11 (x=18..21) -> forces mid-bridge crossover! */
+	for (uint x = 6; x <= 9; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (uint x = 18; x <= 21; ++x) MakeRailNormal(TileXY(x, 11), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	Station *dest = BuildSurfaceStation(TileXY(21, 11));
+
+	/* Aerial bridge tracks via CmdBuriedTrack:
+	 * Bridge A: (10,10)..(12,10) TRACK_X, then crossover (13,10) TRACK_RIGHT -> (13,11) TRACK_LEFT,
+	 * Bridge B: (14,11)..(17,11) TRACK_X, plus mid-bridge PBS signal at (15,11). */
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, TileXY(12, 10), TileXY(10, 10), RAILTYPE_RAIL, TRACK_X, 3, false).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, TileXY(13, 10), TileXY(13, 10), RAILTYPE_RAIL, TRACK_RIGHT, 3, false).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, TileXY(13, 11), TileXY(13, 11), RAILTYPE_RAIL, TRACK_LEFT, 3, false).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, TileXY(17, 11), TileXY(14, 11), RAILTYPE_RAIL, TRACK_X, 3, false).Succeeded());
+	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, TileXY(15, 11), TileXY(15, 11), 3, TRACK_X,
+			to_underlying(SignalType::Path), to_underlying(SignalVariant::Electric), 1, false, 0, false, {}).Succeeded());
+
+	Train *train = SpawnTrain(7, 10, 3, dest->index, 120);
+	bool visited_crossover_a = false;
+	bool visited_crossover_b = false;
+	bool visited_bridge_signal = false;
+	bool saw_bridge_speed_cap = false;
+	bool ever_hidden = false;
+
+	for (int tick = 0; tick < 1500 && train->last_station_visited != dest->index; ++tick) {
+		REQUIRE(train->Tick());
+		CHECK(GetMissingTrainConsistFlags(train) == VehicleRailFlags{});
+		if (train->vehstatus.Test(VehState::Hidden)) ever_hidden = true;
+		if (IsTrainOnExtraplanarRail(train)) {
+			CHECK(train->z_pos == 3 * int(TILE_HEIGHT));
+			const TileIndex pos = TileVirtXY(train->x_pos, train->y_pos);
+			if (pos == TileXY(13, 10)) visited_crossover_a = true;
+			if (pos == TileXY(13, 11)) visited_crossover_b = true;
+			if (pos == TileXY(15, 11)) visited_bridge_signal = true;
+			if (train->GetCurrentMaxSpeed() <= 32) saw_bridge_speed_cap = true;
+			CHECK(train->GetCurrentMaxSpeed() <= 32);
+		}
+	}
+
+	CHECK_FALSE(ever_hidden);
+	CHECK(visited_crossover_a);
+	CHECK(visited_crossover_b);
+	CHECK(visited_bridge_signal);
+	CHECK(saw_bridge_speed_cap);
+	CHECK(train->last_station_visited == dest->index);
+	CHECK(_underground_reservations.Claims().empty());
+}
+
+TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - E2E train climbs and descends sloped BridgeHeadRamp", "[extraplanar-infra][extraplanar-bridge]")
+{
+	SetFlatMapHeight(2);
+
+	/* Elevated bridge at deck_level=3 over flat z=2 terrain: both ends are sloped ramps (2 <-> 3). */
+	ExtraplanarBridgeSpan span{};
+	span.north_end = TileXY(10, 10);
+	span.south_end = TileXY(15, 10);
+	span.deck_level = 3;
+	span.axis = Axis::X;
+	span.bridge_type = 0;
+	span.owner = _current_company;
+	span.north_flat = false;
+	span.south_flat = false;
+	REQUIRE(AddExtraplanarBridgeSpan(span) != 0);
+
+	for (uint x = 6; x <= 9; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (uint x = 16; x <= 19; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	Station *dest = BuildSurfaceStation(TileXY(19, 10));
+
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, TileXY(15, 10), TileXY(10, 10), RAILTYPE_RAIL, TRACK_X, 3, false).Succeeded());
+
+	Train *train = SpawnTrain(7, 10, 2, dest->index, 120);
+	bool saw_ramp_climb_mid_z = false;
+	bool saw_deck_z = false;
+	bool saw_ramp_descent_mid_z = false;
+	bool ever_hidden = false;
+
+	for (int tick = 0; tick < 1500 && train->last_station_visited != dest->index; ++tick) {
+		REQUIRE(train->Tick());
+		CHECK(GetMissingTrainConsistFlags(train) == VehicleRailFlags{});
+		if (train->vehstatus.Test(VehState::Hidden)) ever_hidden = true;
+		if (IsTrainOnExtraplanarRail(train)) {
+			const TileIndex pos = TileVirtXY(train->x_pos, train->y_pos);
+			if (pos == span.north_end && train->z_pos > 2 * int(TILE_HEIGHT) && train->z_pos < 3 * int(TILE_HEIGHT)) {
+				saw_ramp_climb_mid_z = true;
+			}
+			if (pos == TileXY(12, 10) && train->z_pos == 3 * int(TILE_HEIGHT)) {
+				saw_deck_z = true;
+			}
+			if (pos == span.south_end && train->z_pos > 2 * int(TILE_HEIGHT) && train->z_pos < 3 * int(TILE_HEIGHT)) {
+				saw_ramp_descent_mid_z = true;
+			}
+		}
+	}
+
+	CHECK_FALSE(ever_hidden);
+	CHECK(saw_ramp_climb_mid_z);
+	CHECK(saw_deck_z);
+	CHECK(saw_ramp_descent_mid_z);
+	CHECK(train->last_station_visited == dest->index);
+	CHECK(train->z_pos == 2 * int(TILE_HEIGHT));
+	CHECK(_underground_reservations.Claims().empty());
+}
+
+TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - mid-bridge PBS signal separates two trains on elevated bridge", "[extraplanar-infra][extraplanar-bridge]")
+{
+	SetFlatMapHeight(2);
+	_bridge[0].speed = 120;
+
+	/* Long bridge (10,10)..(18,10) at deck_level=3 with ramp heads and two mid-bridge PBS signals. */
+	ExtraplanarBridgeSpan span{};
+	span.north_end = TileXY(10, 10);
+	span.south_end = TileXY(18, 10);
+	span.deck_level = 3;
+	span.axis = Axis::X;
+	span.bridge_type = 0;
+	span.owner = _current_company;
+	span.north_flat = false;
+	span.south_flat = false;
+	REQUIRE(AddExtraplanarBridgeSpan(span) != 0);
+
+	for (uint x = 5; x <= 9; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (uint x = 19; x <= 26; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	/* Surface PBS signal at (7,10) facing SW between follower (6,10) and leader (8,10),
+	 * plus a surface PBS signal at (9,10) facing SW right before the bridgehead. */
+	for (uint sx : {7u, 9u}) {
+		const TileIndex st = TileXY(sx, 10);
+		SB(_m[st].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(st, SignalAlongTrackdir(TRACKDIR_X_SW));
+		SetSignalType(st, TRACK_X, SignalType::Path);
+		SetSignalStates(st, 0);
+	}
+	/* Two-track station far end so leader clears the bridge onto its own branch. */
+	MakeRailNormal(TileXY(22, 10), _current_company, TRACK_BIT_X | TRACK_BIT_RIGHT, RAILTYPE_RAIL);
+	MakeRailNormal(TileXY(22, 11), _current_company, TRACK_BIT_LEFT, RAILTYPE_RAIL);
+	for (uint x = 23; x <= 26; ++x) MakeRailNormal(TileXY(x, 11), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	Station *dest_a = BuildSurfaceStation(TileXY(26, 10));
+	Station *dest_b = BuildSurfaceStation(TileXY(26, 11));
+
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, TileXY(18, 10), TileXY(10, 10), RAILTYPE_RAIL, TRACK_X, 3, false).Succeeded());
+	/* Click twice to orient each mid-bridge PBS signal facing SW (travel direction). */
+	for (uint sx : {13u, 16u}) {
+		const TileIndex sig_tile = TileXY(sx, 10);
+		REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, sig_tile, sig_tile, 3, TRACK_X,
+				to_underlying(SignalType::Path), to_underlying(SignalVariant::Electric), 1, false, 0, false, {}).Succeeded());
+		REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, sig_tile, sig_tile, 3, TRACK_X,
+				to_underlying(SignalType::Path), to_underlying(SignalVariant::Electric), 1, false, 0, false, {}).Succeeded());
+		REQUIRE(HasBit(GetExtraplanarRailPieceExact(3, sig_tile)->signals, TRACKDIR_X_SW));
+	}
+
+	/* Slow leader ahead, fast follower behind. */
+	Train *leader = SpawnTrain(8, 10, 2, dest_a->index, 24);
+	Train *follower = SpawnTrain(6, 10, 2, dest_b->index, 120);
+
+	bool both_on_bridge_concurrently = false;
+	for (int tick = 0; tick < 2500 && (leader->last_station_visited != dest_a->index || follower->last_station_visited != dest_b->index); ++tick) {
+		REQUIRE(leader->Tick());
+		REQUIRE(follower->Tick());
+		CHECK_FALSE(leader->vehstatus.Test(VehState::Crashed));
+		CHECK_FALSE(follower->vehstatus.Test(VehState::Crashed));
+		CHECK(GetMissingTrainConsistFlags(leader) == VehicleRailFlags{});
+		CHECK(GetMissingTrainConsistFlags(follower) == VehicleRailFlags{});
+		if (IsTrainOnExtraplanarRail(leader) && IsTrainOnExtraplanarRail(follower)) {
+			both_on_bridge_concurrently = true;
+			CHECK(leader->x_pos > follower->x_pos);
+		}
+	}
+
+	INFO("leader=(" << leader->x_pos << "," << leader->y_pos << "," << leader->z_pos << ") speed=" << leader->cur_speed
+			<< " visited=" << leader->last_station_visited.base()
+			<< " follower=(" << follower->x_pos << "," << follower->y_pos << "," << follower->z_pos << ") speed=" << follower->cur_speed
+			<< " visited=" << follower->last_station_visited.base()
+			<< " claims=" << _underground_reservations.Claims().size());
+	CHECK(both_on_bridge_concurrently);
+	CHECK(leader->last_station_visited == dest_a->index);
+	CHECK(follower->last_station_visited == dest_b->index);
+	CHECK(_underground_reservations.Claims().empty());
 }

@@ -166,9 +166,36 @@ bool HasAnyExtraplanarBridgeHeads()
 
 uint16_t GetExtraplanarBridgeSpeedLimit(int level, TileIndex tile)
 {
+	if (_extraplanar_infra.empty()) return 0;
 	const auto *cell = FindExtraplanarInfraCell(level, tile);
 	if (cell == nullptr || !cell->IsBridge() || cell->bridge_type >= MAX_BRIDGES) return 0;
 	return GetBridgeSpec(cell->bridge_type)->speed;
+}
+
+uint16_t GetExtraplanarBridgeSpeedLimit(const ExtraplanarRouteStep &step)
+{
+	if (_extraplanar_infra.empty()) return 0;
+	if (const uint16_t speed = GetExtraplanarBridgeSpeedLimit(std::min(step.entry_level, step.exit_level), step.tile); speed != 0) return speed;
+	if (step.entry_level != step.exit_level) {
+		return GetExtraplanarBridgeSpeedLimit(std::max(step.entry_level, step.exit_level), step.tile);
+	}
+	return 0;
+}
+
+uint16_t GetExtraplanarBridgeSpeedLimitAtPixelZ(TileIndex tile, int pixel_z)
+{
+	if (_extraplanar_infra.empty() || !IsValidTile(tile)) return 0;
+	const int low = pixel_z >= 0 ? pixel_z / int(TILE_HEIGHT) : -((-pixel_z + int(TILE_HEIGHT) - 1) / int(TILE_HEIGHT));
+	if (const uint16_t speed = GetExtraplanarBridgeSpeedLimit(low, tile); speed != 0) return speed;
+	if (pixel_z % int(TILE_HEIGHT) != 0) {
+		if (const uint16_t speed = GetExtraplanarBridgeSpeedLimit(low + 1, tile); speed != 0) return speed;
+	}
+	if (const auto *head = FindExtraplanarBridgeHead(tile); head != nullptr &&
+			head->kind == ExtraplanarInfraKind::BridgeHeadRamp &&
+			pixel_z >= (head->level - 1) * int(TILE_HEIGHT) && pixel_z <= head->level * int(TILE_HEIGHT)) {
+		return head->bridge_type < MAX_BRIDGES ? GetBridgeSpec(head->bridge_type)->speed : 0;
+	}
+	return 0;
 }
 
 ExtraplanarVoxelQuery QueryExtraplanarVoxel(int level, TileIndex tile)

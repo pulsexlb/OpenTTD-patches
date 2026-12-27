@@ -400,7 +400,8 @@ public:
 		const auto [begin, end] = this->occupied.equal_range(tile);
 		for (auto it = begin; it != end; ++it) {
 			const auto &piece = this->claims.at(it->second.owner).route[it->second.step];
-			if (std::min(piece.entry_level, piece.exit_level) == level) tracks |= TrackToTrackBits(TrackdirToTrack(piece.direction));
+			const auto [low, high] = std::minmax(piece.entry_level, piece.exit_level);
+			if (level >= low && level <= high) tracks |= TrackToTrackBits(TrackdirToTrack(piece.direction));
 		}
 		return tracks;
 	}
@@ -410,7 +411,8 @@ public:
 		const auto [begin, end] = this->occupied.equal_range(tile);
 		return std::any_of(begin, end, [&](const auto &item) {
 			const auto &piece = this->claims.at(item.second.owner).route[item.second.step];
-			return piece.direction == td && std::min(piece.entry_level, piece.exit_level) == level;
+			const auto [low, high] = std::minmax(piece.entry_level, piece.exit_level);
+			return piece.direction == td && level >= low && level <= high;
 		});
 	}
 

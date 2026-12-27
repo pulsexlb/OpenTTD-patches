@@ -109,6 +109,8 @@ const ExtraplanarBridgeSpan *FindExtraplanarBridgeSpan(uint32_t span_id);
 const ExtraplanarInfraCell *FindExtraplanarBridgeHead(TileIndex tile);
 bool HasAnyExtraplanarBridgeHeads();
 uint16_t GetExtraplanarBridgeSpeedLimit(int level, TileIndex tile);
+uint16_t GetExtraplanarBridgeSpeedLimit(const ExtraplanarRouteStep &step);
+uint16_t GetExtraplanarBridgeSpeedLimitAtPixelZ(TileIndex tile, int pixel_z);
 
 /** Unified 3D spatial query(x, y, z) unifying surface manifold, underground, and aerial bridge infra. */
 ExtraplanarVoxelQuery QueryExtraplanarVoxel(int level, TileIndex tile);

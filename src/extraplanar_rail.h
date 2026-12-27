@@ -108,10 +108,12 @@ struct ExtraplanarPortalInfo {
 ExtraplanarRailPiece *FindExtraplanarRailPiece(int level, TileIndex tile);
 const ExtraplanarRailPiece *FindExtraplanarRailPieceConst(int level, TileIndex tile);
 const ExtraplanarRailPiece *FindExtraplanarRailPiece(const ExtraplanarRouteStep &step);
+const ExtraplanarRailPiece *FindExtraplanarRailPieceExact(const ExtraplanarRouteStep &step);
 const ExtraplanarRailPiece *GetExtraplanarRailPieceExact(int level, TileIndex tile);
 bool HasExtraplanarRailPiece(int level, TileIndex tile);
 
 /* Unified portal boundary primitives. */
+ExtraplanarRouteStep MakeExtraplanarPortalStep(const ExtraplanarPortalInfo &info, bool exit);
 std::optional<ExtraplanarPortalInfo> GetExtraplanarPortalInfo(TileIndex tile);
 bool HasExtraplanarPortal(TileIndex tile);
 bool HasAnyExtraplanarPortals();

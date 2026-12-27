@@ -20,6 +20,7 @@
 #include "debug_settings.h"
 #include "derived_state_digest.h"
 #include "depot_base.h"
+#include "extraplanar_infra.h"
 #include "industry.h"
 #include "object_base.h"
 #include "order_base.h"
@@ -59,7 +60,8 @@ VehicleRailFlags GetMissingTrainConsistFlags(const Train *part)
 
 	/* Match Train::GetCurrentMaxSpeedInfoInternal. External connections use depot
 	 * track bits without imposing a depot speed limit. */
-	const bool on_bridge = (part->track & TRACK_BIT_WORMHOLE) && !part->vehstatus.Test(VehState::Hidden);
+	const bool on_bridge = ((part->track & TRACK_BIT_WORMHOLE) && !part->vehstatus.Test(VehState::Hidden)) ||
+			(IsTrainOnExtraplanarRail(part) && GetExtraplanarBridgeSpeedLimitAtPixelZ(TileVirtXY(part->x_pos, part->y_pos), part->z_pos) != 0);
 	const bool in_depot = part->track == TRACK_BIT_DEPOT &&
 			(part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) || !Depot::IsExternalConnection(part->tile));
 	if ((on_bridge || in_depot) && !flags.Test(VehicleRailFlag::ConsistSpeedReduction)) {

@@ -90,7 +90,7 @@ static std::optional<uint32_t> EvaluateUndergroundPathSignal(const BuriedTrack &
 bool CanPassBuriedLegacyOutlet(const Train *train, const ExtraplanarRouteStep &step)
 {
 	assert(GetBuriedLegacySignal(step) == ExtraplanarLegacySignal::PbsOutlet);
-	const auto *rail = GetExtraplanarRailPieceExact(step.entry_level, step.tile);
+	const auto *rail = FindExtraplanarRailPieceExact(step);
 	assert(rail != nullptr);
 	return EvaluateUndergroundPathSignal(*rail, step.direction, train, {step.tile, step.direction, rail->level}).has_value();
 }
@@ -227,27 +227,36 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 		if (const auto exit_portal = GetExtraplanarPortalInfo(tile); exit_portal.has_value() && level == exit_portal->level) {
 			const bool at_origin_portal = from == nullptr && tile == entrance;
 			if (at_origin_portal) continue;
+			const bool is_flat_bridge_head = exit_portal->kind == ExtraplanarPortalKind::BridgeHeadFlat;
 			if (!IsSearchPortalExit(tile, level, travel, owner, train, required_types)) {
-				/* A portal facing the other way is an entrance mouth, not an
-				 * outlet for this search direction. */
-				continue;
+				/* A tunnel mouth or sloped ramp only carries its normal portal
+				 * track. A flat bridgehead may still carry junctions/crossovers
+				 * traversed laterally within the elevated bridge layer. */
+				if (!is_flat_bridge_head) continue;
 			} else {
-			const auto portal_level = static_cast<int16_t>(level);
-			if (allow_step != nullptr && !(*allow_step)({tile, DiagDirToDiagTrackdir(travel), portal_level, portal_level})) continue;
+			const auto exit_step = MakeExtraplanarPortalStep(*exit_portal, true);
+			if (allow_step != nullptr && !(*allow_step)(exit_step)) {
+				if (!is_flat_bridge_head) continue;
+			} else {
 			uint32_t exit_penalty = 0;
 			auto last_signal = previous_signal;
 			const auto *rail = GetExtraplanarRailPieceExact(level, tile);
+			bool exit_denied = false;
 			if (rail != nullptr && rail->signals != 0) {
 				const auto td = DiagDirToDiagTrackdir(follow_incoming ? ReverseDiagDir(travel) : travel);
-				const ExtraplanarRouteStep step{tile, td, rail->level, rail->level};
+				const ExtraplanarRouteStep step{tile, td, exit_step.entry_level, exit_step.exit_level};
 				const auto previous = GetBuriedLegacySignal(step) == ExtraplanarLegacySignal::PbsOutlet ?
 						TraceRestrictPreviousSignal{tile, td, rail->level} : previous_signal;
 				const auto penalty = EvaluateUndergroundPathSignal(*rail, td, train, previous);
-				if (!penalty) continue;
-				exit_penalty = *penalty;
-				result.has_junction = true;
-				if (HasBit(rail->signals, td)) last_signal = {tile, td, rail->level};
+				if (!penalty) {
+					exit_denied = true;
+				} else {
+					exit_penalty = *penalty;
+					result.has_junction = true;
+					if (HasBit(rail->signals, td)) last_signal = {tile, td, rail->level};
+				}
 			}
+			if (!exit_denied) {
 			/* Adjacent mouths link only when both have physical rail at the
 			 * portal level. Bare portal objects cannot form a railway. */
 			const auto *entry = depth == 0 && from == nullptr ? FindExtraplanarRailPieceConst(level, entrance) : nullptr;
@@ -280,23 +289,23 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 			const TileIndex prev_tile = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(ReverseDiagDir(travel)));
 			const TileIndex after_tile = IsValidTile(link_tile) ? AddTileIndexDiffCWrap(link_tile, TileIndexDiffCByDiagDir(travel)) : INVALID_TILE;
 			const auto *prev_rail = IsValidTile(prev_tile) ? GetExtraplanarRailPieceExact(level, prev_tile) : nullptr;
-			const auto *after_rail = IsValidTile(after_tile) ? GetExtraplanarRailPieceExact(level, after_tile) : nullptr;
 			const auto link_portal = GetExtraplanarPortalInfo(link_tile);
+			const auto *after_rail = (IsValidTile(after_tile) && link_portal.has_value()) ? GetExtraplanarRailPieceExact(link_portal->level, after_tile) : nullptr;
 			const bool link_ok = route == nullptr || tile != destination;
-			if (link_ok && link_portal.has_value() && link_portal->level == level &&
+			if (link_ok && link_portal.has_value() && link_portal->surface_level == exit_portal->surface_level &&
 					link_portal->inward_dir == travel &&
 					CanSearchUndergroundRailLabel(link_portal->rail_label, required_types) &&
-					(train != nullptr ? IsInfraTileUsageAllowed(VehicleType::Train, train->owner, link_tile) : link_portal->owner == owner) &&
+					(train != nullptr ? IsInfraUsageAllowed(VehicleType::Train, train->owner, link_portal->owner) : link_portal->owner == owner) &&
 					prev_rail != nullptr && after_rail != nullptr &&
 					can_use_rail(*prev_rail) && can_use_rail(*after_rail) &&
 					prev_rail->uphill == DiagDirection::Invalid && after_rail->uphill == DiagDirection::Invalid &&
 					HasBit(prev_rail->bits, DiagDirToDiagTrack(travel)) &&
 					HasBit(after_rail->bits, DiagDirToDiagTrack(travel)) &&
-					(allow_step == nullptr || (*allow_step)({link_tile, DiagDirToDiagTrackdir(travel), portal_level, portal_level}))) {
+					(allow_step == nullptr || (*allow_step)(MakeExtraplanarPortalStep(*link_portal, false)))) {
 				const auto link_type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(after_rail->label));
 				const Trackdir link_td = DiagDirToDiagTrackdir(travel);
-				const Position link_position{link_tile, static_cast<int>(level), travel, last_signal, link_td, link_type};
-				const Position successor{after_tile, static_cast<int>(level), travel, last_signal, link_td, link_type};
+				const Position link_position{link_tile, static_cast<int>(link_portal->surface_level), travel, last_signal, link_td, link_type};
+				const Position successor{after_tile, static_cast<int>(link_portal->level), travel, last_signal, link_td, link_type};
 				if (link_portal->rail_label != label || prev_rail->label != link_portal->rail_label ||
 						after_rail->label != link_portal->rail_label ||
 						prev_rail->owner != after_rail->owner) result.has_junction = true;
@@ -309,14 +318,16 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 					best_link->second = link_cost;
 					if (route != nullptr) {
 						predecessors.insert_or_assign(link_position,
-								std::make_pair(node.position, ExtraplanarRouteStep{tile, link_td, portal_level, portal_level}));
+								std::make_pair(node.position, exit_step));
 						predecessors.insert_or_assign(successor,
-								std::make_pair(link_position, ExtraplanarRouteStep{link_tile, link_td, portal_level, portal_level}));
+								std::make_pair(link_position, MakeExtraplanarPortalStep(*link_portal, false)));
 					}
 					frontier.push({link_cost, sequence++, successor, depth + 2, node.clearance_distance + 2 * TILE_SIZE});
 				}
 			}
-			continue;
+			}
+			}
+			if (!is_flat_bridge_head) continue;
 			}
 		}
 		const auto *piece_ptr = FindExtraplanarRailPieceConst(level, tile);
@@ -327,6 +338,13 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 		if (!can_use_rail(rail)) continue;
 		const RailType rail_type = forbid_90_deg ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) : INVALID_RAILTYPE;
 		TrackBits bits = static_cast<TrackBits>(rail.bits & DiagdirReachesTracks(travel));
+		if (const auto head_portal = GetExtraplanarPortalInfo(tile);
+				head_portal.has_value() && head_portal->kind == ExtraplanarPortalKind::BridgeHeadFlat &&
+				head_portal->level == level && (travel == head_portal->outward_dir || travel == head_portal->inward_dir)) {
+			/* Straight portal faces are handled by the portal exit/link branch above;
+			 * keep only non-portal junction/diagonal branches when falling through. */
+			bits &= ~TrackToTrackBits(DiagDirToDiagTrack(travel));
+		}
 		if (bits == TRACK_BIT_NONE) continue;
 		if (forbid_90_deg && BuriedRail90DegTurnDisallowed(incoming_direction, incoming_type, rail, forbid_90_deg)) {
 			/* The same mask as the surface follower applies when entering a tile. */
@@ -385,7 +403,7 @@ static UndergroundConnections SearchUnderground(TileIndex entrance, TileIndex de
 					route->push_back(previous.second);
 					pos = previous.first;
 				}
-				if (from == nullptr) route->push_back({entrance, DiagDirToDiagTrackdir(dir), int16_t(GetTileZ(entrance)), int16_t(GetTileZ(entrance))});
+				if (from == nullptr) route->push_back(MakeExtraplanarPortalStep(*portal, false));
 				std::reverse(route->begin(), route->end());
 			};
 			/* Only a destination may consume this terminal step. Never enqueue
@@ -843,7 +861,7 @@ static std::optional<BuriedCoupleRoute> PlanBuriedCoupleRoute(const Train *train
 			if (suffix.empty() || suffix.back().tile != exit) {
 				const auto exit_info = GetExtraplanarPortalInfo(exit);
 				if (!exit_info.has_value()) continue;
-				suffix.push_back({exit, DiagDirToDiagTrackdir(exit_info->outward_dir), exit_info->level, exit_info->level});
+				suffix.push_back(MakeExtraplanarPortalStep(*exit_info, true));
 			}
 			if (exit_cost < 0) continue;
 			const uint64_t cost = static_cast<uint64_t>(exit_cost) + preference;
@@ -965,7 +983,7 @@ static std::vector<UndergroundRouteStep> FindBuriedContinuation(const Train *tra
 	if (exit == INVALID_TILE) exit = PlanUndergroundExitFrom(train, entrance, route, &from, nullptr, allow_step);
 	if (exit != INVALID_TILE) {
 		if (const auto exit_info = GetExtraplanarPortalInfo(exit); exit_info.has_value()) {
-			route.push_back({exit, DiagDirToDiagTrackdir(exit_info->outward_dir), exit_info->level, exit_info->level});
+			route.push_back(MakeExtraplanarPortalStep(*exit_info, true));
 		}
 	}
 	return route;
@@ -1072,7 +1090,7 @@ bool ReplanBuriedSuffix(Train *train, bool immediate)
 	if (route.empty() || route.back().tile != exit) {
 		const auto exit_info = GetExtraplanarPortalInfo(exit);
 		if (!exit_info.has_value()) return false;
-		route.push_back({exit, DiagDirToDiagTrackdir(exit_info->outward_dir), exit_info->level, exit_info->level});
+		route.push_back(MakeExtraplanarPortalStep(*exit_info, true));
 	}
 	return _underground_reservations.Append(train->index, route);
 }
@@ -1162,8 +1180,11 @@ RailType Train::GetUndergroundRunningRailType() const
 		return rail != nullptr ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label)) : INVALID_RAILTYPE;
 	}
 	if (IsTrainOnExtraplanarRail(this)) {
-		const auto *segment = FindExtraplanarRailPieceConst(GetExtraplanarDisplayLevel(this->z_pos), TileVirtXY(this->x_pos, this->y_pos));
+		const TileIndex pos_tile = TileVirtXY(this->x_pos, this->y_pos);
+		const auto *segment = FindExtraplanarRailPieceConst(GetExtraplanarDisplayLevel(this->z_pos), pos_tile);
 		if (segment != nullptr) return GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(segment->label));
+		const auto pos_portal_type = GetExtraplanarPortalRailType(pos_tile);
+		if (pos_portal_type != INVALID_RAILTYPE) return pos_portal_type;
 		const auto portal_type = GetExtraplanarPortalRailType(this->tile);
 		if (portal_type != INVALID_RAILTYPE) return portal_type;
 	}
@@ -1175,8 +1196,8 @@ void AddUndergroundPortalSteps(std::vector<ExtraplanarRouteStep> &route, TileInd
 	const auto in_info = GetExtraplanarPortalInfo(entrance);
 	const auto out_info = GetExtraplanarPortalInfo(exit);
 	assert(in_info.has_value() && out_info.has_value());
-	route.insert(route.begin(), {entrance, DiagDirToDiagTrackdir(in_info->inward_dir), in_info->level, in_info->level});
-	route.push_back({exit, DiagDirToDiagTrackdir(out_info->outward_dir), out_info->level, out_info->level});
+	route.insert(route.begin(), MakeExtraplanarPortalStep(*in_info, false));
+	route.push_back(MakeExtraplanarPortalStep(*out_info, true));
 }
 
 bool UndergroundRouteVisits(TileIndex entrance, TileIndex exit, uint16_t id, const Train *train)
@@ -1246,7 +1267,7 @@ static TileIndex PlanUndergroundExitFrom(const Train *train, TileIndex entrance,
 			!(surface_orders && train->current_order.IsBaseStationOrder())) return INVALID_TILE;
 	uint32_t label;
 	if (portal.has_value()) {
-		if (!IsInfraTileUsageAllowed(VehicleType::Train, train->owner, portal->tile)) return INVALID_TILE;
+		if (!IsInfraUsageAllowed(VehicleType::Train, train->owner, portal->owner)) return INVALID_TILE;
 		label = portal->rail_label;
 	} else {
 		if (from == nullptr) return INVALID_TILE;
@@ -1403,7 +1424,7 @@ std::vector<UndergroundRouteStep> PlanBuriedRailDepotDeparture(const Train &trai
 		} else {
 			const auto mouth_info = GetExtraplanarPortalInfo(mouth);
 			if (!mouth_info.has_value()) return {};
-			route.push_back({mouth, DiagDirToDiagTrackdir(mouth_info->outward_dir), mouth_info->level, mouth_info->level});
+			route.push_back(MakeExtraplanarPortalStep(*mouth_info, true));
 			estimated_cost = exit_cost >= 0 ? uint64_t(exit_cost) : uint64_t(route.size()) * YAPF_TILE_LENGTH;
 		}
 	}
@@ -1466,7 +1487,7 @@ bool BuriedEntranceHasSurfaceExitRoute(const Train *train, TileIndex entrance)
 	if (train == nullptr) return true;
 	const auto portal = GetExtraplanarPortalInfo(entrance);
 	if (!portal.has_value()) return true;
-	if (!IsInfraTileUsageAllowed(VehicleType::Train, train->owner, entrance)) return true;
+	if (!IsInfraUsageAllowed(VehicleType::Train, train->owner, portal->owner)) return true;
 	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(portal->rail_label));
 	const RailTypes compatible = train->GetIndirectCompatibleRailTypes();
 	if (rt == INVALID_RAILTYPE || !compatible.Test(rt)) return true;

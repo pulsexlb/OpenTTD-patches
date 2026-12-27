@@ -56,7 +56,30 @@ const ExtraplanarRailPiece *FindExtraplanarRailPieceConst(int level, TileIndex t
 
 const ExtraplanarRailPiece *FindExtraplanarRailPiece(const ExtraplanarRouteStep &step)
 {
-	return FindExtraplanarRailPiece(std::min(step.entry_level, step.exit_level), step.tile);
+	if (const auto *rail = FindExtraplanarRailPieceConst(std::min(step.entry_level, step.exit_level), step.tile); rail != nullptr) return rail;
+	if (step.entry_level != step.exit_level) {
+		return GetExtraplanarRailPieceExact(std::max(step.entry_level, step.exit_level), step.tile);
+	}
+	return nullptr;
+}
+
+const ExtraplanarRailPiece *FindExtraplanarRailPieceExact(const ExtraplanarRouteStep &step)
+{
+	if (const auto *rail = GetExtraplanarRailPieceExact(std::min(step.entry_level, step.exit_level), step.tile); rail != nullptr) return rail;
+	if (step.entry_level != step.exit_level) {
+		return GetExtraplanarRailPieceExact(std::max(step.entry_level, step.exit_level), step.tile);
+	}
+	return nullptr;
+}
+
+ExtraplanarRouteStep MakeExtraplanarPortalStep(const ExtraplanarPortalInfo &info, bool exit)
+{
+	return ExtraplanarRouteStep{
+		info.tile,
+		DiagDirToDiagTrackdir(exit ? info.outward_dir : info.inward_dir),
+		exit ? info.level : info.surface_level,
+		exit ? info.surface_level : info.level,
+	};
 }
 
 const ExtraplanarRailPiece *GetExtraplanarRailPieceExact(int level, TileIndex tile)
@@ -147,7 +170,7 @@ std::optional<ExtraplanarRouteStep> GetExtraplanarPortalStep(TileIndex tile)
 {
 	const auto info = GetExtraplanarPortalInfo(tile);
 	if (!info.has_value()) return std::nullopt;
-	return ExtraplanarRouteStep{tile, DiagDirToDiagTrackdir(info->inward_dir), info->surface_level, info->level};
+	return MakeExtraplanarPortalStep(*info, false);
 }
 
 std::optional<ExtraplanarRouteStep> GetExtraplanarRailStep(const ExtraplanarRailPiece &rail, int level, Trackdir direction)
@@ -182,12 +205,12 @@ bool IsExtraplanarPortal(const ExtraplanarRouteStep &step)
 {
 	const auto info = GetExtraplanarPortalInfo(step.tile);
 	if (!info.has_value()) return false;
-	if (!info->is_ramp) {
-		return step.entry_level == info->level && step.exit_level == info->level;
+	if (step.direction == DiagDirToDiagTrackdir(info->inward_dir)) {
+		return step.entry_level == info->surface_level && step.exit_level == info->level;
 	}
-	const auto travel = TrackdirToExitdir(step.direction);
-	if (travel == info->inward_dir) return step.entry_level == info->surface_level && step.exit_level == info->level;
-	if (travel == info->outward_dir) return step.entry_level == info->level && step.exit_level == info->surface_level;
+	if (step.direction == DiagDirToDiagTrackdir(info->outward_dir)) {
+		return step.entry_level == info->level && step.exit_level == info->surface_level;
+	}
 	return false;
 }
 

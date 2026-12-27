@@ -47,14 +47,14 @@ static bool IsEntireConsistShelteredAt(const Train &train, TileIndex tile, int16
 
 std::optional<uint8_t> ExtraplanarSignalStyle(const ExtraplanarRouteStep &step)
 {
-	const auto *rail = GetExtraplanarRailPieceExact(std::min(step.entry_level, step.exit_level), step.tile);
+	const auto *rail = FindExtraplanarRailPieceExact(step);
 	if (rail == nullptr || !HasBit(rail->signals, step.direction)) return std::nullopt;
 	return rail->signal_styles[TrackdirToTrack(step.direction)];
 }
 
 const TraceRestrictProgram *ExtraplanarProgramFacing(const ExtraplanarRouteStep &step)
 {
-	const auto *rail = GetExtraplanarRailPieceExact(std::min(step.entry_level, step.exit_level), step.tile);
+	const auto *rail = FindExtraplanarRailPieceExact(step);
 	if (rail == nullptr || !HasBit(rail->signals, step.direction)) return nullptr;
 	return GetBuriedSignalProgram(*rail, TrackdirToTrack(step.direction));
 }
@@ -62,7 +62,7 @@ const TraceRestrictProgram *ExtraplanarProgramFacing(const ExtraplanarRouteStep 
 ExtraplanarLegacySignal GetBuriedLegacySignal(const ExtraplanarRouteStep &step)
 {
 	if (!IsExtraplanarPortal(step)) return ExtraplanarLegacySignal::None;
-	const auto *rail = GetExtraplanarRailPieceExact(step.entry_level, step.tile);
+	const auto *rail = FindExtraplanarRailPieceExact(step);
 	if (rail == nullptr || !HasBit(rail->signals, step.direction)) return ExtraplanarLegacySignal::None;
 	const auto context = rail->legacy_signal;
 	if ((context == ExtraplanarLegacySignal::PbsOutlet || context == ExtraplanarLegacySignal::Bidirectional) && IsExtraplanarPortalExit(step)) {
@@ -90,10 +90,9 @@ bool IsExtraplanarReservationDetector(const TraceRestrictProgram *program, const
 
 std::optional<uint16_t> ExtraplanarSignalSpeedTrack(const ExtraplanarRouteStep &step)
 {
-	const int level = std::min(step.entry_level, step.exit_level);
-	const auto *rail = FindExtraplanarRailPieceConst(level, step.tile);
+	const auto *rail = FindExtraplanarRailPiece(step);
 	if (rail == nullptr || !HasBit(rail->signals, step.direction)) return std::nullopt;
-	return GetExtraplanarSignalSpeedKey(level, TrackdirToTrack(step.direction));
+	return GetExtraplanarSignalSpeedKey(rail->level, TrackdirToTrack(step.direction));
 }
 
 std::map<VehicleID, UndergroundDetectorApproach> _underground_detector_approaches;
@@ -128,7 +127,7 @@ bool IsPredictedDetectorTarget(const Train *train, TraceRestrictSlotID slot)
 			train->current_order.GetDestination().base() != approach.order_destination) return false;
 	const auto portal = GetExtraplanarPortalInfo(approach.entry);
 	if (!portal.has_value()) return false;
-	const ExtraplanarRouteStep entry{approach.entry, DiagDirToDiagTrackdir(portal->inward_dir), portal->level, portal->level};
+	const ExtraplanarRouteStep entry = MakeExtraplanarPortalStep(*portal, false);
 	const auto *program = ExtraplanarProgramFacing(entry);
 	if (!IsExtraplanarReservationDetector(program, entry)) return false;
 	const auto *rail = GetExtraplanarRailPieceExact(portal->level, entry.tile);
@@ -173,9 +172,9 @@ bool StageExtraplanarSignalPass(const Train *train, const ExtraplanarRouteStep &
 	if (legacy == ExtraplanarLegacySignal::PbsOutlet && !CanPassBuriedLegacyOutlet(train, step)) return false;
 	TraceRestrictProgramInput input(step.tile, step.direction,
 			legacy != ExtraplanarLegacySignal::None ? nullptr : &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
-	input.buried_signal_level = std::min(step.entry_level, step.exit_level);
-	const auto *rail = GetExtraplanarRailPieceExact(input.buried_signal_level, step.tile);
+	const auto *rail = FindExtraplanarRailPieceExact(step);
 	assert(rail != nullptr);
+	input.buried_signal_level = rail->level;
 	input.buried_signal_owner = static_cast<Owner>(rail->owner);
 	/* Native simulated entrances with realistic braking acquire ordinary slots
 	 * when the incoming reservation ends there, not at front passage. */
@@ -219,7 +218,9 @@ uint8_t ExtraplanarReservations::GetSignalAspect(TileIndex tile, int level, Trac
 	for (auto it = begin; it != end; ++it) {
 		const auto &path = this->claims.at(it->second.owner);
 		const auto &head = path.route[it->second.step];
-		if (head.direction != td || std::min(head.entry_level, head.exit_level) != level) continue;
+		if (head.direction != td) continue;
+		const auto *head_rail = FindExtraplanarRailPieceExact(head);
+		if (head_rail == nullptr || head_rail->level != level) continue;
 		const auto style = ExtraplanarSignalStyle(head);
 		if (!style) continue;
 		if (_extra_aspects == 0 || HasBit(_signal_style_masks.combined_normal_shunt, *style)) return 1;
@@ -402,9 +403,9 @@ std::optional<ExtraplanarReservations::BlockPlan> ExtraplanarReservations::PlanB
 		{
 			TraceRestrictSlotReservation candidate(owner);
 			TraceRestrictProgramInput input(step.tile, step.direction, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
-			input.buried_signal_level = std::min(step.entry_level, step.exit_level);
-			const auto *signal_rail = GetExtraplanarRailPieceExact(input.buried_signal_level, step.tile);
+			const auto *signal_rail = FindExtraplanarRailPieceExact(step);
 			assert(signal_rail != nullptr);
+			input.buried_signal_level = signal_rail->level;
 			input.buried_signal_owner = static_cast<Owner>(signal_rail->owner);
 			input.permitted_slot_operations = TRPISP_PBS_RES_END_TEMP;
 			TraceRestrictProgramResult result;
