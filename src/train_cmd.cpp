@@ -6154,15 +6154,18 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 		/* A stopped train can still own the approach to a blocked portal.
 		 * Prove its surface reservation before abandoning the old direction. */
 		if (consist->flags.Test(VehicleRailFlag::Stuck) && !no_near_end_unreserve && !no_far_end_unreserve &&
-				HasAnyExtraplanarPortals() && !_underground_reservations.Claims().contains(consist->index)) {
+				!_underground_reservations.Claims().contains(consist->index)) {
+			/* Native simulated entrances can be reserved even on maps without extraplanar rail. */
 			ReleaseReversedSignalApproach(consist);
-			const auto end = FollowTrainReservation(consist, nullptr, {FollowTrainReservationFlag::IgnoreLookahead, FollowTrainReservationFlag::OkayUnused});
-			uint length = 0;
-			if (IsValidTile(end.tile) && IsValidTrackdir(end.trackdir) && GetUndergroundApproach(end.tile, end.trackdir) != INVALID_TILE &&
-					GetReservedUndergroundExit(end.tile, end.trackdir, nullptr, length) == INVALID_TILE &&
-					HasReservedTracks(end.tile, TrackToTrackBits(TrackdirToTrack(end.trackdir))) &&
-					GetTrainForReservation(end.tile, TrackdirToTrack(end.trackdir)) == consist) {
-				TryReleaseTrainReservationForHold(consist);
+			if (HasAnyExtraplanarPortals()) {
+				const auto end = FollowTrainReservation(consist, nullptr, {FollowTrainReservationFlag::IgnoreLookahead, FollowTrainReservationFlag::OkayUnused});
+				uint length = 0;
+				if (IsValidTile(end.tile) && IsValidTrackdir(end.trackdir) && GetUndergroundApproach(end.tile, end.trackdir) != INVALID_TILE &&
+						GetReservedUndergroundExit(end.tile, end.trackdir, nullptr, length) == INVALID_TILE &&
+						HasReservedTracks(end.tile, TrackToTrackBits(TrackdirToTrack(end.trackdir))) &&
+						GetTrainForReservation(end.tile, TrackdirToTrack(end.trackdir)) == consist) {
+					TryReleaseTrainReservationForHold(consist);
+				}
 			}
 		}
 		consist->lookahead.reset();
