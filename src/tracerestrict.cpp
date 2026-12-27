@@ -28,6 +28,7 @@
 #include "window_func.h"
 #include "order_base.h"
 #include "order_backup.h"
+#include "order_func.h"
 #include "order_cmd.h"
 #include "cargotype.h"
 #include "group.h"
@@ -4109,6 +4110,9 @@ void TraceRestrictRemoveSlotID(TraceRestrictSlotID index)
 		});
 	});
 
+	/* Coupling target/partner slot conditions are cleared before the slot ID can be reused. */
+	ClearCoupleConditionReferences(CoupleReferenceKind::Slot, index.base());
+
 	/* Update windows */
 	InvalidateWindowClassesData(WindowClass::TraceRestrict);
 	if (changed_order) {
@@ -4367,6 +4371,9 @@ void TraceRestrictRemoveSlotGroupID(TraceRestrictSlotGroupID index)
 			return idx == index;
 		});
 	});
+
+	/* Coupling target/partner slot group conditions are cleared before the group ID can be reused. */
+	ClearCoupleConditionReferences(CoupleReferenceKind::SlotGroup, index.base());
 
 	/* Update windows */
 	InvalidateWindowClassesData(WindowClass::TraceRestrict);

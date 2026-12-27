@@ -4594,10 +4594,11 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 				}
 			}
 			InvalidateStandaloneOrderGUIs();
-		} else {
-			/* Update the windows and full load flags, also for vehicles that share the same order list */
-			Vehicle *u = v->FirstShared();
-		DeleteOrderWarnings(u);
+		}
+
+		/* Update the windows and full load flags, also for vehicles that share the same order list */
+		Vehicle *u = is_list ? ol->GetFirstSharedVehicle() : v->FirstShared();
+		if (u != nullptr) DeleteOrderWarnings(u);
 		for (; u != nullptr; u = u->NextShared()) {
 			/* Toggle u->current_order "Full load" flag if it changed.
 			 * However, as the same flag is used for depot orders, check
@@ -4720,7 +4721,6 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			u->ResetDepotUnbunching();
 
 			InvalidateVehicleOrder(u, VIWD_MODIFY_ORDERS);
-		}
 		}
 	}
 
@@ -5628,6 +5628,9 @@ void RemoveOrderFromAllVehicles(OrderType type, DestinationID destination, bool 
 		for (OrderBackup *backup : OrderBackup::Iterate()) {
 			for (Order *order : backup->Orders()) ClearRemovedOptionalOrderStations(*order, removed_station);
 		}
+		/* Coupling target and check point references also point at the station;
+		 * clear them before its numeric ID can be reused. */
+		ClearCoupleConditionReferences(CoupleReferenceKind::Station, removed_station.base());
 	}
 
 	if (_remove_order_from_all_vehicles_batch && type == OT_GOTO_DEPOT && !hangar) {
@@ -5662,6 +5665,108 @@ void RemoveOrderFromAllVehicles(OrderType type, DestinationID destination, bool 
 		if (order_type == OT_LABEL && IsDestinationOrderLabelSubType(order.GetLabelSubType())) return type == OT_GOTO_STATION || type == OT_GOTO_WAYPOINT;
 		return (order_type == OT_IMPLICIT ? OT_GOTO_STATION : order_type) == type;
 	}, removed_station);
+}
+
+/** Clear coupling conditions in one order that refer to a deleted object. */
+static bool ClearCoupleConditionReferencesInOrder(Order &order, CoupleReferenceKind kind, uint16_t id)
+{
+	bool changed = false;
+	if (order.IsType(OT_GOTO_COUPLE)) {
+		switch (kind) {
+			case CoupleReferenceKind::Group:
+				if (order.HasCoupleGroup() && order.GetCoupleGroup() == GroupID{id}) {
+					order.SetCoupleGroup(GroupID::Invalid());
+					changed = true;
+				}
+				break;
+			case CoupleReferenceKind::Slot:
+				if (order.HasCoupleSlot() && order.GetCoupleSlot() == TraceRestrictSlotID{id}) {
+					order.SetCoupleSlot(TraceRestrictSlotID::Invalid());
+					changed = true;
+				}
+				break;
+			case CoupleReferenceKind::SlotGroup:
+				if (order.HasCoupleSlotGroup() && order.GetCoupleSlotGroup() == TraceRestrictSlotGroupID{id}) {
+					order.SetCoupleSlotGroup(TraceRestrictSlotGroupID::Invalid());
+					changed = true;
+				}
+				break;
+			case CoupleReferenceKind::Station:
+				if (order.HasCoupleStation() && order.GetCoupleStation() == StationID{id}) {
+					order.SetCoupleStation(StationID::Invalid());
+					changed = true;
+				}
+				if (order.HasCoupleCheckPoint() && order.GetCoupleCheckPoint() == StationID{id}) {
+					order.SetCoupleCheckPoint(StationID::Invalid());
+					changed = true;
+				}
+				break;
+		}
+	} else if (order.IsType(OT_WAIT_COUPLE)) {
+		switch (kind) {
+			case CoupleReferenceKind::Group:
+				if (order.HasWaitCouplePartnerGroup() && order.GetWaitCouplePartnerGroup() == GroupID{id}) {
+					order.SetWaitCouplePartnerGroup(GroupID::Invalid());
+					changed = true;
+				}
+				break;
+			case CoupleReferenceKind::Slot:
+				if (order.HasWaitCouplePartnerSlot() && order.GetWaitCouplePartnerSlot() == TraceRestrictSlotID{id}) {
+					order.SetWaitCouplePartnerSlot(TraceRestrictSlotID::Invalid());
+					changed = true;
+				}
+				break;
+			case CoupleReferenceKind::SlotGroup:
+				if (order.HasWaitCouplePartnerSlotGroup() && order.GetWaitCouplePartnerSlotGroup() == TraceRestrictSlotGroupID{id}) {
+					order.SetWaitCouplePartnerSlotGroup(TraceRestrictSlotGroupID::Invalid());
+					changed = true;
+				}
+				break;
+			case CoupleReferenceKind::Station:
+				if (order.HasWaitCoupleStation() && order.GetWaitCoupleStation() == StationID{id}) {
+					order.SetWaitCoupleStation(StationID::Invalid());
+					changed = true;
+				}
+				break;
+		}
+	}
+	return changed;
+}
+
+/**
+ * Remove coupling conditions that point to a deleted group, slot, slot group or
+ * station from every order carrier: live current orders, order lists and backups.
+ * The reference becomes "any" before the object's ID can be reused.
+ */
+void ClearCoupleConditionReferences(CoupleReferenceKind kind, uint16_t id)
+{
+	bool any_changed = false;
+	for (Vehicle *v : Vehicle::Iterate()) {
+		if (ClearCoupleConditionReferencesInOrder(v->current_order, kind, id)) {
+			if (kind == CoupleReferenceKind::Station && v->current_order.IsType(OT_WAIT_COUPLE)) v->SetDestTile(INVALID_TILE);
+			InvalidateWindowData(WindowClass::VehicleView, v->index);
+			any_changed = true;
+		}
+	}
+	for (OrderList *ol : OrderList::Iterate()) {
+		if (ol->IsScheduleGroup()) continue;
+		bool changed = false;
+		for (Order *order : ol->Orders()) changed |= ClearCoupleConditionReferencesInOrder(*order, kind, id);
+		if (!changed) continue;
+		ol->RecalculateDerivedCounters();
+		for (Vehicle *v = ol->GetFirstSharedVehicle(); v != nullptr; v = v->NextShared()) InvalidateVehicleOrder(v, VIWD_MODIFY_ORDERS);
+		any_changed = true;
+	}
+	for (OrderBackup *ob : OrderBackup::Iterate()) {
+		for (Order *order : ob->Orders()) ClearCoupleConditionReferencesInOrder(*order, kind, id);
+	}
+	if (any_changed) {
+		ClearOrderDestinationRefcountMap();
+		InvalidateStandaloneOrderGUIs();
+		InvalidateWindowClassesData(WindowClass::VehicleOrders);
+		InvalidateWindowClassesData(WindowClass::VehicleTimetable);
+		InvalidateWindowClassesData(WindowClass::DepartureBoard);
+	}
 }
 
 /**

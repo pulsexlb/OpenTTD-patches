@@ -19,6 +19,15 @@ void StartRemoveOrderFromAllVehiclesBatch();
 void StopRemoveOrderFromAllVehiclesBatch();
 void RemoveOrderFromAllVehicles(OrderType type, DestinationID destination, bool hangar = false);
 void RepairDormantOrderStationReferences();
+
+/** Object kind whose coupling conditions are being removed. */
+enum class CoupleReferenceKind : uint8_t {
+	Group,
+	Slot,
+	SlotGroup,
+	Station,
+};
+void ClearCoupleConditionReferences(CoupleReferenceKind kind, uint16_t id);
 void InvalidateVehicleOrder(const Vehicle *v, int data);
 Owner GetOrderListReferenceOwner(const OrderList *ol);
 void InvalidatePrimaryOrderSharingWindows(OrderListID home);
