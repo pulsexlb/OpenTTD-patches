@@ -4279,6 +4279,24 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - simulated entrance di
 	CHECK(HasAcrossTunnelBridgeReservation(entrance));
 }
 
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - a queued bridge centre is not a side of its replacement track", "[signal-structure-replacement]")
+{
+	const TileIndex tile = TileXY(10, 10);
+	MakeRailBridgeRamp(tile, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	AddSideToSignalBuffer(tile, DiagDirection::Invalid, _current_company);
+
+	/* Replace the ramp before the pending block update runs. */
+	MakeRailNormal(tile, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	SB(_m[tile].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(tile, SignalAlongTrackdir(TRACKDIR_X_SW));
+	SetSignalType(tile, TRACK_X, SignalType::Path);
+	SetSignalStateByTrackdir(tile, TRACKDIR_X_SW, SignalState::Red);
+	REQUIRE(TryReserveRailTrack(tile, TRACK_X));
+	UpdateSignalsInBuffer();
+	CHECK(HasReservedTracks(tile, TRACK_BIT_X));
+	CHECK(GetSignalStateByTrackdir(tile, TRACKDIR_X_SW) == SignalState::Red);
+}
+
 TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reversing a stuck approach releases only its own unoccupied red entrance")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
@@ -11321,6 +11339,8 @@ protected:
 
 	~BridgeDeckTrainFixture()
 	{
+		/* Don't leave bridge-centre updates pointing into the next fixture's map. */
+		UpdateSignalsInBuffer();
 		ClearBlueprintUndoStack();
 		_vehicle_pool.CleanPool();
 		ResetVehicleHash();
