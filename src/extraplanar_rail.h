@@ -129,6 +129,11 @@ bool IsTrainPartInsideRailSpan(const Train *part);
 std::optional<ExtraplanarPortalInfo> GetExtraplanarPortalInfo(TileIndex tile);
 bool HasExtraplanarPortal(TileIndex tile);
 bool HasAnyExtraplanarPortals();
+/** Whether a surface follower beyond this portal still has layered rail to follow. */
+bool HasExtraplanarRailBeyondPortal(TileIndex entrance);
+/** A terminal waiting approach for the nearest-safe search, never a route to an order. */
+std::vector<ExtraplanarRouteStep> PlanExtraplanarWaitingApproach(const Train &train, TileIndex entrance,
+		ExtraplanarPathSignal previous, uint64_t &penalty);
 DiagDirection GetExtraplanarPortalInwardDir(TileIndex tile);
 DiagDirection GetExtraplanarPortalOutwardDir(TileIndex tile);
 TileIndex FindExtraplanarPortalApproach(TileIndex from, Trackdir direction);

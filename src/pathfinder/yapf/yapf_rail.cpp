@@ -495,10 +495,10 @@ public:
 				const auto previous = parent != nullptr ? UndergroundPathSignal{parent->last_non_reserve_through_signal_tile,
 						parent->last_non_reserve_through_signal_td, parent->last_non_reserve_through_signal_level} :
 						UndergroundPathSignal{INVALID_TILE, INVALID_TRACKDIR, INT16_MIN};
-				const bool terminal = node->underground_signal_end != 0 && node->underground_exit == INVALID_TILE;
+				const bool terminal = node->extraplanar_signal_end != 0 && node->underground_exit == INVALID_TILE;
 				if (terminal) {
 					uint64_t penalty = 0;
-					route = PlanBuriedWaitingApproach(*train, node->underground_entrance, previous, penalty);
+					route = PlanExtraplanarWaitingApproach(*train, node->underground_entrance, previous, penalty);
 					if (route.empty() || route.size() != node->underground_distance || penalty != node->underground_penalty) return false;
 				} else {
 					const auto network = FindUndergroundConnectionsWithSignals(node->underground_entrance, node->underground_exit, &route, train, previous);
@@ -913,9 +913,9 @@ static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bo
 	 * The entrance keys the edge, it is not the stopping position. */
 	if (Tpf::TrackFollower::DoTrackMasking() && network.exits.empty()) {
 		uint64_t penalty = 0;
-		const auto route = PlanBuriedWaitingApproach(*v, entrance, previous, penalty);
+		const auto route = PlanExtraplanarWaitingApproach(*v, entrance, previous, penalty);
 		if (route.empty()) return;
-		const auto end = _underground_reservations.ProbeSignalEnd(*v, route);
+		const auto end = GetExtraplanarReservations().ProbeSignalEnd(*v, route);
 		if (!end) return;
 		typename Tpf::TrackFollower terminal(v, pf.GetCompatibleRailTypes());
 		terminal.new_tile = entrance;
@@ -924,7 +924,7 @@ static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bo
 			n.underground_entrance = entrance;
 			n.underground_distance = static_cast<uint>(route.size());
 			n.underground_penalty = penalty;
-			n.underground_signal_end = static_cast<uint>(*end == 0 ? route.size() : *end);
+			n.extraplanar_signal_end = static_cast<uint>(*end == 0 ? route.size() : *end);
 		});
 		return;
 	}

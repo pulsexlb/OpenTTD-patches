@@ -2763,7 +2763,7 @@ bool IsSafeWaitingPosition(const Train *v, TileIndex tile, Trackdir trackdir, bo
 		 * missing braking preview or a change of order does not turn the
 		 * approach into a line end. Explicit end rules were handled above. */
 		const auto mouth = GetUndergroundApproach(tile, trackdir);
-		if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth) && HasBuriedRailBeyondPortal(mouth)) return false;
+		if (mouth != INVALID_TILE && CanUseUndergroundEntrance(v, mouth) && HasExtraplanarRailBeyondPortal(mouth)) return false;
 		/* Last tile of a terminus station is a safe position. */
 		if (include_line_end) return true;
 	}

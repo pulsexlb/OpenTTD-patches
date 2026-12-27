@@ -2571,7 +2571,7 @@ static bool TryReserveBuriedEntry(Train *train, TileIndex tile, Trackdir td, boo
 	/* An unassigned train can already be standing at a portal, or
 	 * inherit a reservation ending immediately before it on load. Use
 	 * the same directed safe-position search as on ordinary track. */
-	if (CanUseUndergroundEntrance(train, mouth) && HasBuriedRailBeyondPortal(mouth) &&
+	if (CanUseUndergroundEntrance(train, mouth) && HasExtraplanarRailBeyondPortal(mouth) &&
 			(train->current_order.IsType(OT_NOTHING) || (train->current_order.IsBaseStationOrder() &&
 			train->vehicle_flags.Test(VehicleFlag::PathfinderLost) && FindUndergroundConnections(mouth).exits.empty())) &&
 			UndergroundStationApproach(train, tile, td).empty()) {
@@ -7906,7 +7906,7 @@ static PBSTileInfo ExtendTrainReservation(const Train *v, const PBSTileInfo &ori
 			const auto owned = GetExtraplanarReservations().Claims().find(v->Primary()->index);
 			const bool has_entry = portal != INVALID_TILE && owned != GetExtraplanarReservations().Claims().end() && owned->second.first == 0 &&
 					owned->second.route.front().tile == portal && TrackdirToExitdir(owned->second.route.front().direction) == TrackdirToExitdir(cur_td);
-			if (portal != INVALID_TILE && !has_entry && CanUseUndergroundEntrance(v, portal) && HasBuriedRailBeyondPortal(portal)) {
+			if (portal != INVALID_TILE && !has_entry && CanUseUndergroundEntrance(v, portal) && HasExtraplanarRailBeyondPortal(portal)) {
 				if (new_tracks != nullptr) *new_tracks = TrackdirBitsToTrackBits(ft.new_td_bits);
 				if (enterdir != nullptr) *enterdir = ft.exitdir;
 				return PBSTileInfo(tile, ft.old_td, false);

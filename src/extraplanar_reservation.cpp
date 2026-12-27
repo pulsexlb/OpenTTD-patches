@@ -106,7 +106,7 @@ void RecordBlockedDetectorApproach(const Train *train, const std::vector<Extrapl
 	for (size_t i = 0; i < route.size(); ++i) {
 		const auto &piece = route[i];
 		if (i != 0 && ExtraplanarSignalStyle(piece)) break;
-		for (const auto &[owner, claim] : _underground_reservations.Claims()) {
+		for (const auto &[owner, claim] : GetExtraplanarReservations().Claims()) {
 			if (owner == train->index) continue;
 			if (std::none_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end, [&](const auto &other) {
 				return piece.direction == other.direction && piece.ConflictsWith(other);
@@ -153,9 +153,9 @@ void AnnounceBuriedPortalReservation(const Train *train, const ExtraplanarRouteS
 	}
 	const auto *program = ExtraplanarProgramFacing(entry);
 	if (!IsExtraplanarReservationDetector(program, entry)) return;
-	const auto &announced = _underground_reservations.Claims().at(train->index).announced_entries;
+	const auto &announced = GetExtraplanarReservations().Claims().at(train->index).announced_entries;
 	if (std::ranges::find(announced, entry.tile) != announced.end()) return;
-	if (ReserveBuriedSignalProgram(train->index, entry)) _underground_reservations.MarkEntryAnnounced(train->index, entry.tile);
+	if (ReserveBuriedSignalProgram(train->index, entry)) GetExtraplanarReservations().MarkEntryAnnounced(train->index, entry.tile);
 }
 
 bool StageExtraplanarSignalPass(const Train *train, const ExtraplanarRouteStep &step)
