@@ -401,13 +401,22 @@ static void BackGroundSpriteEdges(const SpriteLoader::Sprite &src, ZoomLevel sou
 	const int scale = UnScaleByZoom(ZOOM_BASE, source);
 	const int span = std::min(scale, 1 << std::max(0, int(zoom - source)));
 	auto source_pos = [=](int pos) { return UnScaleByZoomLower(ScaleByZoom(pos, zoom), source); };
+	auto normal_pos = [=](int pos) { return UnScaleByZoomLower(ScaleByZoom(pos, zoom), ZoomLevel::Normal); };
 
 	for (int y = 0; y < dst.height; ++y) {
+		/* A raised corner can project above the flat tile, never below its front edges.
+		 * From the widest row the diamond narrows by two columns on either side per row.
+		 * Backing outside it would paint over the neighbouring track on a lower foundation. */
+		constexpr int half_width = TILE_PIXELS;
+		const int inset = std::max(0, 2 * (normal_pos(y + dst.y_offs) + 1) - half_width);
+		if (inset >= half_width) break;
 		const int top = (source_pos(y + dst.y_offs) & ~(scale - 1)) - src.y_offs;
 		const int bottom = std::min<int>(top + scale, src.height);
 		for (int x = 0; x < dst.width; ++x) {
 			auto &pixel = dst.data[y * dst.width + x];
 			if (pixel.a == 255) continue;
+			const int column = normal_pos(x + dst.x_offs) + half_width - 1;
+			if (column < inset || column >= 2 * half_width - inset) continue;
 
 			const int left = source_pos(x + dst.x_offs) - src.x_offs;
 			const int right = std::min<int>(left + span, src.width);

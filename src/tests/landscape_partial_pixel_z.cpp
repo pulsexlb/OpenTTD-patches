@@ -69,6 +69,29 @@ TEST_CASE("Ground coverage - limit backing to a single source row at normal zoom
 	CHECK(normal[0].a == 0);
 }
 
+TEST_CASE("Ground coverage - the front edges of a raised tile leave adjacent ballast visible", "[ground-coverage]")
+{
+	constexpr int width = 2 * TILE_PIXELS * ZOOM_BASE;
+	SpriteLoader::SpriteCollection sprites{};
+	std::array<SpriteLoader::CommonPixel, width * 4> src{};
+	std::array<SpriteLoader::CommonPixel, width / 2 * 2> dst{};
+	/* At normal row 20, columns 10 through 53 belong to this tile. */
+	sprites[ZoomLevel::In4x] = {4, width, -124, 80, {}, src.data()};
+	sprites[ZoomLevel::In2x] = {2, width / 2, -62, 40, {}, dst.data()};
+	for (int x : {38, 42, 212, 216}) src[x] = {28, 63, 14, 255, 37};
+
+	RestoreGroundSpriteCoverage(SPR_FLAT_GRASS_TILE, sprites, {ZoomLevel::In4x}, {ZoomLevel::In4x, ZoomLevel::In2x});
+	for (int x : {38, 216}) {
+		CHECK(dst[width / 2 + x / 2].a == 0);
+		CHECK(src[2 * width + x].a == 0);
+		CHECK(src[x].a == 255);
+	}
+	for (int x : {42, 212}) {
+		CHECK(dst[width / 2 + x / 2].m == 37);
+		CHECK(src[2 * width + x].m == 37);
+	}
+}
+
 TEST_CASE("Ground coverage - a two-times source backs only its requested zooms", "[ground-coverage]")
 {
 	constexpr int width = 4 * TILE_PIXELS;
