@@ -831,7 +831,9 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 				}
 				AddPlatformToLookAhead(*lookahead, end, lookahead->RealEndPosition() + skipped_distance, z);
 			} else {
-				if (ft.tiles_skipped > 0) check_direction(DiagDirToDir(TrackdirToExitdir(trackdir)), 0, tile);
+				/* The span follows the direction out of the near ramp. The far
+				 * ramp may curve, so its exit direction would invent a second turn. */
+				if (ft.tiles_skipped > 0) check_direction(DiagDirToDir(ft.exitdir), 0, tile);
 				check_rail_type(tile, trackdir, 0);
 			}
 			check_direction(TrackdirToDirection(trackdir), skipped_distance, tile);

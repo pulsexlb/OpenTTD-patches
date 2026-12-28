@@ -4226,6 +4226,57 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Automatic yield - station platforms are
 	_station_pool.CleanPool();
 }
 
+TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - a curved bridge exit does not turn the span", "[bridge-exit-curve]")
+{
+	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
+	const TileIndex entrance = TileXY(10, 13), exit = TileXY(10, 15);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SE, RAILTYPE_RAIL, false);
+	SetBridgeMiddle(TileXY(10, 14), Axis::Y);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NW, RAILTYPE_RAIL, false);
+	TrackBits ramp = TRACK_BIT_LEFT;
+	bool right_angle = false;
+	SECTION("straight exit") { ramp = TRACK_BIT_Y; }
+	SECTION("turn south") {}
+	SECTION("turn east") { ramp = TRACK_BIT_UPPER; }
+	SECTION("a real right angle beyond the ramp still limits speed") { right_angle = true; }
+	SetCustomBridgeHeadTrackBits(exit, ramp);
+	SetBridgeReservationTrackBits(entrance, TRACK_BIT_Y);
+	SetBridgeReservationTrackBits(exit, ramp);
+	TileIndex end = exit;
+	if (right_angle) {
+		end = TileXY(11, 15);
+		MakeRailNormal(end, _current_company, TRACK_BIT_UPPER, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(end, TRACK_UPPER));
+	}
+
+	Train *head = MakeActor(10, 12, 160);
+	Train *tail = MakeActor(10, 11, 160);
+	for (Train *part : {head, tail}) {
+		MakeRailNormal(part->tile, _current_company, TRACK_BIT_Y, RAILTYPE_RAIL);
+		part->direction = Direction::SE;
+		part->track = TRACK_BIT_Y;
+		part->tcache.cached_veh_weight = 50;
+		REQUIRE(TryReserveRailTrack(part->tile, TRACK_Y));
+	}
+	head->SetNext(tail);
+	BindTrainPrimary(head, head);
+	head->gcache.cached_total_length = 2 * VEHICLE_LENGTH;
+	head->gcache.cached_weight = 100;
+	head->tcache.cached_deceleration = head->tcache.cached_uncapped_decel = 20;
+	head->tcache.cached_tflags |= TCF_RL_BRAKING;
+	FillTrainReservationLookAhead(head);
+	REQUIRE(head->lookahead != nullptr);
+	CHECK(head->lookahead->reservation_end_tile == end);
+	int limits = 0;
+	for (const auto &item : head->lookahead->items) {
+		if (item.type != TRLIT_CURVE_SPEED) continue;
+		CHECK(item.data_id == 61);
+		++limits;
+	}
+	CHECK(limits == (right_angle ? 1 : 0));
+	CHECK(GetReservedTrackbits(exit) == ramp);
+}
+
 TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - simulated entrance distinguishes the next block from the ramp")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
