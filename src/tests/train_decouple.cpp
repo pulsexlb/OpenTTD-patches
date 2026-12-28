@@ -8659,6 +8659,24 @@ protected:
 	}
 };
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - a detached engine owns its departure signal ahead of a reserved platform", "[pbs-platform-owner]")
+{
+	const TileIndex signal = TileXY(10, 10);
+	Place(moving, 11);
+	moving->direction = Direction::NE;
+	moving->current_order.Free();
+	REQUIRE(TryReserveRailTrack(moving->tile, TRACK_X));
+	SB(_m[signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(signal, SignalAlongTrackdir(TRACKDIR_X_NE));
+	SetSignalType(signal, TRACK_X, SignalType::Path);
+	SetSignalStateByTrackdir(signal, TRACKDIR_X_NE, SignalState::Green);
+	REQUIRE(TrainReservationPassesThroughTrackdir(moving, signal, TRACKDIR_X_NE));
+	CHECK(GetTrainForReservation(signal, TRACK_X) == moving);
+	CHECK(GetTrainForReservation(waiting->tile, TRACK_X) == waiting);
+	CHECK(HasForeignConsistOnTile(moving, waiting->tile, TRACK_X));
+	CHECK_FALSE(HasForeignConsistOnTile(moving, signal, TRACK_X));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "PBS - departure signal just past the platform must not bypass the points clearance check")
 {
 	const TileIndex gate = TileXY(13, 10), points = TileXY(14, 10);

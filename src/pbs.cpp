@@ -769,6 +769,17 @@ static PBSTileInfo FollowReservation(Owner o, RailTypes rts, TileIndex tile, Tra
 	};
 	uint buried_length = 0;
 	while (check_tunnel_bridge() && ((first_loop && buried_origin) ? ft.FollowFromUndergroundExit(tile, TrackdirToExitdir(trackdir)) : ft.FollowReservationStep(tile, trackdir, v, &buried_length))) {
+		/* An owner lookup walks the reservation backwards as well. After a
+		 * split, the platform behind the departing engine can still be
+		 * reserved by its former consist. Stop at the facing front before
+		 * the follower skips that platform and reports the train behind it. */
+		if ((flags & FRF_IGNORE_ONEWAY) && ft.is_station && IsPlainRailTile(tile)) {
+			const Trackdir facing = ReverseTrackdir(trackdir);
+			if (HasVehicleOnTile<VehicleType::Train>(tile, [facing](const Train *part) {
+				return part->IsMovingFront() && !IsTrainInUndergroundLayer(part) && !part->vehstatus.Test(VehState::Crashed) &&
+						part->GetVehicleTrackdir() == facing;
+			})) break;
+		}
 		if (buried_length != 0 && stopped_at_portal != nullptr) {
 			*stopped_at_portal = true;
 			break;
