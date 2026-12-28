@@ -700,6 +700,16 @@ LRESULT CALLBACK WndProcGdi(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 		case WM_KEYDOWN: {
 			/* No matter the keyboard layout, we will map the '~' to the console. */
 			uint scancode = GB(lParam, 16, 8);
+			/* An IME can replace a letter with VK_PROCESSKEY. Outside text
+			 * input, restore the key for normal window and shortcut dispatch.
+			 * Some input methods supply only the original scan code. */
+			if (wParam == VK_PROCESSKEY && !EditBoxInGlobalFocus()) {
+				UINT vk = ImmGetVirtualKey(hwnd);
+				if ((vk == 0 || vk == VK_PROCESSKEY) && scancode != 0 && !HasBit(lParam, 24)) {
+					vk = MapVirtualKeyEx(scancode, MAPVK_VSC_TO_VK_EX, GetKeyboardLayout(0));
+				}
+				if (vk >= 'A' && vk <= 'Z') wParam = vk;
+			}
 			keycode = scancode == 41 ? (uint)WKC_BACKQUOTE : MapWindowsKey(wParam);
 
 			uint charcode = MapVirtualKey(wParam, MAPVK_VK_TO_CHAR);

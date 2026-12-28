@@ -1501,7 +1501,7 @@ static WindowDesc _query_desc(__FILE__, __LINE__,
 	_nested_query_widgets
 );
 
-static void RemoveExistingQueryWindow(Window *parent, QueryCallbackProc *callback)
+void RemoveExistingQueryWindow(Window *parent, QueryCallbackProc *callback)
 {
 	if (!HaveWindowByClass(WindowClass::ConfirmPopupQuery)) return;
 	for (Window *w : Window::IterateFromBack()) {

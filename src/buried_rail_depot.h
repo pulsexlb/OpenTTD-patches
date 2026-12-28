@@ -27,6 +27,9 @@ const Depot *GetOrderedBuriedRailDepot(const Order &order);
 const Depot *FindBuriedRailDepot(TileIndex tile, int16_t level);
 Depot *GetBuriedRailDepot(TileIndex tile, int16_t level);
 
+/** Restore the pre-v23 track link for persisted waypoint-backed workshops. */
+bool MigrateLegacyBuriedRailDepots();
+
 /** Owner of a depot, read from the buried rail for underground workshops. */
 Owner GetDepotOwner(const Depot &depot);
 

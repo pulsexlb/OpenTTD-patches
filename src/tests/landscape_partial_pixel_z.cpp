@@ -13,9 +13,101 @@
 
 #include "../landscape.h"
 #include "../slope_func.h"
+#include "../spritecache_internal.h"
 #include <array>
 
 #include "../safeguards.h"
+
+TEST_CASE("Ground coverage - cropped diagonal edges survive downsampling", "[ground-coverage]")
+{
+	constexpr int width = 2 * TILE_PIXELS * ZOOM_BASE;
+	for (int side : {-1, 1}) {
+		SpriteLoader::SpriteCollection sprites{};
+		std::array<SpriteLoader::CommonPixel, width * 12> src{};
+		std::array<SpriteLoader::CommonPixel, width / 2 * 6> dst{};
+		sprites[ZoomLevel::In4x] = {12, width, -124, -17, {}, src.data()};
+		sprites[ZoomLevel::In2x] = {6, width / 2, -62, -8, {}, dst.data()};
+		/* The edge lies on the row skipped by the scaler, on both diagonals. */
+		for (int y = 0; y < 5; ++y) {
+			int x = width / 4 + side * y;
+			src[(y * 2 + 1) * width + 2 * x + 1] = {28, 63, 14, 255, 37};
+			dst[y * width / 2 + x + 1] = {10, 12, 15, 255, 2};
+		}
+		RestoreGroundSpriteCoverage(SPR_FLAT_GRASS_TILE + 3, sprites, {ZoomLevel::In4x}, {ZoomLevel::In2x});
+		for (int y = 0; y < 5; ++y) {
+			int i = y * width / 2 + width / 4 + side * y;
+			CHECK(dst[i].a == 255);
+			CHECK(dst[i].g == 63);
+			CHECK(dst[i].m == 37);
+			CHECK(dst[i + 1].m == 2);
+			CHECK(dst[i - 2].a == 0);
+		}
+		CHECK(src[width / 2 + 1].a == 0);
+	}
+}
+
+TEST_CASE("Ground coverage - limit backing to a single source row at normal zoom", "[ground-coverage]")
+{
+	constexpr int width = 2 * TILE_PIXELS * ZOOM_BASE;
+	SpriteLoader::SpriteCollection sprites{};
+	std::array<SpriteLoader::CommonPixel, width * 6> src{};
+	std::array<SpriteLoader::CommonPixel, width / 4 * 2> normal{};
+	sprites[ZoomLevel::In4x] = {6, width, -124, -1, {}, src.data()};
+	sprites[ZoomLevel::Normal] = {2, width / 4, -31, 0, {}, normal.data()};
+	src[2 * width] = {28, 63, 14, 255, 37};
+	src[width].a = 12;
+	src[width + 1].a = 120;
+	LowZoomLevels levels{ZoomLevel::In4x, ZoomLevel::Normal};
+	RestoreGroundSpriteCoverage(SPR_FLAT_WATER_TILE, sprites, levels, levels);
+	CHECK(src[width].a == 12);
+	RestoreGroundSpriteCoverage(SPR_FLAT_GRASS_TILE, sprites, levels, levels);
+	CHECK(src[0].a == 0);
+	CHECK(src[width].a == 255);
+	CHECK(src[width + 1].a == 120);
+	CHECK(src[4 * width].m == 37);
+	CHECK(src[5 * width].a == 0);
+	CHECK(normal[0].a == 0);
+}
+
+TEST_CASE("Ground coverage - the front edges of a raised tile leave adjacent ballast visible", "[ground-coverage]")
+{
+	constexpr int width = 2 * TILE_PIXELS * ZOOM_BASE;
+	SpriteLoader::SpriteCollection sprites{};
+	std::array<SpriteLoader::CommonPixel, width * 4> src{};
+	std::array<SpriteLoader::CommonPixel, width / 2 * 2> dst{};
+	/* At normal row 20, columns 10 through 53 belong to this tile. */
+	sprites[ZoomLevel::In4x] = {4, width, -124, 80, {}, src.data()};
+	sprites[ZoomLevel::In2x] = {2, width / 2, -62, 40, {}, dst.data()};
+	for (int x : {38, 42, 212, 216}) src[x] = {28, 63, 14, 255, 37};
+
+	RestoreGroundSpriteCoverage(SPR_FLAT_GRASS_TILE, sprites, {ZoomLevel::In4x}, {ZoomLevel::In4x, ZoomLevel::In2x});
+	for (int x : {38, 216}) {
+		CHECK(dst[width / 2 + x / 2].a == 0);
+		CHECK(src[2 * width + x].a == 0);
+		CHECK(src[x].a == 255);
+	}
+	for (int x : {42, 212}) {
+		CHECK(dst[width / 2 + x / 2].m == 37);
+		CHECK(src[2 * width + x].m == 37);
+	}
+}
+
+TEST_CASE("Ground coverage - a two-times source backs only its requested zooms", "[ground-coverage]")
+{
+	constexpr int width = 4 * TILE_PIXELS;
+	SpriteLoader::SpriteCollection sprites{};
+	std::array<SpriteLoader::CommonPixel, width * 3> src{};
+	std::array<SpriteLoader::CommonPixel, 2 * width * 6> enlarged{};
+	sprites[ZoomLevel::In2x] = {3, width, -62, -1, {}, src.data()};
+	sprites[ZoomLevel::In4x] = {6, 2 * width, -124, -2, {}, enlarged.data()};
+	src[2 * width - 1] = {20, 41, 59, 255, 13};
+	RestoreGroundSpriteCoverage(SPR_FARMLAND_HAYPACKS, sprites, {ZoomLevel::In2x}, {ZoomLevel::In4x});
+	CHECK(enlarged[4 * width - 1].a == 0);
+	CHECK(enlarged[12 * width - 1].m == 13);
+	CHECK(enlarged[12 * width - 2].m == 13);
+	CHECK(enlarged[12 * width - 3].a == 0);
+	CHECK(src[3 * width - 1].a == 0);
+}
 
 /**
  * Check whether the addition of two slope's GetPartialPixelZ values results in

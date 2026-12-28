@@ -105,7 +105,7 @@ void RecordBlockedDetectorApproach(const Train *train, const std::vector<Extrapl
 	for (size_t i = 0; i < route.size(); ++i) {
 		const auto &piece = route[i];
 		if (i != 0 && ExtraplanarSignalStyle(piece)) break;
-		for (const auto &[owner, claim] : _underground_reservations.Claims()) {
+		for (const auto &[owner, claim] : GetExtraplanarReservations().Claims()) {
 			if (owner == train->index) continue;
 			if (std::none_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end, [&](const auto &other) {
 				return piece.direction == other.direction && piece.ConflictsWith(other);
@@ -152,16 +152,9 @@ void AnnounceBuriedPortalReservation(const Train *train, const ExtraplanarRouteS
 	}
 	const auto *program = ExtraplanarProgramFacing(entry);
 	if (!IsExtraplanarReservationDetector(program, entry)) return;
-	const auto &announced = _underground_reservations.Claims().at(train->index).announced_entries;
+	const auto &announced = GetExtraplanarReservations().Claims().at(train->index).announced_entries;
 	if (std::ranges::find(announced, entry.tile) != announced.end()) return;
-	if (ReserveBuriedSignalProgram(train->index, entry)) _underground_reservations.MarkEntryAnnounced(train->index, entry.tile);
-}
-
-bool IsChainedExtraplanarPortalExit(const std::vector<ExtraplanarRouteStep> &route, size_t index)
-{
-	return index + 1 < route.size() && IsExtraplanarPortalExit(route[index]) &&
-			IsExtraplanarPortal(route[index + 1]) && !IsExtraplanarPortalExit(route[index + 1]) &&
-			route[index + 1].Continues(route[index]);
+	if (ReserveBuriedSignalProgram(train->index, entry)) GetExtraplanarReservations().MarkEntryAnnounced(train->index, entry.tile);
 }
 
 bool StageExtraplanarSignalPass(const Train *train, const ExtraplanarRouteStep &step)
@@ -381,6 +374,15 @@ bool ExtraplanarReservations::CanAppendTo(VehicleID owner, std::span<const Extra
 	return true;
 }
 
+/** A signal on an interior outlet still protects its block and slots,
+ * but has no surface rail to book. The surrounding transaction owns the slots. */
+static bool ReserveExtraplanarBlockSignal(VehicleID owner, const std::vector<ExtraplanarRouteStep> &route, size_t index)
+{
+	if (!IsChainedExtraplanarPortalExit(route, index)) return ReserveBuriedSignalProgram(owner, route[index]);
+	const auto *train = Train::GetIfValid(owner);
+	return train != nullptr && StageExtraplanarSignalPass(train, route[index]);
+}
+
 /** Find a legal block end without publishing any track or slot changes.
  * Crossing a rejected waiting position still requires permission to pass its
  * signal and the ability to reserve every piece to the next stopping point. */
@@ -416,7 +418,7 @@ std::optional<ExtraplanarReservations::BlockPlan> ExtraplanarReservations::PlanB
 			}
 		}
 
-		if (IsExtraplanarPortalExit(step)) {
+		if (IsExtraplanarPortalExit(step) && !IsChainedExtraplanarPortalExit(route, end)) {
 			if (end + 1 != route.size() || !step.Continues(route[end - 1])) return reject("disconnected-outlet", end);
 			if (!this->FreeForBlock(owner, route, end, end + 1)) return std::nullopt;
 			if (!StageExtraplanarSignalPass(train, step)) return reject("outlet-program", end);
@@ -435,10 +437,31 @@ std::optional<ExtraplanarReservations::BlockPlan> ExtraplanarReservations::PlanB
 			const auto *rail = FindExtraplanarRailPiece(piece);
 			if (rail == nullptr || !(rail->bits & TrackToTrackBits(TrackdirToTrack(piece.direction)))) return reject("missing-track", i);
 		}
-		if (!ReserveBuriedSignalProgram(owner, step)) return reject("signal-program", end);
+		if (!ReserveExtraplanarBlockSignal(owner, route, end)) return reject("signal-program", end);
 		end = next;
 	}
+	/* Protect the facing signal track too, as IsWaitingPositionFree does
+	 * for a surface PBS head. Do not acquire it as part of this block. */
+	if (end < route.size() && !this->Free(route, end, end + 1)) return reject("signal-occupied", end);
 	return BlockPlan{end, false};
+}
+
+std::optional<size_t> ExtraplanarReservations::ProbeSignalEnd(const Train &train, const std::vector<ExtraplanarRouteStep> &route)
+{
+	if (route.empty()) return std::nullopt;
+	TraceRestrictSlotReservation probe(train.index);
+	const auto plan = this->PlanBlock(train.index, route, 0);
+	if (!plan) return std::nullopt;
+	if (plan->requires_surface) return 0;
+	if (plan->end == route.size()) {
+		const auto &exit = route.back();
+		if (!IsExtraplanarPortalExit(exit) || !IsSafeWaitingPosition(&train, exit.tile, exit.direction, false, _settings_game.pf.forbid_90_deg)) return 0;
+		if (!IsWaitingPositionFree(&train, exit.tile, exit.direction, _settings_game.pf.forbid_90_deg)) return std::nullopt;
+		return plan->end;
+	}
+	uint length = 0;
+	for (const auto &step : std::span(route).first(plan->end)) length += ExtraplanarTrackLength(step);
+	return length >= train.gcache.cached_total_length ? plan->end : 0;
 }
 
 void ExtraplanarReservations::RollbackBlock(VehicleID owner, Claim &path, size_t previous_end)
@@ -578,8 +601,8 @@ bool ExtraplanarReservations::ExtendAtSignal(VehicleID owner)
 	}
 	const auto &start = claim.route[claim.end];
 	TraceRestrictSlotReservation slots(owner);
-	const bool outlet = IsExtraplanarPortalExit(start);
-	if (!outlet && !ReserveBuriedSignalProgram(owner, start)) {
+	const bool outlet = IsExtraplanarPortalExit(start) && !IsChainedExtraplanarPortalExit(claim.route, claim.end);
+	if (!outlet && !ReserveExtraplanarBlockSignal(owner, claim.route, claim.end)) {
 		this->DebugBlockRejection(owner, "signal-program", start, claim.end);
 		return false;
 	}
@@ -595,6 +618,21 @@ bool ExtraplanarReservations::ExtendAtSignal(VehicleID owner)
 		this->DebugBlockRejection(owner, "surface-continuation", claim.route[plan->end], plan->end);
 		this->RollbackBlock(owner, claim, previous_end);
 		return false;
+	}
+	if (!outlet && !plan->requires_surface && plan->end == claim.route.size() && IsExtraplanarPortalExit(claim.route.back())) {
+		/* A signal inside a tunnel must not clear just to the mouth. A
+		 * following crossing can compact the released prefix, so roll back
+		 * relative to the first occupied piece, not a stale route index. */
+		const auto kept = previous_end - claim.first;
+		const auto &exit = claim.route.back();
+		auto *train = Train::Get(owner);
+		const bool stop = IsSafeWaitingPosition(train, exit.tile, exit.direction, true, _settings_game.pf.forbid_90_deg);
+		if (!(stop ? IsWaitingPositionFree(train, exit.tile, exit.direction, _settings_game.pf.forbid_90_deg) :
+				ReserveBuriedPortalExitSignal(owner, exit, true))) {
+			this->RollbackBlock(owner, claim, claim.first + kept);
+			return false;
+		}
+		if (!stop && train->UsingRealisticBraking()) FillTrainReservationLookAhead(train);
 	}
 	slots.Commit(Train::GetIfValid(owner));
 	return true;

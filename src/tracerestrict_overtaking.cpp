@@ -1772,7 +1772,7 @@ OutletProof ComputeOutlet(const Area &area, const Train *v, TileIndex start = IN
 		const auto head = std::find_if(claim->second.route.begin() + claim->second.first, end, [head_tile, front](const auto &step) {
 			return step.MatchesPosition(head_tile, front->z_pos);
 		});
-		const auto exit = std::find_if(head, end, IsBuriedPortalExit);
+		const auto exit = FindExtraplanarSurfaceExit(claim->second.route, head, end);
 		if (exit == end) return {};
 		const auto distance = static_cast<uint>(exit - head + 1);
 		if (distance > probe_budget_remaining) return {};

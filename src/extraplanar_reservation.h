@@ -37,7 +37,6 @@ std::optional<uint8_t> ExtraplanarSignalStyle(const ExtraplanarRouteStep &step);
 const TraceRestrictProgram *ExtraplanarProgramFacing(const ExtraplanarRouteStep &step);
 bool IsExtraplanarReservationDetector(const TraceRestrictProgram *program, const ExtraplanarRouteStep &entry);
 std::optional<uint16_t> ExtraplanarSignalSpeedTrack(const ExtraplanarRouteStep &step);
-bool IsChainedExtraplanarPortalExit(const std::vector<ExtraplanarRouteStep> &route, size_t index);
 bool StageExtraplanarSignalPass(const Train *train, const ExtraplanarRouteStep &step);
 bool ReserveBuriedPortalExitSignal(VehicleID id, const ExtraplanarRouteStep &step, bool must_join = false);
 bool ReserveBuriedExitAhead(Train *train, const ExtraplanarRouteStep *here, const ExtraplanarRouteStep *mouth,
@@ -381,6 +380,10 @@ public:
 	 * costs based on that state. Deferred because it re-imports the native
 	 * signal update/staleness bug class and changes the save format. */
 	uint8_t GetSignalAspect(TileIndex tile, int level, Trackdir td) const;
+
+	/** Preview a block without acquiring track or slots. A blocked path
+	 * returns nullopt, zero means to keep searching beyond the exit. */
+	std::optional<size_t> ProbeSignalEnd(const Train &train, const std::vector<ExtraplanarRouteStep> &route);
 
 	/** Can the entire train wait before the first protected extraplanar signal? */
 	bool HasEntryWaitingPosition(const std::vector<ExtraplanarRouteStep> &route, uint train_length) const
