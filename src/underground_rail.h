@@ -139,6 +139,7 @@ bool ShouldReverseAtBuriedDeadEnd(const Train *train);
 bool ExtendUndergroundStationJourney(Train *train);
 bool ReplanBuriedSuffix(Train *train, bool immediate = false);
 bool ReplanBlockedUndergroundSignal(const Train *train);
+StationID ClaimedSurfaceCoupleStation(const Train *train, const Order &order);
 const Order *NextBuriedViaOrder(const Train *train, const Order &via, VehicleOrderID &index, uint &remaining);
 TileIndex PlanUndergroundExit(const Train *train, TileIndex entrance, std::vector<UndergroundRouteStep> &route);
 /** Static reachability probe for a surface station/waypoint from a portal.

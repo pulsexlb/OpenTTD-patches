@@ -627,6 +627,8 @@ const Order *NextBuriedViaOrder(const Train *train, const Order &via, VehicleOrd
 		const Order *order = train->GetOrder(index);
 		if (order == nullptr) return nullptr;
 		switch (order->GetType()) {
+			case OT_GOTO_COUPLE:
+				return ClaimedSurfaceCoupleStation(train, *order) != StationID::Invalid() ? order : nullptr;
 			case OT_GOTO_WAYPOINT:
 			case OT_GOTO_STATION:
 				return order->GetDestination() == via.GetDestination() ? nullptr : order;
@@ -683,7 +685,8 @@ static void FindBuriedFacilityRoute(const Train *train, TileIndex entrance, cons
 			const auto *rail = FindExtraplanarRailPiece(step);
 			if (rail != nullptr && HasBit(rail->signals, step.direction)) previous = {step.tile, step.direction, rail->level};
 		}
-		const auto next = GetBuriedRouteTarget(*order);
+		const auto next = order->IsType(OT_GOTO_COUPLE) ?
+				BuriedRouteTarget{ClaimedSurfaceCoupleStation(train, *order), DepotID::Invalid()} : GetBuriedRouteTarget(*order);
 		const auto *st = next.station == StationID::Invalid() ? nullptr : BaseStation::GetIfValid(next.station);
 		std::vector<UndergroundRouteStep> suffix;
 		if (st != nullptr && st->buried_level == INT16_MIN) {

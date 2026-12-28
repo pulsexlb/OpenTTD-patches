@@ -7322,6 +7322,22 @@ static size_t CancellableBuriedApproachLength(const Train *consist, TileIndex ti
 	return path.route.size();
 }
 
+/** Only a transit marker can leave this incomplete approach. Stops,
+ * reversals and signal-protected intermediate blocks have separate rules. */
+static bool EndsAtUnenteredVia(const Train *train, const auto &path)
+{
+	if (path.first != 0 || path.end == 0 || path.end != path.route.size() || !path.announced_entries.empty()) return false;
+	const auto &order = train->current_order;
+	if (!order.IsType(OT_GOTO_WAYPOINT) || order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse) ||
+			order.ShouldStopAtStation(train, order.GetDestination().ToStationID(), true) ||
+			!GetBuriedPlatformPosition(path.route.back(), order.GetDestination().base()).has_value()) return false;
+	for (size_t i = 1; i < path.end; ++i) {
+		const auto &step = path.route[i];
+		if (!step.Continues(path.route[i - 1]) || IsBuriedPortal(step) || BuriedSignalStyle(step)) return false;
+	}
+	return true;
+}
+
 /** Older saves can contain the first signal block after the surface
  * extension was rolled back. A missing reservation on an empty plain
  * approach proves the gap. Rebook normally, including all signal checks. */
@@ -7331,16 +7347,21 @@ static void ReleaseDetachedBuriedApproach(Train *train)
 	const auto it = claims.find(train->index);
 	if (it == claims.end() || train->lookahead || train->cur_speed != 0) return;
 	const auto &path = it->second;
-	if (path.first != 0 || path.end == 0 || path.end >= path.route.size() || !path.announced_entries.empty() ||
-			!BuriedSignalStyle(path.route[path.end])) return;
+	if (path.first != 0 || path.end == 0 || path.end > path.route.size() || !path.announced_entries.empty()) return;
+	/* Old via-to-couple searches could leave only the prefix to a non-stop
+	 * marker when the surface transaction failed. Require the same gap and
+	 * unentered, single-block ownership checks as for a signal approach. */
+	if (path.end == path.route.size()) {
+		if (!EndsAtUnenteredVia(train, path)) return;
+	} else {
+		if (!BuriedSignalStyle(path.route[path.end])) return;
+		for (size_t i = 1; i <= path.end; ++i) {
+			const auto &step = path.route[i];
+			if (!step.Continues(path.route[i - 1]) || IsBuriedPortal(step) || (i < path.end && BuriedSignalStyle(step))) return;
+		}
+	}
 	const auto &entry = path.route.front();
 	if (!IsBuriedPortal(entry) || IsBuriedPortalExit(entry)) return;
-	/* Do not infer a broken approach across an earlier signal or a
-	 * handover. The gap must precede one continuous first block. */
-	for (size_t i = 1; i <= path.end; ++i) {
-		const auto &step = path.route[i];
-		if (!step.Continues(path.route[i - 1]) || IsBuriedPortal(step) || (i < path.end && BuriedSignalStyle(step))) return;
-	}
 	const auto behind = ReverseDiagDir(TrackdirToExitdir(entry.direction));
 	const TileIndex tile = AddTileIndexDiffCWrap(entry.tile, TileIndexDiffCByDiagDir(behind));
 	if (!IsValidTile(tile) || !IsPlainRailTile(tile) || GetReservedTrackbits(tile) != TRACK_BIT_NONE ||
@@ -7475,7 +7496,7 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 			if (it == claims.end()) return;
 			const auto &path = it->second;
 			if (!(path.end != 0 && path.end == path.route.size() && IsBuriedPortalExit(path.route.back())) &&
-					!ReservationEndsAtBuriedSignal(consist, approach, direction)) return;
+					!ReservationEndsAtBuriedSignal(consist, approach, direction) && !EndsAtUnenteredVia(consist, path)) return;
 		}
 		const size_t length = CancellableBuriedApproachLength(consist, approach, direction);
 		if (length != 0) GetExtraplanarReservations().ReleaseThrough(consist->index, length);
@@ -8202,6 +8223,14 @@ public:
 					break;
 				}
 				default:
+					if (!skipped_couple_order && order->IsType(OT_GOTO_COUPLE) && this->v->current_order.IsType(OT_GOTO_WAYPOINT) &&
+							!this->v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse) &&
+							!this->v->current_order.ShouldStopAtStation(this->v, this->v->current_order.GetDestination().ToStationID(), true) &&
+							ClaimedSurfaceCoupleStation(this->v, *order) != StationID::Invalid()) {
+						this->v->current_order = *order;
+						this->v->SetDestTile(Train::Get(this->v->couple_target)->tile);
+						return true;
+					}
 					/* Couple/decouple markers are skipped, but remember that the
 					 * stop they belong to has not been reached in this advance. */
 					if (order->IsType(OT_GOTO_COUPLE) || order->IsType(OT_WAIT_COUPLE) || order->IsType(OT_DECOUPLE)) {
@@ -11358,6 +11387,16 @@ static Train *GetClaimedCoupleTarget(const Train *moving)
 	return tgt;
 }
 
+/** A checkpoint is only the release condition. Beyond a via point the
+ * destination is the platform of the actual, mutually claimed consist. */
+StationID ClaimedSurfaceCoupleStation(const Train *train, const Order &order)
+{
+	if (!order.IsType(OT_GOTO_COUPLE) || GetClaimCoupleOrder(train) != &order) return StationID::Invalid();
+	const Train *target = GetClaimedCoupleTarget(train);
+	if (target == nullptr || IsTrainOnBuriedRail(target)) return StationID::Invalid();
+	return GetTrainCouplingStation(target->Primary());
+}
+
 const Train *GetCoupleClaimant(const Train *carrier)
 {
 	return GetValidCoupleClaimant(carrier->Primary());
@@ -11752,6 +11791,34 @@ Train *FindBestCoupleCheckpointTarget(Train *moving, const Order &couple)
 		}
 	}
 	return best;
+}
+
+/** A locomotive can still be at the designated checkpoint after the order
+ * advanced. Do not make it wait for the throat to clear before competing
+ * with checkpoint callers for a newly available consist. Probe only, without
+ * booking track or advancing the regular reservation retry. */
+static void TryClaimAtBlockedCoupleCheckpoint(Train *train)
+{
+	const Order &order = train->current_order;
+	if (!order.IsType(OT_GOTO_COUPLE) || !order.HasCoupleCheckPoint() || !order.HasCoupleSlot() ||
+			train->cur_speed != 0 || train->couple_target != VehicleID::Invalid()) return;
+	const Train *front = train->GetMovingFront();
+	if (!RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() ||
+			GetStationIndex(front->tile) != order.GetCoupleCheckPoint()) return;
+	const auto *slot = TraceRestrictSlot::GetIfValid(order.GetCoupleSlot());
+	if (slot == nullptr || slot->vehicle_type != VehicleType::Train) return;
+	for (VehicleID id : slot->occupants) {
+		const Train *carrier = Train::GetIfValid(id);
+		if (carrier == nullptr || carrier == train || !IsHoldingForCouple(carrier) || GetValidCoupleClaimant(carrier) != nullptr) continue;
+		Train *contact = nullptr;
+		uint32_t cost = 0;
+		if (DoTrainCouplePathfind(train, &contact, &cost) != INVALID_TRACK && contact != nullptr) {
+			train->couple_target = contact->index;
+			ClaimCoupleTarget(train, contact->Primary(), cost);
+			if (GetClaimedCoupleTarget(train) == nullptr) train->couple_target = VehicleID::Invalid();
+		}
+		return;
+	}
 }
 
 /** Select and exclusively claim a matching waiting consist, or report that no partner is ready. */
@@ -17211,6 +17278,7 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			consist->wait_counter = 0;
 			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
 		} else {
+			TryClaimAtBlockedCoupleCheckpoint(consist);
 			++consist->wait_counter;
 
 			/* Should we try reversing this tick if still stuck? */

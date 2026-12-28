@@ -4468,9 +4468,9 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 			_buried_tracks.emplace(std::pair{0, at(x)}, BuriedTrack{at(x), 0, label, TRACK_BIT_X, _current_company.base()});
 		}
 	};
-	enum class Request { Station, EntrySignal, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, SignalBack, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks, StoppedLink, BuriedStop, ViaOutlet };
+	enum class Request { Station, EntrySignal, Free, Safe, FreeToEnd, SafeToEnd, AtEntry, ToEntry, NearSignal, InsideSignal, SignalBack, OrderedSignal, ContinueInside, ExitStart, ExitStop, ExitLink, SavedLink, Sighting, ShortBlocks, StoppedLink, BuriedStop, ViaOutlet, ViaCouple };
 	const auto request = GENERATE(Request::Station, Request::EntrySignal, Request::Free, Request::Safe, Request::FreeToEnd, Request::SafeToEnd, Request::AtEntry, Request::ToEntry, Request::NearSignal, Request::InsideSignal, Request::SignalBack, Request::OrderedSignal, Request::ContinueInside,
-			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting, Request::ShortBlocks, Request::StoppedLink, Request::BuriedStop, Request::ViaOutlet);
+			Request::ExitStart, Request::ExitStop, Request::ExitLink, Request::SavedLink, Request::Sighting, Request::ShortBlocks, Request::StoppedLink, Request::BuriedStop, Request::ViaOutlet, Request::ViaCouple);
 	const uint origin = request == Request::AtEntry ? 13 : 11;
 	Place(slow, origin, 24);
 	slow->gcache.cached_weight = 100;
@@ -4714,14 +4714,14 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		CHECK(HasReservedTracks(at(31), TRACK_BIT_X) == !gap);
 		return;
 	}
-	if (request == Request::ViaOutlet) {
+	if (request == Request::ViaOutlet || request == Request::ViaCouple) {
 		/* A non-stop waypoint must not split an unsignalled crossing.
 		 * Refusing the outlet must also roll back the approach and the marker. */
 		signal_at(12);
 		SetSignalStateByTrackdir(at(12), TRACKDIR_X_SW, SignalState::Red);
 		crossing(14, 8);
 		signal_at(26);
-		const bool stop_inside = GENERATE(false, true);
+		const bool stop_inside = request == Request::ViaOutlet && GENERATE(false, true);
 		if (stop_inside) {
 			Station *target = Station::Create(at(20));
 			target->owner = _current_company;
@@ -4751,6 +4751,34 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		slow->cur_real_order_index = 0;
 		slow->current_order = via;
 		slow->dest_tile = marker->xy;
+		if (request == Request::ViaCouple) {
+			/* The checkpoint lies behind us. Only the claimed train on the
+			 * far platform can be used for the onward path, never the checkpoint. */
+			const StationID target = GetStationIndex(at(35));
+			Place(fast, 35, 24);
+			fast->cur_speed = 0;
+			fast->current_order.MakeWaitCouple();
+			fast->last_station_visited = target;
+			REQUIRE(TryReserveRailTrack(fast->tile, TRACK_X));
+			auto *checkpoint = Waypoint::Create(at(10));
+			Order release;
+			release.MakeGoToWaypoint(checkpoint->index);
+			slow->orders->InsertOrderAt(std::move(release), 0);
+			slow->cur_real_order_index = 1;
+			auto *couple = slow->GetOrder(2);
+			couple->MakeGoToCouple();
+			couple->SetCoupleSlot(TraceRestrictSlotID::Invalid());
+			couple->SetCoupleCheckPoint(checkpoint->index);
+			slow->couple_target = fast->index;
+			CHECK(ClaimedSurfaceCoupleStation(slow, *couple) == StationID::Invalid());
+			fast->couple_claimant = slow->index;
+			REQUIRE(ClaimedSurfaceCoupleStation(slow, *couple) == target);
+
+			std::vector<ExtraplanarRouteStep> prefix;
+			for (uint x = 14; x <= 18; ++x) prefix.push_back({at(x), TRACKDIR_X_SW, 0, 0});
+			REQUIRE(GetExtraplanarReservations().Restore(slow->index, prefix, 0));
+			slow->flags.Set(VehicleRailFlag::Stuck);
+		}
 
 		const auto &claims = GetExtraplanarReservations().Claims();
 		if (stop_inside) {
@@ -4784,7 +4812,11 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		for (uint x : {12, 13, 23, 24, 25, 27}) CHECK(HasReservedTracks(at(x), TRACK_BIT_X));
 		CHECK_FALSE(HasReservedTracks(at(26), TRACK_BIT_X));
 		CHECK(slow->current_order.GetDestination() == marker->index);
-		CHECK(slow->cur_real_order_index == 0);
+		CHECK(slow->cur_real_order_index == (request == Request::ViaCouple ? 1 : 0));
+		if (request == Request::ViaCouple) {
+			CHECK(GetCoupleClaimant(fast) == slow);
+			CHECK(HasReservedTracks(at(35), TRACK_BIT_X));
+		}
 		return;
 	}
 	if (request == Request::BuriedStop) {
@@ -9179,6 +9211,50 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - an unreachable eligible
 	CHECK(_couple_search_last_fail.count(moving->index) == 1);
 	CHECK(GetCoupleClaimant(waiting) == nullptr);
 	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a blocked checkpoint caller can claim before its PBS retry", "[checkpoint-slot]")
+{
+	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
+	ClearCoupleSearchLastFail();
+	RebuildVehicleTickCaches();
+	auto cleanup = scope_guard([]() {
+		ClearCoupleSearchLastFail();
+		InvalidateVehicleTickCaches();
+		ClearVehicleTickCaches();
+		_tracerestrictslot_pool.CleanPool();
+	});
+	auto *slot = TraceRestrictSlot::Create(_current_company, VehicleType::Train);
+	slot->max_occupancy = 1;
+	auto *point = Station::Create(moving->tile);
+	point->owner = _current_company;
+	point->facilities = {StationFacility::Train};
+	point->train_station = TileArea(point->xy, 1, 1);
+	point->rect.BeforeAddTile(point->xy, StationRect::ADD_FORCE);
+	MakeRailStation(point->xy, _current_company, point->index, Axis::X, 0, RAILTYPE_RAIL);
+	REQUIRE(TryReserveRailTrack(moving->tile, TRACK_X));
+	moving->current_order.SetCoupleSlot(slot->index);
+	moving->current_order.SetCoupleCheckPoint(point->index);
+	bool eligible = false;
+	SECTION("ready") { eligible = true; }
+	SECTION("different checkpoint") { moving->current_order.SetCoupleCheckPoint(station->index); }
+	SECTION("stopped carrier") { waiting->vehstatus.Set(VehState::Stopped); }
+	SECTION("no path") { MakeRailNormal(TileXY(11, 10), _current_company, TRACK_BIT_Y, RAILTYPE_RAIL); }
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->primary_order = moving->orders->index;
+	moving->SetDestTile(INVALID_TILE);
+	moving->flags.Set(VehicleRailFlag::Stuck);
+	moving->wait_counter = 1;
+	GameRandomSeedChecker random_checker;
+	REQUIRE(moving->Tick());
+	CHECK(GetCoupleClaimant(waiting) == nullptr);
+	REQUIRE(slot->Occupy(waiting));
+	REQUIRE(moving->Tick());
+	CHECK(GetCoupleClaimant(waiting) == (eligible ? moving : nullptr));
+	CHECK(moving->couple_target == (eligible ? waiting->index : VehicleID::Invalid()));
+	CHECK_FALSE(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+	CHECK(random_checker.Check());
 }
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - unchanged blocked orders use native reservation retry cadence")

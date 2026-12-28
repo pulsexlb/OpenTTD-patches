@@ -1276,8 +1276,10 @@ public:
 	bool CanExpandUnderground()
 	{
 		const Train *v = Yapf().GetVehicle();
+		/* A claimed surface partner can be on the far side of a tunnel.
+		 * Destination detection still requires that partner's own platform. */
 		return HasAnyExtraplanarPortals() && (v->current_order.IsBaseStationOrder() || v->current_order.IsType(OT_GOTO_DEPOT) ||
-				(v->current_order.IsType(OT_GOTO_COUPLE) && IsCoupleTargetBuried(v)));
+				(v->current_order.IsType(OT_GOTO_COUPLE) && Train::GetIfValid(v->Primary()->couple_target) != nullptr));
 	}
 
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
