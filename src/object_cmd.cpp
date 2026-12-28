@@ -28,8 +28,10 @@
 #include "cheat_type.h"
 #include "object.h"
 #include "underground_rail.h"
+#include "extraplanar_infra.h"
 #include "underground_reservation.h"
 #include "underground_road.h"
+#include "tunnelbridge_cmd.h"
 #include "roadveh.h"
 #include "signal_func.h"
 #include "tracerestrict.h"
@@ -754,6 +756,12 @@ void RemoveUnfinishedPortal(TileIndex tile)
 	ReallyClearObjectTile(Object::GetByTile(tile));
 }
 
+void RemoveExtraplanarBridgeHeadObject(TileIndex tile)
+{
+	if (!IsValidTile(tile) || !IsTileType(tile, TileType::Object) || !IsObjectType(tile, OBJECT_OWNED_LAND)) return;
+	ReallyClearObjectTile(Object::GetByTile(tile));
+}
+
 std::vector<ClearedObjectArea> _cleared_object_areas;
 
 /**
@@ -799,6 +807,12 @@ static CommandCost ClearTile_Object(TileIndex tile, DoCommandFlags flags)
 	const ObjectSpec *spec = ObjectSpec::Get(type);
 
 	CommandCost cost(ExpensesType::Construction, spec->GetClearCost() * ta.w * ta.h / 5);
+	if (const auto *head = FindExtraplanarBridgeHead(tile); head != nullptr) {
+		if (flags.Test(DoCommandFlag::Auto) && !flags.Test(DoCommandFlag::Bankrupt)) {
+			return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+		}
+		return CmdRemoveExtraplanarBridge(flags, tile, head->level);
+	}
 	if (_unfinished_portals.contains(tile)) {
 		cost = CommandCost(ExpensesType::Construction, _price[Price::ClearRail]);
 		const int16_t mouth_level = static_cast<int16_t>(GetTileZ(tile));
@@ -940,7 +954,9 @@ static void GetTileDesc_Object(TileIndex tile, TileDesc &td)
 {
 	const ObjectSpec *spec = ObjectSpec::GetByTile(tile);
 	td.str = spec->name;
-	if (_unfinished_portals.contains(tile)) {
+	if (const auto *head = FindExtraplanarBridgeHead(tile); head != nullptr) {
+		td.str = head->bridge_type < MAX_BRIDGES ? GetBridgeSpec(head->bridge_type)->transport_name[0] : STR_LAI_BRIDGE_DESCRIPTION_RAIL_WOODEN;
+	} else if (_unfinished_portals.contains(tile)) {
 		const auto routes = FindUndergroundConnections(tile);
 		td.str = STR_RAIL_UNDERGROUND;
 		if (routes.exits.empty()) {
@@ -1391,7 +1407,7 @@ static int GetObjectEffectiveZ(TileIndex tile, const ObjectSpec *spec, int z, Sl
 /** @copydoc TerraformTileProc */
 static CommandCost TerraformTile_Object(TileIndex tile, DoCommandFlags flags, int z_new, Slope tileh_new)
 {
-	if (_unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile)) return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
+	if (_unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile) || FindExtraplanarBridgeHead(tile) != nullptr) return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
 	ObjectType type = GetObjectType(tile);
 
 	auto update_water_class = [&]() {

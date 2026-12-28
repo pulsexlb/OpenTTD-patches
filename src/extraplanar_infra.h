@@ -93,6 +93,8 @@ extern ExtraplanarInfraMap _extraplanar_infra;
 extern ExtraplanarBridgeSpanMap _extraplanar_bridge_spans;
 
 void ClearExtraplanarInfra();
+/** Remove the surface OBJECT_OWNED_LAND placeholder occupying an extraplanar bridgehead tile. */
+void RemoveExtraplanarBridgeHeadObject(TileIndex tile);
 
 /** Compute the vanilla-compatible NewGRF bridge piece index for a middle tile. */
 BridgePieces CalcExtraplanarBridgePiece(uint dist_from_north, uint dist_from_south);

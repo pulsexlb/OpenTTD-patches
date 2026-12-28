@@ -42,6 +42,7 @@
 #include "extended_ver_sl.h"
 #include "../timetable.h"
 #include "../map_func.h"
+#include "../extraplanar_infra.h"
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
 #include "../underground_road.h"
@@ -301,6 +302,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_UNDERGROUND_ROAD, XSCF_NULL, 2, 4, "underground_road", nullptr, nullptr, "BRSR,BRPT" },
 	{ XSLFI_BRIDGE_ROAD_STOP, XSCF_NULL, 2, 2, "bridge_road_stop", nullptr, nullptr, nullptr },
 	{ XSLFI_BURIED_DEPOT_SHELTER, XSCF_NULL, 1, 1, "pxp_buried_depot_shelter", nullptr, nullptr, nullptr },
+	{ XSLFI_EXTRAPLANAR_BRIDGES, XSCF_NULL, 1, 1, "extraplanar_bridges", nullptr, nullptr, "EBRG" },
 };
 
 /**
@@ -456,6 +458,7 @@ void SlXvSetCurrentState()
 		_sl_xv_feature_versions[XSLFI_BURIED_DEPOT_SHELTER] = 1;
 		break;
 	}
+	_sl_xv_feature_versions[XSLFI_EXTRAPLANAR_BRIDGES] = _extraplanar_bridge_spans.empty() ? 0 : 1;
 	if (Map::SizeX() > 8192 || Map::SizeY() > 8192) {
 		_sl_xv_feature_versions[XSLFI_EXTRA_LARGE_MAP] = 1;
 	}

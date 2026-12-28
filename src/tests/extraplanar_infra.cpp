@@ -14,8 +14,13 @@
 #include "../extraplanar_infra.h"
 #include "../extraplanar_rail.h"
 #include "../extraplanar_reservation.h"
+#include "../gfx_type.h"
+#include "../landscape_cmd.h"
 #include "../map_func.h"
 #include "../network/network.h"
+#include "../newgrf_object.h"
+#include "../object_base.h"
+#include "../object_map.h"
 #include "../order_base.h"
 #include "../order_func.h"
 #include "../pbs.h"
@@ -25,10 +30,17 @@
 #include "../scope.h"
 #include "../settings_type.h"
 #include "../signal_func.h"
+#include "../sl/extended_ver_sl.h"
+#include "../sl/saveload.h"
+#include "../sl/saveload_filter.h"
+#include "../sl/saveload_func.h"
+#include "../sl/saveload_internal.h"
 #include "../station_base.h"
 #include "../station_map.h"
 #include "../table/strings.h"
+#include "../terraform_cmd.h"
 #include "../tile_map.h"
+#include "../town.h"
 #include "../train.h"
 #include "../tunnelbridge_cmd.h"
 #include "../underground_rail.h"
@@ -37,6 +49,8 @@
 
 #include "../safeguards.h"
 
+extern std::string _savegame_format;
+extern SaveLoadResult LoadWithFilterChunksOnly(std::shared_ptr<LoadFilter> reader);
 extern VehicleRailFlags GetMissingTrainConsistFlags(const Train *part);
 extern void UpdateVehicleTileHash(Vehicle *v, bool remove);
 
@@ -295,6 +309,9 @@ protected:
 	AutoRestoreBackup<CompanyID> current{_current_company, AutoRestoreBackupNoNewValueTag{}};
 	AutoRestoreBackup<CompanyID> local{_local_company, AutoRestoreBackupNoNewValueTag{}};
 	AutoRestoreBackup<uint8_t> max_height{_settings_game.construction.map_height_limit, 15};
+	AutoRestoreBackup<bool> slopes{_settings_game.construction.build_on_slopes, true};
+	AutoRestoreBackup<uint8_t> max_bridge_height{_settings_game.construction.max_bridge_height, 16};
+	AutoRestoreBackup<uint16_t> max_bridge_length{_settings_game.construction.max_bridge_length, 32};
 	AutoRestoreBackup<uint8_t> length_limit{_settings_game.vehicle.max_train_length, uint8_t{8}};
 	AutoRestoreBackup<uint8_t> backoff{_settings_game.pf.path_backoff_interval, 20};
 	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
@@ -327,6 +344,7 @@ protected:
 		rti->compatible_railtypes = RailTypes{RAILTYPE_RAIL};
 		rti->powered_railtypes = RailTypes{RAILTYPE_RAIL};
 		rti->indirect_compatible_railtypes = RailTypes{RAILTYPE_RAIL};
+		if (ObjectSpec::Count() == 0) ResetObjects();
 		ResetBridges();
 		ClearBlueprintUndoStack();
 		ClearExtraplanarInfra();
@@ -339,24 +357,24 @@ protected:
 		company = Company::Create();
 		_current_company = _local_company = company->index;
 		company->money = 100000000;
+		company->clear_limit = 64U << 16;
+		company->terraform_limit = 64U << 16;
 		company->avail_railtypes.Set(RAILTYPE_RAIL);
 
 		_bridge[0].avail_year = CalTime::MIN_YEAR;
 		_bridge[0].min_length = 1;
 		_bridge[0].max_length = 32;
 		_bridge[0].speed = 32;
+		_bridge[0].price = 80;
+		ClrBit(_bridge[0].ctrl_flags, BSCF_INVALID_PILLAR_FLAGS);
 
 		engine = Engine::Create(VehicleType::Train, 0);
 	}
 
 	~ExtraplanarBridgeE2EFixture()
 	{
-		_vehicle_pool.CleanPool();
+		PoolBase::Clean(PoolType::Normal);
 		ResetVehicleHash();
-		_orderlist_pool.CleanPool();
-		_station_pool.CleanPool();
-		_engine_pool.CleanPool();
-		_company_pool.CleanPool();
 		ClearOrderDestinationRefcountMap();
 		ClearBlueprintUndoStack();
 		ClearExtraplanarInfra();
@@ -680,4 +698,181 @@ TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - mid-bridge PB
 	CHECK(leader->last_station_visited == dest_a->index);
 	CHECK(follower->last_station_visited == dest_b->index);
 	CHECK(_underground_reservations.Claims().empty());
+}
+
+TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - CmdBuildExtraplanarBridge and CmdRemoveExtraplanarBridge enforce occupancy, stacking, and track separation", "[extraplanar-infra][extraplanar-bridge]")
+{
+	/* Valid stepped valley: z=2 across y=9..14, stepped to z=3 at y=8 and y=15, and z=4 at y<=7 and y>=16. */
+	SetFlatMapHeight(2);
+	for (uint x = 0; x < Map::SizeX(); ++x) {
+		for (uint y = 0; y <= 7; ++y) SetTileHeight(TileXY(x, y), 4);
+		SetTileHeight(TileXY(x, 8), 3);
+		SetTileHeight(TileXY(x, 15), 3);
+		for (uint y = 16; y < Map::SizeY(); ++y) SetTileHeight(TileXY(x, y), 4);
+	}
+
+	/* Lower ramp-head bridge along X at deck_level=3: (10,11)..(17,11). */
+	const TileIndex low_n = TileXY(10, 11);
+	const TileIndex low_s = TileXY(17, 11);
+	const auto build_low = CmdBuildExtraplanarBridge(DoCommandFlag::Execute, low_s, low_n, 0, INT16_MIN);
+	REQUIRE(build_low.Succeeded());
+	CHECK(IsTileType(low_n, TileType::Object));
+	CHECK(IsObjectType(low_n, OBJECT_OWNED_LAND));
+	CHECK(IsTileType(low_s, TileType::Object));
+	CHECK(IsObjectType(low_s, OBJECT_OWNED_LAND));
+	const auto *low_head = FindExtraplanarBridgeHead(low_n);
+	REQUIRE(low_head != nullptr);
+	CHECK(low_head->level == 3);
+	CHECK(low_head->kind == ExtraplanarInfraKind::BridgeHeadRamp);
+	/* Empty bridge shell has no track yet. */
+	CHECK(GetExtraplanarRailPieceExact(3, TileXY(13, 11)) == nullptr);
+
+	/* Bridgehead tile rejects terraforming and accidental auto-clear. */
+	CHECK(CmdTerraformLand(DoCommandFlag::Execute, low_n, SLOPE_N, true).Failed());
+	CHECK(Command<Commands::LandscapeClear>::Do(DoCommandFlag::Auto, low_n).GetErrorMessage() == STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+
+	/* Same-level crossing bridge along Y at deck_level=3 must be rejected. */
+	CHECK(CmdBuildExtraplanarBridge(DoCommandFlag::Execute, TileXY(13, 13), TileXY(13, 9), 0, INT16_MIN).GetErrorMessage() == STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+
+	/* Upper stacked crossing bridge along Y at deck_level=5: (13,6)..(13,17) over the lower bridge at (13,11) succeeds! */
+	const TileIndex high_n = TileXY(13, 6);
+	const TileIndex high_s = TileXY(13, 17);
+	const auto build_high = CmdBuildExtraplanarBridge(DoCommandFlag::Execute, high_s, high_n, 0, INT16_MIN);
+	REQUIRE(build_high.Succeeded());
+	CHECK(QueryExtraplanarVoxel(3, TileXY(13, 11)).domain == ExtraplanarVoxelDomain::AerialBridge);
+	CHECK(QueryExtraplanarVoxel(5, TileXY(13, 11)).domain == ExtraplanarVoxelDomain::AerialBridge);
+
+	/* Lay track on lower bridge deck; bridge demolition must be refused until track is removed! */
+	const TileIndex deck = TileXY(13, 11);
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_X, 3, false).Succeeded());
+	CHECK(CmdRemoveExtraplanarBridge(DoCommandFlag::Execute, deck, 3).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+	CHECK(Command<Commands::LandscapeClear>::Do(DoCommandFlag::Execute, low_n).GetErrorMessage() == STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+
+	/* Removing the track allows demolishing via LandscapeClear on either bridgehead, cleaning both ends and Infra. */
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_X, 3, true).Succeeded());
+	REQUIRE(Command<Commands::LandscapeClear>::Do(DoCommandFlag::Execute, low_n).Succeeded());
+	CHECK(FindExtraplanarBridgeHead(low_n) == nullptr);
+	CHECK(FindExtraplanarBridgeHead(low_s) == nullptr);
+	CHECK(IsTileType(low_n, TileType::Clear));
+	CHECK(IsTileType(low_s, TileType::Clear));
+	CHECK(QueryExtraplanarVoxel(3, deck).domain == ExtraplanarVoxelDomain::AerialEmpty);
+	/* Upper stacked bridge remains completely untouched. */
+	CHECK(QueryExtraplanarVoxel(5, deck).domain == ExtraplanarVoxelDomain::AerialBridge);
+
+	/* Bankruptcy demolition cleans both tracks and bridge shell without leaving floating rails. */
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, deck, deck, RAILTYPE_RAIL, TRACK_Y, 5, false).Succeeded());
+	REQUIRE(CmdRemoveExtraplanarBridge(DoCommandFlags{DoCommandFlag::Execute, DoCommandFlag::Bankrupt}, high_n, INT16_MIN).Succeeded());
+	CHECK(GetExtraplanarRailPieceExact(5, deck) == nullptr);
+	CHECK(QueryExtraplanarVoxel(5, deck).domain == ExtraplanarVoxelDomain::AerialEmpty);
+	CHECK(IsTileType(high_n, TileType::Clear));
+	CHECK(IsTileType(high_s, TileType::Clear));
+	CHECK(_extraplanar_bridge_spans.empty());
+}
+
+namespace {
+
+struct MemorySaveFilter : SaveFilter {
+	std::vector<uint8_t> bytes;
+	MemorySaveFilter() : SaveFilter(nullptr) {}
+	void Write(const uint8_t *data, size_t size) override
+	{
+		this->bytes.insert(this->bytes.end(), data, data + size);
+	}
+};
+
+struct MemoryLoadFilter : LoadFilter {
+	const std::vector<uint8_t> &bytes;
+	size_t pos = 0;
+	explicit MemoryLoadFilter(const std::vector<uint8_t> &bytes) : LoadFilter(nullptr), bytes(bytes) {}
+	size_t Read(uint8_t *buf, size_t len) override
+	{
+		const size_t avail = std::min(len, this->bytes.size() - this->pos);
+		if (avail > 0) {
+			std::memcpy(buf, this->bytes.data() + this->pos, avail);
+			this->pos += avail;
+		}
+		return avail;
+	}
+	void Reset() override { this->pos = 0; }
+};
+
+} /* namespace */
+
+TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - EBRG saveload chunk round-trips spans, tracks, and stays absent when unused", "[extraplanar-infra][extraplanar-bridge][saveload]")
+{
+	SetFlatMapHeight(2);
+	AutoRestoreBackup format(_savegame_format, std::string{"none"});
+	AutoRestoreBackup cursor(_cursor.sprites, std::vector<CursorSprite>{{0, 0, 0, 0}});
+
+	/* 1. Save with zero extraplanar bridges -> XSLFI_EXTRAPLANAR_BRIDGES must stay 0 and EBRG chunk must be omitted. */
+	{
+		auto empty_snap = std::make_shared<MemorySaveFilter>();
+		REQUIRE(SaveWithFilter(empty_snap, false, SMF_NONE) == SaveLoadResult::Ok);
+		CHECK(_sl_xv_feature_versions[XSLFI_EXTRAPLANAR_BRIDGES] == 0);
+		const std::string tag = "EBRG";
+		CHECK(std::search(empty_snap->bytes.begin(), empty_snap->bytes.end(), tag.begin(), tag.end()) == empty_snap->bytes.end());
+	}
+
+	/* 2. Build an extraplanar bridge with tracks and a mid-bridge PBS signal, then save and reload! */
+	const TileIndex north = TileXY(10, 10);
+	const TileIndex south = TileXY(15, 10);
+	REQUIRE(CmdBuildExtraplanarBridge(DoCommandFlag::Execute, south, north, 0, INT16_MIN).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, south, north, RAILTYPE_RAIL, TRACK_X, 3, false).Succeeded());
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, TileXY(12, 10), TileXY(12, 10), RAILTYPE_RAIL, TRACK_RIGHT, 3, false).Succeeded());
+	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, TileXY(13, 10), TileXY(13, 10), 3, TRACK_X,
+			to_underlying(SignalType::Path), to_underlying(SignalVariant::Electric), 1, false, 0, false, {}).Succeeded());
+
+	const auto saved_spans = _extraplanar_bridge_spans;
+	REQUIRE(saved_spans.size() == 1);
+	const uint32_t expected_id = saved_spans.begin()->first;
+	const uint16_t expected_signals = GetExtraplanarRailPieceExact(3, TileXY(13, 10))->signals;
+	REQUIRE(expected_signals != 0);
+
+	auto snap = std::make_shared<MemorySaveFilter>();
+	REQUIRE(SaveWithFilter(snap, false, SMF_NONE) == SaveLoadResult::Ok);
+	CHECK(_sl_xv_feature_versions[XSLFI_EXTRAPLANAR_BRIDGES] == 1);
+	const std::string tag = "EBRG";
+	CHECK(std::search(snap->bytes.begin(), snap->bytes.end(), tag.begin(), tag.end()) != snap->bytes.end());
+
+	/* Wipe live pools, extraplanar infra, and buried tracks, then reload from the serialized bytes. */
+	PoolBase::Clean(PoolType::Normal);
+	ResetVehicleHash();
+	ClearExtraplanarInfra();
+	_buried_tracks.clear();
+	_buried_roads.clear();
+	_underground_corners.clear();
+	_unfinished_portals.clear();
+	_underground_reservations = {};
+	DeallocateMap();
+	REQUIRE(_extraplanar_bridge_spans.empty());
+	REQUIRE(_extraplanar_infra.empty());
+
+	auto loader = std::make_shared<MemoryLoadFilter>(snap->bytes);
+	REQUIRE(LoadWithFilterChunksOnly(loader) == SaveLoadResult::Ok);
+
+	/* Verify bridge span, 3D infra cells, bridgehead portal index, surface objects, tracks, and signals all round-tripped! */
+	REQUIRE(_extraplanar_bridge_spans.size() == 1);
+	const auto *reloaded = FindExtraplanarBridgeSpan(expected_id);
+	REQUIRE(reloaded != nullptr);
+	CHECK(reloaded->north_end == north);
+	CHECK(reloaded->south_end == south);
+	CHECK(reloaded->deck_level == 3);
+	CHECK(reloaded->axis == Axis::X);
+	CHECK(reloaded->bridge_type == 0);
+	CHECK_FALSE(reloaded->north_flat);
+	CHECK_FALSE(reloaded->south_flat);
+
+	CHECK(FindExtraplanarBridgeHead(north) != nullptr);
+	CHECK(FindExtraplanarBridgeHead(south) != nullptr);
+	CHECK(IsTileType(north, TileType::Object));
+	CHECK(IsObjectType(north, OBJECT_OWNED_LAND));
+	CHECK(QueryExtraplanarVoxel(3, TileXY(12, 10)).domain == ExtraplanarVoxelDomain::AerialBridge);
+
+	const auto *reloaded_deck = GetExtraplanarRailPieceExact(3, TileXY(12, 10));
+	REQUIRE(reloaded_deck != nullptr);
+	CHECK(HasBit(reloaded_deck->bits, TRACK_X));
+	CHECK(HasBit(reloaded_deck->bits, TRACK_RIGHT));
+	const auto *reloaded_sig = GetExtraplanarRailPieceExact(3, TileXY(13, 10));
+	REQUIRE(reloaded_sig != nullptr);
+	CHECK(reloaded_sig->signals == expected_signals);
 }

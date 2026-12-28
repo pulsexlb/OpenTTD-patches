@@ -12,6 +12,7 @@
 #include "../newgrf_newsignals.h"
 #include <set>
 #include "../tunnel_base.h"
+#include "../extraplanar_infra.h"
 #include "../legacy_tunnel_migration.h"
 #include "../underground_reservation.h"
 #include "../underground_detector.h"
@@ -347,7 +348,7 @@ static void CommitUndergroundReservationLoad()
 			 * the saved positions are available before pointer fixups. */
 			if (!claim.shared.empty()) SlErrorCorrupt("Missing owner for shared underground reservation");
 			for (const auto *part : Train::Iterate()) {
-				if (!part->vehstatus.Test(VehState::Hidden) || !(part->track & TRACK_BIT_MASK)) continue;
+				if ((!part->vehstatus.Test(VehState::Hidden) && !part->flags.Test(VehicleRailFlag::OnBuriedTrack)) || !(part->track & TRACK_BIT_MASK)) continue;
 				const auto tile = TileVirtXY(part->x_pos, part->y_pos);
 				if (std::ranges::any_of(reserved, [&](const auto &piece) {
 					return piece.MatchesPosition(tile, part->z_pos) && (part->track & TrackToTrackBits(TrackdirToTrack(piece.direction)));
@@ -559,7 +560,52 @@ static void Load_BRPT()
 	}
 }
 
+static const NamedSaveLoad _extraplanar_bridge_span_desc[] = {
+	NSL("id",          SLE_VAR(ExtraplanarBridgeSpan, id,          SLE_UINT32)),
+	NSL("north_end",   SLE_VAR(ExtraplanarBridgeSpan, north_end,   SLE_UINT32)),
+	NSL("south_end",   SLE_VAR(ExtraplanarBridgeSpan, south_end,   SLE_UINT32)),
+	NSL("deck_level",  SLE_VAR(ExtraplanarBridgeSpan, deck_level,  SLE_INT16)),
+	NSL("axis",        SLE_VAR(ExtraplanarBridgeSpan, axis,        SLE_UINT8)),
+	NSL("bridge_type", SLE_VAR(ExtraplanarBridgeSpan, bridge_type, SLE_FILE_U8 | SLE_VAR_U32)),
+	NSL("owner",       SLE_VAR(ExtraplanarBridgeSpan, owner,       SLE_UINT8)),
+	NSL("north_flat",  SLE_VAR(ExtraplanarBridgeSpan, north_flat,  SLE_BOOL)),
+	NSL("south_flat",  SLE_VAR(ExtraplanarBridgeSpan, south_flat,  SLE_BOOL)),
+};
+
+static void Save_EBRG()
+{
+	auto table = SlTableHeader(_extraplanar_bridge_span_desc);
+	int index = 0;
+	for (const auto &[id, span] : _extraplanar_bridge_spans) {
+		ExtraplanarBridgeSpan record = span;
+		SlSetArrayIndex(index++);
+		SlObjectSaveFiltered(&record, table);
+	}
+}
+
+static void Load_EBRG()
+{
+	auto table = SlTableHeaderOrRiff(_extraplanar_bridge_span_desc);
+	while (SlIterateArray() != -1) {
+		ExtraplanarBridgeSpan span{};
+		SlObjectLoadFiltered(&span, table);
+		if (span.id == 0 || span.north_end >= Map::Size() || span.south_end >= Map::Size() ||
+				span.axis >= Axis::End || span.bridge_type >= MAX_BRIDGES ||
+				span.deck_level < 1 || span.deck_level > static_cast<int>(MAX_TILE_HEIGHT) ||
+				AddExtraplanarBridgeSpan(span) == 0) {
+			SlErrorCorrupt("Invalid extraplanar bridge span");
+		}
+	}
+}
+
+static ChunkSaveLoadSpecialOpResult Special_EBRG(uint32_t, ChunkSaveLoadSpecialOp op)
+{
+	if (op == CSLSO_SHOULD_SAVE_CHUNK && _extraplanar_bridge_spans.empty()) return CSLSOR_DONT_SAVE_CHUNK;
+	return CSLSOR_NONE;
+}
+
 extern const ChunkHandler tunnel_chunk_handlers[] = {
+	{ 'EBRG', Save_EBRG, Load_EBRG, nullptr, nullptr, ChunkType::Table, Special_EBRG },
 	{ 'UGDA', Save_UGDA, Load_UGDA, nullptr, nullptr, ChunkType::Table, Special_UGDA },
 	{ 'UGRS', Save_UGRS, Load_UGRS, nullptr, nullptr, ChunkType::Table, Special_UGRS },
 	{ 'UGCR', Save_UGCR, Load_UGCR, nullptr, nullptr, ChunkType::Table },

@@ -841,6 +841,8 @@ enum class Commands : uint16_t {
 	RemoveBuriedRailDepot,                  ///< Remove one buried railway workshop.
 	BuriedDepotMassAutoreplace,             ///< Apply replacement rules in one underground rail depot.
 	SendTrainToBuriedDepot,                 ///< Send a train to one particular underground workshop.
+	BuildExtraplanarBridge,                 ///< Build an elevated extraplanar rail bridge shell (Infra only).
+	RemoveExtraplanarBridge,                ///< Demolish an elevated extraplanar rail bridge shell.
 
 	SyncJoinCaches,                         ///< rebuild the non-saved caches on every peer before a joining client receives the map
 
