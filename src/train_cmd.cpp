@@ -7795,13 +7795,15 @@ static Track DoTrainCouplePathfind(const Train *v, Train **couple_target, uint32
 		}
 	}
 
-	Track ret = INVALID_TRACK;
-	if (HasPotentialCoupleTarget(v)) {
-		ret = YapfTrainCoupleTrack(v, true, couple_target, couple_cost);
-	} else {
+	/* A slot or claim can change before the next reservation attempt.
+	 * Only throttle a failed path search, never an empty candidate set. */
+	if (!HasPotentialCoupleTarget(v)) {
 		if (couple_target != nullptr) *couple_target = nullptr;
 		if (couple_cost != nullptr) *couple_cost = 0;
+		if (it != _couple_search_last_fail.end()) _couple_search_last_fail.erase(it);
+		return INVALID_TRACK;
 	}
+	const Track ret = YapfTrainCoupleTrack(v, true, couple_target, couple_cost);
 	if (ret == INVALID_TRACK) {
 		_couple_search_last_fail[id] = now;
 	} else {
@@ -11523,6 +11525,11 @@ bool HasPotentialCoupleTarget(const Train *moving)
 {
 	moving = moving->Primary();
 	if (!moving->current_order.IsType(OT_GOTO_COUPLE)) return false;
+	/* Avoid a fleet scan on every retry while the required slot is empty. */
+	if (moving->current_order.HasCoupleSlot()) {
+		const TraceRestrictSlot *slot = TraceRestrictSlot::GetIfValid(moving->current_order.GetCoupleSlot());
+		if (slot == nullptr || slot->occupants.empty()) return false;
+	}
 	/* Do not cache a negative result: a target can start waiting, change cargo,
 	 * regain a slot, or lose another claimant during this same game tick. This
 	 * only rejects impossible destinations; YAPF still verifies reachability,

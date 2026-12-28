@@ -9069,6 +9069,49 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - direction preflight obs
 	CHECK(moving->couple_target == VehicleID::Invalid());
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a newly eligible partner does not inherit a failed search", "[couple-retry]")
+{
+	ClearCoupleSearchLastFail();
+	auto cleanup = scope_guard([]() {
+		ClearCoupleSearchLastFail();
+		_tracerestrictslot_pool.CleanPool();
+	});
+	/* A choice before the station requires a partner search instead of
+	 * finding a blocking train while extending a straight reservation. */
+	MakeRailNormal(TileXY(11, 10), _current_company, DiagdirReachesTracks(DiagDirection::SW), RAILTYPE_RAIL);
+	GameRandomSeedChecker random_checker;
+	auto *slot = TraceRestrictSlot::Create(_current_company, VehicleType::Train);
+	slot->max_occupancy = 1;
+	moving->current_order.SetCoupleSlot(slot->index);
+	REQUIRE_FALSE(HasPotentialCoupleTarget(moving));
+	REQUIRE_FALSE(TryPathReserve(moving));
+	CHECK(_couple_search_last_fail.count(moving->index) == 0);
+	CHECK(GetCoupleClaimant(waiting) == nullptr);
+	CHECK_FALSE(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+
+	REQUIRE(slot->Occupy(waiting));
+	REQUIRE(HasPotentialCoupleTarget(moving));
+	REQUIRE(TryPathReserve(moving));
+	CHECK(GetCoupleClaimant(waiting) == moving);
+	CHECK(moving->couple_target == waiting->index);
+	CHECK(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+	CHECK(random_checker.Check());
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - an unreachable eligible partner still throttles path searches", "[couple-retry]")
+{
+	ClearCoupleSearchLastFail();
+	auto cleanup = scope_guard([]() { ClearCoupleSearchLastFail(); });
+	/* Both branches turn away from the waiting train. */
+	const auto tracks = DiagdirReachesTracks(DiagDirection::SW) & ~TRACK_BIT_X;
+	MakeRailNormal(TileXY(11, 10), _current_company, tracks, RAILTYPE_RAIL);
+	REQUIRE(HasPotentialCoupleTarget(moving));
+	CHECK_FALSE(TryPathReserve(moving));
+	CHECK(_couple_search_last_fail.count(moving->index) == 1);
+	CHECK(GetCoupleClaimant(waiting) == nullptr);
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - unchanged blocked orders use native reservation retry cadence")
 {
 	moving->orders = OrderList::Create(Order(moving->current_order), moving);
