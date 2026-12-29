@@ -7671,9 +7671,45 @@ static Track DoTrainPathfind(const Train *v, TileIndex tile, DiagDirection enter
 /** Tick of the last failed couple target search, per train (see #DoTrainCouplePathfind). */
 btree::btree_map<VehicleID, uint64_t> _couple_search_last_fail;
 
+/* Only waiting primaries are indexed. Keep IDs, never pointers, across a
+ * split, a sale or a load. The slot index is derived from the saved entries. */
+static std::map<VehicleID, CoupleSlotWait> _couple_slot_waits;
+static std::map<TraceRestrictSlotID, std::set<VehicleID>> _couple_slot_queues;
+
+bool HasCoupleSlotWaits()
+{
+	return !_couple_slot_waits.empty();
+}
+
+const CoupleSlotWait *GetCoupleSlotWait(VehicleID id)
+{
+	auto it = _couple_slot_waits.find(id);
+	return it == _couple_slot_waits.end() ? nullptr : &it->second;
+}
+
+void LeaveCoupleSlotQueue(VehicleID id)
+{
+	auto it = _couple_slot_waits.find(id);
+	if (it == _couple_slot_waits.end()) return;
+	auto queue = _couple_slot_queues.find(it->second.slot);
+	queue->second.erase(id);
+	if (queue->second.empty()) _couple_slot_queues.erase(queue);
+	_couple_slot_waits.erase(it);
+}
+
+void SetCoupleSlotWait(VehicleID id, CoupleSlotWait wait)
+{
+	assert(wait.slot != TraceRestrictSlotID::Invalid());
+	LeaveCoupleSlotQueue(id);
+	_couple_slot_waits.emplace(id, wait);
+	_couple_slot_queues[wait.slot].insert(id);
+}
+
 void ClearCoupleSearchLastFail()
 {
 	_couple_search_last_fail.clear();
+	_couple_slot_waits.clear();
+	_couple_slot_queues.clear();
 }
 
 /** A failed couple target search is retried only after this many vehicle ticks.
@@ -11299,6 +11335,7 @@ static const Order *GetClaimCoupleOrder(const Train *moving)
 void CancelTrainCoupleCheckpoint(Train *train)
 {
 	train = train->Primary();
+	LeaveCoupleSlotQueue(train->index);
 	if (Train *target = Train::GetIfValid(train->couple_target); target != nullptr) {
 		Train *carrier = target->Primary();
 		if (carrier->couple_claimant == train->index) {
@@ -11418,7 +11455,7 @@ static bool CoupleClaimBlocks(const Train *carrier, const Train *moving, [[maybe
 	return true;
 }
 
-static Train *SelectPowerCoupleClaimant(Train *moving, Train *carrier, Train *&contact, uint32_t &claim_cost);
+static Train *SelectCoupleClaimant(Train *moving, Train *carrier, Train *&contact, uint32_t &claim_cost);
 
 void ClaimCoupleTarget(Train *moving, Train *carrier, uint32_t claim_cost)
 {
@@ -11434,11 +11471,12 @@ void ClaimCoupleTarget(Train *moving, Train *carrier, uint32_t claim_cost)
 
 	/* Only the first claim is arbitrated; never take a live claim from a train. */
 	Train *contact = Train::GetIfValid(prim->couple_target);
-	Train *selected = SelectPowerCoupleClaimant(prim, carrier, contact, claim_cost);
+	Train *selected = SelectCoupleClaimant(prim, carrier, contact, claim_cost);
 	if (selected != prim) {
 		selected->couple_target = contact->index;
 		prim = selected;
 	}
+	LeaveCoupleSlotQueue(prim->index);
 	carrier->couple_claimant = prim->index;
 	carrier->couple_claim_cost = claim_cost;
 	prim->flags.Reset(VehicleRailFlag::CoupleDirectionChecked);
@@ -11618,7 +11656,7 @@ CoupleCandidateResult GetCoupleCandidateResult(const Train *moving, const Order 
 }
 
 /** Only compete before departure, after loading/reversal is complete. */
-static const Order *GetReadyPowerCoupleOrder(const Train *train, bool arriving_at_checkpoint = false)
+static const Order *GetReadyCoupleOrder(const Train *train, bool arriving_at_checkpoint = false)
 {
 	if (!train->IsPrimaryVehicle() || train->IsVirtualOrCarried() || !IsValidTile(train->tile) ||
 			!IsValidTile(train->GetMovingFront()->tile) || !train->railtypes.Any() ||
@@ -11666,6 +11704,36 @@ static bool ShouldCheckCoupleCheckpointDirection(const Train *train)
 	return GetClaimedCoupleTarget(train) != nullptr;
 }
 
+/** Update membership only from simulation events, never from a GUI or path query. */
+static void UpdateCoupleSlotWait(const Train *train, bool legacy = false)
+{
+	const CoupleSlotWait *previous = GetCoupleSlotWait(train->index);
+	const Order *order = train->couple_target == VehicleID::Invalid() ? GetReadyCoupleOrder(train) : nullptr;
+	if (order == nullptr || !order->HasCoupleSlot()) {
+		if (previous != nullptr) LeaveCoupleSlotQueue(train->index);
+		return;
+	}
+
+	const auto slot = order->GetCoupleSlot();
+	const auto checkpoint = order->GetCoupleCheckPoint();
+	if (previous != nullptr && previous->slot == slot && previous->checkpoint == checkpoint) return;
+
+	uint64_t since = _scaled_tick_counter;
+	/* Old saves have no ready tick. Only an already held waypoint wait has
+	 * a usable arrival clock. Never credit the travel time of a GO_TO order. */
+	if (legacy && train->current_order.IsType(OT_WAITING) && train->flags.Test(VehicleRailFlag::CoupleCheckReversePending)) {
+		since -= std::min<uint64_t>(since, train->current_order_time);
+	}
+	SetCoupleSlotWait(train->index, {slot, checkpoint, since});
+}
+
+void RestoreLegacyCoupleSlotWaits()
+{
+	for (const Train *train : Train::Iterate()) {
+		if (train->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased)) UpdateCoupleSlotWait(train, true);
+	}
+}
+
 /** Power arbitration is opt-in through either speed bound of this coupling order. */
 static bool HasCoupleSpeedCheck(const Order &order)
 {
@@ -11695,28 +11763,47 @@ static int64_t GetCoupleClaimRouteScore(const Train *train, uint32_t cost, uint 
 }
 
 /** Resolve ready competitors without changing their orders, claims or reservations. */
-static Train *SelectPowerCoupleClaimant(Train *moving, Train *carrier, Train *&contact, uint32_t &claim_cost)
+static Train *SelectCoupleClaimant(Train *moving, Train *carrier, Train *&contact, uint32_t &claim_cost)
 {
-	const Order *order = GetReadyPowerCoupleOrder(moving, true);
-	/* Disabled orders keep ordinary coupling and avoid a fleet scan entirely. */
-	if (order == nullptr || !HasCoupleSpeedCheck(*order) || contact == nullptr || contact->Primary() != carrier) return moving;
+	const Order *order = GetReadyCoupleOrder(moving, true);
+	if (order == nullptr || contact == nullptr || contact->Primary() != carrier) return moving;
+	const bool speed_check = HasCoupleSpeedCheck(*order);
+	const auto slot = order->GetCoupleSlot();
+	const auto queue = _couple_slot_queues.find(slot);
+	if (!speed_check && queue == _couple_slot_queues.end()) return moving;
+
+	/* Compare only once a real unclaimed partner exists. Timetables, motion
+	 * and route probes never advance the queue clock. */
 	const uint waiting_speed = carrier->GetDisplayMaxSpeed();
-	const auto original_priority = GetCoupleClaimPriority(moving, waiting_speed);
+	auto priority_of = [&](const Train *train, const Order &criteria) {
+		const auto fit = speed_check ? GetCoupleClaimPriority(train, waiting_speed) : std::make_tuple(0u, false, 0u);
+		const auto *wait = GetCoupleSlotWait(train->index);
+		const bool queued = wait != nullptr && wait->slot == criteria.GetCoupleSlot() && wait->checkpoint == criteria.GetCoupleCheckPoint();
+		return std::tuple_cat(fit, std::make_tuple(queued ? wait->since : _scaled_tick_counter));
+	};
+	const auto original_priority = priority_of(moving, *order);
 	struct Candidate {
 		Train *train;
 		const Order *criteria;
-		std::tuple<uint, bool, uint32_t> priority;
+		decltype(priority_of(moving, *order)) priority;
 		uint distance;
 	};
 	std::vector<Candidate> candidates;
-	for (Train *other : GetCoupleSearchTrains()) {
-		if (other == moving) continue;
-		const auto priority = GetCoupleClaimPriority(other, waiting_speed);
-		if (priority > original_priority) continue;
-		const Order *criteria = GetReadyPowerCoupleOrder(other);
-		if (criteria == nullptr || !HasCoupleSpeedCheck(*criteria) || GetClaimedCoupleTarget(other) != nullptr) continue;
-		if (GetCoupleVolatileConditionResult(other, *criteria, carrier->First(), contact->tile) != CoupleCandidateResult::Valid) continue;
+	auto consider = [&](Train *other) {
+		if (other == nullptr || other == moving) return;
+		const Order *criteria = GetReadyCoupleOrder(other);
+		if (criteria == nullptr || HasCoupleSpeedCheck(*criteria) != speed_check) return;
+		if (!speed_check && criteria->GetCoupleSlot() != slot) return;
+		const auto priority = priority_of(other, *criteria);
+		if (priority > original_priority || GetClaimedCoupleTarget(other) != nullptr) return;
+		if (GetCoupleVolatileConditionResult(other, *criteria, carrier->First(), contact->tile) != CoupleCandidateResult::Valid) return;
 		candidates.push_back({other, criteria, priority, DistanceManhattan(other->tile, carrier->tile)});
+	};
+	if (speed_check) {
+		/* Speed-filtered orders also compete across overlapping slot groups. */
+		for (Train *other : GetCoupleSearchTrains()) consider(other);
+	} else {
+		for (VehicleID id : queue->second) consider(Train::GetIfValid(id));
 	}
 	if (candidates.empty()) return moving;
 	/* Only the first bounded set will be searched. Partial sorting preserves the
@@ -11746,9 +11833,13 @@ static Train *SelectPowerCoupleClaimant(Train *moving, Train *carrier, Train *&c
 		uint32_t cost = 0;
 		/* Explicit criteria avoid temporarily changing a checkpoint's active order. */
 		if (YapfTrainCoupleTrack(other, true, &end, &cost, candidate.criteria, carrier, MAX_QUERY_NODES) == INVALID_TRACK || end == nullptr) continue;
-		if (candidate.priority == best_priority &&
-				std::make_tuple(GetCoupleClaimRouteScore(other, cost, waiting_speed), cost, other->index) >=
-				std::make_tuple(GetCoupleClaimRouteScore(best, claim_cost, waiting_speed), claim_cost, best->index)) continue;
+		if (candidate.priority == best_priority) {
+			auto route_key = [&](const Train *train, uint32_t distance) {
+				const int64_t score = speed_check ? GetCoupleClaimRouteScore(train, distance, waiting_speed) : distance;
+				return std::make_tuple(score, distance, train->index);
+			};
+			if (route_key(other, cost) >= route_key(best, claim_cost)) continue;
+		}
 		best = other;
 		best_priority = candidate.priority;
 		contact = end;
@@ -11777,9 +11868,9 @@ Train *FindBestCoupleCheckpointTarget(Train *moving, const Order &couple)
 {
 	Train *best = nullptr;
 	std::tuple<uint64_t, uint, uint32_t, uint32_t> best_key{};
-	for (Train *candidate : GetCoupleSearchTrains()) {
-		if (!candidate->current_order.IsType(OT_WAIT_COUPLE) ||
-				candidate->Primary() == moving->Primary() || candidate->vehstatus.Test(VehState::Crashed)) continue;
+	auto consider = [&](Train *candidate) {
+		if (candidate == nullptr || !candidate->IsPrimaryVehicle() || !candidate->current_order.IsType(OT_WAIT_COUPLE) ||
+				candidate == moving->Primary() || candidate->vehstatus.Test(VehState::Crashed)) return;
 		const uint penalty = GetCoupleSpeedPreferencePenalty(moving, candidate, &couple);
 		for (Train *end : {candidate->First(), candidate->First()->Last()}) {
 			const uint distance = DistanceManhattan(end->tile, moving->tile);
@@ -11789,6 +11880,16 @@ Train *FindBestCoupleCheckpointTarget(Train *moving, const Order &couple)
 			best = end;
 			best_key = key;
 		}
+	};
+	/* CoupleSlotOk requires the waiting primary itself to be an occupant.
+	 * An empty slot therefore costs one lookup, even for a large fleet. */
+	if (couple.HasCoupleSlot()) {
+		const auto *slot = TraceRestrictSlot::GetIfValid(couple.GetCoupleSlot());
+		if (slot != nullptr) {
+			for (VehicleID id : slot->occupants) consider(Train::GetIfValid(id));
+		}
+	} else {
+		for (Train *candidate : GetCoupleSearchTrains()) consider(candidate);
 	}
 	return best;
 }
@@ -11846,7 +11947,10 @@ static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple)
 	 * newly freed route could otherwise clear that train's reservation. */
 	if (!moving->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased)) {
 		moving->lookahead.reset();
-		if (TryReleaseTrainReservationForHold(moving)) moving->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased);
+		if (TryReleaseTrainReservationForHold(moving)) {
+			moving->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased);
+			UpdateCoupleSlotWait(moving);
+		}
 	}
 	return true;
 }
@@ -17604,6 +17708,14 @@ bool Train::Tick()
 			}
 		}
 		return true;
+	}
+
+	/* Do not sort or search for partners during registration. Both handler
+	 * passes use the same simulation tick, including the first tick after load. */
+	if (prim->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased) || prim->current_order.IsType(OT_GOTO_COUPLE)) {
+		UpdateCoupleSlotWait(prim);
+	} else if (HasCoupleSlotWaits() && GetCoupleSlotWait(prim->index) != nullptr) {
+		LeaveCoupleSlotQueue(prim->index);
 	}
 
 	if (prim->IsInExternalTrip() || !(prim->vehstatus.Test(VehState::Stopped) || prim->IsWaitingInDepot()) || prim->cur_speed > 0) prim->running_ticks++;

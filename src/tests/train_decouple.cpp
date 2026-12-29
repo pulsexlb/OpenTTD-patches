@@ -1783,6 +1783,28 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Couple - network snapshot preserves wide
 	CHECK(read32(54) == VehicleID::Invalid().base());
 }
 
+TEST_CASE_METHOD(TrainDecoupleFixture, "Couple slot - network snapshot persists an unclaimed wait with a wide timestamp", "[couple-fair]")
+{
+	AllocateMap(64, 64);
+	AutoRestoreBackup format(_savegame_format, std::string{"none"});
+	AutoRestoreBackup cursor(_cursor.sprites, std::vector<CursorSprite>{{0, 0, 0, 0}});
+	auto cleanup = scope_guard([]() { ClearCoupleSearchLastFail(); });
+	Train *train = Train::CreateAtIndex(VehicleID{0x10001});
+	train->engine_type = engine->index;
+	SetCoupleSlotWait(train->index, {TraceRestrictSlotID{0x1234}, StationID{0x5678}, 0x100000002ULL});
+	auto snapshot = std::make_shared<CoupleSnapshotCapture>();
+	const SaveLoadResult result = SaveWithFilter(snapshot, false, SMF_NET_SERVER);
+	DeallocateMap();
+	REQUIRE(result == SaveLoadResult::Ok);
+	const std::array<uint8_t, 4> marker{'C', 'P', 'L', 'M'};
+	auto chunk = std::find_end(snapshot->bytes.begin(), snapshot->bytes.end(), marker.begin(), marker.end());
+	REQUIRE(std::distance(chunk, snapshot->bytes.end()) >= 47);
+	const std::array<uint8_t, 12> header{0, 0, 0, 39, 0, 0, 0, 1, 0, 1, 0, 1};
+	const std::array<uint8_t, 12> entry{0x12, 0x34, 0x56, 0x78, 0, 0, 0, 1, 0, 0, 0, 2};
+	CHECK(std::equal(header.begin(), header.end(), chunk + 4));
+	CHECK(std::equal(entry.begin(), entry.end(), chunk + 35));
+}
+
 TEST_CASE_METHOD(TrainDecoupleFixture, "Decouple - cuts preserve legacy dual-head order counts")
 {
 	Train *front = MakeTrain();
@@ -2624,6 +2646,205 @@ protected:
 		UpdateVehicleTileHash(train, false);
 	}
 };
+
+TEST_CASE_METHOD(CouplePowerFixture, "Couple slot - first eligible wait wins, without stealing or booking a route", "[couple-fair]")
+{
+	AutoRestoreBackup ticks(_scaled_tick_counter, uint64_t{1000});
+	auto cleanup = scope_guard([]() {
+		ClearCoupleSearchLastFail();
+		_tracerestrictslot_pool.CleanPool();
+	});
+	auto *slot = TraceRestrictSlot::Create(_current_company, VehicleType::Train);
+	slot->max_occupancy = 1;
+	for (auto *train : {low, strong}) {
+		train->current_order.SetCoupleSpeedBoundMode(1, CoupleSpeedBoundMode::Disabled);
+		train->current_order.SetCoupleSlot(slot->index);
+	}
+	REQUIRE(low->index < strong->index);
+	SetCoupleSlotWait(strong->index, {slot->index, StationID::Invalid(), 100});
+	SetCoupleSlotWait(low->index, {slot->index, StationID::Invalid(), 700});
+	CHECK(FindBestCoupleCheckpointTarget(low, low->current_order) == nullptr);
+	REQUIRE(slot->Occupy(waiting));
+	Train *expected = strong;
+	SECTION("higher ID arrived first, even when farther away") {
+		Place(strong, 6, 12);
+	}
+	SECTION("equal time uses the nearer route") {
+		SetCoupleSlotWait(low->index, {slot->index, StationID::Invalid(), 100});
+	}
+	SECTION("equal time and route use the lower ID") {
+		Place(strong, 8, 12);
+		SetCoupleSlotWait(low->index, {slot->index, StationID::Invalid(), 100});
+		expected = low;
+	}
+	SECTION("cannot use a disconnected locomotive") {
+		MakeRailNormal(TileXY(12, 15), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		Place(strong, 12, 15);
+		expected = low;
+	}
+	SECTION("a stopped competitor is ineligible") {
+		strong->vehstatus.Set(VehState::Stopped);
+		expected = low;
+	}
+	SECTION("a cancelled wait cannot win by its old timestamp") {
+		CancelTrainCoupleCheckpoint(strong);
+		REQUIRE(GetCoupleSlotWait(strong->index) == nullptr);
+		expected = low;
+	}
+	SECTION("an edited order can no longer take the old slot") {
+		auto *other = TraceRestrictSlot::Create(_current_company, VehicleType::Train);
+		strong->current_order.SetCoupleSlot(other->index);
+		expected = low;
+	}
+	SECTION("a live claimant keeps its partner") {
+		waiting->couple_claimant = low->index;
+		low->couple_target = waiting->index;
+		strong->couple_target = waiting->index;
+		ClaimCoupleTarget(strong, waiting, 0);
+		CHECK(GetCoupleClaimant(waiting) == low);
+		CHECK(low->couple_target == waiting->index);
+		return;
+	}
+	SECTION("a speed-filtered order retains explicit power priority") {
+		for (Train *train : {low, strong}) {
+			train->current_order.SetCoupleSpeedBoundMode(1, CoupleSpeedBoundMode::Manual);
+			train->current_order.SetCoupleSpeedValue(1, UINT16_MAX);
+		}
+		SetCoupleSlotWait(low->index, {slot->index, StationID::Invalid(), 10});
+	}
+	GameRandomSeedChecker random_checker;
+	low->couple_target = waiting->index;
+	ClaimCoupleTarget(low, waiting, 0);
+	CHECK(GetCoupleClaimant(waiting) == expected);
+	CHECK(expected->couple_target == waiting->index);
+	CHECK(GetCoupleSlotWait(expected->index) == nullptr);
+	CHECK(slot->IsOccupant(waiting->index));
+	CHECK(random_checker.Check());
+	for (Train *train : {low, strong, waiting}) {
+		CHECK(ValidateVehicleTileHash(train));
+		if (IsPlainRailTile(train->tile)) CHECK(GetRailReservationTrackBits(train->tile) == TRACK_BIT_NONE);
+	}
+}
+
+TEST_CASE_METHOD(CouplePowerFixture, "Couple queue - neither order's restrictions can be outbid by age", "[couple-queue-rules]")
+{
+	AutoRestoreBackup ticks(_scaled_tick_counter, uint64_t{1000});
+	auto cleanup = scope_guard([]() {
+		ClearCoupleSearchLastFail();
+		_tracerestrictslot_pool.CleanPool();
+	});
+	auto *slot = TraceRestrictSlot::Create(_current_company, VehicleType::Train);
+	slot->max_occupancy = 1;
+	REQUIRE(slot->Occupy(waiting));
+	for (Train *train : {strong, low}) {
+		train->current_order.SetCoupleSpeedBoundMode(1, CoupleSpeedBoundMode::Disabled);
+		train->current_order.SetCoupleSlot(slot->index);
+		SetCoupleSlotWait(train->index, {slot->index, StationID::Invalid(), train == strong ? 100u : 700u});
+	}
+	const auto &approach = strong->current_order;
+	Order &hold = waiting->current_order;
+	CoupleCandidateResult rejected = CoupleCandidateResult::Valid;
+	SECTION("go to couple requires the specified station") {
+		strong->current_order.SetCoupleStation(StationID{62});
+		rejected = CoupleCandidateResult::Station;
+	}
+	SECTION("go to couple requires a specific service") {
+		strong->current_order.SetCoupleServiceNumber("X42");
+		rejected = CoupleCandidateResult::ServiceNumber;
+	}
+	SECTION("go to couple requires a full train") {
+		strong->current_order.SetCoupleLoad(ODC_IS_FULL);
+		rejected = CoupleCandidateResult::Load;
+	}
+	SECTION("go to couple requires the correct number of units") {
+		strong->current_order.SetNumCouple(2);
+		rejected = CoupleCandidateResult::UnitCount;
+	}
+	SECTION("the older and stronger bidder fails an enabled speed bound") {
+		for (Train *train : {low, strong}) {
+			train->current_order.SetCoupleSpeedBoundMode(1, CoupleSpeedBoundMode::Manual);
+			train->current_order.SetCoupleSpeedValue(1, train == low ? UINT16_MAX : 1);
+		}
+		rejected = CoupleCandidateResult::SpeedRange;
+	}
+	SECTION("wait for couple accepts only its original split partner") {
+		hold.SetRequiresSplitPartner(true);
+		waiting->split_partner = low->index;
+		low->split_partner = waiting->index;
+		rejected = CoupleCandidateResult::WaitSplitPartner;
+	}
+	SECTION("wait for couple requires membership in the partner slot") {
+		auto *partner = TraceRestrictSlot::Create(_current_company, VehicleType::Train);
+		partner->max_occupancy = 1;
+		REQUIRE(partner->Occupy(low));
+		hold.SetWaitCouplePartnerSlot(partner->index);
+		rejected = CoupleCandidateResult::WaitPartnerSlot;
+	}
+	SECTION("wait for couple limits power even without speed priority") {
+		hold.SetWaitCouplePowerMode(WaitCouplePowerMode::Less);
+		hold.SetWaitCouplePowerValue(1500);
+		rejected = CoupleCandidateResult::WaitPartnerPower;
+	}
+	SECTION("no eligible bidder must leave the consist unclaimed") {
+		hold.SetWaitCoupleCompanyMask(1U << (MAX_COMPANIES - 1));
+		for (Train *train : {low, strong}) {
+			CHECK(FindBestCoupleCheckpointTarget(train, train->current_order) == nullptr);
+			CHECK(GetCoupleSlotWait(train->index) != nullptr);
+		}
+		CHECK(GetCoupleClaimant(waiting) == nullptr);
+		CHECK(slot->IsOccupant(waiting->index));
+		return;
+	}
+	REQUIRE(rejected != CoupleCandidateResult::Valid);
+	REQUIRE(GetCoupleCandidateResult(strong, approach, waiting, waiting->tile, false) == rejected);
+	CHECK(FindBestCoupleCheckpointTarget(strong, approach) == nullptr);
+	REQUIRE(FindBestCoupleCheckpointTarget(low, low->current_order) == waiting);
+	low->couple_target = waiting->index;
+	ClaimCoupleTarget(low, waiting, 0);
+	CHECK(GetCoupleClaimant(waiting) == low);
+	CHECK(strong->couple_target == VehicleID::Invalid());
+	REQUIRE(GetCoupleSlotWait(strong->index) != nullptr);
+	CHECK(GetCoupleSlotWait(strong->index)->since == 100);
+	CHECK(slot->IsOccupant(waiting->index));
+}
+
+TEST_CASE_METHOD(CouplePowerFixture, "Couple slot - waiting starts at a ready checkpoint and survives empty retries", "[couple-fair]")
+{
+	AutoRestoreBackup ticks(_scaled_tick_counter, uint64_t{600});
+	auto cleanup = scope_guard([]() {
+		ClearCoupleSearchLastFail();
+		_tracerestrictslot_pool.CleanPool();
+	});
+	auto *slot = TraceRestrictSlot::Create(_current_company, VehicleType::Train);
+	Order point;
+	point.MakeGoToStation(station->index);
+	Order couple(strong->current_order);
+	couple.SetCoupleSlot(slot->index);
+	couple.SetCoupleCheckPoint(station->index);
+	strong->orders = OrderList::Create(Order(point), strong);
+	strong->orders->InsertOrderAt(std::move(couple), 1);
+	strong->primary_order = strong->orders->index;
+	strong->current_order = point;
+	strong->cur_real_order_index = strong->cur_implicit_order_index = 0;
+	strong->current_order_time = 535;
+	strong->flags.Set(VehicleRailFlag::CoupleCheckReversePending);
+	/* Without a proven hold at the occupied tile, do not claim seniority. */
+	REQUIRE(TrainShouldWaitForCoupleAtCheckpoint(strong, nullptr, station->index));
+	REQUIRE_FALSE(strong->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased));
+	CHECK(GetCoupleSlotWait(strong->index) == nullptr);
+	REQUIRE(TryReserveRailTrack(strong->tile, TRACK_X));
+	REQUIRE(TrainShouldWaitForCoupleAtCheckpoint(strong, nullptr, station->index));
+	REQUIRE(strong->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased));
+	CHECK(HasReservedTracks(strong->tile, TRACK_BIT_X));
+	REQUIRE(GetCoupleSlotWait(strong->index) != nullptr);
+	CHECK(GetCoupleSlotWait(strong->index)->since == 600);
+	_scaled_tick_counter += 2000;
+	CHECK(TrainShouldWaitForCoupleAtCheckpoint(strong, nullptr, station->index));
+	CHECK(GetCoupleSlotWait(strong->index)->since == 600);
+	CHECK(slot->occupants.empty());
+	CancelTrainCoupleCheckpoint(strong);
+	CHECK_FALSE(HasCoupleSlotWaits());
+}
 
 TEST_CASE_METHOD(CouplePowerFixture, "Couple power - ready stronger same-speed locomotive wins before claim")
 {
