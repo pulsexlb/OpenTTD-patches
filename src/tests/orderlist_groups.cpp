@@ -88,6 +88,102 @@ TEST_CASE("Passenger tickets - an external trip is a destination even when encod
 	CHECK_FALSE(IsPassengerThroughDepot(trip, false));
 }
 
+TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - stay aboard a split coach executing a schedule", "[passenger-executed-leg]")
+{
+	SetupCargoForClimate(LandscapeType::Temperate);
+	const CargoType pax = GetCargoTypeByLabel(CT_PASSENGERS);
+	REQUIRE(pax != INVALID_CARGO);
+	const auto none = OrderListID::Invalid();
+	OrderList *home = Create("Split coach", none, false);
+	OrderList *plan = Create("Wait and rejoin", none, false);
+	OrderList *nested = Create("Onward", none, false);
+	const StationID destination{3};
+	Order here, wait, execute, jump, stop, alight, repeat;
+	here.MakeGoToStation(StationID{1});
+	wait.MakeWaitCouple();
+	execute.MakeExecuteSchedule();
+	execute.SetDestination(plan->index);
+	jump.MakeExecuteSchedule();
+	jump.SetDestination(nested->index);
+	stop.MakeGoToStation(StationID{2});
+	alight.MakeGoToStation(destination);
+	repeat.MakeConditional(1);
+	repeat.SetConditionVariable(OrderConditionVariable::Unconditionally);
+	/* The load-and-execute option wraps the new list in a station, a call and a repeat. */
+	home->GetOrderVector() = {here, execute, repeat};
+	plan->GetOrderVector() = {wait, alight};
+	bool through = false;
+	bool executing = false;
+	VehicleOrderID current = 0;
+	SECTION("Wait for coupling and then take the passenger to their stop") { through = true; }
+	SECTION("A different destination") { plan->GetOrderVector() = {wait, stop}; }
+	SECTION("Compulsory transfer before the stop") {
+		stop.SetUnloadType(OrderUnloadType::Transfer);
+		plan->GetOrderVector() = {wait, stop, alight};
+	}
+	SECTION("Compulsory unload before the stop") {
+		stop.SetUnloadType(OrderUnloadType::Unload);
+		plan->GetOrderVector() = {wait, stop, alight};
+	}
+	SECTION("No alighting at destination") { plan->GetOrderVector()[1].SetUnloadType(OrderUnloadType::NoUnload); }
+	SECTION("Do not predict a conditional branch") { plan->GetOrderVector() = {wait, repeat, alight}; }
+	SECTION("No such plan") { home->GetOrderVector()[1].SetDestination(none); }
+	SECTION("Empty plan") { plan->GetOrderVector().clear(); }
+	SECTION("Public and private plans") {
+		_current_company = Company::Create()->index;
+		auto *other = Create("Another company", none, false);
+		_current_company = owner;
+		other->GetOrderVector() = {wait, alight};
+		other->RecalculateDerivedCounters();
+		home->GetOrderVector()[1].SetDestination(other->index);
+		SECTION("Private") {}
+		SECTION("Public") { other->SetPublic(true); through = true; }
+	}
+	SECTION("Return to the primary list after executing the plan") {
+		home->GetOrderVector() = {here, execute, alight};
+		plan->GetOrderVector() = {wait, stop};
+		through = true;
+	}
+	SECTION("A nested execute replaces the rest of its caller") {
+		plan->GetOrderVector() = {wait, jump, alight};
+		nested->GetOrderVector() = {stop};
+		SECTION("Never resume the discarded plan") {}
+		SECTION("Alight on the nested plan") { nested->GetOrderVector().push_back(alight); through = true; }
+		SECTION("Nested cycle") { nested->GetOrderVector().push_back(execute); }
+	}
+	SECTION("Already in the executed list") {
+		home->GetOrderVector() = {stop, execute, alight};
+		plan->GetOrderVector() = {here, wait};
+		executing = true;
+		through = true;
+	}
+	SECTION("Ignore an unavailable call and continue the primary list") {
+		execute.SetDestination(none);
+		home->GetOrderVector() = {here, execute, alight};
+		through = true;
+	}
+	SECTION("The executed list does not wrap back to a previous stop") {
+		home->GetOrderVector() = {stop, execute, repeat};
+		plan->GetOrderVector() = {alight, here};
+		current = 1;
+		executing = true;
+	}
+	SECTION("A skipped station is not an alighting opportunity") {
+		plan->GetOrderVector()[1].SetNonStopType(ONSF_NO_STOP_AT_DESTINATION_STATION);
+	}
+	for (auto *list : {home, plan, nested}) list->RecalculateDerivedCounters();
+	Train *train = AttachTrain(executing ? plan : home);
+	if (executing) {
+		train->primary_order = home->index;
+		train->primary_order_index = 2;
+	}
+	train->cur_real_order_index = current;
+	CHECK(CanContinuePassengerLeg(*train, destination, pax) == through);
+	CHECK(train->orders == (executing ? plan : home));
+	CHECK(train->cur_real_order_index == current);
+	CHECK(train->execute_schedule_stack.empty());
+}
+
 TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger tickets - a through depot must agree with the forecast")
 {
 	SetupCargoForClimate(LandscapeType::Temperate);
