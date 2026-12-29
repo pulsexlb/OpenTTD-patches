@@ -4881,7 +4881,14 @@ public:
 					break;
 
 				case OT_WAITING: {
-					append(STR_VEHICLE_STATUS_TRAIN_WAITING_TIMETABLE);
+					/* A reversing checkpoint keeps the waypoint wait order while looking for a partner. */
+					if (v->type == VehicleType::Train && v->cur_speed == 0 &&
+							Train::From(v)->flags.Test(VehicleRailFlag::CoupleCheckReversePending) &&
+							Train::From(v)->couple_target == VehicleID::Invalid()) {
+						append(STR_VEHICLE_STATUS_WAITING_FOR_COUPLE);
+					} else {
+						append(STR_VEHICLE_STATUS_TRAIN_WAITING_TIMETABLE);
+					}
 					break;
 				}
 
