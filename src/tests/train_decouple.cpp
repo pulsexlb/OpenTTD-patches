@@ -10599,6 +10599,70 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried station - select the depart
 	CHECK((behind ? -distance : distance) > 0);
 }
 
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried station - a reversing consist fits the same platform as on the surface", "[buried-stop-fit]")
+{
+	const bool backwards = GENERATE(false, true);
+	CAPTURE(backwards);
+	const TileIndex platform = PlaceBuried(moving, 24, 0, station->index);
+	station->train_station.Add(platform);
+	station->buried_level = level;
+	station->buried_levels.insert(level);
+	const auto label = _buried_tracks.at({level, platform}).label;
+	const auto td = backwards ? TRACKDIR_X_NE : TRACKDIR_X_SW;
+	const TileIndex before = TileXY(backwards ? 25 : 23, 10);
+	const TileIndex after = TileXY(backwards ? 23 : 25, 10);
+	for (TileIndex tile : {before, after}) {
+		_buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()});
+	}
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	const std::vector<UndergroundRouteStep> route{
+		{before, td, level, level}, {platform, td, level, level}, {after, td, level, level}};
+	REQUIRE(_underground_reservations.Restore(moving->index, route, 0));
+
+	/* Two short end pieces and two intermediate parts exactly fill one tile. */
+	Train *part = moving;
+	for (const auto &[offset, length] : {std::pair{0, 2}, {4, 6}, {10, 6}, {14, 2}}) {
+		if (offset != 0) {
+			Train *next = MakeTrain();
+			part->SetNext(next);
+			part = next;
+			part->SetPrimary(moving);
+		}
+		part->owner = moving->owner;
+		part->tile = moving->tile;
+		part->direction = Direction::SW;
+		part->track = TRACK_BIT_X;
+		part->x_pos = 24 * TILE_SIZE + (backwards ? 17 : 12) - offset;
+		part->y_pos = moving->y_pos;
+		part->z_pos = moving->z_pos;
+		part->gcache.cached_veh_length = length;
+		part->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+		part->vehstatus.Set(VehState::Hidden);
+		part->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	}
+	moving->gcache.cached_total_length = TILE_SIZE;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->tcache.cached_deceleration = 100;
+	moving->tcache.cached_uncapped_decel = 100;
+	moving->tcache.cached_max_curve_speed = 120;
+	moving->current_order.MakeGoToStation(station->index);
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->primary_order = moving->orders->index;
+	moving->cur_speed = 6;
+	moving->acceleration = 8;
+	Train *front = moving->GetMovingFront();
+	int ahead, length;
+	const int expected = GetTrainStopLocation(station->index, station->xy, front, false, &ahead, &length, td);
+	REQUIRE(length == TILE_SIZE);
+	for (int tick = 0; tick < 128 && moving->last_station_visited != station->index; ++tick) REQUIRE(moving->Tick());
+	REQUIRE(moving->last_station_visited == station->index);
+	const int x = front->x_pos - 24 * TILE_SIZE;
+	CHECK((backwards ? length - 1 - x : x) == expected);
+	CHECK(TrainFitStation(moving));
+}
+
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train held at its last reserved pixel is stuck like one at a red signal", "[underground-movement]")
 {
 	PlaceBuried(moving, 24, TILE_SIZE - 1);
@@ -12308,6 +12372,31 @@ protected:
 		return car;
 	}
 };
+
+TEST_CASE_METHOD(BridgeDeckTrainFixture, "Bridge station - stop at the vehicle centre without a second prediction margin", "[deck-stop-fit]")
+{
+	const bool backwards = GENERATE(false, true);
+	CAPTURE(backwards);
+	Train *car = MakeBridgeCar(TileX(deck));
+	car->direction = backwards ? Direction::SW : Direction::NE;
+	car->vehicle_flags.Set(VehicleFlag::DrivingBackwards, backwards);
+	car->gcache.cached_total_length = car->gcache.cached_veh_length = 2;
+	car->gcache.cached_weight = 100;
+	car->gcache.cached_power = 1000;
+	car->gcache.cached_max_track_speed = 120;
+	car->vcache.cached_max_speed = 120;
+	car->tcache.cached_max_curve_speed = 120;
+	car->current_order.MakeGoToStation(station);
+	car->current_order.SetStopLocation(OrderStopLocation::FarEnd);
+	car->orders = OrderList::Create(Order(car->current_order), car);
+	car->primary_order = car->orders->index;
+	car->cur_speed = 6;
+	car->acceleration = 8;
+	for (int tick = 0; tick < 128 && car->last_station_visited != station; ++tick) REQUIRE(car->Tick());
+	REQUIRE(car->last_station_visited == station);
+	CHECK(car->x_pos == int(TileX(deck) * TILE_SIZE) + (backwards ? 1 : 0));
+	CHECK(TrainFitStation(car));
+}
 
 TEST_CASE_METHOD(BridgeDeckTrainFixture, "Train fit - a consist wholly on a bridge platform fits and reports the deck station")
 {

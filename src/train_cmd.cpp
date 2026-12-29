@@ -1025,7 +1025,8 @@ void AdvanceOrderIndex(const Vehicle *v, VehicleOrderID &index)
 	if (index >= v->GetNumOrders()) index = 0;
 }
 
-int PredictStationStoppingLocation(const Train *v, const Order *order, int station_length, DestinationID dest)
+/** Platform position selected by the order before adjusting for the leading part. */
+static int GetOrderedPlatformStop(const Train *v, const Order *order, int station_length, DestinationID dest)
 {
 	/* Lookahead may already be evaluating a later order. */
 	OrderStopLocation osl = GetTrainOrderStopLocation(*order, dest);
@@ -1107,6 +1108,13 @@ int PredictStationStoppingLocation(const Train *v, const Order *order, int stati
 			break;
 	}
 
+	return stop + adjust;
+}
+
+int PredictStationStoppingLocation(const Train *v, const Order *order, int station_length, DestinationID dest)
+{
+	int stop = GetOrderedPlatformStop(v, order, station_length, dest);
+
 	/* Preserve the existing advisory target for ordinary, unit-first stock.
 	 * Part-first/rear-first or extended-length fronts need the upstream centre
 	 * correction to avoid overshooting the actual platform stop. Applying it
@@ -1119,8 +1127,8 @@ int PredictStationStoppingLocation(const Train *v, const Order *order, int stati
 		stop -= (moving_front->gcache.cached_veh_length + rounding) / 2;
 	}
 
-	if (v->IsDrivingBackwards()) adjust--;
-	return stop + adjust;
+	/* Only the advisory target needs the extra pixel when reversing. */
+	return stop - (v->IsDrivingBackwards() ? 1 : 0);
 }
 
 TrainDecelerationStats::TrainDecelerationStats(const Train *t, int z_pos)
@@ -2393,18 +2401,23 @@ bool Train::NeedsCabFlip() const
  * Calculates the maximum speed information of the vehicle under its current conditions.
  * @return Maximum speed information of the vehicle.
  */
+/** Physical stop on a buried or bridge platform, measured from its start. */
+static int GetPlatformStopOffset(const Train *front, const BaseStation *st, int platform_length, const Order *order)
+{
+	/* Match GetTrainStopLocation: apply the centre correction once. Including
+	 * the lookahead margin would leave the tail of an exact-fit train outside. */
+	const int stop = GetOrderedPlatformStop(front->Primary(), order, platform_length, st->index);
+	return stop - (front->gcache.cached_veh_length + (front->IsDrivingBackwards() ? 2 : 1)) / 2;
+}
+
 /** Distance from a position on the platform axis to the ordered stopping point. */
 static int PlatformStopDistanceAt(const Train *front, const BaseStation *st, const TileArea &a, DiagDirection dir, int position)
 {
-	const Train *train = front->Primary();
 	const bool axis_x = DiagDirToAxis(dir) == Axis::X;
 	const bool increasing = dir == DiagDirection::SW || dir == DiagDirection::SE;
 	const int begin = (axis_x ? TileX(a.tile) : TileY(a.tile)) * TILE_SIZE;
 	const int length = (axis_x ? a.w : a.h) * TILE_SIZE;
-	int stop = PredictStationStoppingLocation(train, &train->current_order, length, st->index);
-	if (!front->IsArticulatedPart() && !front->IsRearDualheaded() && front->gcache.cached_veh_length <= VEHICLE_LENGTH) {
-		stop -= (front->gcache.cached_veh_length + (front->IsDrivingBackwards() ? 2 : 1)) / 2;
-	}
+	const int stop = GetPlatformStopOffset(front, st, length, &front->Primary()->current_order);
 	const int offset = std::clamp(stop, 0, length - 1);
 	return increasing ? begin + offset - position : position - (begin + length - 1 - offset);
 }
@@ -2418,18 +2431,6 @@ static int GetBuriedPieceProgress(const Train *front, Trackdir td)
 		return (dir == DiagDirection::SE || dir == DiagDirection::SW) ? offset : int(TILE_SIZE) - 1 - offset;
 	}
 	return GetTrainStraightTrackOffset(TrackdirToDirection(td), front->x_pos, front->y_pos);
-}
-
-/** Offset of the ordered stopping point from the platform start, in pixels. */
-static int GetPlatformStopOffset(const Train *front, const BaseStation *st, int platform_length, const Order *order)
-{
-	int stop = PredictStationStoppingLocation(front->Primary(), order, platform_length, st->index);
-	/* The recorded position of a vehicle is its nose, the stop point is the
-	 * centre of the leading vehicle. */
-	if (!front->IsArticulatedPart() && !front->IsRearDualheaded() && front->gcache.cached_veh_length <= VEHICLE_LENGTH) {
-		stop -= (front->gcache.cached_veh_length + (front->IsDrivingBackwards() ? 2 : 1)) / 2;
-	}
-	return stop;
 }
 
 /** Distance from the nose to the ordered stopping point, in pixels. */
