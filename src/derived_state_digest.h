@@ -29,10 +29,12 @@ struct DerivedStateDigest {
 	uint64_t orders = 0;     ///< Order-list derived counters, shared chains, destination refcounts.
 	uint64_t cargo = 0;      ///< Station/vehicle cargo caches, packet layout, waiting-ticket index.
 	uint64_t vehicles = 0;   ///< Vehicle positions, states and cargo summaries.
+	uint64_t vehicle_runtime = 0; ///< Vehicle timers, flags, random state, order indices and loading queues.
+	uint64_t vehicle_caches = 0;  ///< Vehicle NewGRF/ground/train/aircraft caches (after normalization/join correction).
 	uint64_t passengers = 0; ///< Persisted passenger route/miss caches.
 	uint64_t tile_order = 0; ///< Deterministic digests of vehicle-per-tile-hash iteration order.
 
-	static constexpr size_t FIELD_COUNT = 8;
+	static constexpr size_t FIELD_COUNT = 10;
 
 	std::array<uint64_t, FIELD_COUNT> ToArray() const;
 	static DerivedStateDigest FromArray(const std::array<uint64_t, FIELD_COUNT> &values);

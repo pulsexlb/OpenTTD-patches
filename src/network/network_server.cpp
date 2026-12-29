@@ -1664,27 +1664,45 @@ NetworkRecvStatus ServerNetworkGameSocketHandler::ReceiveClientDesyncSyncData(Pa
 				event = (NetworkSyncRecordEvents)p.Recv_uint32();
 			}
 			uint32_t seed_1 = p.Recv_uint32();
+			uint32_t detail = p.Recv_uint32();
+			uint32_t rng_draws = p.Recv_uint32();
 			uint64_t state_checksum = p.Recv_uint64();
+			uint64_t money_hash = p.Recv_uint64();
 			if (j == local_item_count) {
-				this->desync_frame_info = fmt::format("Desync subframe count mismatch: extra client record: {:08X}, {}", frame, GetSyncRecordEventName(event));
+				this->desync_frame_info = fmt::format("Desync subframe count mismatch: extra client record: {:08X}, {} detail {}", frame, GetSyncRecordEventName(event), detail);
 				return NetworkRecvStatus::Okay;
 			}
 
 			const NetworkSyncRecord &record = _network_sync_records[record_offset + j];
 			if (j != 0 && record.frame != event) {
-				this->desync_frame_info = fmt::format("Desync subframe event mismatch: {:08X}, client: {} != server: {}",
-						frame, GetSyncRecordEventName(event), GetSyncRecordEventName((NetworkSyncRecordEvents)record.frame));
+				this->desync_frame_info = fmt::format("Desync subframe event mismatch: {:08X}, client: {} detail {} != server: {} detail {}",
+						frame, GetSyncRecordEventName(event), detail, GetSyncRecordEventName((NetworkSyncRecordEvents)record.frame), record.detail);
 				return NetworkRecvStatus::Okay;
 			}
-			if (seed_1 != record.seed_1 || state_checksum != record.state_checksum) {
-				this->desync_frame_info = fmt::format("Desync subframe mismatch: {:08X}, {}{}{}",
-						frame, GetSyncRecordEventName(event), (seed_1 != record.seed_1) ? ", seed" : "", (state_checksum != record.state_checksum) ? ", state checksum" : "");
+			if (record.detail != detail) {
+				this->desync_frame_info = fmt::format("Desync subframe detail mismatch: {:08X}, {}: client detail {} != server detail {}",
+						frame, GetSyncRecordEventName(event), detail, record.detail);
+				return NetworkRecvStatus::Okay;
+			}
+			const bool seed_diff = seed_1 != record.seed_1;
+			const bool rng_diff = rng_draws != record.rng_draws;
+			const bool state_diff = state_checksum != record.state_checksum;
+			const bool money_diff = money_hash != record.money_hash;
+			if (seed_diff || rng_diff || state_diff || money_diff) {
+				std::string extra;
+				extra.reserve(160);
+				if (seed_diff) extra += ", seed";
+				if (rng_diff) extra += fmt::format(", rng_draws {}!={}", rng_draws, record.rng_draws);
+				if (state_diff) extra += ", state checksum";
+				if (money_diff) extra += ", money state";
+				if (detail != 0) extra += fmt::format(", detail {}", detail);
+				this->desync_frame_info = fmt::format("Desync subframe mismatch: {:08X}, {}{}", frame, GetSyncRecordEventName(event), extra);
 				return NetworkRecvStatus::Okay;
 			}
 		}
 		if (local_item_count > item_count) {
 			const NetworkSyncRecord &record = _network_sync_records[record_offset + item_count];
-			this->desync_frame_info = fmt::format("Desync subframe count mismatch: extra server record: {:08X}, {}", frame, GetSyncRecordEventName((NetworkSyncRecordEvents)record.frame));
+			this->desync_frame_info = fmt::format("Desync subframe count mismatch: extra server record: {:08X}, {} detail {}", frame, GetSyncRecordEventName((NetworkSyncRecordEvents)record.frame), record.detail);
 			return NetworkRecvStatus::Okay;
 		}
 	}

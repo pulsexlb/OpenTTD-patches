@@ -1839,6 +1839,9 @@ void CallVehicleTicks()
 		for (VehicleID::BaseType i = (VehicleID::BaseType)(_scaled_tick_counter & 0x1FF); i < Vehicle::GetPoolSize(); i += 0x200) {
 			v = Vehicle::Get(static_cast<VehicleID>(i));
 			if (v == nullptr) continue;
+			const bool record_rng = _record_sync_records;
+			const uint64_t rng_before = record_rng ? GetGameRandomDrawCount() : 0;
+			const uint32_t vehicle_id = v->index.base();
 
 			/* This is called once per day for each vehicle, but not in the first tick of the day */
 			switch (v->type) {
@@ -1856,6 +1859,9 @@ void CallVehicleTicks()
 					break;
 				default:
 					break;
+			}
+			if (record_rng && GetGameRandomDrawCount() != rng_before) {
+				RecordSyncEvent(NSRE_VEH_PERIODIC_RNG, vehicle_id);
 			}
 		}
 	}
@@ -1910,6 +1916,9 @@ void CallVehicleTicks()
 		auto hint = _tick_train_prefetch.cbegin();
 		for (Train *front : _tick_train_front_cache) {
 			v = front;
+			const bool record_rng = _record_sync_records;
+			const uint64_t rng_before = record_rng ? GetGameRandomDrawCount() : 0;
+			const uint32_t front_id = front->index.base();
 			if (!record_parts && _tick_caches_valid) {
 				while (const Train *part = *hint++) {
 					/* The next link, tick counter, engine bit and cargo ageing fields are adjacent. */
@@ -1926,6 +1935,9 @@ void CallVehicleTicks()
 				}
 			}
 			if (record_parts) _tick_train_prefetch.push_back(nullptr);
+			if (record_rng && GetGameRandomDrawCount() != rng_before) {
+				RecordSyncEvent(NSRE_VEH_TRAIN_RNG, front_id);
+			}
 		}
 	}
 	RecordSyncEvent(NSRE_VEH_TRAIN);
@@ -1933,12 +1945,19 @@ void CallVehicleTicks()
 		PerformanceMeasurer framerate(PerformanceElement::GameLoopRoadVehicles);
 		for (RoadVehicle *front : _tick_road_veh_front_cache) {
 			v = front;
-			if (!front->RoadVehicle::Tick()) continue;
-			for (RoadVehicle *u = front; u != nullptr; u = u->Next()) {
-				u->tick_counter++;
-				VehicleTickCargoAging(u);
+			const bool record_rng = _record_sync_records;
+			const uint64_t rng_before = record_rng ? GetGameRandomDrawCount() : 0;
+			const uint32_t front_id = front->index.base();
+			if (front->RoadVehicle::Tick()) {
+				for (RoadVehicle *u = front; u != nullptr; u = u->Next()) {
+					u->tick_counter++;
+					VehicleTickCargoAging(u);
+				}
+				if (!front->vehstatus.Test(VehState::Stopped)) VehicleTickMotion(front, front);
 			}
-			if (!front->vehstatus.Test(VehState::Stopped)) VehicleTickMotion(front, front);
+			if (record_rng && GetGameRandomDrawCount() != rng_before) {
+				RecordSyncEvent(NSRE_VEH_ROAD_RNG, front_id);
+			}
 		}
 	}
 	if (!_tick_road_veh_front_cache.empty()) RecordSyncEvent(NSRE_VEH_ROAD);
@@ -1946,11 +1965,18 @@ void CallVehicleTicks()
 		PerformanceMeasurer framerate(PerformanceElement::GameLoopAircraft);
 		for (Aircraft *front : _tick_aircraft_front_cache) {
 			v = front;
-			if (!front->Aircraft::Tick()) continue;
-			for (Aircraft *u = front; u != nullptr; u = u->Next()) {
-				VehicleTickCargoAging(u);
+			const bool record_rng = _record_sync_records;
+			const uint64_t rng_before = record_rng ? GetGameRandomDrawCount() : 0;
+			const uint32_t front_id = front->index.base();
+			if (front->Aircraft::Tick()) {
+				for (Aircraft *u = front; u != nullptr; u = u->Next()) {
+					VehicleTickCargoAging(u);
+				}
+				if (!front->vehstatus.Test(VehState::Stopped)) VehicleTickMotion(front, front);
 			}
-			if (!front->vehstatus.Test(VehState::Stopped)) VehicleTickMotion(front, front);
+			if (record_rng && GetGameRandomDrawCount() != rng_before) {
+				RecordSyncEvent(NSRE_VEH_AIR_RNG, front_id);
+			}
 		}
 	}
 	if (!_tick_aircraft_front_cache.empty()) RecordSyncEvent(NSRE_VEH_AIR);
@@ -1958,11 +1984,18 @@ void CallVehicleTicks()
 		PerformanceMeasurer framerate(PerformanceElement::GameLoopShips);
 		for (Ship *s : _tick_ship_front_cache) {
 			v = s;
-			if (!s->Ship::Tick()) continue;
-			for (Ship *u = s; u != nullptr; u = u->Next()) {
-				VehicleTickCargoAging(u);
+			const bool record_rng = _record_sync_records;
+			const uint64_t rng_before = record_rng ? GetGameRandomDrawCount() : 0;
+			const uint32_t front_id = s->index.base();
+			if (s->Ship::Tick()) {
+				for (Ship *u = s; u != nullptr; u = u->Next()) {
+					VehicleTickCargoAging(u);
+				}
+				if (!s->vehstatus.Test(VehState::Stopped)) VehicleTickMotion(s, s);
 			}
-			if (!s->vehstatus.Test(VehState::Stopped)) VehicleTickMotion(s, s);
+			if (record_rng && GetGameRandomDrawCount() != rng_before) {
+				RecordSyncEvent(NSRE_VEH_SHIP_RNG, front_id);
+			}
 		}
 	}
 	if (!_tick_ship_front_cache.empty()) RecordSyncEvent(NSRE_VEH_SHIP);

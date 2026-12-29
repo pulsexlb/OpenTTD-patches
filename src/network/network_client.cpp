@@ -376,14 +376,14 @@ void ClientNetworkGameSocketHandler::ClientError(NetworkRecvStatus res)
 	_frame_counter++;
 
 	const size_t total_sync_records = _network_sync_records.size();
-	_network_sync_records.push_back({ _frame_counter, _random.state[0], _state_checksum.state });
+	RecordSyncFrameStart(_frame_counter);
 	_record_sync_records = true;
 
 	NetworkExecuteLocalCommandQueue();
 
 	StateGameLoop();
 
-	_network_sync_records.push_back({ NSRE_FRAME_DONE, _random.state[0], _state_checksum.state });
+	RecordSyncEventData(NSRE_FRAME_DONE);
 	_network_sync_record_counts.push_back((uint)(_network_sync_records.size() - total_sync_records));
 	_record_sync_records = false;
 
@@ -752,7 +752,10 @@ NetworkRecvStatus ClientNetworkGameSocketHandler::SendDesyncSyncData()
 				const NetworkSyncRecord &record = _network_sync_records[offset + j];
 				p->Send_uint32(record.frame);
 				p->Send_uint32(record.seed_1);
+				p->Send_uint32(record.detail);
+				p->Send_uint32(record.rng_draws);
 				p->Send_uint64(record.state_checksum);
+				p->Send_uint64(record.money_hash);
 			}
 		}
 		offset += count;

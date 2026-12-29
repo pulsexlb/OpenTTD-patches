@@ -20,6 +20,7 @@
 #include "news_func.h"
 #include "network/network.h"
 #include "network/network_func.h"
+#include "network/network_sync.h"
 #include "ai/ai.hpp"
 #include "aircraft.h"
 #include "train.h"
@@ -49,6 +50,7 @@
 #include "waypoint_base.h"
 #include "economy_base.h"
 #include "core/pool_func.hpp"
+#include "core/random_func.hpp"
 #include "core/backup_type.hpp"
 #include "core/container_func.hpp"
 #include "infrastructure_func.h"
@@ -435,6 +437,7 @@ void ChangeOwnershipOfCompanyItems(Owner old_owner, Owner new_owner)
 	 * Not too drastically though, because it could overflow */
 	if (new_owner == INVALID_OWNER) {
 		Company::Get(old_owner)->money = UINT64_MAX >> 2; // jackpot ;p
+		RecordMoneyMutation(old_owner, static_cast<Money>(UINT64_MAX >> 2), MMC_COMPANY_DELETE);
 	}
 
 	for (Subsidy *s : Subsidy::Iterate()) {
@@ -2738,8 +2741,14 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 	for (Vehicle *v : loading_snapshot) {
 		if (std::find(st->loading_vehicles.begin(), st->loading_vehicles.end(), v) != st->loading_vehicles.end()) {
 			if (!v->vehstatus.Any({VehState::Stopped, VehState::Crashed}) && !v->current_order.IsType(OT_LOADING_ADVANCE)) {
+				const bool record_rng = _record_sync_records;
+				const uint64_t rng_before = record_rng ? GetGameRandomDrawCount() : 0;
+				const uint32_t vehicle_id = v->index.base();
 				LoadUnloadVehicle(v, &boarding);
 				PassengerSeatInventory::InvalidateVehicle(v->index);
+				if (record_rng && GetGameRandomDrawCount() != rng_before) {
+					RecordSyncEvent(NSRE_VEH_LOAD_UNLOAD_RNG, vehicle_id);
+				}
 			}
 			if (v == last_loading) break;
 		}
@@ -2747,7 +2756,13 @@ void LoadUnloadStation(Station *st, bool passenger_sale)
 
 	/* Call the production machinery of industries */
 	for (Industry *iid : _cargo_delivery_destinations) {
+		const bool record_rng = _record_sync_records;
+		const uint64_t rng_before = record_rng ? GetGameRandomDrawCount() : 0;
+		const uint32_t industry_id = iid->index.base();
 		TriggerIndustryProduction(iid);
+		if (record_rng && GetGameRandomDrawCount() != rng_before) {
+			RecordSyncEvent(NSRE_VEH_INDUSTRY_RNG, industry_id);
+		}
 	}
 	_cargo_delivery_destinations.clear();
 }

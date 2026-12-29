@@ -18,6 +18,8 @@
 struct Randomizer {
 	/** The state of the randomizer */
 	uint32_t state[2];
+	/** Number of Next() calls since the last SetSeed(). Diagnostic only. */
+	uint64_t draw_count = 0;
 
 	uint32_t Next();
 	uint32_t Next(uint32_t limit);
@@ -25,6 +27,12 @@ struct Randomizer {
 };
 extern Randomizer _random; ///< Random used in the game state calculations
 extern Randomizer _interactive_random; ///< Random used everywhere else, where it does not (directly) influence the game state
+
+/** Number of draws from the game-state RNG since its seed was set. */
+inline uint64_t GetGameRandomDrawCount()
+{
+	return _random.draw_count;
+}
 
 /** Stores the state of all random number generators */
 struct SavedRandomSeeds {

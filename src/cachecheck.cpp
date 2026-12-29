@@ -47,6 +47,7 @@ extern void AfterLoadCompanyStats();
 extern void RebuildTownCaches(bool cargo_update_required);
 extern void WriteVehicleInfo(format_target &buffer, const Vehicle *u, const Vehicle *v, uint length);
 extern uint64_t ComputeVehicleTileHashOrderDigest();
+extern void FillNewGRFVehicleCache(const Vehicle *v);
 
 /** Check each part against the controller, which need not be the physical chain head. */
 VehicleRailFlags GetMissingTrainConsistFlags(const Train *part)
@@ -859,7 +860,7 @@ void AddGoodsEntry(DigestAccumulator &digest, const GoodsEntry &ge)
 
 std::array<uint64_t, DerivedStateDigest::FIELD_COUNT> DerivedStateDigest::ToArray() const
 {
-	return { this->triggers, this->stations, this->roadstops, this->orders, this->cargo, this->vehicles, this->passengers, this->tile_order };
+	return { this->triggers, this->stations, this->roadstops, this->orders, this->cargo, this->vehicles, this->passengers, this->tile_order, this->vehicle_runtime, this->vehicle_caches };
 }
 
 DerivedStateDigest DerivedStateDigest::FromArray(const std::array<uint64_t, FIELD_COUNT> &values)
@@ -873,6 +874,8 @@ DerivedStateDigest DerivedStateDigest::FromArray(const std::array<uint64_t, FIEL
 	digest.vehicles = values[5];
 	digest.passengers = values[6];
 	digest.tile_order = values[7];
+	digest.vehicle_runtime = values[8];
+	digest.vehicle_caches = values[9];
 	return digest;
 }
 
@@ -892,6 +895,8 @@ std::string DerivedStateDigest::DifferenceSummary(const DerivedStateDigest &othe
 	add("vehicles", this->vehicles != other.vehicles);
 	add("passengers", this->passengers != other.passengers);
 	add("tile order", this->tile_order != other.tile_order);
+	add("vehicle runtime", this->vehicle_runtime != other.vehicle_runtime);
+	add("vehicle caches", this->vehicle_caches != other.vehicle_caches);
 	return result.empty() ? "none" : result;
 }
 
@@ -903,6 +908,8 @@ DerivedStateDigest ComputeDerivedStateDigest()
 	DigestAccumulator orders(0xa4093822299f31d0ULL);
 	DigestAccumulator cargo(0x082efa98ec4e6c89ULL);
 	DigestAccumulator vehicles(0x452821e638d01377ULL);
+	DigestAccumulator vehicle_runtime(0x3c6ef372fe94f82bULL);
+	DigestAccumulator vehicle_caches(0xa54ff53a5f1d36f1ULL);
 	DigestAccumulator passengers(0xbe5466cf34e90c6cULL);
 
 	for (BaseStation *bst : BaseStation::Iterate()) {
@@ -1007,6 +1014,12 @@ DerivedStateDigest ComputeDerivedStateDigest()
 		}
 		passengers.Add(st->next_passenger_sale);
 		passengers.Add(st->passenger_sale_requested);
+
+		vehicle_runtime.Add(st->index.base());
+		vehicle_runtime.Add(st->loading_vehicles.size());
+		for (const Vehicle *lv : st->loading_vehicles) {
+			vehicle_runtime.Add(lv != nullptr ? lv->index.base() : UINT32_MAX);
+		}
 	}
 
 	for (RoadStop *rs : RoadStop::Iterate()) {
@@ -1056,7 +1069,7 @@ DerivedStateDigest ComputeDerivedStateDigest()
 		orders.Add(count);
 	}
 
-	for (const Vehicle *v : Vehicle::Iterate()) {
+	for (Vehicle *v : Vehicle::Iterate()) {
 		vehicles.Add(v->index.base());
 		vehicles.Add(static_cast<uint64_t>(to_underlying(v->type)));
 		vehicles.Add(v->tile);
@@ -1080,6 +1093,97 @@ DerivedStateDigest ComputeDerivedStateDigest()
 		cargo.Add(v->cargo.RemainingCount());
 		cargo.AddSigned(static_cast<int64_t>(v->cargo.GetFeederShare()));
 		AddCargoPacketList(cargo, *v->cargo.Packets());
+
+		/* Runtime state that is saved but did not participate in the old
+		 * digest. These are common sources of load/unload, running-cost and
+		 * speed differences between a long-running server and a fresh client. */
+		vehicle_runtime.Add(v->index.base());
+		vehicle_runtime.Add(v->load_unload_ticks);
+		vehicle_runtime.Add(v->current_order_time);
+		vehicle_runtime.AddSigned(v->lateness_counter);
+		vehicle_runtime.Add(v->travel_ticks);
+		vehicle_runtime.Add(v->current_loading_time);
+		vehicle_runtime.Add(v->last_loading_tick.base());
+		vehicle_runtime.Add(v->last_loading_station.base());
+		vehicle_runtime.Add(v->last_station_visited.base());
+		vehicle_runtime.Add(v->day_counter);
+		vehicle_runtime.Add(v->tick_counter);
+		vehicle_runtime.Add(v->wait_counter);
+		vehicle_runtime.Add(v->progress);
+		vehicle_runtime.Add(v->running_ticks);
+		vehicle_runtime.Add(v->acceleration);
+		vehicle_runtime.Add(v->vehicle_flags.base());
+		vehicle_runtime.Add(v->random_bits);
+		vehicle_runtime.Add(v->waiting_random_triggers.base());
+		vehicle_runtime.Add(v->cur_real_order_index);
+		vehicle_runtime.Add(v->cur_implicit_order_index);
+		vehicle_runtime.Add(v->cur_timetable_order_index);
+		vehicle_runtime.Add(static_cast<uint64_t>(to_underlying(v->current_order.GetType())));
+		vehicle_runtime.Add(v->current_order.GetDestination().base());
+		vehicle_runtime.Add(v->breakdown_ctr);
+		vehicle_runtime.Add(v->breakdown_delay);
+		vehicle_runtime.Add(v->breakdowns_since_last_service);
+		vehicle_runtime.Add(v->breakdown_chance);
+		vehicle_runtime.Add(v->breakdown_chance_factor);
+		vehicle_runtime.Add(v->breakdown_type);
+		vehicle_runtime.Add(v->breakdown_severity);
+		if (v->type == VehicleType::Train) {
+			const Train *t = Train::From(v);
+			/* Do not digest t->flags wholesale: ConsistSpeedReduction is allowed to be
+			 * conservatively set on a running server while the joining client recomputes
+			 * the exact value in AfterLoadVehiclesPhase2. */
+			vehicle_runtime.Add(static_cast<uint64_t>(to_underlying(t->force_proceed)));
+			vehicle_runtime.Add(t->wait_counter);
+		}
+
+		if (v->type == VehicleType::Train || v->type == VehicleType::Road ||
+				v->type == VehicleType::Aircraft || v->type == VehicleType::Ship) {
+			/* Normalize grf_cache so valid-bits differ only if the callback
+			 * results differ, not because one peer has evaluated them lazily. */
+			FillNewGRFVehicleCache(v);
+			vehicle_caches.Add(v->index.base());
+			vehicle_caches.Add(v->grf_cache.cache_valid);
+			vehicle_caches.Add(v->grf_cache.position_consist_length);
+			vehicle_caches.Add(v->grf_cache.position_same_id_length);
+			vehicle_caches.Add(v->grf_cache.consist_cargo_information);
+			vehicle_caches.Add(v->grf_cache.company_information);
+			vehicle_caches.Add(v->grf_cache.position_in_vehicle);
+			vehicle_caches.Add(v->grf_cache.sprite_position_delta);
+			vehicle_caches.Add(v->vcache.cached_max_speed);
+			vehicle_caches.Add(v->vcache.cached_cargo_age_period);
+			vehicle_caches.Add(v->vcache.cached_vis_effect);
+			if (v->IsGroundVehicle()) {
+				const GroundVehicleCache *gc = v->GetGroundVehicleCache();
+				vehicle_caches.Add(gc->cached_weight);
+				vehicle_caches.Add(gc->cached_slope_resistance);
+				vehicle_caches.Add(gc->cached_max_te);
+				vehicle_caches.Add(gc->cached_axle_resistance);
+				vehicle_caches.Add(gc->cached_max_track_speed);
+				vehicle_caches.Add(gc->cached_power);
+				vehicle_caches.Add(gc->cached_air_drag);
+				vehicle_caches.Add(gc->cached_total_length);
+				vehicle_caches.Add(gc->first_engine.base());
+				vehicle_caches.Add(gc->cached_veh_length);
+			}
+			if (v->type == VehicleType::Train) {
+				const Train *t = Train::From(v);
+				vehicle_caches.Add(static_cast<uint64_t>(t->tcache.cached_tflags));
+				vehicle_caches.Add(t->tcache.cached_num_engines);
+				vehicle_caches.Add(t->tcache.cached_centre_mass);
+				vehicle_caches.Add(t->tcache.cached_braking_length);
+				vehicle_caches.Add(t->tcache.cached_veh_weight);
+				vehicle_caches.Add(t->tcache.cached_uncapped_decel);
+				vehicle_caches.Add(t->tcache.cached_deceleration);
+				vehicle_caches.Add(t->tcache.user_def_data);
+				vehicle_caches.AddSigned(t->tcache.cached_curve_speed_mod);
+				vehicle_caches.Add(t->tcache.cached_max_curve_speed);
+			}
+			if (v->type == VehicleType::Aircraft) {
+				const Aircraft *a = Aircraft::From(v);
+				vehicle_caches.Add(a->acache.cached_max_range);
+				vehicle_caches.Add(a->acache.cached_max_range_sqr);
+			}
+		}
 	}
 
 	cargo.Add(CargoPacket::GetNumItems());
@@ -1093,6 +1197,8 @@ DerivedStateDigest ComputeDerivedStateDigest()
 	digest.orders = orders.Finish();
 	digest.cargo = cargo.Finish();
 	digest.vehicles = vehicles.Finish();
+	digest.vehicle_runtime = vehicle_runtime.Finish();
+	digest.vehicle_caches = vehicle_caches.Finish();
 	digest.passengers = passengers.Finish();
 	digest.tile_order = ComputeVehicleTileHashOrderDigest();
 	return digest;
