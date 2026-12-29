@@ -11331,23 +11331,32 @@ static const Order *GetClaimCoupleOrder(const Train *moving)
 	return nullptr;
 }
 
+/** A claim belongs to the two original primaries, even after joining their chains. */
+static void ReleaseCoupleClaim(Train *carrier, VehicleID claimant)
+{
+	if (carrier->couple_claimant != claimant) return;
+	carrier->couple_claimant = VehicleID::Invalid();
+	carrier->couple_claim_cost = 0;
+}
+
+static void LeaveCoupleCheckpoint(Train *train)
+{
+	LeaveCoupleSlotQueue(train->index);
+	train->couple_target = VehicleID::Invalid();
+	GetExtraplanarReservations().CancelCoupleContact(train->index);
+	/* Cancel only the reversal belonging to this checkpoint. */
+	if (train->flags.Test(VehicleRailFlag::CoupleCheckReversePending)) train->reverse_distance = 0;
+	train->flags.Reset({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased, VehicleRailFlag::CoupleDirectionChecked});
+}
+
 /** Leave an early couple checkpoint when a depot trip overrides the schedule. */
 void CancelTrainCoupleCheckpoint(Train *train)
 {
 	train = train->Primary();
-	LeaveCoupleSlotQueue(train->index);
 	if (Train *target = Train::GetIfValid(train->couple_target); target != nullptr) {
-		Train *carrier = target->Primary();
-		if (carrier->couple_claimant == train->index) {
-			carrier->couple_claimant = VehicleID::Invalid();
-			carrier->couple_claim_cost = 0;
-		}
+		ReleaseCoupleClaim(target->Primary(), train->index);
 	}
-	train->couple_target = VehicleID::Invalid();
-	GetExtraplanarReservations().CancelCoupleContact(train->index);
-	/* Cancel only the reversal belonging to the overridden checkpoint. */
-	if (train->flags.Test(VehicleRailFlag::CoupleCheckReversePending)) train->reverse_distance = 0;
-	train->flags.Reset({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased, VehicleRailFlag::CoupleDirectionChecked});
+	LeaveCoupleCheckpoint(train);
 }
 
 /**
@@ -12396,6 +12405,7 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 	v = v->Primary();
 	u = u->Primary();
 	if (!IsTrainCouplingAllowed(v->owner, u->owner)) return;
+	Train *const approaching = v;
 	const bool buried = IsTrainOnBuriedRail(v->GetMovingFront()) || IsTrainOnBuriedRail(u->GetMovingFront());
 	const StationID contact_station = buried ? GetTrainCouplingStation(u) : v->current_order.GetDestination().ToStationID();
 	Train *buried_joint = nullptr;
@@ -12529,6 +12539,14 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		return;
 	}
 
+	/* The contact end may be any part of u. Clear the old pair only after
+	 * the merge commits, before u loses its primary identity. Do not cancel
+	 * a different target selected while processing successor orders. */
+	ReleaseCoupleClaim(u, approaching->index);
+	if (Train *target = Train::GetIfValid(approaching->couple_target); target != nullptr && target->First() == u->First()) {
+		LeaveCoupleCheckpoint(approaching);
+	}
+
 	/* Chain merge succeeded. Release only the acquired waiting membership;
 	 * a slot already held independently by the approaching train survives. */
 	if (auto *slot = TraceRestrictSlot::GetIfValid(auto_return_slot)) {
@@ -12660,7 +12678,13 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		HoldWaitingTrainBody(consist);
 		return;
 	}
-	if (CheckReverseTrain(consist)) {
+	/* The surface check deliberately skips buried track. Compare the two
+	 * actual ends only once the merged consist fits one underground platform,
+	 * before committing a forward route in the old approach direction. */
+	const bool reverse_on_platform = buried &&
+			_settings_game.difficulty.train_flip_reverse_allowed != TrainFlipReversingAllowed::EndOfLineOnly &&
+			TrainFitBuriedStation(consist->First()) && ShouldReverseForBuriedStation(consist);
+	if (reverse_on_platform || CheckReverseTrain(consist)) {
 		consist->flags.Set(VehicleRailFlag::Reversing);
 	} else {
 		/* No turnaround pending: re-check the signals and rebuild the merged

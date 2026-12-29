@@ -8893,6 +8893,9 @@ protected:
 
 	~CoupleBlockingPartnerFixture()
 	{
+		/* Platform edits queue signal updates. Flush them on this map before
+		 * another test can reuse the same tile for a different structure. */
+		UpdateSignalsInBuffer();
 		_vehicle_pool.CleanPool();
 		ResetVehicleHash();
 		_orderlist_pool.CleanPool();
@@ -10542,6 +10545,60 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train couples at the actual
 	CHECK(waiting->x_pos - moving->x_pos == VEHICLE_LENGTH);
 }
 
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried station - select the departure end after coupling before reserving", "[buried-couple-exit]")
+{
+	const bool behind = GENERATE(false, true);
+	CAPTURE(behind);
+	AutoRestoreBackup allowed(_settings_game.difficulty.train_flip_reverse_allowed, TrainFlipReversingAllowed::All);
+
+	const TileIndex first = PlaceBuried(moving, 24, TILE_SIZE - 1, station->index);
+	const TileIndex second = PlaceBuried(waiting, 25, VEHICLE_LENGTH - 1, station->index);
+	const auto label = _buried_tracks.at({level, first}).label;
+	station->train_station.Add(first);
+	station->train_station.Add(second);
+	station->buried_level = level;
+	station->buried_levels.insert(level);
+	const TileIndex goal = TileXY(behind ? 16 : 33, 10);
+	auto *destination = Station::Create(goal);
+	destination->owner = _current_company;
+	destination->facilities.Set(StationFacility::Train);
+	destination->train_station = TileArea(goal, 1, 1);
+	destination->buried_level = level;
+	destination->buried_levels.insert(level);
+	for (uint x = 14; x <= 35; ++x) {
+		const auto tile = TileXY(x, 10);
+		if (tile == first || tile == second) continue;
+		auto &rail = _buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()}).first->second;
+		if (x == 21 || x == 28) rail.signals = TrackdirToTrackdirBits(x == 21 ? TRACKDIR_X_NE : TRACKDIR_X_SW);
+		if (tile == goal) rail.facility = destination->index.base();
+	}
+
+	Order next;
+	next.MakeGoToStation(destination->index);
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->orders->InsertOrderAt(Order(next), 1);
+	moving->primary_order = moving->orders->index;
+	moving->couple_target = waiting->index;
+	waiting->couple_claimant = moving->index;
+	waiting->couple_claim_cost = 37;
+	for (int i = 0; i < 32 && waiting->Primary() != moving; ++i) REQUIRE(moving->Tick());
+	REQUIRE(waiting->Primary() == moving);
+	CHECK(moving->couple_target == VehicleID::Invalid());
+	CHECK(waiting->couple_claimant == VehicleID::Invalid());
+	CHECK(waiting->couple_claim_cost == 0);
+	CHECK_FALSE(_underground_reservations.Claims().contains(waiting->index));
+	REQUIRE(moving->current_order.IsType(OT_GOTO_STATION));
+	CHECK(moving->current_order.GetDestination() == destination->index);
+	CHECK(TrainFitStation(moving->First()));
+	/* Compare physical positions. The join can change the primary and may
+	 * finish its reversal before the end of the tick. */
+	const auto start = moving->x_pos + waiting->x_pos;
+	for (int i = 0; i < 64 && moving->x_pos + waiting->x_pos == start; ++i) REQUIRE(moving->Tick());
+	const auto distance = moving->x_pos + waiting->x_pos - start;
+	CAPTURE(distance, moving->x_pos, waiting->x_pos, moving->cur_speed);
+	CHECK((behind ? -distance : distance) > 0);
+}
+
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train held at its last reserved pixel is stuck like one at a red signal", "[underground-movement]")
 {
 	PlaceBuried(moving, 24, TILE_SIZE - 1);
@@ -10730,16 +10787,23 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train waiting on a couple p
 	moving->primary_order = moving->orders->index;
 	moving->couple_target = waiting->index;
 	waiting->couple_claimant = moving->index;
+	waiting->couple_claim_cost = 37;
 	REQUIRE(GetCoupleClaimant(waiting) == moving);
 	/* A moving partner is never coupled into. */
 	waiting->cur_speed = 10;
 	for (int i = 0; i < 4; ++i) REQUIRE(moving->Tick());
 	CHECK(waiting->Primary() != moving);
+	CHECK(moving->couple_target == waiting->index);
+	CHECK(waiting->couple_claimant == moving->index);
+	CHECK(waiting->couple_claim_cost == 37);
 	CHECK(moving->flags.Test(VehicleRailFlag::Stuck));
 
 	waiting->cur_speed = 0;
 	for (int i = 0; i < 32 && waiting->Primary() != moving; ++i) REQUIRE(moving->Tick());
-	CHECK(waiting->Primary() == moving);
+	REQUIRE(waiting->Primary() == moving);
+	CHECK(moving->couple_target == VehicleID::Invalid());
+	CHECK(waiting->couple_claimant == VehicleID::Invalid());
+	CHECK(waiting->couple_claim_cost == 0);
 }
 
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train finishes a waypoint runout on its last reserved pixel", "[underground-movement]")
@@ -11152,6 +11216,138 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Native workshop identities are layer sp
 	CHECK(Depot::GetByTile(tile) == surface);
 	CHECK(HasDepotReservation(tile));
 	CHECK(ValidateBuriedRailDepots());
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Buried signal - use an empty branch up to its signal when the common outlet is occupied", "[buried-branch-retry]")
+{
+	enum class Layout { NoSignal, TwoRoads, ThreeRoads, BlockedSignal, OccupiedMiddleSignal, OpposingMain };
+	const auto layout = GENERATE(Layout::NoSignal, Layout::TwoRoads, Layout::ThreeRoads, Layout::BlockedSignal, Layout::OccupiedMiddleSignal, Layout::OpposingMain);
+	enum class Target { Surface, Underground, Via, Workshop };
+	const auto target = GENERATE(Target::Surface, Target::Underground, Target::Via, Target::Workshop);
+	CAPTURE(layout, target);
+	/* A legal route must not depend on how an occupied tile is priced. */
+	AutoRestoreBackup cost(_settings_game.pf.yapf.rail_pbs_cross_penalty, 0u);
+	const bool exit_signal = layout != Layout::NoSignal;
+	const bool three_roads = layout == Layout::ThreeRoads || layout == Layout::OccupiedMiddleSignal || layout == Layout::OpposingMain;
+	const bool available = exit_signal && layout != Layout::BlockedSignal;
+	REQUIRE(_buried_tracks.empty());
+	REQUIRE(_unfinished_portals.empty());
+	REQUIRE(Depot::GetNumItems() == 0);
+	auto cleanup = scope_guard([] {
+		_buried_tracks.clear();
+		_unfinished_portals.clear();
+		_depot_pool.CleanPool();
+	});
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	const auto label = FlattenNewGRFLabel(RAILTYPE_LABEL_RAIL);
+	auto add = [&](uint x, uint y, TrackBits bits, bool signal = false) {
+		const auto tile = TileXY(x, y);
+		auto &rail = _buried_tracks.emplace(std::pair{0, tile}, BuriedTrack{tile, 0, label, static_cast<uint8_t>(bits), _current_company.base()}).first->second;
+		if (signal) rail.signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+	};
+	/* The plan uses the direct road. A detour can safely hold the train
+	 * short of the merge only with a free facing signal. A second turnout
+	 * checks that the entire block is tested, not just the first obstruction. */
+	auto step = [](uint x, uint y = 20) { return UndergroundRouteStep{TileXY(x, y), TRACKDIR_X_SW, 0, 0}; };
+	std::vector<UndergroundRouteStep> plan;
+	for (uint x = 17; x < 37; ++x) {
+		add(x, 20, x == 20 ? TRACK_BIT_X | TRACK_BIT_RIGHT : x == 30 ? TRACK_BIT_X | TRACK_BIT_LOWER : TRACK_BIT_X, x == 18 || x == 28);
+		plan.push_back(step(x));
+	}
+	add(20, 21, TRACK_BIT_LEFT);
+	for (uint x = 21; x < 30; ++x) {
+		TrackBits tracks = TRACK_BIT_X;
+		if (three_roads && x == 22) tracks |= TRACK_BIT_RIGHT;
+		if (three_roads && x == 29) tracks |= TRACK_BIT_LOWER;
+		add(x, 21, tracks, exit_signal && x == 28);
+	}
+	if (three_roads) {
+		add(22, 22, TRACK_BIT_LEFT);
+		for (uint x = 23; x < 29; ++x) add(x, 22, TRACK_BIT_X, x == 28);
+		add(29, 22, TRACK_BIT_UPPER);
+	}
+	add(30, 21, TRACK_BIT_UPPER);
+	Place(slow, 17, 20);
+	slow->cur_speed = 0;
+	slow->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	if (target == Target::Surface) {
+		const auto mouth = TileXY(37, 20);
+		SetTileHeight(mouth, 1);
+		SetTileHeight(TileXY(37, 21), 1);
+		SetTileOwner(mouth, _current_company);
+		_unfinished_portals.emplace(mouth, label);
+		plan.push_back(step(37));
+		REQUIRE(IsBuriedPortalExit(plan.back()));
+		for (uint x = 38; x < 42; ++x) MakeRailNormal(TileXY(x, 20), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		auto *goal = Station::Create(TileXY(42, 20));
+		goal->owner = _current_company;
+		goal->facilities = {StationFacility::Train};
+		goal->train_station = TileArea(goal->xy, 1, 1);
+		goal->rect.BeforeAddTile(goal->xy, StationRect::ADD_FORCE);
+		MakeRailStation(goal->xy, _current_company, goal->index, Axis::X, 0, RAILTYPE_RAIL);
+		slow->current_order.MakeGoToStation(goal->index);
+		slow->dest_tile = goal->xy;
+	} else {
+		const auto tile = TileXY(36, 20);
+		auto &rail = _buried_tracks.at({0, tile});
+		slow->dest_tile = tile;
+		if (target == Target::Workshop) {
+			auto *depot = Depot::Create(tile);
+			depot->buried_level = 0;
+			rail.depot = depot->index.base();
+			rail.depot_facing = DiagDirection::NE;
+			slow->current_order.MakeGoToDepot(depot->index, {OrderDepotTypeFlag::PartOfOrders});
+		} else {
+			BaseStation *goal;
+			if (target == Target::Via) {
+				goal = Waypoint::Create(tile);
+				slow->current_order.MakeGoToWaypoint(goal->index);
+			} else {
+				goal = Station::Create(tile);
+				slow->current_order.MakeGoToStation(goal->index);
+			}
+			goal->owner = _current_company;
+			goal->buried_level = 0;
+			goal->buried_levels.insert(0);
+			goal->facilities.Set(StationFacility::Train);
+			goal->train_station = TileArea(tile, 1, 1);
+			rail.facility = goal->index.base();
+		}
+	}
+	REQUIRE(_underground_reservations.Restore(slow->index, plan, 0, 1));
+	auto blocking = step(25);
+	if (layout == Layout::OpposingMain) blocking.direction = ReverseTrackdir(blocking.direction);
+	REQUIRE(_underground_reservations.Restore(medium->index, {blocking}, 0));
+	REQUIRE(_underground_reservations.Restore(fast->index, {step(33)}, 0));
+	const auto middle = step(layout == Layout::ThreeRoads || layout == Layout::OpposingMain ? 25 : 28, 21);
+	Train *other = nullptr;
+	if (three_roads || layout == Layout::BlockedSignal) {
+		other = MakeActor(6, 10, 100);
+		REQUIRE(_underground_reservations.Restore(other->index, {middle}, 0));
+	}
+	REQUIRE_FALSE(_underground_reservations.ExtendAtSignal(slow->index));
+	CHECK(ReplanBlockedUndergroundSignal(slow) == available);
+	const auto &claims = _underground_reservations.Claims();
+	const auto &current = claims.at(slow->index);
+	REQUIRE(current.end > current.first);
+	CHECK(current.route[current.first].tile == plan.front().tile);
+	if (available) {
+		CHECK(current.route[current.end - 1].tile == TileXY(27, three_roads ? 22 : 21));
+		CHECK_FALSE(_underground_reservations.ExtendAtSignal(slow->index));
+	} else {
+		CHECK(current.end == 1);
+		REQUIRE(current.route.size() == plan.size());
+		for (size_t i = 0; i < plan.size(); ++i) CHECK(current.route[i].tile == plan[i].tile);
+	}
+	if (other != nullptr) {
+		CHECK_FALSE(_underground_reservations.IsFreeFor(slow->index, middle));
+		CHECK(_underground_reservations.IsFreeFor(other->index, middle));
+	}
+	CHECK(_underground_reservations.HasOpposingReservation(slow->index, step(25)) == (layout == Layout::OpposingMain));
+	CHECK_FALSE(_underground_reservations.IsFreeFor(slow->index, step(25)));
+	CHECK_FALSE(_underground_reservations.IsFreeFor(slow->index, step(33)));
+	CHECK(_underground_reservations.IsFreeFor(medium->index, step(25)));
+	CHECK(_underground_reservations.IsFreeFor(fast->index, step(33)));
 }
 
 TEST_CASE_METHOD(AutomaticYieldFixture, "YAPF separates a surface depot from two underground depots at the same XY", "[buried-depot-route]")
