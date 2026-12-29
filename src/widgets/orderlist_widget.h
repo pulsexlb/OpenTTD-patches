@@ -24,6 +24,8 @@ enum OrderListWidgets : WidgetID {
 	WID_OL_RENAME,          ///< Rename the selected order list.
 	WID_OL_PUBLIC,          ///< Make the selected order list public/private.
 	WID_OL_DELETE,          ///< Delete the selected order list.
+	WID_OL_COLLAPSE_ALL,    ///< Collapse schedule groups.
+	WID_OL_EXPAND_ALL,      ///< Expand schedule groups.
 };
 
 #endif /* WIDGETS_ORDERLIST_WIDGET_H */

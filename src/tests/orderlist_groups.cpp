@@ -894,6 +894,203 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule groups - public schedules keep 
 	CHECK(GetVisibleScheduleTree(other).empty());
 }
 
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule picker - identical company sections respect public folders, collapse and filters", "[schedule-picker]")
+{
+	OrderList *shared_root = Create("B");
+	OrderList *sub = Create("Local", shared_root->index);
+	OrderList *visible = Create("Visible", sub->index, false);
+	visible->SetPublic(true);
+	OrderList *hidden = Create("Not shared", shared_root->index, false);
+	const CompanyID viewer = Company::Create()->index;
+	_current_company = viewer;
+	OrderList *root = Create("Z");
+	OrderList *own = Create("Personal", root->index, false);
+	OrderList *flat = Create("No folder", OrderListID::Invalid(), false);
+
+	using Mode = SchedulePickerMode;
+	auto local = GetSchedulePickerRows(viewer, Mode::Own);
+	auto others = GetSchedulePickerRows(viewer, Mode::OtherCompanies);
+	REQUIRE(local.size() == 4);
+	REQUIRE(others.size() == 4);
+	CHECK(local[0].IsHeading());
+	CHECK(local[1].id == root->index);
+	CHECK(local[2].id == own->index);
+	CHECK(local[2].depth == 1);
+	CHECK(local[3].id == flat->index);
+	CHECK(local[3].depth == 0);
+	CHECK(std::ranges::all_of(local, [&](const auto &row) { return row.company == viewer; }));
+	CHECK(std::ranges::all_of(others, [&](const auto &row) { return row.company == owner; }));
+	CHECK(others[0].IsHeading());
+	CHECK(others[1].id == shared_root->index);
+	CHECK(others[2].id == sub->index);
+	CHECK(others[3].id == visible->index);
+	CHECK(others[3].depth == 2);
+	CHECK(std::ranges::none_of(others, [&](const auto &row) { return row.id == hidden->index; }));
+
+	const auto collapsed = GetVisibleScheduleGroups(viewer);
+	auto folded = GetSchedulePickerRows(viewer, Mode::Own, nullptr, &collapsed);
+	REQUIRE(folded.size() == 3);
+	CHECK(folded[1].id == root->index);
+	CHECK(folded[2].id == flat->index);
+	auto folded_others = GetSchedulePickerRows(viewer, Mode::OtherCompanies, nullptr, &collapsed);
+	REQUIRE(folded_others.size() == 2);
+	CHECK(folded_others[0].IsHeading());
+	CHECK(folded_others[1].id == shared_root->index);
+	std::set<OrderListID> matches{shared_root->index, sub->index, visible->index};
+	CHECK(GetSchedulePickerRows(viewer, Mode::Own, &matches).empty());
+	auto filtered = GetSchedulePickerRows(viewer, Mode::OtherCompanies, &matches);
+	REQUIRE(filtered.size() == 4);
+	CHECK(filtered.front().IsHeading());
+	CHECK(filtered.front().company == owner);
+	CHECK(filtered.back().id == visible->index);
+
+	_current_company = Company::Create()->index;
+	OrderList *third = Create("Other public", OrderListID::Invalid(), false);
+	third->SetPublic(true);
+	others = GetSchedulePickerRows(viewer, Mode::OtherCompanies);
+	REQUIRE(others.size() == 6);
+	CHECK(others[4].IsHeading());
+	CHECK(others[4].company == _current_company);
+	CHECK(others[5].id == third->index);
+	visible->SetPublic(false);
+	CHECK(GetSchedulePickerRows(viewer, Mode::OtherCompanies, &matches).empty());
+	third->SetPublic(false);
+	CHECK(GetSchedulePickerRows(viewer, Mode::OtherCompanies).empty());
+	CHECK(GetSchedulePickerRows(viewer, Mode::Own).size() == local.size());
+}
+
+TEST_CASE("Schedule picker - keep the modifiers used to open the part menu until the schedule is chosen", "[schedule-picker]")
+{
+	using Mode = SchedulePickerMode;
+	CHECK(GetSchedulePickerMode(false, false) == Mode::Own);
+	CHECK(GetSchedulePickerMode(true, false) == Mode::OtherCompanies);
+	CHECK(GetSchedulePickerMode(false, true) == Mode::Recent);
+	CHECK(GetSchedulePickerMode(true, true) == Mode::OtherCompanies);
+	CHECK(GetSchedulePickerMode(false, false, Mode::OtherCompanies) == Mode::OtherCompanies);
+	CHECK(GetSchedulePickerMode(false, false, Mode::Recent) == Mode::Recent);
+	CHECK(GetSchedulePickerMode(false, true, Mode::OtherCompanies) == Mode::Recent);
+	CHECK(GetSchedulePickerMode(true, false, Mode::Recent) == Mode::OtherCompanies);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule picker - local slots and recent schedules have independent histories", "[schedule-picker]")
+{
+	using Mode = SchedulePickerMode;
+	AutoRestoreBackup local(_local_company, owner);
+	TraceRestrictClearRecentSlotsAndCounters();
+	OrderList *folder = Create("Folder");
+	const OrderListID invalid = OrderListID::Invalid();
+	const CompanyID other = Company::Create()->index;
+	_current_company = other;
+	OrderList *shared = Create("Shared", invalid, false);
+	shared->SetPublic(true);
+	_current_company = owner;
+	RecordRecentSchedule(invalid);
+	RecordRecentSchedule(shared->index);
+	RecordRecentSchedule(folder->index);
+	REQUIRE(GetSchedulePickerRows(owner, Mode::Recent).empty());
+
+	std::vector<OrderListID> ids;
+	for (int i = 0; i < 10; ++i) {
+		OrderList *ol = Create("Plan " + std::to_string(i), folder->index, false);
+		ids.push_back(ol->index);
+		RecordRecentSchedule(ol->index);
+	}
+	RecordRecentSchedule(ids[5]);
+	RecordRecentSchedule(ids[5]);
+	RecordRecentSchedule(shared->index);
+	auto recent = GetSchedulePickerRows(owner, Mode::Recent);
+	REQUIRE(recent.size() == 9);
+	CHECK(recent[0].IsHeading());
+	CHECK(recent[0].company == owner);
+	const std::array<size_t, 8> order = {5, 9, 8, 7, 6, 4, 3, 2};
+	for (size_t i = 0; i < order.size(); ++i) {
+		CHECK(recent[i + 1].id == ids[order[i]]);
+		CHECK(recent[i + 1].depth == 0);
+	}
+	CHECK(GetSchedulePickerRows(other, Mode::Recent).empty());
+	const std::set<OrderListID> matches{folder->index, ids[0], ids[5], ids[9], shared->index};
+	auto filtered = GetSchedulePickerRows(owner, Mode::Recent, &matches);
+	REQUIRE(filtered.size() == 3);
+	CHECK(filtered[1].id == ids[5]);
+	CHECK(filtered[2].id == ids[9]);
+
+	REQUIRE(CmdDeleteOrderList(DoCommandFlag::Execute, ids[5]).Succeeded());
+	CHECK(GetRecentSchedules().size() == 7);
+	auto replacement = Create("Replacement", invalid, false);
+	REQUIRE(replacement->index == ids[5]);
+	CHECK(std::ranges::none_of(GetRecentSchedules(), [&](auto id) { return id == replacement->index; }));
+	TraceRestrictClearRecentSlotsAndCounters();
+	CHECK(GetSchedulePickerRows(owner, Mode::Recent).empty());
+	CHECK_FALSE(GetSchedulePickerRows(owner, Mode::Own).empty());
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule picker - browsing cannot change a live slot, execute order or either half of a split", "[schedule-picker]")
+{
+	using Mode = SchedulePickerMode;
+	AutoRestoreBackup local(_local_company, owner);
+	auto cleanup = scope_guard([] {
+		TraceRestrictClearRecentSlotsAndCounters();
+		_tracerestrictslot_pool.CleanPool();
+	});
+	const OrderListID none = OrderListID::Invalid();
+	OrderList *home = Create("Own", none, false);
+	OrderList *editor = Create("Editor", none, false);
+	Order station, split, execute;
+	station.MakeGoToStation(StationID{123});
+	station.SetDecouple(ODF_DECOUPLE);
+	split.MakeDecouple();
+	execute.MakeExecuteSchedule();
+	editor->GetOrderVector() = {station, split, execute};
+	editor->RecalculateDerivedCounters();
+	Train *train = AttachTrain(home);
+	TraceRestrictSlot *slot = TraceRestrictSlot::Create(owner, VehicleType::Train);
+	REQUIRE(slot->Occupy(train));
+	TraceRestrictRecordRecentSlot(slot->index);
+
+	_current_company = Company::Create()->index;
+	OrderList *other = Create("Shared", none, false);
+	OrderList *hidden = Create("Private", none, false);
+	other->SetPublic(true);
+	_current_company = owner;
+	auto set = [&](VehicleOrderID pos, ModifyOrderFlags flag, OrderListID id) {
+		return CmdModifyOrder(DoCommandFlag::Execute, OrderTargetType::OrderList, editor->index.base(), pos, flag, id.base(), INVALID_CARGO, {});
+	};
+	REQUIRE(set(2, MOF_EXECUTE_SCHEDULE, home->index).Succeeded());
+	REQUIRE(set(1, MOF_DECOUPLE_FIRST_SCHEDULE, home->index).Succeeded());
+	REQUIRE(set(1, MOF_DECOUPLE_SECOND_LOAD_SCHEDULE, other->index).Succeeded());
+	RecordRecentSchedule(home->index);
+	RecordRecentSchedule(other->index);
+	CHECK_FALSE(set(1, MOF_DECOUPLE_FIRST_LOAD_SCHEDULE, hidden->index).Succeeded());
+	CHECK_FALSE(set(2, MOF_EXECUTE_SCHEDULE, hidden->index).Succeeded());
+
+	for (Mode mode : {Mode::Own, Mode::OtherCompanies, Mode::Recent}) {
+		CHECK_FALSE(GetSchedulePickerRows(owner, mode).empty());
+		CHECK(editor->GetOrderAt(2)->GetDestination().ToOrderListID() == home->index);
+		CHECK(editor->GetOrderAt(1)->GetDecoupleFirstOrdersType() == ODOF_EXECUTE_SCHEDULE);
+		CHECK(editor->GetOrderAt(1)->GetDecoupleFirstScheduleID() == home->index);
+		CHECK(editor->GetOrderAt(1)->GetDecoupleSecondOrdersType() == ODOF_LOAD_AND_SCHEDULE);
+		CHECK(editor->GetOrderAt(1)->GetDecoupleSecondScheduleID() == other->index);
+		CHECK(slot->IsOccupant(train->index));
+		CHECK(slot->occupants.size() == 1);
+	}
+	REQUIRE(set(1, MOF_DECOUPLE_FIRST_LOAD_SCHEDULE, other->index).Succeeded());
+	REQUIRE(set(1, MOF_DECOUPLE_SECOND_SCHEDULE, home->index).Succeeded());
+	REQUIRE(set(2, MOF_EXECUTE_SCHEDULE, other->index).Succeeded());
+	CHECK(editor->GetOrderAt(1)->GetDecoupleFirstOrdersType() == ODOF_LOAD_AND_SCHEDULE);
+	CHECK(editor->GetOrderAt(1)->GetDecoupleFirstScheduleID() == other->index);
+	CHECK(editor->GetOrderAt(1)->GetDecoupleSecondOrdersType() == ODOF_EXECUTE_SCHEDULE);
+	CHECK(editor->GetOrderAt(1)->GetDecoupleSecondScheduleID() == home->index);
+	CHECK(editor->GetOrderAt(2)->GetDestination().ToOrderListID() == other->index);
+	REQUIRE(set(2, MOF_EXECUTE_SCHEDULE, none).Succeeded());
+	CHECK(editor->GetOrderAt(2)->GetDestination().ToOrderListID() == none);
+	TraceRestrictClearRecentSlotsAndCounters();
+	CHECK(slot->IsOccupant(train->index));
+	slot->Vacate(train);
+	CHECK(slot->occupants.empty());
+	REQUIRE(slot->Occupy(train));
+	slot->Vacate(train);
+}
+
 TEST_CASE_METHOD(ScheduleGroupFixture, "Couple - speed filter commands validate and update shared current orders")
 {
 	OrderList *schedule = Create("Speed filtered coupling", OrderListID::Invalid(), false);

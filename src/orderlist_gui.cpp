@@ -59,20 +59,18 @@ static constexpr NWidgetPart _nested_orderlist_widgets[] = {
 	NWidget(WWT_PANEL, Colours::Grey, WID_OL_ALL), SetFill(1, 0), SetResize(1, 0), SetToolTip(STR_ORDER_LIST_ALL_SCHEDULES_TOOLTIP), EndContainer(),
 
 	NWidget(NWID_HORIZONTAL),
-		NWidget(WWT_PANEL, Colours::Grey),
-			NWidget(NWID_HORIZONTAL),
-				NWidget(WWT_INSET, Colours::Grey, WID_OL_LIST), SetFill(1, 1), SetPadding(2, 1, 2, 2), SetResize(1, 1), SetScrollbar(WID_OL_SCROLLBAR), SetToolTip(STR_ORDER_LIST_LIST_TOOLTIP),
-				EndContainer(),
-			EndContainer(),
-		EndContainer(),
+		NWidget(WWT_MATRIX, Colours::Grey, WID_OL_LIST), SetMatrixDataTip(1, 0, STR_ORDER_LIST_LIST_TOOLTIP),
+				SetFill(1, 0), SetResize(1, 1), SetScrollbar(WID_OL_SCROLLBAR),
 		NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_OL_SCROLLBAR),
 	EndContainer(),
 
 	NWidget(WWT_PANEL, Colours::Grey),
 		NWidget(NWID_HORIZONTAL),
-			NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize),
+			NWidget(NWID_HORIZONTAL),
 				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_NEW), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_ORDER_LIST_NEW, STR_ORDER_LIST_NEW_TOOLTIP),
 				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_NEW_GROUP), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_ORDER_LIST_NEW_GROUP, STR_ORDER_LIST_NEW_GROUP_TOOLTIP),
+				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_COLLAPSE_ALL), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_GROUP_COLLAPSE_ALL, STR_GROUP_COLLAPSE_ALL),
+				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_EXPAND_ALL), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_GROUP_EXPAND_ALL, STR_GROUP_EXPAND_ALL),
 				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_RENAME), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_BUTTON_RENAME, STR_NULL),
 				NWidget(WWT_TEXTBTN, Colours::Grey, WID_OL_PUBLIC), SetResize(1, 0), SetFill(1, 0), SetToolTip(STR_ORDER_LIST_PUBLIC_TOOLTIP),
 				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_DELETE), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_ORDER_LIST_DELETE, STR_ORDER_LIST_DELETE_TOOLTIP),
@@ -126,6 +124,7 @@ private:
 		int button_left;
 		int text_left;
 		int text_right;
+		int fold_width;
 	};
 
 	RowLayout GetRowLayout(const Rect &r) const
@@ -135,7 +134,8 @@ private:
 		const int button_left = rtl ? inner.left : inner.right - SETTING_BUTTON_WIDTH + 1;
 		return {button_left,
 			rtl ? button_left + SETTING_BUTTON_WIDTH + 4 : inner.left,
-			rtl ? inner.right : button_left - 4};
+			rtl ? inner.right : button_left - 4,
+			static_cast<int>(maxdim(GetSpriteSize(SPR_CIRCLE_FOLDED), GetSpriteSize(SPR_CIRCLE_UNFOLDED)).width)};
 	}
 
 	void BuildSortOrderList()
@@ -174,7 +174,7 @@ private:
 			children[parent].push_back(ol);
 			if (!this->string_filter.IsEmpty()) {
 				this->string_filter.ResetState();
-				this->string_filter.AddLine(ol->GetName());
+				this->string_filter.AddLine(GetOrderListDisplayName(ol));
 				if (this->string_filter.GetState()) {
 					matches.insert(ol->index);
 					while (parent != OrderListID::Invalid() && matches.insert(parent).second) parent = OrderList::Get(parent)->GetScheduleGroup();
@@ -199,6 +199,9 @@ private:
 		}
 
 		this->vscroll->SetCount((int) this->list.size());
+		const bool filtering = !this->string_filter.IsEmpty();
+		this->SetWidgetDisabledState(WID_OL_COLLAPSE_ALL, filtering || std::ranges::none_of(this->depths, [](uint depth) { return depth > 0; }));
+		this->SetWidgetDisabledState(WID_OL_EXPAND_ALL, filtering || std::ranges::none_of(this->list, [&](OrderListID id) { return this->collapsed.contains(id); }));
 	}
 
 	bool CanDropOn(OrderListID target) const
@@ -264,6 +267,18 @@ public:
 				this->query_parent = this->SelectedParent();
 				ShowQueryString(std::string{}, STR_ORDER_LIST_NEW_GROUP, MAX_LENGTH_ORDERLIST_NAME_CHARS, this, CS_ALPHANUMERAL, QueryStringFlag::LengthIsInChars);
 				break;
+			case WID_OL_COLLAPSE_ALL:
+			case WID_OL_EXPAND_ALL:
+				this->collapsed.clear();
+				if (widget == WID_OL_COLLAPSE_ALL) {
+					for (const OrderList *ol : this->orders) {
+						if (ol->IsScheduleGroup()) this->collapsed.insert(ol->index);
+					}
+				}
+				this->RebuildList();
+				this->SetDirty();
+				break;
+
 			case WID_OL_ALL:
 				/* Selection only; the bar itself is a drop target for ungrouping. */
 				this->selected = INT_MAX;
@@ -293,7 +308,7 @@ public:
 				break;
 
 			case WID_OL_LIST: {
-				int new_selected = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_OL_LIST, WidgetDimensions::scaled.framerect.top);
+				int new_selected = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_OL_LIST, 0);
 				bool opened_editor = false;
 				if (new_selected >= 0 && new_selected < (int)this->list.size()) {
 					const OrderList *ol = OrderList::Get(this->list[new_selected]);
@@ -301,9 +316,9 @@ public:
 					const bool rtl = _current_text_dir == TD_RTL;
 					const int text_left = row.text_left;
 					const int text_right = row.text_right;
-					const int indent = std::min<uint>(this->depths[new_selected] * ScaleGUITrad(12), (text_right - text_left) / 2);
-					const int fold_left = rtl ? text_right - indent - GetSpriteSize(SPR_CIRCLE_FOLDED).width : text_left + indent;
-					if (ol->IsScheduleGroup() && (click_count > 1 || (pt.x >= fold_left && pt.x < fold_left + ScaleGUITrad(14)))) {
+					const int indent = std::min<uint>(this->depths[new_selected] * WidgetDimensions::scaled.hsep_indent, (text_right - text_left) / 2);
+					const int fold_left = rtl ? text_right - indent - row.fold_width + 1 : text_left + indent;
+					if (ol->IsScheduleGroup() && this->string_filter.IsEmpty() && (click_count > 1 || (pt.x >= fold_left && pt.x < fold_left + row.fold_width))) {
 						this->selected = new_selected;
 						if (!this->collapsed.erase(ol->index)) this->collapsed.insert(ol->index);
 						this->RebuildList();
@@ -347,7 +362,7 @@ public:
 		OrderListID target = OrderListID::Invalid();
 		bool root = widget == WID_OL_ALL && this->CanDropOn(OrderListID::Invalid());
 		if (widget == WID_OL_LIST) {
-			int row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_OL_LIST, WidgetDimensions::scaled.framerect.top);
+			int row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_OL_LIST, 0);
 			if (row >= 0 && row < (int)this->list.size() && this->CanDropOn(this->list[row])) target = this->list[row];
 		}
 		if (target != this->drag_target || root != this->drag_root) {
@@ -362,7 +377,7 @@ public:
 	{
 		if (this->orders.NeedRebuild()) this->BuildSortOrderList();
 		if (widget == WID_OL_LIST) {
-			int row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_OL_LIST, WidgetDimensions::scaled.framerect.top);
+			int row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_OL_LIST, 0);
 			if (row >= 0 && row < (int)this->list.size() && this->CanDropOn(this->list[row])) {
 				Command<Commands::MoveOrderListToGroup>::Post(this->drag_source, this->list[row]);
 			}
@@ -453,9 +468,9 @@ public:
 
 			case WID_OL_LIST: {
 				Rect ir = r.Shrink(WidgetDimensions::scaled.framerect);
-				uint y = ir.top; // Offset from top of widget.
+				int y = r.top;
 				if (this->vscroll->GetCount() == 0) {
-					DrawString(ir.left, ir.right, y, STR_STATION_LIST_NONE);
+					DrawString(ir.left, ir.right, ir.top, STR_STATION_LIST_NONE);
 					return;
 				}
 
@@ -468,7 +483,7 @@ public:
 				for (int32_t i = this->vscroll->GetPosition(); this->vscroll->IsVisible(i) && i < this->vscroll->GetCount(); i++) {
 					OrderListID id = this->list[i];
 
-					if (i == this->selected || id == this->drag_target) GfxFillRect(r.left + 1, y, r.right, y + this->resize.step_height, id == this->drag_target ? PC_LIGHT_BLUE : PC_DARK_GREY);
+					if (i == this->selected || id == this->drag_target) GfxFillRect(r.WithY(y, y + this->resize.step_height - 1).Shrink(WidgetDimensions::scaled.bevel), id == this->drag_target ? PC_LIGHT_BLUE : PC_DARK_GREY);
 
 					if (OrderList::IsValidID(id)) {
 						const OrderList *ol = OrderList::Get(id);
@@ -480,16 +495,17 @@ public:
 							DrawSprite(SPR_RENAME, PAL_NONE, CentreBounds(br.left, br.right, this->edit_btn_spr_dim.width), CentreBounds(br.top, br.bottom, this->edit_btn_spr_dim.height));
 						}
 
-						std::string base_name = ol->GetName().empty() ? GetString(STR_ORDER_LIST_DEFAULT_NAME, ol->index.base() + 1) : ol->GetName();
+						std::string base_name = GetOrderListDisplayName(ol);
 						std::string str = ol->IsScheduleGroup() || ol->IsPublic() ? base_name : GetString(STR_PLANS_LIST_ITEM_PLAN_PRIVATE) + base_name;
-						int indent = std::min<uint>(this->depths[i] * ScaleGUITrad(12), (text_right - text_left) / 2);
+						int indent = std::min<uint>(this->depths[i] * WidgetDimensions::scaled.hsep_indent, (text_right - text_left) / 2);
 						if (ol->IsScheduleGroup()) {
 							SpriteID sprite = this->collapsed.contains(id) && this->string_filter.IsEmpty() ? SPR_CIRCLE_FOLDED : SPR_CIRCLE_UNFOLDED;
 							Dimension dim = GetSpriteSize(sprite);
-							DrawSprite(sprite, PAL_NONE, rtl ? text_right - indent - dim.width : text_left + indent, y + (this->resize.step_height - dim.height) / 2);
-							indent += std::max<uint>(ScaleGUITrad(14), dim.width + WidgetDimensions::scaled.hsep_normal);
+							DrawSprite(sprite, PAL_NONE, rtl ? text_right - indent - row.fold_width + 1 : text_left + indent, y + (this->resize.step_height - dim.height) / 2);
 						}
-						DrawString(text_left + (rtl ? 0 : indent), text_right - (rtl ? indent : 0), y + (this->resize.step_height - GetCharacterHeight(FontSize::Normal)) / 2, str, TextColour::White);
+						/* Like the slot list, reserve the fold column even for leaf entries. */
+						indent += row.fold_width + WidgetDimensions::scaled.hsep_normal;
+						DrawString(text_left + (rtl ? 0 : indent), text_right - (rtl ? indent : 0), y + (this->resize.step_height - GetCharacterHeight(FontSize::Normal)) / 2, str, i == this->selected ? TextColour::White : TextColour::Black);
 					}
 					y += this->resize.step_height;
 				}
@@ -511,7 +527,7 @@ public:
 
 	virtual void OnResize() override
 	{
-		this->vscroll->SetCapacityFromWidget(this, WID_OL_LIST, WidgetDimensions::scaled.framerect.Vertical());
+		this->vscroll->SetCapacityFromWidget(this, WID_OL_LIST);
 	}
 
 	virtual void UpdateWidgetSize(WidgetID widget, Dimension &size, const Dimension &padding, Dimension &fill, Dimension &resize) override
@@ -537,15 +553,15 @@ public:
 				/* Same height as a list row, so the bar reads as part of the sidebar. */
 				Dimension d = GetStringBoundingBox(STR_ORDER_LIST_ALL_SCHEDULES);
 				d.width += padding.width + 2 * WidgetDimensions::scaled.framerect.Horizontal();
-				d.height = std::max<int>(GetCharacterHeight(FontSize::Normal), SETTING_BUTTON_HEIGHT) + WidgetDimensions::scaled.framerect.Vertical();
+				d.height = std::max<int>(GetCharacterHeight(FontSize::Normal), SETTING_BUTTON_HEIGHT) + WidgetDimensions::scaled.matrix.Vertical();
 				size = maxdim(size, d);
 				break;
 			}
 
 			case WID_OL_LIST:
 				this->edit_btn_spr_dim = GetSpriteSize(SPR_RENAME);
-				resize.height = std::max<int>(GetCharacterHeight(FontSize::Normal), SETTING_BUTTON_HEIGHT);
-				size.height = resize.height * 5 + WidgetDimensions::scaled.framerect.Vertical();
+				resize.height = std::max<int>(GetCharacterHeight(FontSize::Normal), SETTING_BUTTON_HEIGHT) + WidgetDimensions::scaled.matrix.Vertical();
+				size.height = resize.height * 5;
 				break;
 
 			case WID_OL_NEW:
@@ -613,7 +629,7 @@ void CcCreateOrderList(const CommandCost &result, [[maybe_unused]] const std::st
 }
 
 /** Display string for a list name: falls back to a default name when unset. */
-static std::string GetOrderListDisplayName(const OrderList *ol)
+std::string GetOrderListDisplayName(const OrderList *ol)
 {
 	if (ol->GetName().empty()) return GetString(STR_ORDER_LIST_DEFAULT_NAME, ol->index.base() + 1);
 	return ol->GetName();
