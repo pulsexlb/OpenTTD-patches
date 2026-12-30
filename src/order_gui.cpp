@@ -8556,6 +8556,32 @@ struct DecoupleSchedulePickerWindow : Window {
 		}
 	}
 
+	/** Frame the visible part of each top-level group, keeping the normal row height and hit area. */
+	Rect DrawGroupRow(const Rect &r, int i, bool group, bool rtl) const
+	{
+		const auto &row = this->list[i];
+		const bool first = row.depth == 0 || i == this->vscroll->GetPosition();
+		const bool last = i + 1 == this->vscroll->GetCount() || !this->vscroll->IsVisible(i + 1) || this->list[i + 1].depth == 0;
+		const int edge = ScaleGUITrad(1);
+		const Rect frame = r.Shrink(edge, first ? edge : 0, edge, last ? edge : 0);
+		const Rect inside = frame.Shrink(edge, first ? edge : 0, edge, last ? edge : 0);
+		const PixelColour light = GetColourGradient(Colours::Grey, Shade::Lightest);
+		const PixelColour dark = GetColourGradient(Colours::Grey, Shade::Dark);
+		GfxFillRect(frame.WithWidth(edge, false), light);
+		GfxFillRect(frame.WithWidth(edge, true), dark);
+		if (first) GfxFillRect(frame.WithHeight(edge), light);
+		if (last) GfxFillRect(frame.WithHeight(edge, true), dark);
+
+		GfxFillRect(inside, group ? GREY_SCALE(7) : GREY_SCALE(9));
+		if (group) {
+			GfxFillRect(inside.WithWidth(ScaleGUITrad(3), rtl), GetColourGradient(_company_colours[row.company], Shade::Normal));
+		} else if (!last) {
+			const Rect line = inside.Shrink(ScaleGUITrad(6), 0);
+			GfxFillRect(line.WithHeight(1, true), dark);
+		}
+		return inside.Indent(ScaleGUITrad(2), rtl);
+	}
+
 	void DrawWidget(const Rect &r, WidgetID widget) const override
 	{
 		switch (widget) {
@@ -8571,31 +8597,37 @@ struct DecoupleSchedulePickerWindow : Window {
 				int y = ir.top;
 				for (int i = this->vscroll->GetPosition(); this->vscroll->IsVisible(i) && i < this->vscroll->GetCount(); ++i, y += height) {
 					const auto &row = this->list[i];
+					if (!Company::IsValidID(row.company)) continue;
 					Rect text = ir.WithY(y, y + height - 1);
-					if (i > this->vscroll->GetPosition()) {
-						DropDownListDividerItem(-1).Draw(text.WithY(y - 1, y), {}, false, -1, Colours::Grey);
-					}
 					const int text_y = CentreBounds(text.top, text.bottom, GetCharacterHeight(FontSize::Normal));
+					TextColour colour = TextColour::Black;
 					std::string name;
 					if (row.IsHeading()) {
-						if (!Company::IsValidID(row.company)) continue;
 						DrawCompanyIcon(row.company, text.WithWidth(icon.width, rtl).left, CentreBounds(text.top, text.bottom, icon.height));
 						name = GetString(STR_COMPANY_NAME_COMPANY_NUM, row.company, row.company);
 					} else {
 						const OrderList *ol = OrderList::GetIfValid(row.id);
 						if (ol == nullptr) continue;
+						const bool group = ol->IsScheduleGroup();
+						if (group || row.depth > 0) {
+							text = this->DrawGroupRow(text, i, group, rtl);
+						} else if (i > this->vscroll->GetPosition()) {
+							/* Ungrouped and recently used plans keep their flat list layout. */
+							DropDownListDividerItem(-1).Draw(text.WithY(y - 1, y), {}, false, -1, Colours::Grey);
+						}
 						/* A plan shares its parent group's text column. Only nested groups add an indent. */
-						const uint depth = !ol->IsScheduleGroup() && row.depth > 0 ? row.depth - 1 : row.depth;
+						const uint depth = !group && row.depth > 0 ? row.depth - 1 : row.depth;
 						text = text.Indent(std::min<uint>(depth * WidgetDimensions::scaled.hsep_indent, ir.Width() / 2), rtl);
-						if (ol->IsScheduleGroup()) {
+						if (group) {
+							colour = TextColour::White;
 							const Rect arrow = text.WithWidth(icon.width, rtl);
 							const bool collapsed = this->collapsed.contains(row.id) && this->string_filter.IsEmpty();
-							DrawString(arrow.left, arrow.right, text_y, GetScheduleGroupArrow(collapsed), TextColour::Black, AlignmentH::Centre);
+							DrawString(arrow.left, arrow.right, text_y, GetScheduleGroupArrow(collapsed), colour, AlignmentH::Centre);
 						}
 						name = GetOrderListDisplayName(ol);
 					}
 					text = text.Indent(icon.width + WidgetDimensions::scaled.hsep_normal, rtl);
-					DrawString(text.left, text.right, text_y, name, TextColour::Black);
+					DrawString(text.left, text.right, text_y, name, colour);
 				}
 				break;
 			}
