@@ -44,8 +44,7 @@
 #include "table/strings.h"
 
 static constexpr int SCHEDULE_BUTTON_WIDTH = 29;
-static constexpr int SCHEDULE_BUTTON_HEIGHT = 28;
-static constexpr int SCHEDULE_FOOTER_DIVIDER = SCHEDULE_BUTTON_HEIGHT / 3;
+static constexpr int SCHEDULE_BUTTON_HEIGHT = 22; // 20-pixel schedule icon and the two bevels.
 
 static constexpr NWidgetPart _nested_orderlist_widgets[] = {
 	NWidget(NWID_HORIZONTAL),
@@ -100,10 +99,10 @@ static constexpr NWidgetPart _nested_orderlist_widgets[] = {
 						SetFill(1, 0), SetResize(1, 1), SetScrollbar(WID_OL_TRAINS_SCROLL),
 				NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_OL_TRAINS_SCROLL),
 			EndContainer(),
-			/* Match the slot manager's split footer while reserving the full height of our toolbar. */
-			NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(1, SCHEDULE_FOOTER_DIVIDER), SetFill(1, 1), SetResize(1, 0), EndContainer(),
+			/* As in the slot manager, leave the resize box at its native height and fill above it. */
+			NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(1, 0), SetFill(1, 1), SetResize(1, 0), EndContainer(),
 			NWidget(NWID_HORIZONTAL),
-				NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(0, SCHEDULE_BUTTON_HEIGHT - SCHEDULE_FOOTER_DIVIDER), SetFill(1, 1), SetResize(1, 0), EndContainer(),
+				NWidget(WWT_PANEL, Colours::Grey), SetFill(1, 1), SetResize(1, 0), EndContainer(),
 				NWidget(WWT_RESIZEBOX, Colours::Grey),
 			EndContainer(),
 		EndContainer(),
@@ -830,8 +829,7 @@ public:
 			case WID_OL_TRAINS: {
 				if (widget == WID_OL_LIST) this->edit_btn_spr_dim = GetSpriteSize(SPR_RENAME);
 
-				/* Start both lists at the same whole-row height. The split footer can round
-				 * one pixel shorter than the toolbar at fractional GUI scales. */
+				/* Start both lists at the same whole-row height above the shared toolbar baseline. */
 				const uint row_height = this->ScheduleRowHeight();
 				this->train_height = GetVehicleListHeight(VehicleType::Train, row_height);
 				fill.height = resize.height = widget == WID_OL_LIST ? row_height : this->train_height;

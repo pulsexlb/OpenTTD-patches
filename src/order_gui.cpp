@@ -6098,10 +6098,6 @@ public:
 			DrawOrderString(this->vehicle, order, i, y, i == this->selected_order, false, ir.left, middle, ir.right,
 					this->IsDispatchEnabled(), this->Target());
 			y += line_height;
-			if (!this->HasVehicle() && this->vscroll->IsVisible(i + 1)) {
-				/* The schedule editor reserves the bevel below each command. */
-				DropDownListDividerItem(-1).Draw(ir.WithY(y - WidgetDimensions::scaled.bevel.Vertical(), y - 1), {}, false, -1, Colours::Grey);
-			}
 
 			i++;
 			order = this->Target()->GetNextNoWrap(order);
