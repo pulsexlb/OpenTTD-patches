@@ -8669,11 +8669,16 @@ void ShowDecoupleSchedulePicker(OrdersWindow &w, bool first, OrderDecoupleOrders
 	new DecoupleSchedulePickerWindow(&w, first, type, w.TargetOwner(), mode);
 }
 
-/** Refresh open order windows whose vehicles still name this list as their home. */
+/** Refresh the schedule manager and the order windows of vehicles sharing this home list. */
 void InvalidatePrimaryOrderSharingWindows(OrderListID home)
 {
 	if (home == OrderListID::Invalid()) return;
 	for (Window *w : Window::Iterate()) {
+		/* A nested call or return changes the active train lists even when the home list stays the same. */
+		if (w->window_class == WindowClass::OrderList) {
+			w->SetDirty();
+			continue;
+		}
 		if (w->window_class != WindowClass::VehicleOrders) continue;
 		const Vehicle *v = Vehicle::GetIfValid(VehicleID(w->window_number));
 		if (v == nullptr) continue;
