@@ -826,11 +826,18 @@ public:
 				size.width = std::max(size.width, GetDropDownListDimension(this->BuildCargoDropDownList(true)).width + padding.width);
 				break;
 
-			case WID_OL_TRAINS:
-				this->train_height = GetVehicleListHeight(VehicleType::Train, this->ScheduleRowHeight());
-				fill.height = resize.height = this->train_height;
-				size.height = resize.height * 3;
+			case WID_OL_LIST:
+			case WID_OL_TRAINS: {
+				if (widget == WID_OL_LIST) this->edit_btn_spr_dim = GetSpriteSize(SPR_RENAME);
+
+				/* Start both lists at the same whole-row height. The split footer can round
+				 * one pixel shorter than the toolbar at fractional GUI scales. */
+				const uint row_height = this->ScheduleRowHeight();
+				this->train_height = GetVehicleListHeight(VehicleType::Train, row_height);
+				fill.height = resize.height = widget == WID_OL_LIST ? row_height : this->train_height;
+				size.height = this->train_height * 3;
 				break;
+			}
 
 			case WID_OL_SORT_CRITERIA: {
 				Dimension d = GetStringListBoundingBox(OrderListWindow::sorter_names);
@@ -850,12 +857,6 @@ public:
 				size = maxdim(size, d);
 				break;
 			}
-
-			case WID_OL_LIST:
-				this->edit_btn_spr_dim = GetSpriteSize(SPR_RENAME);
-				resize.height = this->ScheduleRowHeight();
-				size.height = resize.height * 6;
-				break;
 		}
 	}
 
