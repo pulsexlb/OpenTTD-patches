@@ -3320,3 +3320,5 @@ STR_ORDER_LIST_MANAGE                                           :Manage schedule
 STR_ORDER_LIST_TRAIN_COUNT                                      :{WHITE}Trains shown ({COMMA} of {COMMA})
 STR_ORDER_LIST_RENAME_TOOLTIP                                   :{BLACK}Rename the selected schedule or group
 STR_ORDER_LIST_PUBLIC_IN_USE_TOOLTIP                            :{BLACK}Public. This schedule cannot be made private while another company's vehicles are using it
+
+STR_VEHICLE_STATUS_WAITING_TO_DEPART_FOR_COUPLING               :{LTBLUE}Waiting to depart for coupling
