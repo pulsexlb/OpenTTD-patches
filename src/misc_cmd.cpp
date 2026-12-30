@@ -79,6 +79,7 @@ CommandCost CmdIncreaseLoan(DoCommandFlags flags, LoanCommand cmd, Money amount)
 	if (flags.Test(DoCommandFlag::Execute)) {
 		c->money        += loan;
 		c->current_loan += loan;
+		RecordMoneyMutation(c->index, loan, MMC_LOAN);
 		InvalidateCompanyWindows(c);
 	}
 
@@ -123,6 +124,7 @@ CommandCost CmdDecreaseLoan(DoCommandFlags flags, LoanCommand cmd, Money amount)
 	if (flags.Test(DoCommandFlag::Execute)) {
 		c->money        -= loan;
 		c->current_loan -= loan;
+		RecordMoneyMutation(c->index, -loan, MMC_LOAN);
 		InvalidateCompanyWindows(c);
 	}
 	return CommandCost();

@@ -49,6 +49,7 @@
 #	include <charconv>
 #endif
 #include <tuple>
+#include <algorithm>
 
 #include "table/strings.h"
 
@@ -1273,9 +1274,60 @@ void NetworkBackgroundLoop()
 	NetworkBackgroundUDPLoop();
 }
 
-void RecordSyncEventData(NetworkSyncRecordEvents event)
+/** Game RNG draw count at the previous sync record of the current frame. */
+static uint64_t _sync_last_rng_draw_count = 0;
+
+void RecordSyncFrameStart(uint32_t frame)
 {
-	_network_sync_records.push_back({ event, _random.state[0], _state_checksum.state });
+	_sync_last_rng_draw_count = GetGameRandomDrawCount();
+	_network_sync_records.push_back({ frame, _random.state[0], 0, 0, _state_checksum.state, ComputeCompanyMoneyStateHash() });
+}
+
+void RecordSyncEventData(NetworkSyncRecordEvents event, uint32_t detail)
+{
+	const uint64_t current_draws = GetGameRandomDrawCount();
+	const uint64_t draws = current_draws >= _sync_last_rng_draw_count ? current_draws - _sync_last_rng_draw_count : 0;
+	_sync_last_rng_draw_count = current_draws;
+	_network_sync_records.push_back({ event, _random.state[0], detail, static_cast<uint32_t>(std::min<uint64_t>(draws, UINT32_MAX)), _state_checksum.state, ComputeCompanyMoneyStateHash() });
+}
+
+std::string DescribeRecentSyncHistory(size_t max_frames)
+{
+	if (_network_sync_record_counts.empty()) return {};
+
+	size_t total_records = 0;
+	for (uint32_t count : _network_sync_record_counts) total_records += count;
+	if (total_records != _network_sync_records.size()) return {};
+
+	size_t frames = std::min(max_frames, _network_sync_record_counts.size());
+	auto records_in_last_frames = [&]() {
+		size_t records = 0;
+		for (size_t i = _network_sync_record_counts.size() - frames; i < _network_sync_record_counts.size(); ++i) {
+			records += _network_sync_record_counts[i];
+		}
+		return records;
+	};
+	while (frames > 1 && records_in_last_frames() > 4096) --frames;
+
+	const size_t first_frame = _network_sync_record_counts.size() - frames;
+	size_t record_offset = 0;
+	for (size_t i = 0; i < first_frame; ++i) record_offset += _network_sync_record_counts[i];
+
+	std::string out;
+	out += fmt::format("Sync History (last {} of {} frame(s), {} record(s)):\n", frames, _network_sync_record_counts.size(), records_in_last_frames());
+	for (size_t i = first_frame; i < _network_sync_record_counts.size(); ++i) {
+		const uint32_t count = _network_sync_record_counts[i];
+		if (count == 0) continue;
+		out += fmt::format("  Frame {:08X}: {} record(s)\n", _network_sync_records[record_offset].frame, count);
+		for (uint32_t j = 0; j < count; ++j) {
+			const NetworkSyncRecord &record = _network_sync_records[record_offset + j];
+			const char *name = j == 0 ? "FRAME" : GetSyncRecordEventName((NetworkSyncRecordEvents)record.frame);
+			out += fmt::format("    {} | detail={} | draws={} | seed={:08X} | state={:016X} | money={:016X}\n",
+					name, record.detail, record.rng_draws, record.seed_1, record.state_checksum, record.money_hash);
+		}
+		record_offset += count;
+	}
+	return out;
 }
 
 const char *GetSyncRecordEventName(NetworkSyncRecordEvents event)
@@ -1306,7 +1358,14 @@ const char *GetSyncRecordEventName(NetworkSyncRecordEvents event)
 		"VEH_AUTOREPLACE",
 		"VEH_REPAIR",
 		"COUPLE",
-		"FRAME_DONE"
+		"FRAME_DONE",
+		"VEH_PERIODIC_RNG",
+		"VEH_LOAD_UNLOAD_RNG",
+		"VEH_INDUSTRY_RNG",
+		"VEH_TRAIN_RNG",
+		"VEH_ROAD_RNG",
+		"VEH_AIR_RNG",
+		"VEH_SHIP_RNG"
 	};
 	static_assert(lengthof(names) == NSRE_LAST);
 	if (event < NSRE_LAST) return names[event];
@@ -1546,7 +1605,7 @@ void NetworkGameLoop()
 			}
 
 			const size_t total_sync_records = _network_sync_records.size();
-			_network_sync_records.push_back({ _frame_counter, _random.state[0], _state_checksum.state });
+			RecordSyncFrameStart(_frame_counter);
 			_record_sync_records = true;
 
 			NetworkExecuteLocalCommandQueue();
@@ -1557,7 +1616,7 @@ void NetworkGameLoop()
 			_sync_seed_1 = _random.state[0];
 			_sync_state_checksum = _state_checksum.state;
 
-			_network_sync_records.push_back({ NSRE_FRAME_DONE, _random.state[0], _state_checksum.state });
+			RecordSyncEventData(NSRE_FRAME_DONE);
 			_network_sync_record_counts.push_back((uint)(_network_sync_records.size() - total_sync_records));
 			_record_sync_records = false;
 			if (_network_sync_record_counts.size() >= SYNC_SERVER_HISTORY_FRAMES) {

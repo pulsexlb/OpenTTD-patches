@@ -12,11 +12,16 @@
 
 #include "../3rdparty/cpp-ring-buffer/ring_buffer.hpp"
 
+#include <string>
+
 /* Sync debugging */
 struct NetworkSyncRecord {
-	uint32_t frame;
-	uint32_t seed_1;
-	uint64_t state_checksum;
+	uint32_t frame;          ///< Frame number for the frame-start record, or NetworkSyncRecordEvents for sub-records.
+	uint32_t seed_1;         ///< First RNG state word at the record.
+	uint32_t detail;         ///< Optional event detail (VehicleID/StationID/IndustryID), 0 if unused.
+	uint32_t rng_draws;      ///< Number of game RNG draws since the previous record in this frame.
+	uint64_t state_checksum; ///< Cumulative state checksum at the record.
+	uint64_t money_hash;     ///< Hash of all companies' money and money_fraction at the record.
 };
 extern jgr::ring_buffer<NetworkSyncRecord> _network_sync_records;
 extern jgr::ring_buffer<uint> _network_sync_record_counts;
@@ -31,7 +36,7 @@ extern uint32_t _network_sync_missed_checks;
 /** Bytes needed to encode one sync-history frame (its record count plus its records). */
 inline size_t SyncHistoryFrameBytes(uint32_t record_count)
 {
-	return sizeof(uint32_t) + static_cast<size_t>(record_count) * (2 * sizeof(uint32_t) + sizeof(uint64_t));
+	return sizeof(uint32_t) + static_cast<size_t>(record_count) * (4 * sizeof(uint32_t) + 2 * sizeof(uint64_t));
 }
 
 /**
@@ -79,16 +84,31 @@ enum NetworkSyncRecordEvents : uint32_t {
 	NSRE_VEH_REPAIR,
 	NSRE_COUPLE,
 	NSRE_FRAME_DONE,
+	/* Fine-grained RNG-only records. These are emitted after a processing step
+	 * that actually consumed game RNG, with detail set to the vehicle/station/
+	 * industry ID. They make a seed-only desync point at the object that drew
+	 * the different number of random values. */
+	NSRE_VEH_PERIODIC_RNG,
+	NSRE_VEH_LOAD_UNLOAD_RNG,
+	NSRE_VEH_INDUSTRY_RNG,
+	NSRE_VEH_TRAIN_RNG,
+	NSRE_VEH_ROAD_RNG,
+	NSRE_VEH_AIR_RNG,
+	NSRE_VEH_SHIP_RNG,
 	NSRE_LAST,
 };
 
-void RecordSyncEventData(NetworkSyncRecordEvents event);
+void RecordSyncEventData(NetworkSyncRecordEvents event, uint32_t detail = 0);
+void RecordSyncFrameStart(uint32_t frame);
 const char *GetSyncRecordEventName(NetworkSyncRecordEvents event);
 
-inline void RecordSyncEvent(NetworkSyncRecordEvents event)
+/** Text dump of the newest sync-history frames, used only when writing a desync report. */
+std::string DescribeRecentSyncHistory(size_t max_frames = 64);
+
+inline void RecordSyncEvent(NetworkSyncRecordEvents event, uint32_t detail = 0)
 {
 	if (_record_sync_records) {
-		RecordSyncEventData(event);
+		RecordSyncEventData(event, detail);
 	}
 }
 

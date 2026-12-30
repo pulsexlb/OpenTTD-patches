@@ -37,6 +37,7 @@
 #include "3rdparty/fmt/ranges.h"
 #include "3rdparty/robin_hood/robin_hood.h"
 #include "roadveh_transport.h"
+#include "underground_rail.h"
 
 #include "safeguards.h"
 
@@ -878,7 +879,12 @@ static uint32_t VehicleGetVariable(Vehicle *v, const VehicleScopeResolver *objec
 			uint32_t ret = to_underlying(dirdiff);
 			if (dirdiff > DirDiff::Reverse) ret |= 0x08;
 
-			if (u->vehstatus.Test(VehState::Hidden)) ret |= 0x80;
+			/* Buried trains stay VehState::Hidden while the cutaway draws them; do not leak that
+			 * simulation flag into sprite selection, where it makes NewGRFs pick empty sprites. */
+			const bool hidden_in_view = u->vehstatus.Test(VehState::Hidden) &&
+					!(object->resolving_sprite && _underground_rail_view && u->type == VehicleType::Train &&
+							IsTrainInsideRailTunnel(Train::From(u)));
+			if (hidden_in_view) ret |= 0x80;
 
 			/* Get position difference. */
 			ret |= ((prev ? u->x_pos - v->x_pos : v->x_pos - u->x_pos) & 0xFF) << 8;
@@ -1368,6 +1374,8 @@ static void GetCustomEngineSprite(EngineID engine, const Vehicle *v, Direction d
 {
 	VehicleResolverObject object(engine, v, VehicleResolverObject::WagonOverride::Cached, false, CBID_NO_CALLBACK);
 	object.self_scope.resolving_sprite = true;
+	object.parent_scope.resolving_sprite = true;
+	object.relative_scope.resolving_sprite = true;
 	result->Clear();
 
 	bool sprite_stack = EngInfo(engine)->misc_flags.Test(EngineMiscFlag::SpriteStack);

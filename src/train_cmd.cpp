@@ -61,6 +61,7 @@ static void RespaceVehicleTo(Train *v, const Train *target, int offset);
 static bool ChainOnRail(Train *head);
 static bool TryTrainCouple(Train *v, Train *u, const std::function<bool()> &commit_footprint = {});
 static void AdoptCoupleWaitingSchedule(Train *v, Train *u);
+void FollowPassengerScheduleAfterRejoin(VehicleID previous, const Train *successor);
 static bool CheckTrainCollision(Train *moving_front);
 static void TrialReverseChainOrder(Train *head);
 #include "debug_dbg_assert.h"
@@ -10292,31 +10293,60 @@ StationID GetTrainCouplingStation(const Train *v)
 	return v->Primary()->last_station_visited == station && TrainFitStation(next) ? station : StationID::Invalid();
 }
 
+static uint GetDecoupleVehicleAuto(Train *v);
+
+/** Outcome of a decouple request. */
+enum class DecoupleOutcome : uint8_t {
+	Failed, ///< The decouple order cannot be carried out; keep the whole train on its schedule.
+	Whole,  ///< The whole train is the first part; no physical cut is made.
+	Split,  ///< A physical cut produces a first and a second part.
+};
+
+/** What decoupling this consist at its current station would do. */
+struct DecouplePlan {
+	DecoupleOutcome outcome = DecoupleOutcome::Failed;
+	StringID failure_reason = STR_NULL;
+};
+
 /**
- * Check if the train can decouple at its current position.
+ * Decide what a decouple order would do without changing any state.
  */
-static bool CanDecouple(Train *v)
+static DecouplePlan PlanDecouple(Train *v)
 {
-	/* Both checks must anchor at the physical chain head: the consist carrier
-	 * may sit mid-chain or at the tail, and both TrainFitStation and
-	 * CountVehiclesInChain otherwise only see the part trailing the primary. */
+	DecouplePlan plan;
+	v = v->Primary();
 	Train *head = v->First();
+	/* Both checks anchor at the physical chain head: the consist carrier may sit
+	 * mid-chain or at the tail, and TrainFitStation otherwise only sees the part
+	 * trailing the primary. */
 	if (!TrainFitStation(head)) {
-		Debug(desync, 1, "CanDecouple: veh={} fail fitstation tile=({},{}) last=({},{})", v->index, TileX(v->tile), TileY(v->tile), TileX(v->Last()->tile), TileY(v->Last()->tile));
-		return false;
+		Debug(desync, 1, "DecouplePlan: veh={} fail fitstation tile=({},{}) last=({},{})", v->index, TileX(v->tile), TileY(v->tile), TileX(v->Last()->tile), TileY(v->Last()->tile));
+		plan.failure_reason = STR_DECOUPLE_DIAGNOSTIC_PLATFORM;
+		return plan;
 	}
-	if (CountVehiclesInChain(head) < 2) {
-		Debug(desync, 1, "CanDecouple: veh={} fail count={}", v->index, CountVehiclesInChain(head));
-		return false;
+	const Order *after_decouple = (v->orders != nullptr) ? v->orders->GetOrderAt(v->cur_implicit_order_index + 1) : nullptr;
+	if (after_decouple == nullptr || !after_decouple->IsType(OT_DECOUPLE)) {
+		Debug(desync, 1, "DecouplePlan: veh={} has no decouple marker behind order {}", v->index, v->cur_implicit_order_index);
+		plan.failure_reason = STR_DECOUPLE_DIAGNOSTIC_ORDER;
+		return plan;
 	}
-	/* The cut is counted from the physical chain head, not from the consist
-	 * carrier; a primary sitting mid-chain or at the tail still has units
-	 * ahead of it, so anchor this check at the head too. */
-	if (v->First()->GetNextUnit() == nullptr) {
-		Debug(desync, 1, "CanDecouple: veh={} fail no next unit", v->index);
-		return false;
+	uint num_decouple = after_decouple->GetNumDecouple();
+	if (num_decouple == 0) num_decouple = GetDecoupleVehicleAuto(v);
+	uint total_units = 0;
+	for (const Train *t = head; t != nullptr; t = t->GetNextVehicle()) total_units++;
+	/* A single-unit train is not a failure: the whole train is the first part.
+	 * The same applies when the requested keep count covers every unit. */
+	if (total_units <= 1 || num_decouple >= total_units) {
+		plan.outcome = DecoupleOutcome::Whole;
+		return plan;
 	}
-	return true;
+	if (GetDecoupleVehicleForCount(v, after_decouple->GetNumDecouple()) == nullptr) {
+		Debug(desync, 1, "DecouplePlan: veh={} has no valid cut for {} units", v->index, num_decouple);
+		plan.failure_reason = STR_DECOUPLE_DIAGNOSTIC_CUT;
+		return plan;
+	}
+	plan.outcome = DecoupleOutcome::Split;
+	return plan;
 }
 
 /**
@@ -10685,17 +10715,18 @@ static bool IsDecoupleWaitMode(OrderDecoupleOrdersFlags mode)
 	return mode == ODOF_LOAD_AND_WAIT || mode == ODOF_WAIT_FOR_COUPLE;
 }
 
-/** Prepare both copies before splitting or changing either part's orders. */
-static StringID PrepareDecoupleWaitOrders(const Train *v, std::unique_ptr<OrderList> (&copies)[2])
+/** Prepare the copies needed by the parts that will exist after decoupling. */
+static StringID PrepareDecoupleWaitOrders(const Train *v, std::unique_ptr<OrderList> (&copies)[2], bool split_performed)
 {
 	const Order *decouple = v->GetOrder(v->cur_implicit_order_index + 1);
 	if (decouple == nullptr || !decouple->IsType(OT_DECOUPLE)) return STR_DECOUPLE_DIAGNOSTIC_ORDER;
 	const OrderDecoupleOrdersFlags modes[] = {decouple->GetDecoupleFirstOrdersType(), decouple->GetDecoupleSecondOrdersType()};
-	if (!IsDecoupleWaitMode(modes[0]) && !IsDecoupleWaitMode(modes[1])) return STR_NULL;
+	const uint num_parts = split_performed ? 2 : 1;
+	if (!IsDecoupleWaitMode(modes[0]) && !(split_performed && IsDecoupleWaitMode(modes[1]))) return STR_NULL;
 	if (v->GetNumOrders() >= MAX_VEH_ORDER_ID) return STR_ERROR_TOO_MANY_ORDERS;
 
 	uint needed = 0;
-	for (uint i = 0; i < 2; ++i) {
+	for (uint i = 0; i < num_parts; ++i) {
 		if (IsDecoupleWaitMode(modes[i])) {
 			++needed;
 		} else if (modes[i] == ODOF_EXECUTE_SCHEDULE || modes[i] == ODOF_LOAD_AND_SCHEDULE) {
@@ -10705,7 +10736,7 @@ static StringID PrepareDecoupleWaitOrders(const Train *v, std::unique_ptr<OrderL
 	}
 	if (!OrderList::CanAllocateItem(needed)) return STR_ERROR_NO_MORE_SPACE_FOR_ORDERS;
 
-	for (uint i = 0; i < 2; ++i) {
+	for (uint i = 0; i < num_parts; ++i) {
 		if (!IsDecoupleWaitMode(modes[i])) continue;
 		copies[i].reset(OrderList::Create());
 		OrderList *copy = copies[i].get();
@@ -10827,7 +10858,7 @@ static bool AdoptDecoupleSchedule(Train *part, OrderListID schedule_id, StationI
 
 
 /** Assign each part's orders; return the parts requesting a post-arrival lateness reset. */
-static uint8_t SplitOrders(Train *v, Train *u, uint8_t &load_trains, std::unique_ptr<OrderList> (&wait_orders)[2], uint32_t inbound_time)
+static uint8_t SplitOrders(Train *v, Train *u, uint8_t &load_trains, std::unique_ptr<OrderList> (&wait_orders)[2], uint32_t inbound_time, bool split_performed)
 {
 	/* The decouple marker has to sit behind the implicit index, which every
 	 * caller guarantees (see #TrainEnterStation). Re-check it instead of
@@ -10844,7 +10875,7 @@ static uint8_t SplitOrders(Train *v, Train *u, uint8_t &load_trains, std::unique
 	const BaseConsist order_state = *v;
 
 
-	if (v != u) {
+	if (split_performed) {
 		/* Both parts start with the inbound offset; only a successful independent
 		 * schedule change below may request its post-arrival reset. */
 		u->lateness_counter = order_state.lateness_counter;
@@ -10915,8 +10946,9 @@ static uint8_t SplitOrders(Train *v, Train *u, uint8_t &load_trains, std::unique
 	for (const Train *w = u->First(); w != nullptr; w = w->Next()) {
 	}
 
-	/* A failed physical split must not insert a wait or replace the original list. */
-	if (v != u && wait_orders[0] != nullptr) InsertDecoupleWaitOrder(v, wait_orders[0], wait_index);
+	/* The first part may be the whole train: install its wait order and apply its
+	 * schedule in both cases. */
+	if (wait_orders[0] != nullptr) InsertDecoupleWaitOrder(v, wait_orders[0], wait_index);
 	switch (after_decouple_flags.GetDecoupleFirstOrdersType()) {
 		case ODOF_LOAD_AND_WAIT:
 		case ODOF_KEEP_ORDERS:
@@ -11001,16 +11033,12 @@ static Train *GetSplitPrimary(Train *head)
  *                             i.e. the decoupled part is the physical front.
  * @return The head of the decoupled part, or \c v if decoupling failed.
  */
-static Train *DecoupleTrain(Train *v, bool &consist_in_rear, StringID &failure_reason)
+static Train *DecoupleTrain(Train *v, bool &consist_in_rear, StringID &failure_reason, DecoupleOutcome &outcome)
 {
 	v = v->Primary();
 	consist_in_rear = false;
 	failure_reason = STR_NULL;
-	if (!CanDecouple(v)) {
-		failure_reason = !TrainFitStation(v) ? STR_DECOUPLE_DIAGNOSTIC_PLATFORM : STR_DECOUPLE_DIAGNOSTIC_TOO_SHORT;
-		Debug(desync, 1, "DecoupleTrain: veh={} CANNOT decouple tile=({},{})", v->index, TileX(v->tile), TileY(v->tile));
-		return v;
-	}
+	outcome = DecoupleOutcome::Failed;
 
 	Train *u = GetDecoupleVehicle(v);
 	{
@@ -11019,21 +11047,6 @@ static Train *DecoupleTrain(Train *v, bool &consist_in_rear, StringID &failure_r
 				after_decouple != nullptr ? after_decouple->GetNumDecouple() : -1);
 	}
 	if (u == nullptr) {
-		/* GetDecoupleVehicle returns null both when there is no decouple marker
-		 * behind the current order and when the requested split count covers the
-		 * whole consist. In the latter case the split is vacuous: keep the whole
-		 * train as the first part and report success instead of a cut failure. */
-		const Order *after_decouple = (v->orders != nullptr) ? v->orders->GetOrderAt(v->cur_implicit_order_index + 1) : nullptr;
-		if (after_decouple != nullptr && after_decouple->IsType(OT_DECOUPLE)) {
-			uint num_decouple = after_decouple->GetNumDecouple();
-			if (num_decouple == 0) num_decouple = GetDecoupleVehicleAuto(v);
-			uint total_units = 0;
-			for (Train *t = v->First(); t != nullptr; t = t->GetNextVehicle()) total_units++;
-			if (num_decouple >= total_units) {
-				v->decouple_part = 1;
-				return v;
-			}
-		}
 		failure_reason = STR_DECOUPLE_DIAGNOSTIC_CUT;
 		return v;
 	}
@@ -11155,6 +11168,7 @@ static Train *DecoupleTrain(Train *v, bool &consist_in_rear, StringID &failure_r
 	dec_head->vehstatus.Reset(VehState::Stopped);
 	v->vehstatus.Reset(VehState::Stopped);
 	RecordSyncEvent(NSRE_COUPLE);
+	outcome = DecoupleOutcome::Split;
 	return dec_head;
 }
 
@@ -12489,7 +12503,17 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 	if (!IsTrainCouplingAllowed(v->owner, u->owner)) return;
 	Train *const approaching = v;
 	const bool buried = IsTrainOnBuriedRail(v->GetMovingFront()) || IsTrainOnBuriedRail(u->GetMovingFront());
-	const StationID contact_station = buried ? GetTrainCouplingStation(u) : v->current_order.GetDestination().ToStationID();
+	/* The couple order's destination is only a check point (or zero when no
+	 * check point is set); the actual join happens at the waiting consist's
+	 * platform. */
+	StationID contact_station = GetTrainCouplingStation(u);
+	if (!buried && contact_station == StationID::Invalid()) {
+		if (contact != nullptr && IsRailStationTile(contact->tile)) {
+			contact_station = GetStationIndex(contact->tile);
+		} else if (IsRailStationTile(u->First()->tile)) {
+			contact_station = GetStationIndex(u->First()->tile);
+		}
+	}
 	Train *buried_joint = nullptr;
 	if (buried) {
 		const auto footprint = PlanBuriedCouple(v, u);
@@ -12503,6 +12527,47 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		}
 	}
 
+	/* A failed non-buried contact must restore both consists to the state they
+	 * had before the trial flips. The chain backup restores order/direction
+	 * bookkeeping; the geometry and simulation records restore the rest. */
+	struct CoupleSnapshot {
+		Train *t;
+		TileIndex tile;
+		int32_t x_pos, y_pos, z_pos;
+		TrackBits track;
+		Direction direction;
+		VehicleRailFlags flags;
+		GroundVehicleFlags gv_flags;
+		bool driving_backwards;
+		bool flipped;
+		StationID last_loading_station;
+		StateTicks last_loading_tick;
+		uint16_t cur_speed;
+		uint8_t subspeed;
+		uint8_t progress;
+		std::vector<uint32_t> early_route;
+	};
+	TrainList pre_couple_v, pre_couple_u;
+	std::vector<CoupleSnapshot> pre_couple_state;
+	SavedRandomSeeds pre_couple_seeds;
+	if (!buried) {
+		SaveRandomSeeds(&pre_couple_seeds);
+		MakeTrainBackup(pre_couple_v, v->First());
+		MakeTrainBackup(pre_couple_u, u->First());
+		auto capture = [&](Train *head) {
+			for (Train *t = head; t != nullptr; t = t->Next()) {
+				pre_couple_state.push_back({t, t->tile, t->x_pos, t->y_pos, t->z_pos, t->track,
+						t->direction, t->flags, t->gv_flags,
+						t->vehicle_flags.Test(VehicleFlag::DrivingBackwards),
+						t->flags.Test(VehicleRailFlag::Flipped),
+						t->last_loading_station, t->last_loading_tick,
+						t->cur_speed, t->subspeed, t->progress, t->early_route});
+			}
+		};
+		capture(v->First());
+		capture(u->First());
+	}
+
 	/* Stop the order/speed carrier before processing successor orders. The
 	 * moving endpoint can be a wagon, especially after a previous coupling.
 	 * A wait-at-station successor must see a stopped train; otherwise it
@@ -12510,19 +12575,6 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 	v->cur_speed = 0;
 	v->subspeed = 0;
 	v->progress = 0;
-
-	/* Book the approach leg of the couple order and reset the per-leg timer.
-	 * Reaching a couple order never passes through TrainEnterStation or
-	 * BeginLoading, so without this the approach time is neither recorded in
-	 * the timetable nor removed from the timer; the merged consist would
-	 * charge the whole approach (and anything waited before it) to its first
-	 * post-couple leg. When the waiting consist's schedule is adopted below,
-	 * the booking on this order's list is simply abandoned together with this
-	 * schedule; the timer reset is what matters there. */
-	if (v->current_order.IsType(OT_GOTO_COUPLE)) {
-		if (v->cur_timetable_order_index == INVALID_VEH_ORDER_ID) v->cur_timetable_order_index = v->cur_real_order_index;
-		if (v->cur_timetable_order_index == v->cur_real_order_index) UpdateVehicleTimetable(v, true);
-	}
 
 	/* The couple order may instruct the consist to adopt the waiting
 	 * consist's schedule; current_order is still that order here. */
@@ -12552,44 +12604,10 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 
 	if (flip_waiting) ReverseTrainForCouple(u, false);
 
-	/* The couple happened at the station of the GOTO_COUPLE order; record it
-	 * as the last visited station (the movement-loop coupling path never goes
-	 * through TrainEnterStation). Without this the implicit order bookkeeping
-	 * on departure runs with an invalid station and derails order advancement. */
-	v->last_station_visited = contact_station;
-
-	/* The coupled consist's front (u) becomes a non-primary wagon of the merged
-	 * consist, so any trace restrict slot it held must be transferred to the
-	 * survivor front, otherwise the slot ends up pointing at a non-primary
-	 * vehicle. Same convention as autoreplace.
-	 *
-	 * This has to happen BEFORE the order advance below: that advance executes
-	 * the next order, so a slot-release order right after the couple ("return
-	 * the slot") runs there, and it vacates the slot for the surviving consist's
-	 * own primary. If the slot is still registered under u at that point, the
-	 * release is a no-op and the merged consist would keep holding a slot that
-	 * it already gave back. */
+	/* Read-only state needed after a successful merge. */
 	const TraceRestrictSlotID auto_return_slot = u->wait_couple_acquired_slot;
 	const auto *auto_return = TraceRestrictSlot::GetIfValid(auto_return_slot);
 	const bool approach_already_holds_slot = auto_return != nullptr && auto_return->IsOccupant(v->index);
-	const bool transferred_slots = u->vehicle_flags.Test(VehicleFlag::HaveSlot);
-	if (transferred_slots) {
-		TraceRestrictTransferVehicleOccupantInAllSlots(u->index, v->index);
-		u->vehicle_flags.Reset(VehicleFlag::HaveSlot);
-		v->vehicle_flags.Set(VehicleFlag::HaveSlot);
-	}
-
-	/* The couple order is done, so load the one after it. This must not happen
-	 * when the consist takes over the waiting consist's schedule: that schedule
-	 * is about to replace ours wholesale, and running our own next order first
-	 * leaves its effects behind for the replacement not to undo. A slot release
-	 * right after the couple is the visible case, vacating a slot the transfer
-	 * above has just moved to us. The adopted successor is loaded further down
-	 * instead, see the adopt_waiting_schedule block. */
-	if (!adopt_waiting_schedule) {
-		v->IncrementImplicitOrderIndex();
-		ProcessOrders(v);
-	}
 
 	/* TryTrainCouple performs chain surgery (MakeTrainBackup/ArrangeTrains) and
 	 * needs the physical chain head; the primary vehicle is only the identity
@@ -12612,21 +12630,78 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		if (v->owner == _local_company) {
 			AddVehicleAdviceNewsItem(AdviceType::Order, GetEncodedString(STR_NEWS_ORDER_COUPLE_FAILED, v->index, u->index), v->index);
 		}
-		/* The couple did not happen, so give the waiting consist its slots back. */
-		if (transferred_slots && v->vehicle_flags.Test(VehicleFlag::HaveSlot)) {
-			TraceRestrictTransferVehicleOccupantInAllSlots(v->index, u->index);
-			v->vehicle_flags.Reset(VehicleFlag::HaveSlot);
-			u->vehicle_flags.Set(VehicleFlag::HaveSlot);
+		/* The couple did not happen. No order, slot or timetable state has
+		 * been changed yet; restore the pre-flip chains and their geometry. */
+		RestoreTrainBackup(pre_couple_v);
+		RestoreTrainBackup(pre_couple_u);
+		for (const CoupleSnapshot &snap : pre_couple_state) {
+			Train *t = snap.t;
+			t->tile = snap.tile;
+			t->x_pos = snap.x_pos;
+			t->y_pos = snap.y_pos;
+			t->z_pos = snap.z_pos;
+			t->track = snap.track;
+			t->direction = snap.direction;
+			t->flags = snap.flags;
+			t->gv_flags = snap.gv_flags;
+			t->vehicle_flags.Set(VehicleFlag::DrivingBackwards, snap.driving_backwards);
+			t->flags.Set(VehicleRailFlag::Flipped, snap.flipped);
+			t->last_loading_station = snap.last_loading_station;
+			t->last_loading_tick = snap.last_loading_tick;
+			t->InvalidateImageCache();
+			t->UpdatePosition();
 		}
+		if (!pre_couple_v.empty()) pre_couple_v.front()->ConsistChanged(CCF_COUPLE);
+		if (!pre_couple_u.empty()) pre_couple_u.front()->ConsistChanged(CCF_COUPLE);
+		/* ConsistChanged(CCF_COUPLE) drops the saved route plan; restore the
+		 * exact pre-trial simulation state after the caches are rebuilt. */
+		for (const CoupleSnapshot &snap : pre_couple_state) {
+			snap.t->cur_speed = snap.cur_speed;
+			snap.t->subspeed = snap.subspeed;
+			snap.t->progress = snap.progress;
+			snap.t->early_route = snap.early_route;
+		}
+		RestoreRandomSeeds(pre_couple_seeds);
+		InvalidateVehicleTickCaches();
 		return;
 	}
 
-	/* The contact end may be any part of u. Clear the old pair only after
-	 * the merge commits, before u loses its primary identity. Do not cancel
-	 * a different target selected while processing successor orders. */
+	/* Release only the completed pair after the trial succeeds, while u
+	 * still identifies the waiting train and before a successor order can
+	 * claim another target. The contact may be any part of u. */
 	ReleaseCoupleClaim(u, approaching->index);
 	if (Train *target = Train::GetIfValid(approaching->couple_target); target != nullptr && target->First() == u->First()) {
 		LeaveCoupleCheckpoint(approaching);
+	}
+
+	/* The merge succeeded: now perform the state changes that used to happen
+	 * before the trial so a failed contact leaves both consists untouched. */
+	if (contact_station != StationID::Invalid()) v->last_station_visited = contact_station;
+
+	/* The waiting consist's front is absorbed below, so its slots move to the
+	 * surviving front before any successor order can run. */
+	const bool transferred_slots = u->vehicle_flags.Test(VehicleFlag::HaveSlot);
+	if (transferred_slots) {
+		TraceRestrictTransferVehicleOccupantInAllSlots(u->index, v->index);
+		u->vehicle_flags.Reset(VehicleFlag::HaveSlot);
+		v->vehicle_flags.Set(VehicleFlag::HaveSlot);
+	}
+
+	/* Book the approach leg of the couple order and reset the per-leg timer.
+	 * Reaching a couple order never passes through TrainEnterStation or
+	 * BeginLoading, so without this the approach time is neither recorded in
+	 * the timetable nor removed from the timer. */
+	if (v->current_order.IsType(OT_GOTO_COUPLE)) {
+		if (v->cur_timetable_order_index == INVALID_VEH_ORDER_ID) v->cur_timetable_order_index = v->cur_real_order_index;
+		if (v->cur_timetable_order_index == v->cur_real_order_index) UpdateVehicleTimetable(v, true);
+	}
+
+	/* The couple order is done, so load the one after it. This must not happen
+	 * when the consist takes over the waiting consist's schedule: that schedule
+	 * is about to replace ours wholesale. */
+	if (!adopt_waiting_schedule) {
+		v->IncrementImplicitOrderIndex();
+		ProcessOrders(v);
 	}
 
 	/* Chain merge succeeded. Release only the acquired waiting membership;
@@ -12661,7 +12736,15 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 	/* The moving consist may take over the waiting consist's schedule; do this
 	 * before the waiting consist's orders are removed, so its state can be
 	 * copied and the surviving consist can join its shared chain. */
-	if (adopt_waiting_schedule) AdoptCoupleWaitingSchedule(v, u);
+	if (adopt_waiting_schedule) {
+		AdoptCoupleWaitingSchedule(v, u);
+		if (contact_station != StationID::Invalid()) v->last_station_visited = contact_station;
+		/* The moving consist's own old tickets belong to its former schedule. */
+		FollowPassengerScheduleAfterRejoin(v->index, v);
+	}
+	/* Tickets sold for the waiting consist's schedule follow the surviving
+	 * primary when that schedule was adopted, or are rebooked otherwise. */
+	FollowPassengerScheduleAfterRejoin(u->index, v);
 
 	/* The waiting consist is still identifiable until its unit number is released. */
 	if (buried) {
@@ -13279,10 +13362,12 @@ static void AdoptCoupleWaitingSchedule(Train *v, Train *u)
 	v->timetable_start = u->timetable_start;
 	v->dispatch_records = u->dispatch_records;
 	u->dispatch_records.clear();
-	v->vehicle_flags.Set(VehicleFlag::ScheduledDispatch, u->vehicle_flags.Test(VehicleFlag::ScheduledDispatch));
-	v->vehicle_flags.Set(VehicleFlag::TimetableSeparation, u->vehicle_flags.Test(VehicleFlag::TimetableSeparation));
-	v->vehicle_flags.Set(VehicleFlag::AutomateTimetable, u->vehicle_flags.Test(VehicleFlag::AutomateTimetable));
-	v->vehicle_flags.Set(VehicleFlag::SeparationActive, u->vehicle_flags.Test(VehicleFlag::SeparationActive));
+	for (VehicleFlag flag : {VehicleFlag::TimetableStarted, VehicleFlag::AutofillTimetable,
+			VehicleFlag::AutofillPreserveWaitTime, VehicleFlag::ScheduledDispatch,
+			VehicleFlag::TimetableSeparation, VehicleFlag::AutomateTimetable,
+			VehicleFlag::SeparationActive}) {
+		v->vehicle_flags.Set(flag, u->vehicle_flags.Test(flag));
+	}
 
 	/* The taken-over position sits on the order the waiting consist was held
 	 * at -- usually 'wait for couple'. Advance past it, otherwise the merged
@@ -13297,7 +13382,6 @@ static void AdoptCoupleWaitingSchedule(Train *v, Train *u)
 	v->last_station_visited = u->last_station_visited;
 }
 
-void FollowPassengerScheduleAfterRejoin(VehicleID previous, const Train *successor);
 void FollowPassengerScheduleAfterSplit(const Train &moving, const Train &waiting, VehicleOrderID split);
 
 
@@ -13531,179 +13615,199 @@ static void TrainEnterStation(Train *consist, StationID station)
 	const bool station_service_uses_dispatch = consist->fixed_service_number.empty() && !consist->service_number_suppressed;
 	bool service_number_split = false;
 	std::unique_ptr<OrderList> wait_orders[2];
-	const StringID order_failure = want_decouple ? PrepareDecoupleWaitOrders(consist, wait_orders) : STR_NULL;
-	if (order_failure != STR_NULL && consist->owner == _local_company) {
-		AddVehicleAdviceNewsItem(AdviceType::Order, GetEncodedString(STR_NEWS_ORDER_DECOUPLE_FAILED_REASON, consist->index, order_failure), consist->index);
-	}
-	if (want_decouple && order_failure == STR_NULL) {
-		/* Remember the elapsed inbound leg before any rebooking: when a part
-		 * loads at the decouple station, #SplitOrders hands this value to the
-		 * part so BeginLoading books the leg from it; when a part does not
-		 * load, the value is dropped so it cannot inflate the part's first
-		 * measured leg after the split. */
-		uint32_t decouple_inbound_time = consist->current_order_time;
-		/* Book the inbound leg to the decouple station now, while the order
-		 * indices still point at the station order that carries the decouple
-		 * flag: after the split each part runs its own (possibly replaced)
-		 * schedule and this leg would be lost. Only done when the front part
-		 * will not load here -- when it loads, BeginLoading below measures
-		 * and books the same leg through the regular arrival path, and a
-		 * pre-booking would let it re-book a near-zero value instead. */
-		const OrderDecoupleOrdersFlags first_orders_type = decouple_flags_order->GetDecoupleFirstOrdersType();
-		first_keeps_arrival = first_orders_type == ODOF_KEEP_ORDERS;
-		second_keeps_arrival = decouple_flags_order->GetDecoupleSecondOrdersType() == ODOF_KEEP_ORDERS;
-		const bool first_part_loads = first_orders_type == ODOF_LOAD_AND_WAIT || first_orders_type == ODOF_KEEP_ORDERS || first_orders_type == ODOF_LOAD_AND_SCHEDULE;
-		if (!first_part_loads) {
-			/* A via-station stop leaves the timetable index invalid after the
-			 * realignment above; the leg belongs to the real current order. */
-			if (consist->cur_timetable_order_index == INVALID_VEH_ORDER_ID) consist->cur_timetable_order_index = consist->cur_real_order_index;
-			UpdateVehicleTimetable(consist, true);
-			arrival_booked = true;
-		}
-		/* When the front part does not load here, nobody runs the loading flow
-		 * on this (original) order list: rear parts that load get their own
-		 * private copy of the order list (or a schedule wrapper), so the wait
-		 * time measured during their loading is booked on the copy and this
-		 * list's station order would never be timetabled. Book the dwell here:
-		 * from this schedule's viewpoint the vehicle stops only to split and
-		 * leaves right away, so the wait is about zero. Only ODOF_KEEP_ORDERS
-		 * keeps the rear part on this very shared list, and its loading flow
-		 * then books the real wait time, so skip the pre-booking for it. */
-		const OrderDecoupleOrdersFlags second_orders_type = decouple_flags_order->GetDecoupleSecondOrdersType();
-		if (second_orders_type != ODOF_KEEP_ORDERS) {
-			Order *station_order = consist->GetOrder(consist->cur_real_order_index);
-			if (station_order != nullptr && station_order->IsType(OT_GOTO_STATION) && !station_order->IsWaitTimetabled()) {
-				int total_delta = -station_order->GetWaitTime();
-				int timetable_delta = -station_order->GetTimetabledWait();
-				station_order->SetWaitTime(0);
-				station_order->SetWaitTimetabled(true);
-				consist->current_order.SetWaitTime(0);
-				consist->current_order.SetWaitTimetabled(true);
-				consist->orders->UpdateTotalDuration(total_delta);
-				consist->orders->UpdateTimetableDuration(timetable_delta);
-			}
-		}
-		bool consist_in_rear = false;
-		StringID decouple_failure_reason;
-		/* Arrival bookkeeping may just have selected this stop's dispatch slot. */
-		if (station_service_uses_dispatch) station_service_number = consist->GetActiveServiceNumber();
+	DecouplePlan decouple_plan;
+	bool decouple_done = false;
+	bool decouple_split = false;
+	if (want_decouple) {
 		/* A new split order replaces any previous pairing, even if it cannot cut. */
 		for (Train *w = consist->First(); w != nullptr; w = w->Next()) w->ClearSplitPartner();
+		decouple_plan = PlanDecouple(consist);
+		if (decouple_plan.outcome != DecoupleOutcome::Failed) {
+			const StringID order_failure = PrepareDecoupleWaitOrders(consist, wait_orders, decouple_plan.outcome == DecoupleOutcome::Split);
+			if (order_failure != STR_NULL) {
+				decouple_plan.outcome = DecoupleOutcome::Failed;
+				decouple_plan.failure_reason = order_failure;
+			}
+		}
+		decouple_done = decouple_plan.outcome != DecoupleOutcome::Failed;
+	}
+	if (decouple_done) {
 		const Train *arrival_front = consist->GetMovingFront();
 		TrainHoldReservation arrival_path;
 		if (!consist->flags.Test(VehicleRailFlag::Stuck)) GetTrainHoldReservation(consist, arrival_path);
-		u = DecoupleTrain(consist, consist_in_rear, decouple_failure_reason);
-		/* All further handling of the rear part (orders, loading, windows)
-		 * must operate on its primary vehicle, not the physical chain head. */
-		if (u != nullptr) u = u->Primary();
-		if (u != nullptr)
-		Debug(desync, 1, "TrainEnterStation: veh={} decoupled u={}", consist->index, u != nullptr ? u->index.base() : -1);
-		/* After the split, whichever part trails in the movement direction must
-		 * be reversed so the two parts drive away from each other. With
-		 * chain-forward movement the rear physical part trails; when driving
-		 * backwards the front physical part does. The consist part is the
-		 * rear physical part exactly when the decoupled head-side part was
-		 * engine-less (consist_in_rear), so the trailer cannot be derived from
-		 * the decouple roles alone. */
-		bool backwards = consist->vehicle_flags.Test(VehicleFlag::DrivingBackwards);
-		Train *trailer = (backwards != consist_in_rear) ? consist : u;
-		/* DecoupleTrain returns the consist itself when the split failed; the
-		 * trailer reversal below assumes a successful split into two parts, so
-		 * skip it entirely then: physically flipping a still-moving consist
-		 * mid-station-entry is only valid for an actual trailer part. */
-		bool decoupled = (u != nullptr && u != consist);
-		if (decoupled) {
-			consist->split_partner = u->index;
-			u->split_partner = consist->index;
-		}
-		service_number_split = decoupled;
-		/* Both parts are marked before the reversal: reversing re-reserves the
-		 * part's path, and a part that is still standing in the station it
-		 * decoupled at must not long-reserve (see IsReservationLookAheadLongEnough),
-		 * otherwise the reversal makes it hold the block past the station, on the
-		 * side the train arrived from. */
-		if (!first_same_dir || both_same_dir) consist->flags.Set(VehicleRailFlag::JustDecoupled);
-		if (decoupled && (!second_same_dir || both_same_dir)) u->flags.Set(VehicleRailFlag::JustDecoupled);
-		if (decoupled && ((trailer == consist && first_same_dir) || (trailer == u && second_same_dir))) {
-			/* The old forward path follows the original moving front, not the
-			 * original primary, which may have ended up in the trailer. */
-			trailer->flags.Set(VehicleRailFlag::SameDirDecouplePending);
-			trailer->lookahead.reset();
-		}
-		if (trailer == consist) {
-			if (decoupled && !both_same_dir) ReverseTrainDirection(consist, true);
-			consist = consist->Primary();
-		}
-		/* For the decoupled part, do the opposite: if it is driving forward (towards
-		 * the front part), reverse it now so it drives away from the front part, then
-		 * forbid reversing until it leaves the station. */
-		if (u != nullptr && u != consist) {
-			if (trailer == u) {
-				if (!both_same_dir) ReverseTrainDirection(u, true);
-				u = u->Primary();
-			}
-		}
-		reset_lateness = SplitOrders(consist, u, load_trains, wait_orders, decouple_inbound_time);
-		if (decoupled && second_keeps_arrival && !first_keeps_arrival && consist->orders != u->orders) {
-			if (consist->orders != nullptr && consist->orders->index == arrival_order_list) {
-				FollowPassengerScheduleAfterSplit(*consist, *u, arrival_order + 1);
+		bool consist_in_rear = false;
+		if (decouple_plan.outcome == DecoupleOutcome::Split) {
+			StringID decouple_failure_reason = STR_NULL;
+			DecoupleOutcome outcome = DecoupleOutcome::Failed;
+			u = DecoupleTrain(consist, consist_in_rear, decouple_failure_reason, outcome);
+			if (outcome != DecoupleOutcome::Split) {
+				decouple_plan.outcome = DecoupleOutcome::Failed;
+				decouple_plan.failure_reason = decouple_failure_reason != STR_NULL ? decouple_failure_reason : STR_DECOUPLE_DIAGNOSTIC_ARRANGEMENT;
+				decouple_done = false;
+				u = nullptr;
 			} else {
-				FollowPassengerSchedule(consist->index, u);
+				/* All further handling of the rear part (orders, loading, windows)
+				 * must operate on its primary vehicle, not the physical chain head. */
+				u = u->Primary();
+				decouple_split = true;
+				Debug(desync, 1, "TrainEnterStation: veh={} decoupled u={}", consist->index, u != nullptr ? u->index.base() : -1);
 			}
+		} else {
+			/* The whole train is the first part; no physical cut is made. */
+			consist->decouple_part = 1;
+			u = consist;
 		}
-		/* The split can leave either part's carrier pointer on a vehicle that is
-		 * no longer that part's primary, and both the FreeTrainTrackReservation()
-		 * calls below and every use of current_order assume the primary. Re-anchor
-		 * both parts on their primary so the split-off part is not driven from a
-		 * stale member (that mismatch also tripped the assert inside
-		 * FreeTrainTrackReservation in a real crash). */
-		consist = consist->Primary();
-		if (!consist->IsPrimaryVehicle()) consist = consist->First();
-		if (u != nullptr && u != consist) {
-			u = u->Primary();
-			/* A primary pointer can survive with its front flag gone; the
-			 * assert in FreeTrainTrackReservation only looks at the flag. */
-			if (!u->IsPrimaryVehicle()) u = u->First();
-		}
-		/* The split moved vehicles -- and the primary that carries the breakdown
-		 * bookkeeping -- between the two parts, so both have to be recomputed for
-		 * each part; see #RefreshConsistBreakdownState. A failed split (u == consist)
-		 * leaves one intact consist, for which the recomputation is a no-op. */
-		RefreshConsistBreakdownState(consist);
-		if (u != nullptr) RefreshConsistBreakdownState(u);
-		/* ProcessOrders inside SplitOrders runs GetOrderStationLocation, which
-		 * clears last_station_visited when the (new) destination equals it.
-		 * Both parts are still standing at this station and BeginLoading below
-		 * needs the station id, so restore it. */
-		consist->last_station_visited = station;
-		if (u != nullptr) u->last_station_visited = station;
-		if (u != nullptr) {
-		}
-		/* A part allowed a same-direction exit carries no JustDecoupled flag, but
-		 * a part that does not load never passes the OT_LEAVESTATION departure
-		 * handling where the usual reverse check lives, so it would drive off in
-		 * its forced-reversed orientation without ever reconsidering. Give such a
-		 * part the usual chance to reverse in the station right away; loading
-		 * parts get the same check again when they depart. */
-		if (decoupled) {
-			for (auto [part, load_bit] : {std::pair{consist, DECOUPLE_LOAD_FIRST}, std::pair{u, DECOUPLE_LOAD_SECOND}}) {
-				/* A loading part has not selected its departure order yet. */
-				if (load_trains & load_bit) continue;
-				if (IsHoldingForCouple(part)) {
-					/* Only the original front can inherit the pre-split proof. A
-					 * newly detached sibling is allowed behind it, never ahead. */
-					const bool arrival_leader = part->GetMovingFront() == arrival_front;
-					HoldWaitingTrainBody(part, arrival_leader ? &arrival_path : nullptr, part == consist ? u : consist);
-					continue;
+		if (decouple_done) {
+			/* Remember the elapsed inbound leg before any rebooking: when a part
+			 * loads at the decouple station, #SplitOrders hands this value to the
+			 * part so BeginLoading books the leg from it; when a part does not
+			 * load, the value is dropped so it cannot inflate the part's first
+			 * measured leg after the split. */
+			uint32_t decouple_inbound_time = consist->current_order_time;
+			/* Book the inbound leg to the decouple station now, while the order
+			 * indices still point at the station order that carries the decouple
+			 * flag: after the split each part runs its own (possibly replaced)
+			 * schedule and this leg would be lost. Only done when the front part
+			 * will not load here -- when it loads, BeginLoading below measures
+			 * and books the same leg through the regular arrival path, and a
+			 * pre-booking would let it re-book a near-zero value instead. */
+			const OrderDecoupleOrdersFlags first_orders_type = decouple_flags_order->GetDecoupleFirstOrdersType();
+			first_keeps_arrival = first_orders_type == ODOF_KEEP_ORDERS;
+			second_keeps_arrival = decouple_flags_order->GetDecoupleSecondOrdersType() == ODOF_KEEP_ORDERS;
+			const bool first_part_loads = first_orders_type == ODOF_LOAD_AND_WAIT || first_orders_type == ODOF_KEEP_ORDERS || first_orders_type == ODOF_LOAD_AND_SCHEDULE;
+			if (!first_part_loads) {
+				/* A via-station stop leaves the timetable index invalid after the
+				 * realignment above; the leg belongs to the real current order. */
+				if (consist->cur_timetable_order_index == INVALID_VEH_ORDER_ID) consist->cur_timetable_order_index = consist->cur_real_order_index;
+				UpdateVehicleTimetable(consist, true);
+				arrival_booked = true;
+			}
+			/* When the front part does not load here, nobody runs the loading flow
+			 * on this (original) order list: rear parts that load get their own
+			 * private copy of the order list (or a schedule wrapper), so the wait
+			 * time measured during their loading is booked on the copy and this
+			 * list's station order would never be timetabled. Book the dwell here:
+			 * from this schedule's viewpoint the vehicle stops only to split and
+			 * leaves right away, so the wait is about zero. Only ODOF_KEEP_ORDERS
+			 * keeps the rear part on this very shared list, and its loading flow
+			 * then books the real wait time, so skip the pre-booking for it. */
+			const OrderDecoupleOrdersFlags second_orders_type = decouple_flags_order->GetDecoupleSecondOrdersType();
+			if (second_orders_type != ODOF_KEEP_ORDERS) {
+				Order *station_order = consist->GetOrder(consist->cur_real_order_index);
+				if (station_order != nullptr && station_order->IsType(OT_GOTO_STATION) && !station_order->IsWaitTimetabled()) {
+					int total_delta = -station_order->GetWaitTime();
+					int timetable_delta = -station_order->GetTimetabledWait();
+					station_order->SetWaitTime(0);
+					station_order->SetWaitTimetabled(true);
+					consist->current_order.SetWaitTime(0);
+					consist->current_order.SetWaitTimetabled(true);
+					consist->orders->UpdateTotalDuration(total_delta);
+					consist->orders->UpdateTimetableDuration(timetable_delta);
 				}
-				if (!part->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending}) && CheckReverseTrain(part)) part->flags.Set(VehicleRailFlag::Reversing);
-				RecheckSignalsAndTryReserve(part);
+			}
+			/* Arrival bookkeeping may just have selected this stop's dispatch slot. */
+			if (station_service_uses_dispatch) station_service_number = consist->GetActiveServiceNumber();
+			const bool decoupled = decouple_split;
+			if (decoupled) {
+				consist->split_partner = u->index;
+				u->split_partner = consist->index;
+				/* After the split, whichever part trails in the movement direction must
+				 * be reversed so the two parts drive away from each other. With
+				 * chain-forward movement the rear physical part trails; when driving
+				 * backwards the front physical part does. The consist part is the
+				 * rear physical part exactly when the decoupled head-side part was
+				 * engine-less (consist_in_rear), so the trailer cannot be derived from
+				 * the decouple roles alone. */
+				const bool backwards = consist->vehicle_flags.Test(VehicleFlag::DrivingBackwards);
+				Train *trailer = (backwards != consist_in_rear) ? consist : u;
+				/* Both parts are marked before the reversal: reversing re-reserves the
+				 * part's path, and a part that is still standing in the station it
+				 * decoupled at must not long-reserve (see IsReservationLookAheadLongEnough),
+				 * otherwise the reversal makes it hold the block past the station, on the
+				 * side the train arrived from. */
+				if (!first_same_dir || both_same_dir) consist->flags.Set(VehicleRailFlag::JustDecoupled);
+				if (!second_same_dir || both_same_dir) u->flags.Set(VehicleRailFlag::JustDecoupled);
+				if ((trailer == consist && first_same_dir) || (trailer == u && second_same_dir)) {
+					/* The old forward path follows the original moving front, not the
+					 * original primary, which may have ended up in the trailer. */
+					trailer->flags.Set(VehicleRailFlag::SameDirDecouplePending);
+					trailer->lookahead.reset();
+				}
+				if (trailer == consist) {
+					if (!both_same_dir) ReverseTrainDirection(consist, true);
+					consist = consist->Primary();
+				}
+				/* For the decoupled part, do the opposite: if it is driving forward (towards
+				 * the front part), reverse it now so it drives away from the front part, then
+				 * forbid reversing until it leaves the station. */
+				if (u != nullptr && u != consist && trailer == u) {
+					if (!both_same_dir) ReverseTrainDirection(u, true);
+					u = u->Primary();
+				}
+			}
+			service_number_split = decoupled;
+			reset_lateness = SplitOrders(consist, u, load_trains, wait_orders, decouple_inbound_time, decoupled);
+			if (decoupled && second_keeps_arrival && !first_keeps_arrival && consist->orders != u->orders) {
+				if (consist->orders != nullptr && consist->orders->index == arrival_order_list) {
+					FollowPassengerScheduleAfterSplit(*consist, *u, arrival_order + 1);
+				} else {
+					FollowPassengerSchedule(consist->index, u);
+				}
+			}
+			/* The split can leave either part's carrier pointer on a vehicle that is
+			 * no longer that part's primary, and both the FreeTrainTrackReservation()
+			 * calls below and every use of current_order assume the primary. Re-anchor
+			 * both parts on their primary so the split-off part is not driven from a
+			 * stale member (that mismatch also tripped the assert inside
+			 * FreeTrainTrackReservation in a real crash). */
+			consist = consist->Primary();
+			if (!consist->IsPrimaryVehicle()) consist = consist->First();
+			if (u != nullptr && u != consist) {
+				u = u->Primary();
+				/* A primary pointer can survive with its front flag gone; the
+				 * assert in FreeTrainTrackReservation only looks at the flag. */
+				if (!u->IsPrimaryVehicle()) u = u->First();
+			}
+			/* The split moved vehicles -- and the primary that carries the breakdown
+			 * bookkeeping -- between the two parts, so both have to be recomputed for
+			 * each part; see #RefreshConsistBreakdownState. A failed split (u == consist)
+			 * leaves one intact consist, for which the recomputation is a no-op. */
+			RefreshConsistBreakdownState(consist);
+			if (u != nullptr) RefreshConsistBreakdownState(u);
+			/* ProcessOrders inside SplitOrders runs GetOrderStationLocation, which
+			 * clears last_station_visited when the (new) destination equals it.
+			 * Both parts are still standing at this station and BeginLoading below
+			 * needs the station id, so restore it. */
+			consist->last_station_visited = station;
+			if (u != nullptr) u->last_station_visited = station;
+			/* A part allowed a same-direction exit carries no JustDecoupled flag, but
+			 * a part that does not load never passes the OT_LEAVESTATION departure
+			 * handling where the usual reverse check lives, so it would drive off in
+			 * its forced-reversed orientation without ever reconsidering. Give such a
+			 * part the usual chance to reverse in the station right away; loading
+			 * parts get the same check again when they depart. */
+			if (decoupled) {
+				for (auto [part, load_bit] : {std::pair{consist, DECOUPLE_LOAD_FIRST}, std::pair{u, DECOUPLE_LOAD_SECOND}}) {
+					/* A loading part has not selected its departure order yet. */
+					if (load_trains & load_bit) continue;
+					if (IsHoldingForCouple(part)) {
+						/* Only the original front can inherit the pre-split proof. A
+						 * newly detached sibling is allowed behind it, never ahead. */
+						const bool arrival_leader = part->GetMovingFront() == arrival_front;
+						HoldWaitingTrainBody(part, arrival_leader ? &arrival_path : nullptr, part == consist ? u : consist);
+						continue;
+					}
+					if (!part->flags.Any({VehicleRailFlag::JustDecoupled, VehicleRailFlag::SameDirDecouplePending}) && CheckReverseTrain(part)) part->flags.Set(VehicleRailFlag::Reversing);
+					RecheckSignalsAndTryReserve(part);
+				}
 			}
 		}
-		if (u == consist && consist->owner == _local_company) {
-			AddVehicleAdviceNewsItem(AdviceType::Order, GetEncodedString(STR_NEWS_ORDER_DECOUPLE_FAILED_REASON, consist->index, decouple_failure_reason), consist->index);
+	}
+	if (!decouple_done) {
+		if (want_decouple && consist->owner == _local_company) {
+			const StringID reason = decouple_plan.failure_reason != STR_NULL ? decouple_plan.failure_reason : STR_DECOUPLE_DIAGNOSTIC_ARRANGEMENT;
+			AddVehicleAdviceNewsItem(AdviceType::Order, GetEncodedString(STR_NEWS_ORDER_DECOUPLE_FAILED_REASON, consist->index, reason), consist->index);
 		}
-	} else {
 		load_trains = DECOUPLE_LOAD_FIRST;
 	}
 

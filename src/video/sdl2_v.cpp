@@ -909,6 +909,17 @@ static const char *InitializeSDL()
 	/* Check if the video-driver is already initialized. */
 	if (SDL_WasInit(SDL_INIT_VIDEO) != 0) return nullptr;
 
+#if !defined(WITH_FCITX)
+	/*
+	 * SDL2 selects X11 when XWayland is available, but its X11 backend
+	 * disables XIM for fcitx/ibus and relies on SDL's D-Bus IME, which may
+	 * not be compiled in. Use the Wayland driver (text-input-v3) instead.
+	 */
+	if (SDL_getenv("WAYLAND_DISPLAY") != nullptr && SDL_getenv("SDL_VIDEODRIVER") == nullptr) {
+		SDL_setenv("SDL_VIDEODRIVER", "wayland", 1);
+	}
+#endif
+
 #ifdef SDL_HINT_APP_NAME
 	SDL_SetHint(SDL_HINT_APP_NAME, "OpenTTD");
 #endif

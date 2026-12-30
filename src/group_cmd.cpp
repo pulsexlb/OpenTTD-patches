@@ -649,6 +649,8 @@ CommandCost CmdDeleteGroup(DoCommandFlags flags, GroupID group_id)
 
 		/* notify tracerestrict that group is about to be deleted */
 		TraceRestrictRemoveGroupID(g->index);
+		/* Clear coupling conditions before the group ID can be reused. */
+		ClearCoupleConditionReferences(CoupleReferenceKind::Group, g->index.base());
 
 		/* Delete the Replace Vehicle Windows */
 		CloseWindowById(WindowClass::ReplaceVehicle, g->vehicle_type);

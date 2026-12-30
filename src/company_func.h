@@ -34,6 +34,22 @@ bool CheckCompanyHasMoney(CommandCost &cost);
 void SubtractMoneyFromCompany(Company *c, const CommandCost &cost);
 void SubtractMoneyFromCompany(CompanyID company, const CommandCost &cost);
 void SubtractMoneyFromCompanyFract(CompanyID company, const CommandCost &cost);
+
+/** Cause recorded for a diagnostic company money mutation. */
+enum MoneyMutationCause : uint8_t {
+	MMC_EXPENSE = 0,       ///< Money changed through SubtractMoneyFromCompany.
+	MMC_LOAN = 1,          ///< Direct money change by a loan command.
+	MMC_COMPANY_INIT = 2,  ///< Initial money when a company is created.
+	MMC_COMPANY_DELETE = 3,///< Temporary/deletion-related direct money change.
+	MMC_OTHER = 255,
+};
+
+/** Hash of every company's money and fractional-money state (diagnostic sync field). */
+uint64_t ComputeCompanyMoneyStateHash();
+/** Record one diagnostic company money mutation for the recent-mutation report. */
+void RecordMoneyMutation(CompanyID company, Money delta, uint8_t cause, uint8_t expense_type = 0xFF);
+/** Text block for the most recent company money mutations, or empty if none. */
+std::string DescribeMoneyMutationLog();
 CommandCost CheckOwnership(Owner owner, TileIndex tile = {});
 CommandCost CheckTileOwnership(TileIndex tile);
 

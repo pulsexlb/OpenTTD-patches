@@ -716,6 +716,22 @@ void CrashLog::FillDesyncCrashLog(format_target_ctrl &buffer, const DesyncExtraI
 
 	DumpDesyncMsgLog(buffer);
 
+	{
+		const std::string money_log = DescribeMoneyMutationLog();
+		if (!money_log.empty()) {
+			buffer.append(money_log);
+			buffer.push_back('\n');
+		}
+	}
+
+	{
+		const std::string sync_log = DescribeRecentSyncHistory();
+		if (!sync_log.empty()) {
+			buffer.append(sync_log);
+			buffer.push_back('\n');
+		}
+	}
+
 	bool have_cache_log = false;
 	CheckCaches(true, [&](std::string_view str) {
 		if (!have_cache_log) buffer.append("CheckCaches:\n");

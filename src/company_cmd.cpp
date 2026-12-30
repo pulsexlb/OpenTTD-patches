@@ -29,6 +29,7 @@
 #include "window_func.h"
 #include "strings_func.h"
 #include "date_func.h"
+#include "network/network_internal.h"
 #include "sound_func.h"
 #include "rail.h"
 #include "air.h"
@@ -318,6 +319,134 @@ bool CheckCompanyHasMoney(CommandCost &cost)
 	return true;
 }
 
+/** Diagnostic record of one company money mutation. Runtime-only, never saved. */
+struct MoneyMutationLogEntry {
+	uint32_t frame = 0;
+	uint8_t tick_skip = 0;
+	uint8_t company = 0;
+	uint8_t cause = 0;
+	uint8_t expense_type = 0xFF;
+	uint8_t money_fraction = 0;
+	int64_t signed_delta = 0;
+};
+
+/** Diagnostic ring of recent company money mutations. */
+static constexpr size_t MONEY_MUTATION_LOG_SIZE = 8192;
+static std::array<MoneyMutationLogEntry, MONEY_MUTATION_LOG_SIZE> _money_mutation_log{};
+static size_t _money_mutation_log_pos = 0;
+static size_t _money_mutation_log_count = 0;
+
+uint64_t ComputeCompanyMoneyStateHash()
+{
+	uint64_t hash = 14695981039346656037ULL;
+	auto mix = [&hash](uint64_t value) {
+		hash ^= value;
+		hash *= 1099511628211ULL;
+	};
+	for (const Company *c : Company::Iterate()) {
+		mix(c->index.base());
+		mix(static_cast<uint64_t>(static_cast<int64_t>(c->money)));
+		mix(c->money_fraction);
+	}
+	return hash;
+}
+
+void RecordMoneyMutation(CompanyID company, Money delta, uint8_t cause, uint8_t expense_type)
+{
+	if (!_networking || delta == 0) return;
+
+	MoneyMutationLogEntry &entry = _money_mutation_log[_money_mutation_log_pos];
+	entry.frame = _frame_counter;
+	entry.tick_skip = TickSkipCounter();
+	entry.company = company.base();
+	entry.cause = cause;
+	entry.expense_type = expense_type;
+	entry.signed_delta = static_cast<int64_t>(delta);
+	entry.money_fraction = 0;
+	if (const Company *c = Company::GetIfValid(company)) entry.money_fraction = c->money_fraction;
+
+	_money_mutation_log_pos = (_money_mutation_log_pos + 1) % MONEY_MUTATION_LOG_SIZE;
+	if (_money_mutation_log_count < MONEY_MUTATION_LOG_SIZE) ++_money_mutation_log_count;
+}
+
+static const char *MoneyMutationExpenseName(uint8_t type)
+{
+	switch (static_cast<ExpensesType>(type)) {
+		case ExpensesType::Construction: return "Construction";
+		case ExpensesType::NewVehicles: return "NewVehicles";
+		case ExpensesType::TrainRun: return "TrainRun";
+		case ExpensesType::RoadVehRun: return "RoadVehRun";
+		case ExpensesType::AircraftRun: return "AircraftRun";
+		case ExpensesType::ShipRun: return "ShipRun";
+		case ExpensesType::Property: return "Property";
+		case ExpensesType::TrainRevenue: return "TrainRevenue";
+		case ExpensesType::RoadVehRevenue: return "RoadVehRevenue";
+		case ExpensesType::AircraftRevenue: return "AircraftRevenue";
+		case ExpensesType::ShipRevenue: return "ShipRevenue";
+		case ExpensesType::LoanInterest: return "LoanInterest";
+		case ExpensesType::Other: return "Other";
+		case ExpensesType::SharingCost: return "SharingCost";
+		case ExpensesType::SharingRevenue: return "SharingRevenue";
+		default: return "Unknown";
+	}
+}
+
+static std::string MoneyMutationCauseName(uint8_t cause, uint8_t expense_type)
+{
+	switch (cause) {
+		case MMC_EXPENSE: return fmt::format("Expense({})", MoneyMutationExpenseName(expense_type));
+		case MMC_LOAN: return "Loan";
+		case MMC_COMPANY_INIT: return "CompanyInit";
+		case MMC_COMPANY_DELETE: return "CompanyDelete";
+		case MMC_OTHER: return "Other";
+		default: return fmt::format("Cause{}", cause);
+	}
+}
+
+std::string DescribeMoneyMutationLog()
+{
+	if (_money_mutation_log_count == 0) return {};
+
+	std::string out;
+	out += "Money Mutation Log:\n";
+	out += fmt::format(" Showing {} stored mutation(s); per-frame totals cover the last 64 frames, individual entries the most recent 512.\n", _money_mutation_log_count);
+
+	const uint32_t first_aggregate_frame = _frame_counter > 63 ? _frame_counter - 63 : 0;
+	std::map<std::tuple<uint32_t, uint8_t, uint8_t, uint8_t>, std::pair<int64_t, uint32_t>> aggregates;
+	std::vector<MoneyMutationLogEntry> recent;
+	recent.reserve(512);
+
+	const size_t oldest = (_money_mutation_log_pos + MONEY_MUTATION_LOG_SIZE - _money_mutation_log_count) % MONEY_MUTATION_LOG_SIZE;
+	for (size_t i = 0; i < _money_mutation_log_count; ++i) {
+		const MoneyMutationLogEntry &entry = _money_mutation_log[(oldest + i) % MONEY_MUTATION_LOG_SIZE];
+		if (entry.frame >= first_aggregate_frame) {
+			auto &agg = aggregates[{ entry.frame, entry.company, entry.cause, entry.expense_type }];
+			agg.first += entry.signed_delta;
+			agg.second++;
+		}
+		recent.push_back(entry);
+		if (recent.size() > 512) recent.erase(recent.begin());
+	}
+
+	if (!aggregates.empty()) {
+		out += "  Frame    | Company | Cause                         | Delta total | Count\n";
+		for (const auto &[key, value] : aggregates) {
+			const auto &[frame, company, cause, expense_type] = key;
+			out += fmt::format("  {:08X} | {:7} | {:<29} | {:11} | {}\n", frame, company, MoneyMutationCauseName(cause, expense_type), value.first, value.second);
+		}
+	}
+
+	if (!recent.empty()) {
+		out += "  Recent individual mutations:\n";
+		for (const MoneyMutationLogEntry &entry : recent) {
+			out += fmt::format("  {:08X} | skip {:02} | company {:2} | {:<29} | delta {:12} | frac {:3}\n",
+					entry.frame, entry.tick_skip, entry.company, MoneyMutationCauseName(entry.cause, entry.expense_type),
+					entry.signed_delta, entry.money_fraction);
+		}
+	}
+	return out;
+}
+
 /**
  * Deduct costs of a command from the money of a company.
  * @param c Company to pay the bill.
@@ -347,6 +476,7 @@ void SubtractMoneyFromCompany(Company *c, const CommandCost &cost)
 	assert(cost.GetExpensesType() != ExpensesType::Invalid);
 
 	c->money -= cost.GetCost();
+	RecordMoneyMutation(c->index, -cost.GetCost(), MMC_EXPENSE, static_cast<uint8_t>(to_underlying(cost.GetExpensesType())));
 	c->yearly_expenses[0][cost.GetExpensesType()] += cost.GetCost();
 
 	if (EXPENSESTYPES_INCOME.Test(cost.GetExpensesType())) {
@@ -678,6 +808,7 @@ Company *DoStartupNewCompany(DoStartupNewCompanyFlag flags, CompanyID company)
 
 	/* Scale the initial loan based on the inflation rounded down to the loan interval. The maximum loan has already been inflation adjusted. */
 	c->money = c->current_loan = std::min<int64_t>((INITIAL_LOAN * _economy.inflation_prices >> 16) / LOAN_INTERVAL * LOAN_INTERVAL, _economy.max_loan);
+	RecordMoneyMutation(c->index, c->money, MMC_COMPANY_INIT);
 
 	std::fill(c->share_owners.begin(), c->share_owners.end(), INVALID_OWNER);
 
