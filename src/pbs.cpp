@@ -1978,11 +1978,24 @@ static bool HoldCrossingIsClear(TileIndex tile, TileIndex far, const Train *keep
  * moving front. The map has no reservation owner, so a first matching train
  * (or a cached lookahead) is not proof. Do not change the map while walking.
  */
-static bool ProveTrainHoldReservation(const Train *v, TrainHoldReservation &path, const Train *sibling = nullptr)
+static bool ProveTrainHoldReservation(const Train *v, TrainHoldReservation &path, const Train *sibling = nullptr, bool cancelled_approach = false)
 {
 	const Train *front = v->GetMovingFront();
 	if (!IsValidTile(front->tile) || front->IsVirtualOrCarried() || front->vehstatus.Test(VehState::Crashed) ||
-			(front->track & (TRACK_BIT_WORMHOLE | TRACK_BIT_DEPOT)) != TRACK_BIT_NONE || (front->track & TRACK_BIT_ALL) == TRACK_BIT_NONE) return false;
+			(front->track & TRACK_BIT_DEPOT) != TRACK_BIT_NONE) return false;
+	const bool inside_span = front->track == TRACK_BIT_WORMHOLE;
+	if (inside_span) {
+		/* After a late cancellation the locomotive may stop inside a native
+		 * span. Anchor the proof at its ramp, never at the projected surface
+		 * tile. The bidirectional walk below must retain and prove both ends. */
+		if (!cancelled_approach || IsTrainInUndergroundLayer(front) || !IsRailTunnelBridgeTile(front->tile)) return false;
+		const TileIndex far = GetOtherTunnelBridgeEnd(front->tile);
+		for (TileIndex end : {front->tile, far}) {
+			if (IsTunnelBridgeWithSignalSimulation(end) || !HasAcrossTunnelBridgeReservation(end)) return false;
+		}
+	} else if ((front->track & TRACK_BIT_WORMHOLE) != TRACK_BIT_NONE || (front->track & TRACK_BIT_ALL) == TRACK_BIT_NONE) {
+		return false;
+	}
 	const Trackdir front_td = front->GetVehicleTrackdir();
 	if (!IsValidTrackdir(front_td) || !HasTrackdir(GetTileTrackdirBits(front->tile, TransportType::Rail, 0), front_td) ||
 			!HasReservedTracks(front->tile, TrackToTrackBits(TrackdirToTrack(front_td)))) return false;
@@ -1999,10 +2012,22 @@ static bool ProveTrainHoldReservation(const Train *v, TrainHoldReservation &path
 			const Track track = TrackdirToTrack(td);
 			if ((forwards || !at_front) && !visited.emplace(tile, track).second) return false;
 			if (TracksOverlap(GetReservedTrackbits(tile) | TrackToTrackBits(track))) return false;
+			const Train *contact = nullptr;
 			for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
 				if (part->IsVirtualOrCarried() || IsTrainInUndergroundLayer(part)) continue;
 				if (part->Primary() == v && (at_front || !forwards || kept_crossing_exit)) continue;
 				if (sibling != nullptr && !forwards && !at_front && part->Primary() == sibling) continue;
+				/* Only a cancelled approach may finish at a separately held body.
+				 * Its occupied tile and everything beyond must stay reserved. */
+				const Train *owner = part->Primary();
+				if (cancelled_approach && forwards && !at_front && owner != v && owner->couple_body_hold &&
+						owner->current_order.IsType(OT_WAIT_COUPLE) && owner->cur_speed == 0 &&
+						!owner->vehstatus.Test(VehState::Crashed) && !IsRailTunnelBridgeTile(tile) &&
+						(part->track & TrackToTrackBits(track)) != TRACK_BIT_NONE) {
+					if (contact != nullptr && contact != owner) return false;
+					contact = owner;
+					continue;
+				}
 				const bool uses_portal = IsRailTunnelBridgeTile(tile) && IsTrackAcrossTunnelBridge(tile, track);
 				if ((part->track & TRACK_BIT_WORMHOLE) != TRACK_BIT_NONE ? uses_portal :
 						IsRailDepotTile(tile) || TrackOverlapsTracks(part->track & TRACK_BIT_ALL, track)) return false;
@@ -2012,6 +2037,16 @@ static bool ProveTrainHoldReservation(const Train *v, TrainHoldReservation &path
 				if (HasOnewaySignalBlockingTrackdir(tile, td) ||
 						(HasPbsSignalOnTrackdir(tile, td) && GetSignalStateByTrackdir(tile, td) == SignalState::Red) ||
 						(HasPbsSignalOnTrackdir(tile, opposing) && GetSignalStateByTrackdir(tile, opposing) == SignalState::Green)) return false;
+			}
+			if (contact != nullptr) {
+				path.pop_back();
+				/* Keep a platform intact if we are already at its entrance.
+				 * The normal PBS follower treats the full platform as a unit. */
+				if (IsRailStationTile(tile) &&
+						std::all_of(path.begin() + 1, path.end(), [&](const auto &step) {
+							return IsRailStationTile(step.first) && GetStationIndex(step.first) == GetStationIndex(tile);
+						})) path.resize(1);
+				break;
 			}
 			if (IsRailDepotTile(tile)) break;
 
@@ -2057,6 +2092,50 @@ static bool ProveTrainHoldReservation(const Train *v, TrainHoldReservation &path
 	return true;
 }
 
+/** Stopping across a turnout on the way to a depot can block the very
+ * return path the engine needs. Permit coasting only on the old reservation
+ * on entry and until the rear clears the points. Never start a stopped train here. */
+bool Train::CanCoastOffCoupleTurnout() const
+{
+	if (!this->flags.Test(VehicleRailFlag::CoupleApproachBraking) || !this->current_order.IsType(OT_GOTO_DEPOT) ||
+			this->cur_speed == 0 || this->force_proceed != TFP_NONE || this->breakdown_ctr != 0 ||
+			this->vehstatus.Any({VehState::Stopped, VehState::Crashed}) || this->NeedsCabFlip() ||
+			this->flags.Any({VehicleRailFlag::Reversing, VehicleRailFlag::Stuck, VehicleRailFlag::BreakdownBraking})) return false;
+
+	const Train *front = this->GetMovingFront();
+	if (!IsPlainRailTile(front->tile) || IsTrainInUndergroundLayer(front)) return false;
+	bool on_points = false;
+	for (const Train *part = this->First(); part != nullptr; part = part->Next()) {
+		if (IsPlainRailTile(part->tile) && TracksOverlap(GetTrackBits(part->tile))) {
+			on_points = true;
+			break;
+		}
+	}
+	/* A depot loop can use the same switch on both legs. Stopping just
+	 * before it would require booking both conflicting arms at once. */
+	if (!on_points) {
+		const Trackdir td = front->GetVehicleTrackdir();
+		if (!IsValidTrackdir(td)) return false;
+		const TileIndex next = TileAddByDiagDir(front->tile, TrackdirToExitdir(td));
+		if (!IsPlainRailTile(next) || !TracksOverlap(GetTrackBits(next))) return false;
+	}
+
+	/* The entry signal on the occupied tile is already behind the cab.
+	 * Prove the reserved path both ways and require three clear steps
+	 * ahead without a signal, platform or layered portal to cross. */
+	TrainHoldReservation path;
+	if (!ProveTrainHoldReservation(this, path, nullptr, true) || path.size() < 4) return false;
+	for (size_t i = 1; i < 4; ++i) {
+		const TileIndex tile = path[i].first;
+		if (IsRailTunnelBridgeTile(tile)) {
+			if (IsTunnelBridgeWithSignalSimulation(tile)) return false;
+		} else if (!IsPlainRailTile(tile) || HasSignals(tile) || GetTileSlope(tile) != SLOPE_FLAT) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool GetTrainHoldReservation(const Train *v, TrainHoldReservation &path)
 {
 	path.clear();
@@ -2069,7 +2148,8 @@ bool TryReleaseTrainReservationForHold(const Train *v, const TrainHoldReservatio
 {
 	if (v->flags.Test(VehicleRailFlag::SameDirDecouplePending)) return false;
 	TrainHoldReservation path;
-	if (!ProveTrainHoldReservation(v, path, before_split != nullptr ? sibling : nullptr) ||
+	const bool cancelled_approach = before_split == nullptr && v->cur_speed == 0 && v->flags.Test(VehicleRailFlag::CoupleApproachBraking);
+	if (!ProveTrainHoldReservation(v, path, before_split != nullptr ? sibling : nullptr, cancelled_approach) ||
 			(before_split != nullptr && path != *before_split)) return false;
 
 	/* Leave the occupied origin, including both ends of a crossing it holds.

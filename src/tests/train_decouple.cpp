@@ -9270,6 +9270,246 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - goto couple claims a wa
 	for (Train *train : {moving, waiting}) CHECK(ValidateVehicleTileHash(train));
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - revoking contact brakes on the protected approach", "[couple-abort]")
+{
+	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, GENERATE(TBM_ORIGINAL, TBM_REALISTIC));
+	GameRandomSeedChecker random_checker;
+	ClearCoupleSearchLastFail();
+	waiting->vcache.cached_max_speed = 160;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->acceleration = 8;
+	moving->tcache.cached_deceleration = 4;
+	moving->tcache.cached_uncapped_decel = 4;
+	if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) moving->tcache.cached_tflags |= TCF_RL_BRAKING;
+	REQUIRE(TryPathReserve(moving));
+	REQUIRE(GetCoupleClaimant(waiting) == moving);
+	moving->cur_speed = 80;
+	const TileIndex approach = TileXY(11, 10);
+
+	SECTION("a compatible edit keeps the live pair")
+	{
+		moving->current_order.SetCoupleRejectFaster(true);
+		moving->GetCurrentMaxSpeedInfoAndUpdate();
+		CHECK_FALSE(moving->flags.Test(VehicleRailFlag::CoupleApproachBraking));
+		CHECK(GetCoupleClaimant(waiting) == moving);
+	}
+
+	SECTION("an incompatible edit cancels contact, but not the braking path")
+	{
+		moving->current_order.SetCoupleRejectSlower(true);
+		REQUIRE(GetCoupleClaimant(waiting) == nullptr);
+		moving->GetCurrentMaxSpeedInfo();
+		CHECK(moving->couple_target == waiting->index);
+		CHECK(waiting->couple_claimant == moving->index);
+		CHECK_FALSE(moving->flags.Test(VehicleRailFlag::CoupleApproachBraking));
+
+		moving->GetCurrentMaxSpeedInfoAndUpdate();
+		CHECK(moving->flags.Test(VehicleRailFlag::CoupleApproachBraking));
+		CHECK(moving->couple_target == VehicleID::Invalid());
+		CHECK(waiting->couple_claimant == VehicleID::Invalid());
+		CHECK(moving->cur_speed > 0);
+	}
+
+	SECTION("an abort in the last tile still brakes short of physical contact")
+	{
+		moving->gcache.cached_veh_length = waiting->gcache.cached_veh_length = 2;
+		moving->current_order.SetCoupleRejectSlower(true);
+		Place(moving, 11);
+		moving->x_pos = waiting->x_pos - 7 - 2;
+		moving->GetCurrentMaxSpeedInfoAndUpdate();
+		REQUIRE(moving->flags.Test(VehicleRailFlag::CoupleApproachBraking));
+		CHECK(moving->cur_speed < 80);
+		CHECK(moving->cur_speed > 0);
+
+		Place(moving, 12);
+		moving->x_pos = waiting->x_pos - 1 - 2;
+		const uint16_t before = moving->cur_speed;
+		moving->GetCurrentMaxSpeedInfo();
+		CHECK(moving->cur_speed == before);
+		moving->GetCurrentMaxSpeedInfoAndUpdate();
+		CHECK(moving->cur_speed == 0);
+		CHECK(waiting->couple_claimant == VehicleID::Invalid());
+		CHECK(GetReservedTrackbits(waiting->tile) == TRACK_BIT_X);
+	}
+
+	SECTION("the abort guard ignores traffic on another level or behind us")
+	{
+		Place(moving, 12);
+		moving->gcache.cached_veh_length = waiting->gcache.cached_veh_length = 2;
+		CancelTrainCoupleCheckpoint(moving);
+		moving->x_pos = waiting->x_pos - 3;
+		moving->z_pos = waiting->z_pos + TILE_HEIGHT;
+		moving->GetCurrentMaxSpeedInfoAndUpdate();
+		CHECK(moving->cur_speed == 80);
+		moving->z_pos = waiting->z_pos;
+		moving->direction = Direction::NE;
+		moving->GetCurrentMaxSpeedInfoAndUpdate();
+		CHECK(moving->cur_speed == 80);
+	}
+
+	SECTION("abandoning a stale pair never cancels a successor's claim")
+	{
+		Train *next = MakeTrain();
+		next->owner = moving->owner;
+		next->current_order = moving->current_order;
+		next->couple_target = waiting->index;
+		waiting->couple_claimant = next->index;
+		REQUIRE(GetCoupleClaimant(waiting) == next);
+		CancelTrainCoupleCheckpoint(moving);
+		CHECK(GetCoupleClaimant(waiting) == next);
+		CHECK(moving->flags.Test(VehicleRailFlag::CoupleApproachBraking));
+	}
+
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(approach, TRACK_BIT_X));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+	CHECK(random_checker.Check());
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a depot diversion can only coast off protected points", "[couple-abort]")
+{
+	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
+	const TileIndex points = TileXY(8, 10);
+	MakeRailNormal(points, _current_company, TRACK_BIT_X | TRACK_BIT_Y, RAILTYPE_RAIL);
+	Place(moving, 8);
+	for (uint x : {8, 9, 11}) REQUIRE(TryReserveRailTrack(TileXY(x, 10), TRACK_X));
+	waiting->couple_body_hold = true;
+	moving->current_order.MakeGoToDepot(DepotID{0}, {});
+	moving->flags.Set(VehicleRailFlag::CoupleApproachBraking);
+	moving->cur_speed = 12;
+	moving->acceleration = 96;
+	REQUIRE(moving->CanCoastOffCoupleTurnout());
+
+	SECTION("a low speed is maintained, never increased")
+	{
+		moving->UpdateSpeed({120, 120});
+		CHECK(moving->cur_speed == 12);
+		moving->UpdateSpeed({120, 8});
+		CHECK(moving->cur_speed < 12);
+	}
+	SECTION("a stop, reverse or a missing reservation cancels coasting")
+	{
+		moving->cur_speed = 0;
+		CHECK_FALSE(moving->CanCoastOffCoupleTurnout());
+		moving->cur_speed = 12;
+		moving->vehstatus.Set(VehState::Stopped);
+		CHECK_FALSE(moving->CanCoastOffCoupleTurnout());
+		moving->vehstatus.Reset(VehState::Stopped);
+		moving->flags.Set(VehicleRailFlag::Reversing);
+		CHECK_FALSE(moving->CanCoastOffCoupleTurnout());
+		moving->flags.Reset(VehicleRailFlag::Reversing);
+		UnreserveRailTrack(TileXY(10, 10), TRACK_X);
+		CHECK_FALSE(moving->CanCoastOffCoupleTurnout());
+	}
+	SECTION("an already passed signal behind a moving cab does not split the turnout")
+	{
+		MakeRailNormal(points, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(points, TRACK_X));
+		CHECK_FALSE(moving->CanCoastOffCoupleTurnout());
+		const TileIndex next = TileXY(9, 10);
+		MakeRailNormal(next, _current_company, TRACK_BIT_X | TRACK_BIT_Y, RAILTYPE_RAIL);
+		REQUIRE(TryReserveRailTrack(next, TRACK_X));
+		SB(_m[points].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(points, SignalAlongTrackdir(TRACKDIR_X_SW));
+		SetSignalType(points, TRACK_X, SignalType::Path);
+		SetSignalStateByTrackdir(points, TRACKDIR_X_SW, SignalState::Red);
+		CHECK(moving->CanCoastOffCoupleTurnout());
+	}
+	SECTION("there is no authority to cross even a green signal while coasting")
+	{
+		const TileIndex signal = TileXY(9, 10);
+		SB(_m[signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+		SetPresentSignals(signal, SignalAlongTrackdir(TRACKDIR_X_SW));
+		SetSignalType(signal, TRACK_X, SignalType::Path);
+		SetSignalStateByTrackdir(signal, TRACKDIR_X_SW, SignalState::Green);
+		CHECK_FALSE(moving->CanCoastOffCoupleTurnout());
+	}
+	CHECK(HasReservedTracks(points, TRACK_BIT_X));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - cancelled approach releases only the proven gap at rest", "[couple-abort]")
+{
+	ClearCoupleSearchLastFail();
+	REQUIRE(TryPathReserve(moving));
+	const TileIndex gap = TileXY(11, 10);
+	CancelTrainCoupleCheckpoint(moving);
+	waiting->couple_body_hold = true;
+	moving->cur_speed = 10;
+	CHECK_FALSE(TryReleaseTrainReservationForHold(moving));
+	REQUIRE(HasReservedTracks(gap, TRACK_BIT_X));
+	moving->cur_speed = 0;
+
+	SECTION("preserve both physical consists")
+	{
+		CHECK(TryReleaseTrainReservationForHold(moving));
+		CHECK_FALSE(HasReservedTracks(gap, TRACK_BIT_X));
+	}
+	SECTION("a waiting order alone does not prove the reservation boundary")
+	{
+		waiting->couple_body_hold = false;
+		CHECK_FALSE(TryReleaseTrainReservationForHold(moving));
+		CHECK(HasReservedTracks(gap, TRACK_BIT_X));
+	}
+	SECTION("a third train blocks withdrawal")
+	{
+		Train *other = MakeTrain();
+		other->SetFrontEngine();
+		other->owner = moving->owner;
+		other->track = TRACK_BIT_X;
+		other->direction = Direction::SW;
+		Place(other, 11);
+		CHECK_FALSE(TryReleaseTrainReservationForHold(moving));
+		CHECK(HasReservedTracks(gap, TRACK_BIT_X));
+	}
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a cancelled approach on a bridge protects the span while another engine takes over", "[couple-span]")
+{
+	const TileIndex entrance = TileXY(6, 10), exit = TileXY(10, 10);
+	MakeRailBridgeRamp(entrance, _current_company, 0, DiagDirection::SW, RAILTYPE_RAIL, false);
+	MakeRailBridgeRamp(exit, _current_company, 0, DiagDirection::NE, RAILTYPE_RAIL, false);
+	for (uint x = 7; x < 10; ++x) SetBridgeMiddle(TileXY(x, 10), Axis::X);
+	for (TileIndex tile : {entrance, exit, TileXY(11, 10)}) REQUIRE(TryReserveRailTrack(tile, TRACK_X));
+	Place(moving, 6);
+	moving->track = TRACK_BIT_WORMHOLE;
+	moving->x_pos += 2 * TILE_SIZE;
+	moving->flags.Set(VehicleRailFlag::CoupleApproachBraking);
+	waiting->couple_body_hold = true;
+	TrainHoldReservation proof;
+	CHECK_FALSE(GetTrainHoldReservation(moving, proof));
+
+	SECTION("only the empty approach beyond the exit becomes available")
+	{
+		CHECK(TryReleaseTrainReservationForHold(moving));
+		CHECK_FALSE(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+	}
+	SECTION("a second vehicle on the span makes the approach ambiguous")
+	{
+		Train *other = MakeTrain();
+		other->SetFrontEngine();
+		other->owner = moving->owner;
+		other->track = TRACK_BIT_WORMHOLE;
+		other->direction = Direction::NE;
+		Place(other, 10);
+		CHECK_FALSE(TryReleaseTrainReservationForHold(moving));
+		CHECK(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+	}
+	SECTION("a simulated block cannot use the unsignalled proof")
+	{
+		SetTunnelBridgeSignalSimulationEntrance(entrance);
+		SetTunnelBridgeSignalSimulationExit(exit);
+		CHECK_FALSE(TryReleaseTrainReservationForHold(moving));
+		CHECK(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+	}
+	for (TileIndex tile : {entrance, exit, waiting->tile}) CHECK(HasReservedTracks(tile, TRACK_BIT_X));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserved approach recognises a claimed rear vehicle")
 {
 	Train *rear = MakeTrain();

@@ -3017,6 +3017,30 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 	return true;
 }
 
+/** Losing the claim also removes the normal last-tile coupling speed limit.
+ * During the abort, brake to a stand one step short of physical contact. The
+ * old endpoint may already have been reassigned, removed or turned around. */
+static int CancelledCoupleSpeedLimit(const Train *train)
+{
+	const Train *front = train->GetMovingFront();
+	if (IsTrainOnBuriedRail(front)) return INT_MAX; // Shared steps have their own contact stop.
+	const TileIndexDiffC step = TileIndexDiffCByDir(front->GetMovingDirection());
+	int gap = TILE_SIZE + 1;
+	for (const Train *part : VehiclesNearTileXY<VehicleType::Train>(front->x_pos, front->y_pos, TILE_SIZE + VEHICLE_LENGTH)) {
+		if (part->Primary() == train || part->track == TRACK_BIT_DEPOT || part->IsVirtual() ||
+				IsTrainOnBuriedRail(part) || abs(front->z_pos - part->z_pos) > 5) continue;
+		const int dx = part->x_pos - front->x_pos, dy = part->y_pos - front->y_pos;
+		if (dx * step.x + dy * step.y <= 0) continue;
+		const int reach = CoupleJointOffset(front->gcache.cached_veh_length, part->gcache.cached_veh_length, front->IsDrivingBackwards());
+		const int across = dx * step.y - dy * step.x;
+		if (across * across > reach * reach * (step.x * step.x + step.y * step.y)) continue;
+		gap = std::min(gap, std::max(abs(dx), abs(dy)) - reach);
+	}
+	if (gap > static_cast<int>(TILE_SIZE)) return INT_MAX;
+	if (gap <= 1) return 0;
+	return train->UsingRealisticBraking() ? (gap - 1) * 4 : _breakdown_speeds[TILE_SIZE - (gap - 1)];
+}
+
 Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) const
 {
 	int max_speed = _settings_game.vehicle.train_acceleration_model == AccelerationModel::Original ?
@@ -3054,15 +3078,15 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 	 * the contact point of the waiting train at crawl speed; the actual stop
 	 * to zero happens on physical contact. */
 	if (this->current_order.IsType(OT_GOTO_COUPLE)) {
-		/* Use the claim-validated target: the claim is re-checked against the
-		 * order's own conditions every tick, so a partner that stopped
-		 * qualifying (lost its 路签, filled up, left, ...) is dropped here
-		 * instead of being braked towards for a couple that cannot happen. */
+		/* The booked route can lead right up to an occupied vehicle. Losing
+		 * contact permission must not turn that route into an open line. */
 		const Train *tgt = GetClaimedCoupleTarget(this);
 		bool target_ok = tgt != nullptr && !tgt->Primary()->vehstatus.Test(VehState::Stopped)
 				&& IsTrainCouplingAllowed(this->owner, tgt->owner);
 		if (!target_ok) {
-			if (update_state) const_cast<Train *>(this)->couple_target = VehicleID::Invalid();
+			if (update_state && this->couple_target != VehicleID::Invalid()) {
+				CancelTrainCoupleCheckpoint(const_cast<Train *>(this));
+			}
 		} else {
 			const Train *mf = this->GetMovingFront();
 			int centre_dist = std::max(abs(mf->x_pos - tgt->x_pos), abs(mf->y_pos - tgt->y_pos));
@@ -3120,6 +3144,17 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 				advisory_max_speed = std::min(advisory_max_speed, allowed);
 
 			}
+		}
+	}
+
+	if (this->flags.Test(VehicleRailFlag::CoupleApproachBraking)) {
+		const int limit = CancelledCoupleSpeedLimit(this);
+		max_speed = std::min(max_speed, limit);
+		advisory_max_speed = std::min(advisory_max_speed, limit);
+		if (update_state && limit < this->cur_speed) {
+			Train *train = const_cast<Train *>(this);
+			train->vehstatus.Set(VehState::TrainSlowing);
+			train->cur_speed = limit;
 		}
 	}
 
@@ -11350,10 +11385,14 @@ static void LeaveCoupleCheckpoint(Train *train)
 	train->flags.Reset({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased, VehicleRailFlag::CoupleDirectionChecked});
 }
 
-/** Leave an early couple checkpoint when a depot trip overrides the schedule. */
+/** Abandon a contact claim or an early checkpoint. A booked approach can
+ * still lead into occupied stock after a schedule edit or depot diversion. */
 void CancelTrainCoupleCheckpoint(Train *train)
 {
 	train = train->Primary();
+	if (train->couple_target != VehicleID::Invalid() && train->current_order.IsType(OT_GOTO_COUPLE)) {
+		train->flags.Set(VehicleRailFlag::CoupleApproachBraking);
+	}
 	if (Train *target = Train::GetIfValid(train->couple_target); target != nullptr) {
 		ReleaseCoupleClaim(target->Primary(), train->index);
 	}
@@ -11902,6 +11941,48 @@ Train *FindBestCoupleCheckpointTarget(Train *moving, const Order &couple)
 		for (Train *candidate : GetCoupleSearchTrains()) consider(candidate);
 	}
 	return best;
+}
+
+/** A stopped engine can already be on the approach to the waiting stock.
+ * In that case the PBS origin is at the far end of the platform. Searching
+ * from both cabs first can choose a detour, then choose the reverse of it
+ * on the next tick. Honour only a real, uncontested, zero-length route. */
+static bool ResumeReservedCoupleApproach(Train *train)
+{
+	const Train *front = train->GetMovingFront();
+	if (!train->current_order.IsType(OT_GOTO_COUPLE) || train->cur_speed != 0 || IsTrainOnBuriedRail(front) ||
+			(front->track & TRACK_BIT_ALL) == TRACK_BIT_NONE || train->flags.Test(VehicleRailFlag::JustDecoupled)) return false;
+	Train *carrier = FindForeignTrainOnReservation(train);
+	if (carrier == nullptr || !IsHoldingForCouple(carrier)) return false;
+	const Train *target = GetClaimedCoupleTarget(train);
+	uint32_t cost = 0;
+	if (target == nullptr) {
+		Train *contact = nullptr;
+		if (train->couple_target != VehicleID::Invalid() ||
+				YapfTrainCoupleTrack(train, true, &contact, &cost, nullptr, carrier, 1) == INVALID_TRACK ||
+				contact == nullptr || cost != 0) return false;
+		target = contact;
+	}
+	bool reached = false;
+	const Train *blocker = FindForeignTrainOnReservation(train, [&](const Train *part) {
+		if (part == target) reached = true;
+		return part->Primary() == target->Primary();
+	});
+	if (!reached || blocker != nullptr) return false;
+	if (front->tile == target->tile) {
+		const auto delta = CoupleMotionDelta(front);
+		if ((target->x_pos - front->x_pos) * delta.x + (target->y_pos - front->y_pos) * delta.y <= 0) return false;
+	}
+	if (train->couple_target != target->index) {
+		train->couple_target = target->index;
+		ClaimCoupleTarget(train, carrier, cost);
+		if (GetClaimedCoupleTarget(train) != target) {
+			train->couple_target = VehicleID::Invalid();
+			return false;
+		}
+	}
+	train->flags.Set(VehicleRailFlag::CoupleDirectionChecked);
+	return true;
 }
 
 /** A locomotive can still be at the designated checkpoint after the order
@@ -13300,19 +13381,27 @@ int Train::UpdateSpeed(MaxSpeedInfo max_speed_info)
 	if (this->lookahead != nullptr && this->lookahead->flags.Test(TrainReservationLookAheadFlag::ApplyAdvisory) && this->cur_speed <= max_speed_info.strict_max_speed) {
 		this->lookahead->flags.Reset(TrainReservationLookAheadFlag::ApplyAdvisory);
 	}
+	GroundVehicleAcceleration acceleration;
+	int min_speed = 0;
 	switch (_settings_game.vehicle.train_acceleration_model) {
 		default: NOT_REACHED();
 		case AccelerationModel::Original:
-			return this->DoUpdateSpeed({ this->acceleration * (accel_status == AS_BRAKE ? -4 : 2), this->acceleration * -4 }, 0,
-					max_speed_info.strict_max_speed, max_speed_info.advisory_max_speed, this->UsingRealisticBraking());
-
-		case AccelerationModel::Realistic: {
-			int min_speed = accel_status == AS_BRAKE ? 0 : 2;
-			if (this->IsFrontWagon()) min_speed = 0;
-			return this->DoUpdateSpeed(this->GetAcceleration(), min_speed,
-					max_speed_info.strict_max_speed, max_speed_info.advisory_max_speed, this->UsingRealisticBraking());
-		}
+			acceleration = { this->acceleration * (accel_status == AS_BRAKE ? -4 : 2), this->acceleration * -4 };
+			break;
+		case AccelerationModel::Realistic:
+			if (accel_status != AS_BRAKE && !this->IsFrontWagon()) min_speed = 2;
+			acceleration = this->GetAcceleration();
+			break;
 	}
+
+	/* At shunting speed an interrupted approach may clear an occupied
+	 * turnout. Do not accelerate or override any strict or advisory brake. */
+	if (this->flags.Test(VehicleRailFlag::CoupleApproachBraking) && this->cur_speed <= _breakdown_speeds[15] &&
+			this->cur_speed < max_speed_info.strict_max_speed && this->cur_speed < max_speed_info.advisory_max_speed &&
+			this->CanCoastOffCoupleTurnout()) {
+		acceleration.acceleration = 0;
+	}
+	return this->DoUpdateSpeed(acceleration, min_speed, max_speed_info.strict_max_speed, max_speed_info.advisory_max_speed, this->UsingRealisticBraking());
 }
 /**
  * Handle all breakdown related stuff for a train consist.
@@ -17138,6 +17227,16 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	/* train is broken down? */
 	if (consist->flags.Test(VehicleRailFlag::ConsistBreakdown) && HandlePossibleBreakdowns(consist)) return true;
 
+	/* Keep the approach protected while braking. At rest, withdraw only a
+	 * proven free suffix and let the usual PBS retry select a partner again. */
+	if (consist->flags.Test(VehicleRailFlag::CoupleApproachBraking) && consist->cur_speed == 0) {
+		consist->lookahead.reset();
+		if (!IsTrainOnBuriedRail(consist->GetMovingFront())) TryReleaseTrainReservationForHold(consist);
+		consist->flags.Reset(VehicleRailFlag::CoupleApproachBraking);
+		MarkTrainAsStuck(consist);
+		return true;
+	}
+
 	const bool leaving_buried_workshop = consist->GetMovingFront()->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
 	if (leaving_buried_workshop && StayInBuriedWorkshop(*consist, mode)) return true;
 
@@ -17211,12 +17310,18 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	}
 	if (ArriveAtStoppedLayeredWaypoint(consist)) return true;
 	bool valid_order = !consist->current_order.IsType(OT_NOTHING) && consist->current_order.GetType() != OT_CONDITIONAL && !consist->current_order.IsSlotCounterOrder() && !consist->current_order.IsType(OT_LABEL) && !consist->current_order.IsExecuteScheduleOrder();
+	const bool approaching_partner = consist->current_order.IsType(OT_GOTO_COUPLE) && consist->couple_target != VehicleID::Invalid();
 	const bool check_direction = ProcessOrders(consist);
+	if (approaching_partner && !consist->current_order.IsType(OT_GOTO_COUPLE)) {
+		CancelTrainCoupleCheckpoint(consist);
+		consist->flags.Set(VehicleRailFlag::CoupleApproachBraking);
+	}
 	if (StopForCoupleHold(consist)) return true;
 	UpdateWaitCoupleSlot(consist);
 	const bool split_pending = consist->flags.Test(VehicleRailFlag::SameDirDecouplePending);
 	const bool checkpoint_direction = !split_pending && ShouldCheckCoupleCheckpointDirection(consist);
-	const bool reverse_for_order = !split_pending && (check_direction || checkpoint_direction) && CheckReverseTrain(consist);
+	const bool reverse_for_order = !split_pending && (check_direction || checkpoint_direction) &&
+			!ResumeReservedCoupleApproach(consist) && CheckReverseTrain(consist);
 	if (checkpoint_direction) consist->flags.Set(VehicleRailFlag::CoupleDirectionChecked);
 	if (check_direction && consist->cur_speed != 0 && consist->current_order.IsType(OT_GOTO_COUPLE) && GetClaimedCoupleTarget(consist) != nullptr) {
 		/* Persist the completed check with the claim. Repeated moving searches
@@ -17225,7 +17330,8 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		consist->flags.Set(VehicleRailFlag::CoupleDirectionChecked);
 	}
 	if (reverse_for_order) {
-		if ((consist->current_order.IsType(OT_GOTO_COUPLE) || checkpoint_direction) && consist->cur_speed != 0) {
+		if ((consist->current_order.IsType(OT_GOTO_COUPLE) || checkpoint_direction ||
+				consist->flags.Test(VehicleRailFlag::CoupleApproachBraking)) && consist->cur_speed != 0) {
 			/* A newly available partner can be behind an already moving train.
 			 * Use native reverse braking, retaining its reservation until the normal
 			 * stopped turnaround; do not teleport a moving train to speed zero. */
