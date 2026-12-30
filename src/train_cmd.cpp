@@ -88,6 +88,7 @@ static void TrialReverseChainOrder(Train *head);
 static Train *GetClaimedCoupleTarget(const Train *moving);
 
 #include "buried_rail_depot.h"
+#include "extraplanar_infra.h"
 #include "underground_reservation.h"
 #include "underground_rail.h"
 #include "debug_port/train_data.h"
@@ -1614,7 +1615,7 @@ bool ReserveBuriedExitAhead(Train *train, const UndergroundRouteStep *here, cons
 		if (piece != here && !ContinuesExtraplanarRoute(*std::prev(piece), *piece)) return false;
 		const auto level = std::min(piece->entry_level, piece->exit_level);
 		lowest_z = std::min(lowest_z, level * int(TILE_HEIGHT));
-		const auto *rail = FindExtraplanarRailPieceConst(level, piece->tile);
+		const auto *rail = FindExtraplanarRailPiece(*piece);
 		if (rail != nullptr && rail->facility != UINT16_MAX) {
 			const auto id = StationID{rail->facility};
 			const auto *station = BaseStation::GetIfValid(id);
@@ -1987,8 +1988,10 @@ static bool HasBuriedRailBeyond(const UndergroundRouteStep &step)
 	const DiagDirection travel = TrackdirToExitdir(step.direction);
 	const TileIndex next = AddTileIndexDiffCWrap(step.tile, TileIndexDiffCByDiagDir(travel));
 	if (!IsValidTile(next)) return false;
-	const UndergroundRouteStep mouth{next, DiagDirToDiagTrackdir(travel), step.exit_level, step.exit_level};
-	if (IsBuriedPortalExit(mouth)) return true;
+	if (const auto portal = GetExtraplanarPortalInfo(next);
+			portal.has_value() && portal->level == step.exit_level && portal->outward_dir == travel && portal->rail_label != 0) {
+		return true;
+	}
 	const auto *rail = FindExtraplanarRailPieceConst(step.exit_level, next);
 	return rail != nullptr && (rail->bits & DiagdirReachesTracks(travel)) != TRACK_BIT_NONE;
 }
@@ -2491,6 +2494,8 @@ static bool HasBrakingLinkToBuriedEntry(const auto &path,
 			if (type == INVALID_RAILTYPE) return false;
 			const uint16_t speed = GetRailTypeInfo(type)->max_speed;
 			if (speed != 0 && speed < limit) return false;
+			const uint16_t bridge_speed = GetExtraplanarBridgeSpeedLimit(*step);
+			if (bridge_speed != 0 && bridge_speed < limit) return false;
 		}
 	}
 	return false;
@@ -2928,7 +2933,7 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 	}
 	/* Measure from the nose, including the remaining usable part of the
 	 * current tile. Cap work on long uninterrupted straight lines. */
-	uint32_t previous_label = 0;
+	uint16_t previous_speed = 0;
 	auto it = std::next(here);
 	for (; it != end && distance < 64 * int(TILE_SIZE); ++it) {
 		const int level = std::min(it->entry_level, it->exit_level);
@@ -2936,22 +2941,27 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 			if (const auto style = BuriedSignalStyle(*it)) AddBuriedLookAheadSignal(signal_view, *it, distance, *style);
 		}
 		lowest_z = std::min(lowest_z, level * int(TILE_HEIGHT));
-		const auto *rail = GetExtraplanarRailPieceExact(level, it->tile);
+		const auto *rail = FindExtraplanarRailPiece(*it);
 		const auto portal = rail == nullptr ? GetExtraplanarPortalInfo(it->tile) : std::nullopt;
 		const auto label = rail != nullptr ? rail->label :
 				(portal.has_value() ? portal->rail_label : 0);
-		if (label != 0 && label != previous_label) {
+		uint16_t step_speed = 0;
+		if (label != 0) {
 			const RailType type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(label));
-			if (type != INVALID_RAILTYPE && GetRailTypeInfo(type)->max_speed != 0) {
-				LimitSpeedFromLookAhead(limit, stats, 0, distance, GetRailTypeInfo(type)->max_speed, lowest_z - front->z_pos);
-			}
+			if (type != INVALID_RAILTYPE) step_speed = GetRailTypeInfo(type)->max_speed;
 		}
-		previous_label = label;
+		if (const uint16_t bridge_speed = GetExtraplanarBridgeSpeedLimit(*it); bridge_speed != 0) {
+			step_speed = step_speed == 0 ? bridge_speed : std::min(step_speed, bridge_speed);
+		}
+		if (step_speed != 0 && step_speed != previous_speed) {
+			LimitSpeedFromLookAhead(limit, stats, 0, distance, step_speed, lowest_z - front->z_pos);
+		}
+		previous_speed = step_speed;
 		if (const auto *prog = BuriedProgramFacing(*it); prog != nullptr && (prog->actions_used_flags & TRPAUF_SPEED_RESTRICTION)) {
 			TraceRestrictProgramInput input(it->tile, it->direction, &VehiclePosTraceRestrictPreviousSignalCallback, nullptr);
 			assert(rail != nullptr);
 			input.buried_signal_owner = static_cast<Owner>(rail->owner);
-			input.buried_signal_level = level;
+			input.buried_signal_level = rail->level;
 			TraceRestrictProgramResult out;
 			prog->Execute(train, input, out);
 			if ((out.flags & TRPRF_SPEED_RESTRICTION_SET) && out.speed_restriction != 0) LimitSpeedFromLookAhead(limit, stats, 0, distance, out.speed_restriction, lowest_z - front->z_pos);
@@ -3156,6 +3166,15 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 				max_speed = std::min<int>(max_speed, GetBridgeSpec(GetBridgeType(u->tile))->speed);
 				if (trace != nullptr) trace->Note("bridge", max_speed, advisory_max_speed);
 			}
+
+			/* Vehicle is on an elevated extraplanar bridge deck or bridgehead. */
+			if (IsTrainOnExtraplanarRail(u)) {
+				if (const uint16_t bridge_speed = GetExtraplanarBridgeSpeedLimitAtPixelZ(TileVirtXY(u->x_pos, u->y_pos), u->z_pos); bridge_speed != 0) {
+					has_speed_reduction = true;
+					max_speed = std::min<int>(max_speed, bridge_speed);
+					if (trace != nullptr) trace->Note("extraplanar_bridge", max_speed, advisory_max_speed);
+				}
+			}
 		}
 		if (update_state) const_cast<Train *>(this)->flags.Set(VehicleRailFlag::ConsistSpeedReduction, has_speed_reduction);
 	}
@@ -3248,6 +3267,7 @@ bool Train::ConsistNeedsSpeedReduction() const
 			continue;
 		}
 		if ((u->track & TRACK_BIT_WORMHOLE) && !u->vehstatus.Test(VehState::Hidden)) return true;
+		if (IsTrainOnExtraplanarRail(u) && GetExtraplanarBridgeSpeedLimitAtPixelZ(TileVirtXY(u->x_pos, u->y_pos), u->z_pos) != 0) return true;
 	}
 	return false;
 }
@@ -12722,7 +12742,7 @@ static bool RepairVehicleTrackBit(Train *w, const Train *hint)
 		const auto *rail = FindExtraplanarRailPieceConst(level, tile);
 		const auto portal = GetExtraplanarPortalInfo(tile);
 		return (rail != nullptr && (rail->bits & w->track)) ||
-				(portal.has_value() && z == portal->level * int(TILE_HEIGHT));
+				(portal.has_value() && z >= portal->surface_level * int(TILE_HEIGHT) && z <= portal->level * int(TILE_HEIGHT));
 	}
 	TrackBits tile_bits = TrackdirBitsToTrackBits(GetTileTrackdirBits(w->tile, TransportType::Rail, 0));
 	if (tile_bits == TRACK_BIT_NONE) return false;
@@ -14987,6 +15007,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				if (inside || entering) {
 					size_t piece_index = entry - path.begin();
 					RailType old_railtype = INVALID_RAILTYPE;
+					bool entered_or_crossed = entering;
 					if (entering) old_railtype = v->GetRunningRailType();
 					if (entering && !inside) {
 						/* Older saved claims can predate reservation-time detector actions.
@@ -15007,7 +15028,14 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						if (v->IsMovingFront() && consist->lookahead && LookAheadJoinsBuriedEntry(*consist->lookahead, *entry)) {
 							consist->lookahead.reset();
 						}
-						SetUndergroundInclination(v, 0);
+						const int old_z = v->z_pos;
+						SetUndergroundInclination(v, entry->exit_level - entry->entry_level);
+						if (entry->entry_level != entry->exit_level) {
+							const auto up = entry->entry_level < entry->exit_level ? TrackdirToExitdir(entry->direction) : ReverseDiagDir(TrackdirToExitdir(entry->direction));
+							v->z_pos = std::min(entry->entry_level, entry->exit_level) * int(TILE_HEIGHT) +
+									GetPartialPixelZ(gp.x & 15, gp.y & 15, InclinedSlope(up));
+							if (prev == nullptr) AffectSpeedByZChange(consist, v->z_pos - old_z);
+						}
 						if (v->GetMovingNext() == nullptr) ClearPathReservation(v, gp.old_tile, v->GetVehicleTrackdir(), true);
 						if (v->IsMovingFront()) PassBuriedSignalAtFront(consist, *entry);
 						v->tile = entry->tile;
@@ -15066,6 +15094,7 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 							return false;
 						}
 						if (crossed) old_railtype = v->GetRunningRailType();
+						entered_or_crossed |= crossed;
 						const auto td = crossed ? next->direction : piece->direction;
 						auto snap = gp;
 						const auto motion = VehicleEnterTileCoordinates(snap, ReverseDiagDir(TrackdirToExitdir(ReverseTrackdir(td))), TrackdirToTrack(td));
@@ -15152,6 +15181,9 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 						v->x_pos = gp.x;
 						v->y_pos = gp.y;
 						v->UpdatePosition();
+						if (entered_or_crossed && GetExtraplanarBridgeSpeedLimitAtPixelZ(TileVirtXY(v->x_pos, v->y_pos), v->z_pos) != 0) {
+							consist->flags.Set(VehicleRailFlag::ConsistSpeedReduction);
+						}
 						v->UpdateViewport(true, true);
 						if (old_railtype != INVALID_RAILTYPE && old_railtype != v->GetRunningRailType()) first->ConsistChanged(CCF_TRACK);
 						DecreaseReverseDistance(v);
@@ -15815,8 +15847,8 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 				if (_settings_game.vehicle.train_speed_adaptation) {
 					const TileIndex mouth = gp.old_tile;
 					if (const auto portal_info = GetExtraplanarPortalInfo(mouth); portal_info.has_value()) {
-						const auto td = DiagDirToDiagTrackdir(portal_info->outward_dir);
-						if (const auto track = BuriedSignalSpeedTrack({mouth, td, portal_info->level, portal_info->level})) ApplySignalSpeed(consist, mouth, *track, td);
+						const auto exit_step = MakeExtraplanarPortalStep(*portal_info, true);
+						if (const auto track = BuriedSignalSpeedTrack(exit_step)) ApplySignalSpeed(consist, mouth, *track, exit_step.direction);
 					}
 				}
 				if (consist->lookahead) consist->lookahead->flags.Reset(TrainReservationLookAheadFlag::BuriedExitApproach);

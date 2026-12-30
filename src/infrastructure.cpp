@@ -321,9 +321,10 @@ bool CheckSharingChangePossible(VehicleType type, bool new_value)
 			if (train == nullptr) continue;
 			for (size_t i = claim.first; i < claim.route.size(); ++i) {
 				const auto &step = claim.route[i];
-				const auto rail = FindBuriedTile(std::min(step.entry_level, step.exit_level), step.tile);
-				if (!IsBuriedPortal(step) && rail == _buried_tracks.end()) continue;
-				const Owner owner = IsBuriedPortal(step) ? GetTileOwner(step.tile) : Owner{rail->second.owner};
+				const auto *rail = FindExtraplanarRailPiece(step);
+				const auto portal = IsBuriedPortal(step) ? GetExtraplanarPortalInfo(step.tile) : std::nullopt;
+				if (!portal.has_value() && rail == nullptr) continue;
+				const Owner owner = portal.has_value() ? portal->owner : Owner{rail->owner};
 				if (!IsInfraUsageAllowed(type, train->owner, owner)) {
 					error_message = STR_CONFIG_SETTING_SHARING_USED_BY_VEHICLES;
 					break;

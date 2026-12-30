@@ -68,6 +68,7 @@
 
 #include <variant>
 
+#include "extraplanar_infra.h"
 #include "underground_rail.h"
 #include "buried_rail_depot.h"
 #include "safeguards.h"
@@ -619,10 +620,15 @@ void CcBuildRailTunnel(const CommandCost &result, TileIndex tile)
 	}
 }
 
+static int GetMaxRailSliceLevel()
+{
+	return std::min<int>(_settings_game.construction.map_height_limit + 1, MAX_TILE_HEIGHT);
+}
+
 /** Open the underground view at a given terrain elevation. */
 static void EnterUndergroundViewAt(int level)
 {
-	SetUndergroundRailView(true, std::clamp(level, -16, int(_settings_game.construction.map_height_limit)));
+	SetUndergroundRailView(true, std::clamp(level, -16, GetMaxRailSliceLevel()));
 	ShowUndergroundView(true);
 }
 
@@ -754,9 +760,11 @@ static void HandleAutoSignalPlacement()
 	const TileIndex selection = TileVirtXY(_thd.selstart.x, _thd.selstart.y);
 	const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
 	const bool autofill = selection != end && _ctrl_pressed;
-	const bool surface = !_underground_rail_view || IsSurfaceTileVisibleAtLevel(selection, _rail_slice_level);
-	const int level = surface ? _rail_slice_level : GetUndergroundGround(_rail_slice_level, selection).second;
-	const auto buried = !surface ? FindBuriedTile(level, selection) :
+	const bool bridge_voxel = _underground_rail_view && FindExtraplanarInfraCell(_rail_slice_level, selection) != nullptr;
+	const bool surface = !_underground_rail_view || (!bridge_voxel && IsSurfaceTileVisibleAtLevel(selection, _rail_slice_level));
+	const int level = (surface || bridge_voxel) ? _rail_slice_level : GetUndergroundGround(_rail_slice_level, selection).second;
+	const auto buried = bridge_voxel ? _buried_tracks.find({level, selection}) :
+			!surface ? FindBuriedTile(level, selection) :
 			_underground_rail_view && _unfinished_portals.contains(selection) ? _buried_tracks.find({level, selection}) : _buried_tracks.end();
 	if (buried != _buried_tracks.end() && buried->second.bits != TRACK_BIT_NONE) {
 		const TileIndex start = selection;
@@ -1319,7 +1327,7 @@ struct BuildRailToolbarWindow : Window {
 				default: NOT_REACHED();
 				case DDSP_BUILD_BRIDGE:
 					if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
-					ShowBuildBridgeWindow(start_tile, end_tile, TransportType::Rail, _cur_railtype);
+					ShowBuildBridgeWindow(start_tile, end_tile, TransportType::Rail, _cur_railtype, _underground_rail_view);
 					break;
 
 				case DDSP_PLACE_RAIL:
@@ -1669,10 +1677,24 @@ Window *ShowBuildRailToolbar(RailType railtype)
 	return w;
 }
 
-/** Elevation of a tile, or of a portal standing on it, for the height picker. */
+/** Elevation of a tile, or of a portal or extraplanar bridge standing on it, for the height picker. */
 static int GetUndergroundViewLevel(TileIndex tile)
 {
 	if (!IsValidTile(tile)) return _rail_slice_level;
+	if (const auto *head = FindExtraplanarBridgeHead(tile); head != nullptr) return head->level;
+	if (const auto bridge_levels = GetExtraplanarBridgeLevelsAt(tile); !bridge_levels.empty()) {
+		if (!_underground_rail_view) return bridge_levels.back();
+		int best = bridge_levels.front();
+		int best_dist = std::abs(best - _rail_slice_level);
+		for (int lvl : bridge_levels) {
+			const int dist = std::abs(lvl - _rail_slice_level);
+			if (dist < best_dist) {
+				best = lvl;
+				best_dist = dist;
+			}
+		}
+		return best;
+	}
 	if (_unfinished_portals.contains(tile)) return int(GetTileZ(tile));
 
 	int best = INT_MIN;
@@ -1749,7 +1771,7 @@ struct UndergroundViewWindow : Window {
 			ShowQueryString(std::to_string(_rail_slice_level * TILE_HEIGHT_STEP), STR_RAIL_SLICE_PROMPT, 8, this, CS_NUMERAL_SIGNED, QueryStringFlag::AcceptUnchanged);
 		} else if (widget == WID_RAT_SLICE_DOWN || widget == WID_RAT_SLICE_UP) {
 			ResetObjectToPlace();
-			const int level = std::clamp(_rail_slice_level + (widget == WID_RAT_SLICE_UP ? 1 : -1), -16, int(_settings_game.construction.map_height_limit));
+			const int level = std::clamp(_rail_slice_level + (widget == WID_RAT_SLICE_UP ? 1 : -1), -16, GetMaxRailSliceLevel());
 			SetUndergroundRailView(true, level);
 		} else if (widget == WID_RAT_PICK_HEIGHT) {
 			if (this->picking_height) {
@@ -1769,7 +1791,7 @@ struct UndergroundViewWindow : Window {
 		this->picking_height = false;
 		this->RaiseWidget(WID_RAT_PICK_HEIGHT);
 		this->SetWidgetDirty(WID_RAT_PICK_HEIGHT);
-		const int level = std::clamp(GetUndergroundViewLevel(tile), -16, int(_settings_game.construction.map_height_limit));
+		const int level = std::clamp(GetUndergroundViewLevel(tile), -16, GetMaxRailSliceLevel());
 		SetUndergroundRailView(true, level);
 		ResetObjectToPlace();
 	}
@@ -1793,7 +1815,7 @@ struct UndergroundViewWindow : Window {
 		int metres = 0;
 		auto [end, err] = std::from_chars(value->data(), value->data() + value->size(), metres);
 		if (err != std::errc() || end != value->data() + value->size() || metres % TILE_HEIGHT_STEP != 0 ||
-				metres < -16 * TILE_HEIGHT_STEP || metres > int(_settings_game.construction.map_height_limit) * TILE_HEIGHT_STEP) {
+				metres < -16 * TILE_HEIGHT_STEP || metres > GetMaxRailSliceLevel() * TILE_HEIGHT_STEP) {
 			ShowErrorMessage(GetEncodedString(STR_RAIL_SLICE_INVALID), {}, WarningLevel::Error);
 			return;
 		}

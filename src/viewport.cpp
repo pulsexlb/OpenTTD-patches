@@ -149,6 +149,7 @@
 #include "table/string_colours.h"
 
 #include "train.h"
+#include "extraplanar_infra.h"
 #include "underground_rail.h"
 #include "buried_rail_depot.h"
 #include "underground_road.h"
@@ -1075,8 +1076,10 @@ Point TranslateXYToTileCoord(const Viewport *vp, int x, int y, bool clamp_to_map
 			}
 		}
 		Point cut = InverseRemapCoords(sx, sy + _rail_slice_level * int(TILE_HEIGHT * ZOOM_BASE));
-		if (IsInsideMM(cut.x, 0, Map::MaxX() * TILE_SIZE) && IsInsideMM(cut.y, 0, Map::MaxY() * TILE_SIZE) &&
-				GetTileMaxZ(TileVirtXY(cut.x, cut.y)) > _rail_slice_level) return cut;
+		if (IsInsideMM(cut.x, 0, Map::MaxX() * TILE_SIZE) && IsInsideMM(cut.y, 0, Map::MaxY() * TILE_SIZE)) {
+			const TileIndex cut_tile = TileVirtXY(cut.x, cut.y);
+			if (GetTileMaxZ(cut_tile) > _rail_slice_level || FindExtraplanarInfraCell(_rail_slice_level, cut_tile) != nullptr) return cut;
+		}
 	}
 	return InverseRemapCoords2(
 			ScaleByZoom(x - vp->left, vp->zoom) + vp->virtual_left,
@@ -1617,8 +1620,15 @@ static StringSpriteToDraw &AddStringToDraw(ViewportDrawerDynamic *vdd, int x, in
  * @param extra_offs_y Pixel Y offset for the sprite position.
  * @param sub Sub-section of sprite to draw.
  */
+static bool _draw_selection_sortable = false;
+
 void DrawSelectionSprite(SpriteID image, PaletteID pal, const TileInfo *ti, int z_offset, FoundationPart foundation_part, int extra_offs_x, int extra_offs_y, const SubSprite *sub)
 {
+	if (_draw_selection_sortable) {
+		AddSortableSpriteToDraw(image, pal, ti->x, ti->y, ti->z + 1,
+				{{0, 0, 0}, {TILE_SIZE, TILE_SIZE, 0}, {0, 0, static_cast<int8_t>(z_offset - 1)}}, false, sub);
+		return;
+	}
 	if (_vd.foundation[foundation_part] == -1) {
 		/* draw on real ground */
 		AddTileSpriteToDraw(image, pal, ti->x, ti->y, ti->z + z_offset, sub, extra_offs_x, extra_offs_y);
@@ -2128,7 +2138,7 @@ static void ViewportAddLandscape()
 			};
 			if (_underground_rail_view || tile_type == TileType::Void) std::tie(_cur_ti.tileh, _cur_ti.z) = read_slope();
 			const int plane = _rail_slice_level * int(TILE_HEIGHT);
-			const bool portal = _underground_rail_view && _cur_ti.z == plane && ((tile_type == TileType::TunnelBridge && IsTunnelTile(_cur_ti.tile)) || (tile_type == TileType::Object && (HasExtraplanarPortal(_cur_ti.tile) || _unfinished_road_portals.contains(_cur_ti.tile))));
+			const bool portal = _underground_rail_view && _cur_ti.z == plane && ((tile_type == TileType::TunnelBridge && IsTunnelTile(_cur_ti.tile)) || (tile_type == TileType::Object && (_unfinished_portals.contains(_cur_ti.tile) || _unfinished_road_portals.contains(_cur_ti.tile))));
 			const bool cut = !portal && _underground_rail_view && tile_type != TileType::Void && _cur_ti.z + GetSlopeMaxPixelZ(_cur_ti.tileh) > plane;
 			if (cut) {
 				const auto [slope, height] = GetUndergroundGround(_rail_slice_level, _cur_ti.tile);
@@ -2156,6 +2166,14 @@ static void ViewportAddLandscape()
 					TileIndex bridge_tile = GetNorthernBridgeEnd(_cur_ti.tile);
 					int bridge_height = ZOOM_BASE * (GetBridgePixelHeight(bridge_tile) - TilePixelHeight(_cur_ti.tile));
 					if (min_visible_height < bridge_height + MAX_TILE_EXTENT_TOP) tile_visible = true;
+				}
+				if (!tile_visible && !cut && !_extraplanar_infra.empty()) {
+					const int max_bridge_level = GetMaxExtraplanarBridgeLevelAt(_cur_ti.tile);
+					if (max_bridge_level != INT_MIN) {
+						const int visible_level = _underground_rail_view ? std::min(max_bridge_level, _rail_slice_level) : max_bridge_level;
+						const int bridge_height = ZOOM_BASE * (visible_level * int(TILE_HEIGHT) - TilePixelHeight(_cur_ti.tile));
+						if (min_visible_height < bridge_height + MAX_TILE_EXTENT_TOP) tile_visible = true;
+					}
 				}
 
 				/* Would a higher bridge on a more southern tile be visible?
@@ -2227,9 +2245,28 @@ static void ViewportAddLandscape()
 					if (portal) DrawGroundSprite(SPR_FLAT_BARE_LAND, PAL_NONE);
 					_tile_type_procs[tile_type]->draw_tile_proc(&_cur_ti, { min_visible_height, no_ground_tiles });
 				}
-				if (_cur_ti.tile != INVALID_TILE && min_visible_height <= 0) {
-					DrawTileSelection(&_cur_ti);
-					DrawTileZoning(&_cur_ti);
+				if (_cur_ti.tile != INVALID_TILE) {
+					const ExtraplanarInfraCell *bridge_cell = (_underground_rail_view && !cut && !_extraplanar_infra.empty())
+							? FindExtraplanarInfraCell(_rail_slice_level, _cur_ti.tile) : nullptr;
+					if (bridge_cell != nullptr && bridge_cell->IsBridge()) {
+						const int deck_height_delta = ZOOM_BASE * (bridge_cell->level * int(TILE_HEIGHT) - _cur_ti.z);
+						if (min_visible_height <= deck_height_delta) {
+							TileInfo deck_ti = _cur_ti;
+							if (bridge_cell->kind == ExtraplanarInfraKind::BridgeHeadRamp) {
+								deck_ti.z = (bridge_cell->level - 1) * int(TILE_HEIGHT);
+								deck_ti.tileh = InclinedSlope(bridge_cell->portal_inward);
+							} else {
+								deck_ti.z = bridge_cell->level * int(TILE_HEIGHT);
+								deck_ti.tileh = SLOPE_FLAT;
+							}
+							_draw_selection_sortable = true;
+							DrawTileSelection(&deck_ti);
+							_draw_selection_sortable = false;
+						}
+					} else if (min_visible_height <= 0) {
+						DrawTileSelection(&_cur_ti);
+						DrawTileZoning(&_cur_ti);
+					}
 				}
 			}
 		}

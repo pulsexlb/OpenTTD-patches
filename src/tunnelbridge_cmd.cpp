@@ -27,6 +27,8 @@
 #include "autoslope.h"
 #include "tunnelbridge_map.h"
 #include "tunnelbridge_cmd.h"
+#include "extraplanar_infra.h"
+#include "extraplanar_reservation.h"
 #include "bridge_signal_map.h"
 #include "tunnel_base.h"
 #include "strings_func.h"
@@ -1026,6 +1028,250 @@ CommandCost CmdBuildBridge(DoCommandFlags flags, TileIndex tile_end, TileIndex t
 			cost.AddCost((int64_t)bridge_len * _price[Price::BuildAqueduct]);
 		}
 
+	}
+
+	return cost;
+}
+
+/**
+ * Build an elevated extraplanar rail bridge shell (structural Infra only; rail tracks are laid separately).
+ * @param flags Command flags.
+ * @param tile_end End bridgehead tile.
+ * @param tile_start Start bridgehead tile.
+ * @param bridge_type NewGRF bridge spec index.
+ * @param deck_level Optional explicit deck level, or INT16_MIN to infer from bridgehead terrain height.
+ * @return Construction cost or error.
+ */
+CommandCost CmdBuildExtraplanarBridge(DoCommandFlags flags, TileIndex tile_end, TileIndex tile_start, BridgeType bridge_type, int16_t deck_level)
+{
+	if (!Company::IsValidID(_current_company)) return CMD_ERROR;
+	if (!Object::CanAllocateItem(2)) return CMD_ERROR;
+
+	for (TileIndex t : {tile_start, tile_end}) {
+		if (!IsValidTile(t)) return CommandCost(STR_ERROR_BRIDGE_THROUGH_MAP_BORDER);
+		if (TileX(t) == 0 || TileY(t) == 0) return CommandCost(STR_ERROR_TOO_CLOSE_TO_EDGE_OF_MAP);
+	}
+
+	if (tile_start == tile_end) return CommandCost(STR_ERROR_CAN_T_START_AND_END_ON);
+
+	Axis direction;
+	if (TileX(tile_start) == TileX(tile_end)) {
+		direction = Axis::Y;
+	} else if (TileY(tile_start) == TileY(tile_end)) {
+		direction = Axis::X;
+	} else {
+		return CommandCost(STR_ERROR_START_AND_END_MUST_BE_IN);
+	}
+
+	if (tile_end < tile_start) std::swap(tile_start, tile_end);
+
+	const uint bridge_len = GetTunnelBridgeLength(tile_start, tile_end);
+	if (!flags.Test(DoCommandFlag::QueryCost)) {
+		if (CommandCost ret = CheckBridgeAvailability(bridge_type, bridge_len, flags); ret.Failed()) return ret;
+	}
+
+	auto [tileh_start, z_start] = GetTileSlopeZ(tile_start);
+	auto [tileh_end, z_end] = GetTileSlopeZ(tile_end);
+
+	const CommandCost terraform_cost_north = CheckBridgeSlope(BRIDGE_PIECE_NORTH, direction, tileh_start, z_start);
+	const CommandCost terraform_cost_south = CheckBridgeSlope(BRIDGE_PIECE_SOUTH, direction, tileh_end, z_end);
+	if (z_start != z_end) return CommandCost(STR_ERROR_BRIDGEHEADS_NOT_SAME_HEIGHT);
+
+	const int max_deck_level = std::min<int>(_settings_game.construction.map_height_limit + 1, MAX_TILE_HEIGHT);
+	const int16_t resolved_deck = static_cast<int16_t>(z_start + 1);
+	if (resolved_deck < 1 || resolved_deck > max_deck_level) return CommandCost(STR_ERROR_BRIDGE_TOO_HIGH_FOR_TERRAIN);
+	if (deck_level != INT16_MIN && deck_level != resolved_deck) return CommandCost(STR_ERROR_BRIDGEHEADS_NOT_SAME_HEIGHT);
+
+	const bool allow_on_slopes = _settings_game.construction.build_on_slopes;
+	if (terraform_cost_north.Failed() || (terraform_cost_north.GetCost() != 0 && !allow_on_slopes)) {
+		return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
+	}
+	if (terraform_cost_south.Failed() || (terraform_cost_south.GetCost() != 0 && !allow_on_slopes)) {
+		return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
+	}
+
+	for (TileIndex head : {tile_start, tile_end}) {
+		if (FindExtraplanarBridgeHead(head) != nullptr || FindExtraplanarInfraCell(resolved_deck, head) != nullptr) {
+			return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+		}
+		if (_unfinished_portals.contains(head) || _unfinished_road_portals.contains(head)) {
+			return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
+		}
+		if (IsBridgeAbove(head)) {
+			if (direction == GetBridgeAxis(head) || resolved_deck == GetBridgeHeight(GetNorthernBridgeEnd(head))) {
+				return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+			}
+		}
+	}
+
+	CommandCost cost(ExpensesType::Construction);
+	for (TileIndex head : {tile_start, tile_end}) {
+		CommandCost ret = Command<Commands::LandscapeClear>::Do(flags, head);
+		if (ret.Failed()) return ret;
+		cost.AddCost(ret.GetCost());
+	}
+	cost.AddCost(terraform_cost_north.GetCost());
+	cost.AddCost(terraform_cost_south.GetCost());
+
+	const TileIndexDiff delta = TileOffsByAxis(direction);
+	for (TileIndex tile = tile_start + delta; tile != tile_end; tile += delta) {
+		if (static_cast<int>(GetTileMaxZ(tile)) >= resolved_deck) return CommandCost(STR_ERROR_BRIDGE_TOO_LOW_FOR_TERRAIN);
+		if (resolved_deck - 1 >= static_cast<int>(GetTileZ(tile)) + _settings_game.construction.max_bridge_height) {
+			return CommandCost(STR_ERROR_BRIDGE_TOO_HIGH_FOR_TERRAIN);
+		}
+		if (FindExtraplanarInfraCell(resolved_deck, tile) != nullptr) {
+			return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+		}
+		if (IsBridgeAbove(tile) && GetBridgeHeight(GetNorthernBridgeEnd(tile)) == resolved_deck) {
+			return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+		}
+
+		switch (GetTileType(tile)) {
+			case TileType::Clear:
+			case TileType::Trees:
+			case TileType::Railway:
+			case TileType::Road:
+				break;
+
+			case TileType::Water:
+				if (!IsWater(tile) && !IsCoast(tile) && !IsLock(tile) && !IsShipDepot(tile)) {
+					return CommandCost(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE);
+				}
+				break;
+
+			case TileType::TunnelBridge:
+				if (IsTunnel(tile)) break;
+				if (direction == DiagDirToAxis(GetTunnelBridgeDirection(tile))) return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+				if (resolved_deck <= GetBridgeHeight(tile)) return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+				break;
+
+			case TileType::Object: {
+				if (IsObjectType(tile, OBJECT_OWNED_LAND) ||
+						(_settings_game.construction.allow_grf_objects_under_bridges && GetObjectType(tile) >= NEW_OBJECT_OFFSET)) {
+					break;
+				}
+				const ObjectSpec *spec = ObjectSpec::GetByTile(tile);
+				if (!spec->flags.Test(ObjectFlag::AllowUnderBridge)) return CommandCost(STR_ERROR_OBJECT_IN_THE_WAY);
+				const int height_diff = static_cast<int>(GetTileMaxZ(tile)) + spec->height - (resolved_deck - 1);
+				if (height_diff > 0) return CommandCostWithParam(STR_ERROR_BRIDGE_TOO_LOW_FOR_OBJECT, height_diff * TILE_HEIGHT_STEP);
+				break;
+			}
+
+			case TileType::Station:
+				if (IsAirport(tile)) return CommandCost(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE);
+				break;
+
+			default:
+				return CommandCost(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE);
+		}
+	}
+
+	const uint total_len = bridge_len + 2;
+	if (!flags.Test(DoCommandFlag::QueryCost)) {
+		const uint cost_len = CalcBridgeLenCostFactor(total_len);
+		cost.AddCost((int64_t)cost_len * _price[Price::BuildBridge] * GetBridgeSpec(bridge_type)->price >> 8);
+	}
+
+	if (flags.Test(DoCommandFlag::Execute)) {
+		ExtraplanarBridgeSpan span{};
+		span.north_end = tile_start;
+		span.south_end = tile_end;
+		span.deck_level = resolved_deck;
+		span.axis = direction;
+		span.bridge_type = bridge_type;
+		span.owner = _current_company;
+		span.north_flat = HasBridgeFlatRamp(tileh_start, direction);
+		span.south_flat = HasBridgeFlatRamp(tileh_end, direction);
+
+		BuildObject(OBJECT_OWNED_LAND, tile_start, _current_company);
+		BuildObject(OBJECT_OWNED_LAND, tile_end, _current_company);
+		const uint32_t span_id = AddExtraplanarBridgeSpan(span);
+		assert(span_id != 0);
+		(void)span_id;
+
+		MarkAllViewportMapLandscapesDirty();
+		MarkWholeScreenDirty();
+	}
+
+	return cost;
+}
+
+/**
+ * Demolish an elevated extraplanar rail bridge shell.
+ * Refuses removal while tracks or trains remain on the bridge (except during bankruptcy).
+ * @param flags Command flags.
+ * @param tile Any bridgehead or deck tile belonging to the bridge.
+ * @param level Deck elevation, or INT16_MIN to look up a bridgehead at @p tile.
+ * @return Demolition cost or error.
+ */
+CommandCost CmdRemoveExtraplanarBridge(DoCommandFlags flags, TileIndex tile, int16_t level)
+{
+	if (!IsValidTile(tile)) return CMD_ERROR;
+	const ExtraplanarInfraCell *cell = level != INT16_MIN ? FindExtraplanarInfraCell(level, tile) : FindExtraplanarBridgeHead(tile);
+	if (cell == nullptr || !cell->IsBridge()) return CommandCost(STR_ERROR_MUST_DEMOLISH_BRIDGE_FIRST);
+	const ExtraplanarBridgeSpan *span_ptr = FindExtraplanarBridgeSpan(cell->span_id);
+	if (span_ptr == nullptr) return CMD_ERROR;
+	const ExtraplanarBridgeSpan span = *span_ptr;
+
+	const bool bankrupt = flags.Test(DoCommandFlag::Bankrupt);
+	if (!bankrupt && _current_company != OWNER_WATER) {
+		if (CommandCost ret = CheckOwnership(span.owner); ret.Failed()) return ret;
+	}
+
+	const uint total_dist = GetTunnelBridgeLength(span.north_end, span.south_end) + 1;
+	const TileIndexDiff delta = TileOffsByAxis(span.axis);
+
+	for (uint i = 0; i <= total_dist; ++i) {
+		const TileIndex t = span.north_end + delta * static_cast<int>(i);
+		const bool is_ramp = (i == 0 && !span.north_flat) || (i == total_dist && !span.south_flat);
+		const int low_level = is_ramp ? span.deck_level - 1 : span.deck_level;
+
+		if (GetExtraplanarReservations().GetReservedTracks(t, span.deck_level) != TRACK_BIT_NONE) {
+			return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+		}
+		for (const auto &[id, claim] : GetExtraplanarReservations().Claims()) {
+			for (size_t s = claim.first; s < claim.route.size(); ++s) {
+				const auto &step = claim.route[s];
+				if (step.tile != t) continue;
+				const auto [step_low, step_high] = std::minmax(step.entry_level, step.exit_level);
+				if (step_high >= low_level && step_low <= span.deck_level) {
+					return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+				}
+			}
+		}
+		for (const Train *v : Train::Iterate()) {
+			if (!IsTrainOnExtraplanarRail(v) || TileVirtXY(v->x_pos, v->y_pos) != t) continue;
+			if (v->z_pos >= low_level * int(TILE_HEIGHT) && v->z_pos <= span.deck_level * int(TILE_HEIGHT)) {
+				return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+			}
+		}
+
+		if (!bankrupt && GetExtraplanarRailPieceExact(span.deck_level, t) != nullptr) {
+			return CommandCost(STR_ERROR_MUST_REMOVE_RAILROAD_TRACK);
+		}
+	}
+
+	CommandCost cost(ExpensesType::Construction, static_cast<int>(total_dist + 1) * _price[Price::ClearBridge]);
+	if (flags.Test(DoCommandFlag::Execute)) {
+		if (bankrupt) {
+			for (uint i = 0; i <= total_dist; ++i) {
+				const TileIndex t = span.north_end + delta * static_cast<int>(i);
+				const auto it = _buried_tracks.find({span.deck_level, t});
+				if (it != _buried_tracks.end()) {
+					for (Track track : SetTrackBitIterator(static_cast<TrackBits>(it->second.bits))) {
+						RemoveBuriedSignalProgram(it->second, track);
+					}
+					_buried_tracks.erase(it);
+				}
+			}
+		}
+		RemoveExtraplanarBridgeSpan(span.id);
+		RemoveExtraplanarBridgeHeadObject(span.north_end);
+		RemoveExtraplanarBridgeHeadObject(span.south_end);
+		NotifyBuriedTrackLayoutChange();
+		InvalidateAutoYieldAreas();
+		MarkAllViewportMapLandscapesDirty();
+		MarkWholeScreenDirty();
 	}
 
 	return cost;
@@ -3774,12 +4020,222 @@ BridgePieceDebugInfo GetBridgePieceDebugInfo(TileIndex tile)
 	return { piece, pillar_flags, pillar_index };
 }
 
+static void DrawExtraplanarDeckTrackOverlays(TileIndex tile, int x, int y, int bridge_z, Axis bridge_axis,
+		const ExtraplanarRailPiece &rail, const RailTypeInfo *rti, bool is_custom_layout, bool transparent)
+{
+	const TrackBits pieces = static_cast<TrackBits>(rail.bits);
+	if (pieces == TRACK_BIT_NONE) return;
+
+	if (is_custom_layout || rti->UsesOverlay()) {
+		SpriteID surface = rti->UsesOverlay()
+				? GetCustomRailSprite(rti, INVALID_TILE, RailSpriteType::Bridge, TileContext::OnBridge)
+				: rti->base_sprites.bridge_deck;
+		if (surface != 0) {
+			AddSortableSpriteToDraw(surface + to_underlying(bridge_axis), PAL_NONE, x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, transparent);
+		}
+	}
+
+	const TrackBits reserved = (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation)
+			? (GetExtraplanarReservations().GetReservedTracks(tile, rail.level) & pieces)
+			: TRACK_BIT_NONE;
+	const Track straight_track = AxisToTrack(bridge_axis);
+
+	if (rti->UsesOverlay()) {
+		const SpriteID overlay = GetCustomRailSprite(rti, INVALID_TILE, RailSpriteType::Overlay, TileContext::OnBridge);
+		if (overlay != 0) {
+			static constexpr uint rto_offsets[6] = { RTO_X, RTO_Y, RTO_N, RTO_S, RTO_W, RTO_E };
+			for (uint i = 0; i < 6; ++i) {
+				if (!HasBit(pieces, i)) continue;
+				const bool is_res = HasBit(reserved, i);
+				if (i == static_cast<uint>(straight_track) && !is_res) continue;
+				AddSortableSpriteToDraw(overlay + rto_offsets[i], is_res ? PALETTE_CRASH : PAL_NONE,
+						x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, transparent);
+			}
+		}
+	} else {
+		const SpriteID sprites[6] = {
+			rti->base_sprites.single_x, rti->base_sprites.single_y,
+			rti->base_sprites.single_n, rti->base_sprites.single_s,
+			rti->base_sprites.single_w, rti->base_sprites.single_e,
+		};
+		for (uint i = 0; i < 6; ++i) {
+			if (!HasBit(pieces, i)) continue;
+			const bool is_res = HasBit(reserved, i);
+			if (i == static_cast<uint>(straight_track) && !is_res && !is_custom_layout) continue;
+			AddSortableSpriteToDraw(sprites[i], is_res ? PALETTE_CRASH : PAL_NONE,
+					x, y, bridge_z, {{}, {TILE_SIZE, TILE_SIZE, 0}, {}}, transparent);
+		}
+	}
+}
+
+void DrawExtraplanarBridgeHead(TileInfo *ti, const ExtraplanarInfraCell &head)
+{
+	const ExtraplanarRailPiece *rail = FindExtraplanarRailPieceConst(head.level, ti->tile);
+	RailType rt = RAILTYPE_RAIL;
+	if (rail != nullptr && rail->bits != 0) {
+		const RailType resolved = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
+		if (resolved != INVALID_RAILTYPE) rt = resolved;
+	}
+	const RailTypeInfo *rti = GetRailTypeInfo(rt);
+	int base_offset = rti->bridge_offset;
+	assert((base_offset & 0x07) == 0x00);
+
+	DrawFoundation(ti, GetBridgeFoundation(ti->tileh, head.bridge_axis));
+	base_offset += (6 - to_underlying(head.portal_inward)) % 4;
+	if (ti->tileh == SLOPE_FLAT) base_offset += 4; // sloped bridgehead
+
+	const BridgeType bridge_type = head.bridge_type < MAX_BRIDGES ? head.bridge_type : 0;
+	const PalSpriteID *psid = &GetBridgeSpriteTable(bridge_type, BRIDGE_PIECE_HEAD)[base_offset];
+	const bool is_custom_layout = BridgeHasCustomSpriteTable(bridge_type, BRIDGE_PIECE_HEAD);
+
+	TileIndex next = ti->tile + TileOffsByDiagDir(head.portal_inward);
+	if (ti->tileh != SLOPE_FLAT && ti->z == 0 && IsValidTile(next) && HasTileWaterClass(next) && GetWaterClass(next) == WaterClass::Sea) {
+		DrawShoreTile(ti->tileh);
+	} else {
+		DrawClearLandTile(ti, 3);
+	}
+
+	const int deck_z = head.level * int(TILE_HEIGHT);
+	StartSpriteCombine();
+	AddSortableSpriteToDraw(psid->sprite, psid->pal, *ti, {{}, {TILE_SIZE, TILE_SIZE, static_cast<uint8_t>(ti->tileh == SLOPE_FLAT ? 0 : TILE_HEIGHT)}, {}});
+
+	if (rail != nullptr && rail->bits != 0) {
+		const TrackBits pieces = static_cast<TrackBits>(rail->bits);
+		if (head.kind == ExtraplanarInfraKind::BridgeHeadFlat) {
+			DrawExtraplanarDeckTrackOverlays(ti->tile, ti->x, ti->y, deck_z, head.bridge_axis, *rail, rti, is_custom_layout, false);
+		} else {
+			if (is_custom_layout || rti->UsesOverlay()) {
+				SpriteID surface = rti->UsesOverlay() ? GetCustomRailSprite(rti, INVALID_TILE, RailSpriteType::Bridge) : rti->base_sprites.bridge_deck;
+				if (surface != 0) {
+					AddSortableSpriteToDraw(surface + RTBO_SLOPE + to_underlying(head.portal_inward), PAL_NONE, *ti, {{}, {TILE_SIZE, TILE_SIZE, TILE_HEIGHT}, {}});
+				}
+			}
+			const TrackBits reserved = (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation)
+					? (GetExtraplanarReservations().GetReservedTracks(ti->tile, head.level) & pieces)
+					: TRACK_BIT_NONE;
+			if (reserved != TRACK_BIT_NONE) {
+				if (rti->UsesOverlay()) {
+					const SpriteID overlay = GetCustomRailSprite(rti, INVALID_TILE, RailSpriteType::Overlay);
+					if (overlay != 0) {
+						AddSortableSpriteToDraw(overlay + RTO_SLOPE_NE + to_underlying(head.portal_inward), PALETTE_CRASH, *ti, {{}, {TILE_SIZE, TILE_SIZE, TILE_HEIGHT}, {}});
+					}
+				} else {
+					AddSortableSpriteToDraw(rti->base_sprites.single_sloped + to_underlying(head.portal_inward), PALETTE_CRASH, *ti, {{}, {TILE_SIZE, TILE_SIZE, TILE_HEIGHT}, {}});
+				}
+			}
+		}
+	}
+
+	EndSpriteCombine();
+
+	if (rail != nullptr && rail->bits != 0) {
+		const TrackBits pieces = static_cast<TrackBits>(rail->bits);
+		TileInfo deck_ti = *ti;
+		if (head.kind == ExtraplanarInfraKind::BridgeHeadFlat) {
+			deck_ti.z = deck_z;
+			deck_ti.tileh = SLOPE_FLAT;
+			if (rail->signals != 0) DrawExtraplanarSignals(&deck_ti, *rail, pieces);
+		} else {
+			deck_ti.z = (head.level - 1) * int(TILE_HEIGHT);
+			deck_ti.tileh = InclinedSlope(head.portal_inward);
+		}
+		if (HasRailCatenaryDrawn(rt)) {
+			DrawBuriedRailCatenary(&deck_ti, *rail, pieces, rt);
+		}
+	}
+}
+
+void DrawExtraplanarBridgesOnTile(const TileInfo *ti)
+{
+	if (_extraplanar_infra.empty()) return;
+	const auto decks = GetExtraplanarBridgeDecksAt(ti->tile);
+	if (decks.empty()) return;
+
+	const TrackBits tracks_below = IsDiagonalRailStationTile(ti->tile) ? GetRailStationTrackBits(ti->tile) :
+			IsPlainRailTile(ti->tile) ? GetTrackBits(ti->tile) : TRACK_BIT_NONE;
+	const ViewportSortableSpriteSpecialFlags special_flags =
+			((tracks_below & (TRACK_BIT_LEFT | TRACK_BIT_RIGHT | TRACK_BIT_LOWER)) != TRACK_BIT_NONE)
+			? (VSSSF_SORT_SPECIAL | VSSSF_SORT_SORT_BRIDGE_BB) : VSSF_NONE;
+	const bool invisible = IsInvisibilitySet(TransparencyOption::Bridges);
+	const bool transparent = IsTransparencySet(TransparencyOption::Bridges);
+
+	for (const ExtraplanarInfraCell *cell : decks) {
+		if (_underground_rail_view && cell->level > _rail_slice_level) continue;
+
+		const ExtraplanarRailPiece *rail = FindExtraplanarRailPieceConst(cell->level, ti->tile);
+		RailType rt = RAILTYPE_RAIL;
+		if (rail != nullptr && rail->bits != 0) {
+			const RailType resolved = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
+			if (resolved != INVALID_RAILTYPE) rt = resolved;
+		}
+		const RailTypeInfo *rti = GetRailTypeInfo(rt);
+		const BridgeType type = cell->bridge_type < MAX_BRIDGES ? cell->bridge_type : 0;
+		const bool drawfarpillar = !HasBit(GetBridgeSpec(type)->flags, 0);
+		const Axis axis = cell->bridge_axis;
+		const BridgePieces piece = cell->bridge_piece < BRIDGE_PIECE_HEAD ? cell->bridge_piece : BRIDGE_PIECE_MIDDLE_ODD;
+
+		const PalSpriteID *psid = &GetBridgeSpriteTable(type, piece)[rti->bridge_offset];
+		const bool is_custom_layout = BridgeHasCustomSpriteTable(type, piece);
+		if (axis != Axis::X) psid += 4;
+
+		int x = ti->x;
+		int y = ti->y;
+		const int bridge_z = cell->level * int(TILE_HEIGHT);
+		const int z = bridge_z - BRIDGE_Z_START;
+
+		AddSortableSpriteToDraw(SPR_EMPTY_BOUNDING_BOX, PAL_NONE, x, y, bridge_z - int(TILE_HEIGHT) + BB_Z_SEPARATOR,
+				{{}, {TILE_SIZE, TILE_SIZE, 1}, {}}, false, nullptr, special_flags);
+
+		StartSpriteCombine();
+		if (!invisible) {
+			if (axis == Axis::X) {
+				AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 0, BRIDGE_Z_START}, {TILE_SIZE, 1, 40}, {0, 0, -BRIDGE_Z_START}}, transparent);
+			} else {
+				AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 0, BRIDGE_Z_START}, {1, TILE_SIZE, 40}, {0, 0, -BRIDGE_Z_START}}, transparent);
+			}
+		}
+		psid++;
+
+		if (!invisible && rail != nullptr && rail->bits != 0) {
+			DrawExtraplanarDeckTrackOverlays(ti->tile, x, y, bridge_z, axis, *rail, rti, is_custom_layout, transparent);
+		}
+		EndSpriteCombine();
+
+		if (rail != nullptr && rail->bits != 0) {
+			const TrackBits pieces = static_cast<TrackBits>(rail->bits);
+			TileInfo deck_ti = *ti;
+			deck_ti.z = bridge_z;
+			deck_ti.tileh = SLOPE_FLAT;
+			if (rail->signals != 0 && (!invisible || _settings_client.gui.always_show_bridge_middle_signals)) {
+				DrawExtraplanarSignals(&deck_ti, *rail, pieces);
+			}
+			if (!invisible && HasRailCatenaryDrawn(rt)) {
+				DrawBuriedRailCatenary(&deck_ti, *rail, pieces, rt);
+			}
+		}
+
+		if (!invisible) {
+			if (axis == Axis::X) {
+				y += 12;
+				if (psid->sprite & SPRITE_MASK) AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{0, 3, BRIDGE_Z_START}, {TILE_SIZE, 1, 40}, {0, -3, -BRIDGE_Z_START}}, transparent);
+			} else {
+				x += 12;
+				if (psid->sprite & SPRITE_MASK) AddSortableSpriteToDraw(psid->sprite, psid->pal, x, y, z, {{3, 0, BRIDGE_Z_START}, {1, TILE_SIZE, 40}, {-3, 0, -BRIDGE_Z_START}}, transparent);
+			}
+			psid++;
+			DrawBridgePillars(*psid, ti, axis, drawfarpillar, x, y, z);
+		}
+	}
+}
+
 /**
  * Draw the middle bits of a bridge.
  * @param ti Tile information of the tile to draw it on.
  */
 void DrawBridgeMiddle(const TileInfo *ti)
 {
+	DrawExtraplanarBridgesOnTile(ti);
+
 	/* Sectional view of bridge bounding boxes:
 	 *
 	 *  1           2                                1,2 = SpriteCombine of Bridge front/(back&floor) and RoadCatenary

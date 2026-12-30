@@ -50,6 +50,7 @@
 #include "pathfinder/water_regions.h"
 #include "landscape_cmd.h"
 #include "underground_rail.h"
+#include "extraplanar_infra.h"
 #include "underground_road.h"
 #include "rail_cmd.h"
 #include "rail_platform_geometry.h"
@@ -1502,9 +1503,12 @@ int ClassifyUndergroundRailDrag(TileIndex start, TileIndex end, Track track, int
 {
 	Trackdir td = TrackToTrackdir(track);
 	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return -1;
-	const bool exposed = GetTileMaxZ(start) <= level;
+	const auto is_surface = [level](TileIndex tile) {
+		return GetTileMaxZ(tile) <= level && FindExtraplanarInfraCell(level, tile) == nullptr;
+	};
+	const bool exposed = is_surface(start);
 	for (TileIndex tile = start; ; ) {
-		if (!IsValidTile(tile) || (GetTileMaxZ(tile) <= level) != exposed) return -1;
+		if (!IsValidTile(tile) || is_surface(tile) != exposed) return -1;
 		if (tile == end) return exposed ? 1 : 0;
 		tile += ToTileIndexDiff(_trackdelta[td]);
 		if (!IsDiagonalTrackdir(td)) td = GetOtherTrackdir(td);
@@ -1560,7 +1564,8 @@ static CommandCost CmdBuriedSignalAutofill(DoCommandFlags flags, TileIndex start
 static CommandCost CmdBuriedSignalImpl(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level, uint8_t piece, uint8_t type, uint8_t variant, uint8_t spacing, bool remove, uint8_t style, bool convert, SignalDragFlags drag_flags, Trackdir direction = INVALID_TRACKDIR)
 {
 	const Track track = static_cast<Track>(piece);
-	if (!IsValidTile(start) || !IsValidTile(end) || !IsValidTrack(track) || level < -16 || level > _settings_game.construction.map_height_limit ||
+	const int max_level = std::min<int>(_settings_game.construction.map_height_limit + 1, MAX_TILE_HEIGHT);
+	if (!IsValidTile(start) || !IsValidTile(end) || !IsValidTrack(track) || level < -16 || level > max_level ||
 			style > _num_new_signal_styles || (style && !HasBit(_enabled_new_signal_styles_mask, style)) || spacing == 0 || spacing > MAX_SIGNAL_DRAG_DISTANCE || variant > 1 || (type != to_underlying(SignalType::Path) && type != to_underlying(SignalType::PathOneWay))) return CMD_ERROR;
 	if (!remove && style != 0) {
 		const auto &signal = _new_signal_styles[style - 1];
@@ -1578,7 +1583,10 @@ static CommandCost CmdBuriedSignalImpl(DoCommandFlags flags, TileIndex end, Tile
 	uint distance = 0, next_signal = 0;
 	for (TileIndex tile = start; ;) {
 		if (!IsValidTile(tile)) return CMD_ERROR;
-		const auto it = FindBuriedTile(level, tile);
+		const auto voxel = QueryExtraplanarVoxel(level, tile);
+		if (level > _settings_game.construction.map_height_limit && voxel.domain != ExtraplanarVoxelDomain::AerialBridge) return CMD_ERROR;
+		if (!remove && voxel.infra_kind == ExtraplanarInfraKind::BridgeHeadRamp) return CommandCost(STR_ERROR_CAN_T_BUILD_SIGNALS_HERE);
+		const auto it = voxel.domain == ExtraplanarVoxelDomain::AerialBridge ? _buried_tracks.find({level, tile}) : FindBuriedTile(level, tile);
 		if (it == _buried_tracks.end() || !HasBit(it->second.bits, TrackdirToTrack(td))) return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
 		auto &rail = it->second;
 		if (auto cost = CheckOwnership(static_cast<Owner>(rail.owner)); cost.Failed()) return cost;
@@ -1652,34 +1660,50 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 {
 	const RailType rt = static_cast<RailType>(type);
 	const Track track = static_cast<Track>(piece);
+	const int max_level = std::min<int>(_settings_game.construction.map_height_limit + 1, MAX_TILE_HEIGHT);
 	if (!IsValidTile(start) || !IsValidTile(end) || !IsValidTrack(track) || !ValParamRailType(rt) ||
-			level < -16 || level > _settings_game.construction.map_height_limit || !Company::IsValidID(_current_company)) return CMD_ERROR;
+			level < -16 || level > max_level || !Company::IsValidID(_current_company)) return CMD_ERROR;
 	Trackdir td = TrackToTrackdir(track);
 	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return CMD_ERROR;
 	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
-	std::vector<std::tuple<TileIndex, uint8_t, Track>> changes;
+	std::vector<std::tuple<TileIndex, uint8_t, Track, int, DiagDirection, bool>> changes;
 	uint new_tiles = 0;
 	uint removed_tiles = 0;
 	for (TileIndex t = start;;) {
 		const Track added_track = TrackdirToTrack(td);
 		const uint8_t bit = TrackToTrackBits(added_track);
 		if (!IsValidTile(t)) return CMD_ERROR;
-		const auto [slope, z] = GetUndergroundGround(level, t);
-		const auto dir = GetInclinedSlopeDirection(slope);
-		if (!remove && slope != SLOPE_FLAT && (dir == DiagDirection::Invalid || track != DiagDirToDiagTrack(dir))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
-		/* A flat track needs the level above to keep clear of this level. A slope
-		 * in the level above that reaches down to us means its floor has been dug
-		 * into our space, so there is no room here: the transition has to be made
-		 * with a buried grade from the level above instead. */
-		if (!remove && slope == SLOPE_FLAT) {
-			const auto [above_slope, above] = GetUndergroundGround(level + 1, t);
-			if (above < level || (above == level && above_slope != SLOPE_FLAT)) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+		const auto voxel = QueryExtraplanarVoxel(level, t);
+		const bool is_aerial_bridge = voxel.domain == ExtraplanarVoxelDomain::AerialBridge;
+		int z = level;
+		DiagDirection dir = DiagDirection::Invalid;
+		BuriedTrackMap::iterator it;
+		if (is_aerial_bridge) {
+			if (auto owner = CheckOwnership(voxel.infra->owner); owner.Failed()) return owner;
+			if (!remove && !CanExtraplanarVoxelAcceptTrack(voxel, added_track)) {
+				return CommandCost(STR_ERROR_LAND_SLOPED_IN_WRONG_DIRECTION);
+			}
+			it = _buried_tracks.find({z, t});
+		} else {
+			if (level > _settings_game.construction.map_height_limit) return CMD_ERROR;
+			const auto [slope, ground_z] = GetUndergroundGround(level, t);
+			z = ground_z;
+			dir = GetInclinedSlopeDirection(slope);
+			if (!remove && slope != SLOPE_FLAT && (dir == DiagDirection::Invalid || track != DiagDirToDiagTrack(dir))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+			/* A flat track needs the level above to keep clear of this level. A slope
+			 * in the level above that reaches down to us means its floor has been dug
+			 * into our space, so there is no room here: the transition has to be made
+			 * with a buried grade from the level above instead. */
+			if (!remove && slope == SLOPE_FLAT) {
+				const auto [above_slope, above] = GetUndergroundGround(level + 1, t);
+				if (above < level || (above == level && above_slope != SLOPE_FLAT)) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+			}
+			it = FindBuriedTile(z, t);
+			if (!remove && int(GetTileZ(t)) <= z + GetSlopeMaxZ(slope)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
+			if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+			/* No level crossings underground: rail and road never share a tile on one level. A grade counts on both of its levels. */
+			if (!remove && FindBuriedRoadTile(z, t) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
 		}
-		auto it = FindBuriedTile(z, t);
-		if (!remove && int(GetTileZ(t)) <= z + GetSlopeMaxZ(slope)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
-		if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
-		/* No level crossings underground: rail and road never share a tile on one level. A grade counts on both of its levels. */
-		if (!remove && FindBuriedRoadTile(z, t) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
 		if (it != _buried_tracks.end()) {
 			auto owner = CheckOwnership(static_cast<Owner>(it->second.owner));
 			if (owner.Failed()) return owner;
@@ -1704,10 +1728,12 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		if (it != _buried_tracks.end() && remove && (it->second.signals & (bit | (uint16_t(bit) << 8)))) return CommandCost(STR_ERROR_MUST_REMOVE_SIGNALS_FIRST);
 		const uint8_t updated = remove ? old & ~bit : old | bit;
 		if (old != updated) {
-			changes.emplace_back(t, updated, added_track);
-			if (!remove && it == _buried_tracks.end()) new_tiles++;
-			if (remove && updated == 0 && it != _buried_tracks.end() &&
-					(it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == dir))) removed_tiles++;
+			changes.emplace_back(t, updated, added_track, z, dir, is_aerial_bridge);
+			if (!is_aerial_bridge) {
+				if (!remove && it == _buried_tracks.end()) new_tiles++;
+				if (remove && updated == 0 && it != _buried_tracks.end() &&
+						(it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == dir))) removed_tiles++;
+			}
 		}
 		if (t == end) break;
 		t += ToTileIndexDiff(_trackdelta[td]);
@@ -1715,13 +1741,11 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	}
 	if (changes.empty()) return CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
 	if (flags.Test(DoCommandFlag::Execute)) {
-		for (auto [t, bits, added_track] : changes) {
-			const auto [slope, z] = GetUndergroundGround(level, t);
-			const auto uphill = GetInclinedSlopeDirection(slope);
-			auto it = FindBuriedTile(z, t);
+		for (auto [t, bits, added_track, z, uphill, is_aerial_bridge] : changes) {
+			auto it = is_aerial_bridge ? _buried_tracks.find({z, t}) : FindBuriedTile(z, t);
 			if (it == _buried_tracks.end()) {
 				_buried_tracks[{z, t}] = {t, static_cast<int16_t>(z), label, bits, static_cast<uint8_t>(_current_company.base()), uphill};
-			} else if (bits == 0 && (it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == uphill))) {
+			} else if (bits == 0 && (is_aerial_bridge || it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == uphill))) {
 				_buried_tracks.erase(it);
 			} else {
 				it->second.bits = bits;
@@ -1753,8 +1777,9 @@ static CommandCost ConvertRailStretch(DoCommandFlags flags, TileIndex end, TileI
 /** Resolve the selection independently for each tile, including exposed mouths. */
 CommandCost CmdConvertBuriedRail(DoCommandFlags flags, TileIndex end, TileIndex start, uint8_t type, int16_t level, Track track, bool diagonal)
 {
+	const int max_level = std::min<int>(_settings_game.construction.map_height_limit + 1, MAX_TILE_HEIGHT);
 	if (!IsValidTile(start) || !IsValidTile(end) || !Company::IsValidID(_current_company) ||
-			level < -16 || level > _settings_game.construction.map_height_limit) return CMD_ERROR;
+			level < -16 || level > max_level) return CMD_ERROR;
 	const auto rt = static_cast<RailType>(type);
 	if (track == INVALID_TRACK) return ConvertRailArea(flags, end, start, rt, diagonal, level);
 	if (!IsValidTrack(track)) return CMD_ERROR;
@@ -3145,11 +3170,12 @@ static CommandCost CheckBuriedRailConversionOccupancy(TileIndex tile, int floor,
 /** Handle a layered piece, or remap a native span's selected interior to its mouth. */
 static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flags, TileIndex &tile, Track &track, RailType to_type, int16_t level)
 {
-	const bool surface = IsSurfaceTileVisibleAtLevel(tile, level);
+	const bool bridge_voxel = level != INT16_MIN && FindExtraplanarInfraCell(level, tile) != nullptr;
+	const bool surface = !bridge_voxel && IsSurfaceTileVisibleAtLevel(tile, level);
 	const auto mouth = surface ? _unfinished_portals.find(tile) : _unfinished_portals.end();
 	if (surface && mouth == _unfinished_portals.end()) return std::nullopt;
-	const int floor = surface ? GetTileZ(tile) : GetUndergroundGround(level, tile).second;
-	auto buried = surface ? _buried_tracks.find({floor, tile}) : FindBuriedTile(floor, tile);
+	const int floor = surface ? GetTileZ(tile) : (bridge_voxel ? int(level) : GetUndergroundGround(level, tile).second);
+	auto buried = (surface || bridge_voxel) ? _buried_tracks.find({floor, tile}) : FindBuriedTile(floor, tile);
 	BuriedTrack *rail = buried == _buried_tracks.end() ? nullptr : &buried->second;
 	const CommandCost no_track(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
 	TrackBits bits;
@@ -5767,6 +5793,29 @@ extern const TileTypeProcs _tile_type_rail_procs = {
 	.terraform_tile_proc = TerraformTile_Rail,
 };
 
+void DrawExtraplanarSignals(const TileInfo *ti, const ExtraplanarRailPiece &track, TrackBits pieces)
+{
+	if (pieces == TRACK_BIT_NONE || track.signals == 0) return;
+	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track.label));
+	if (rt == INVALID_RAILTYPE) return;
+	const RailTypeInfo *rti = GetRailTypeInfo(rt);
+	static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,
+			SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,SIGNAL_TO_NORTHEAST,SIGNAL_TO_NORTHWEST,SIGNAL_TO_EAST,SIGNAL_TO_EAST,SIGNAL_TO_SOUTH,SIGNAL_TO_SOUTH};
+	for (Trackdir td : SetTrackdirBitIterator(static_cast<TrackdirBits>(track.signals))) {
+		const Track tr = TrackdirToTrack(td);
+		if (!HasTrack(pieces, tr)) continue;
+		const uint8_t aspect = _underground_reservations.GetSignalAspect(track.tile, track.level, td);
+		const bool green = aspect != 0;
+		const auto type = HasBit(track.one_way, tr) ? SignalType::PathOneWay : SignalType::Path;
+		const SignalVariant variant = HasBit(track.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric;
+		const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z).sprite;
+		const SpriteID sprite = custom.sprite != 0 ? custom.sprite + images[td] : SPR_SIGNALS_BASE - 16 + to_underlying(type) * 16 + HasBit(track.semaphore, tr) * 64 + images[td] * 2 + green + 64;
+		uint x, y;
+		GetSignalXYByTrackdir(track.tile, td, false, x, y);
+		AddSortableSpriteToDraw(sprite, custom.sprite != 0 ? custom.pal : PAL_NONE, x, y, ti->z + GetPartialPixelZ(x & 15, y & 15, ti->tileh), {{}, {1, 1, 10}, {}});
+	}
+}
+
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 {
 	if (pieces == TRACK_BIT_NONE) return;
@@ -5803,23 +5852,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 			}
 		}
 	}
-	if (!depot && track.signals != 0) {
-		static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,
-				SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,SIGNAL_TO_NORTHEAST,SIGNAL_TO_NORTHWEST,SIGNAL_TO_EAST,SIGNAL_TO_EAST,SIGNAL_TO_SOUTH,SIGNAL_TO_SOUTH};
-		for (Trackdir td : SetTrackdirBitIterator(static_cast<TrackdirBits>(track.signals))) {
-			const Track tr = TrackdirToTrack(td);
-			if (!HasTrack(pieces, tr)) continue;
-			const uint8_t aspect = _underground_reservations.GetSignalAspect(track.tile, track.level, td);
-			const bool green = aspect != 0;
-			const auto type = HasBit(track.one_way,tr) ? SignalType::PathOneWay : SignalType::Path;
-			const SignalVariant variant = HasBit(track.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric;
-			const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z).sprite;
-			const SpriteID sprite = custom.sprite != 0 ? custom.sprite + images[td] : SPR_SIGNALS_BASE - 16 + to_underlying(type) * 16 + HasBit(track.semaphore,tr) * 64 + images[td] * 2 + green + 64;
-			uint x,y;
-			GetSignalXYByTrackdir(track.tile, td, false, x, y);
-			AddSortableSpriteToDraw(sprite, custom.sprite != 0 ? custom.pal : PAL_NONE, x, y, ti->z + GetPartialPixelZ(x & 15,y & 15,ti->tileh), {{},{1,1,10},{}});
-		}
-	}
+	if (!depot) DrawExtraplanarSignals(ti, track, pieces);
 	if (!depot) DrawBuriedRailCatenary(ti, track, pieces, rt);
 	if (rti->UsesOverlay()) {
 		DrawTrackBitsOverlay(ti, pieces, rti, RailGroundType::Barren, false, Corner::Invalid, Corner::Invalid, true);

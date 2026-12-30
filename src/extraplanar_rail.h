@@ -18,6 +18,7 @@
 #include "tile_type.h"
 #include "track_type.h"
 
+struct TileInfo;
 struct Train;
 
 enum class ExtraplanarLegacySignal : uint8_t {
@@ -87,28 +88,36 @@ using ExtraplanarPathSignal = std::tuple<TileIndex, Trackdir, int16_t>;
 
 enum class ExtraplanarPortalKind : uint8_t {
 	UndergroundTunnel, ///< Surface tunnel portal backed by underground portal records.
+	BridgeHeadFlat,    ///< Elevated bridgehead flush with surface elevation (unrestricted tracks).
+	BridgeHeadRamp,    ///< Elevated sloped bridgehead rising 1 level onto deck (normal track only).
 };
 
-/** Surface-to-extraplanar boundary descriptor (tunnel mouth, or future bridgehead). */
+/** Surface-to-extraplanar boundary descriptor (tunnel mouth or bridgehead). */
 struct ExtraplanarPortalInfo {
 	TileIndex tile = INVALID_TILE;
-	int16_t level = 0;
+	int16_t level = 0;         ///< Extraplanar deck/tunnel elevation (inner side).
+	int16_t surface_level = 0; ///< Surface approach elevation (level - 1 for ramp bridgeheads, else level).
 	DiagDirection inward_dir = DiagDirection::Invalid; ///< Travel direction entering extraplanar space.
 	DiagDirection outward_dir = DiagDirection::Invalid; ///< Travel direction exiting onto the surface.
 	uint32_t rail_label = 0;
 	Owner owner = INVALID_OWNER;
 	ExtraplanarPortalKind kind = ExtraplanarPortalKind::UndergroundTunnel;
 	bool hides_vehicle = true; ///< True for underground tunnel mouths; false for visible aerial bridges.
+	bool is_ramp = false;      ///< True when portal spans [surface_level, level] vertically.
 };
 
 /* Unified piece lookup primitives (currently backed by the underground store). */
 ExtraplanarRailPiece *FindExtraplanarRailPiece(int level, TileIndex tile);
 const ExtraplanarRailPiece *FindExtraplanarRailPieceConst(int level, TileIndex tile);
 const ExtraplanarRailPiece *FindExtraplanarRailPiece(const ExtraplanarRouteStep &step);
+const ExtraplanarRailPiece *FindExtraplanarRailPieceExact(const ExtraplanarRouteStep &step);
 const ExtraplanarRailPiece *GetExtraplanarRailPieceExact(int level, TileIndex tile);
 bool HasExtraplanarRailPiece(int level, TileIndex tile);
 /** Movement length of one directed extraplanar rail piece. */
 int ExtraplanarTrackLength(const ExtraplanarRouteStep &step);
+
+/** Render signals on an extraplanar rail piece at ti->z / ti->tileh. */
+void DrawExtraplanarSignals(const TileInfo *ti, const ExtraplanarRailPiece &track, TrackBits pieces);
 
 /** A physical surfaced rail span (native tunnel or bridge) between two portal tiles.
  * Its interior leaves the normal track-tile plane, like a layered rail. */
@@ -126,6 +135,7 @@ std::optional<ExtraplanarRailSpan> GetExtraplanarRailSpan(TileIndex tile);
 bool IsTrainPartInsideRailSpan(const Train *part);
 
 /* Unified portal boundary primitives. */
+ExtraplanarRouteStep MakeExtraplanarPortalStep(const ExtraplanarPortalInfo &info, bool exit);
 std::optional<ExtraplanarPortalInfo> GetExtraplanarPortalInfo(TileIndex tile);
 bool HasExtraplanarPortal(TileIndex tile);
 bool HasAnyExtraplanarPortals();

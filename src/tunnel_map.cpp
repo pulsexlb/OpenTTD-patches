@@ -14,6 +14,7 @@
 #include "3rdparty/robin_hood/robin_hood.h"
 #include "3rdparty/cpp-btree/btree_map.h"
 
+#include "extraplanar_infra.h"
 #include "underground_reservation.h"
 #include "underground_road.h"
 #include "legacy_tunnel_migration.h"
@@ -162,6 +163,7 @@ void Tunnel::PreCleanPool()
 	_underground_detector_approaches.clear();
 	_unfinished_portals.clear();
 	_buried_tracks.clear();
+	ClearExtraplanarInfra();
 	ResetBuriedSignalBlocks();
 	_unfinished_road_portals.clear();
 	_buried_roads.clear();

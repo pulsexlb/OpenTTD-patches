@@ -787,7 +787,7 @@ protected:
 	}
 
 public:
-	bool CanExpandUnderground() const { return HasAnyExtraplanarPortals(); }
+	bool CanExpandExtraplanar() const { return HasAnyExtraplanarPortals(); }
 
 	/**
 	 * Called by YAPF to move from the given node to the next tile. For each
@@ -799,8 +799,8 @@ public:
 		TrackFollower F(Yapf().GetVehicle(), Yapf().GetCompatibleRailTypes());
 		if (F.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
 			Yapf().AddMultipleNodes(&old_node, F);
-		} else if (this->CanExpandUnderground()) {
-			ExpandUndergroundRailEdges(Yapf(), old_node, true);
+		} else if (this->CanExpandExtraplanar()) {
+			ExpandExtraplanarRailEdges(Yapf(), old_node, true);
 		}
 	}
 
@@ -917,7 +917,7 @@ public:
 
 /** Follow layered rail as separate arcs to each usable surface continuation. */
 template <class Tpf>
-static void ExpandUndergroundRailEdges(Tpf &pf, typename Tpf::Node &old_node, bool prefer_ordered_facilities, FindDepotData *workshop = nullptr)
+static void ExpandExtraplanarRailEdges(Tpf &pf, typename Tpf::Node &old_node, bool prefer_ordered_facilities, FindDepotData *workshop = nullptr)
 {
 	const Train *v = pf.GetVehicle();
 	const Trackdir td = old_node.GetLastTrackdir();
@@ -1026,7 +1026,7 @@ private:
 
 public:
 	/* Depot discovery is independent of the current order. */
-	bool CanExpandUnderground() const { return HasAnyExtraplanarPortals(); }
+	bool CanExpandExtraplanar() const { return HasAnyExtraplanarPortals(); }
 
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
 	inline void PfFollowNode(Node &old_node)
@@ -1066,9 +1066,9 @@ public:
 		}
 		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
 			Yapf().AddMultipleNodes(&old_node, follower);
-		} else if (this->CanExpandUnderground()) {
+		} else if (this->CanExpandExtraplanar()) {
 			FindDepotData workshop;
-			ExpandUndergroundRailEdges(Yapf(), old_node, false, &workshop);
+			ExpandExtraplanarRailEdges(Yapf(), old_node, false, &workshop);
 			if (workshop.best_length == UINT_MAX) return;
 			/* Include the entry mouth once, just as for a through arc. */
 			const int64_t total = int64_t{old_node.cost} + YAPF_TILE_LENGTH + workshop.best_length;
@@ -1172,7 +1172,7 @@ protected:
 	}
 
 public:
-	bool CanExpandUnderground() const { return HasAnyExtraplanarPortals(); }
+	bool CanExpandExtraplanar() const { return HasAnyExtraplanarPortals(); }
 
 	/** @copydoc CYapfBaseT::PfFollowNodeFunc */
 	inline void PfFollowNode(Node &old_node)
@@ -1180,8 +1180,8 @@ public:
 		TrackFollower follower{Yapf().GetVehicle(), Yapf().GetCompatibleRailTypes()};
 		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
 			if (follower.MaskReservedTracks()) Yapf().AddMultipleNodes(&old_node, follower);
-		} else if (this->CanExpandUnderground()) {
-			ExpandUndergroundRailEdges(Yapf(), old_node, false);
+		} else if (this->CanExpandExtraplanar()) {
+			ExpandExtraplanarRailEdges(Yapf(), old_node, false);
 		}
 	}
 
@@ -1263,7 +1263,7 @@ protected:
 	}
 
 public:
-	bool CanExpandUnderground()
+	bool CanExpandExtraplanar()
 	{
 		const Train *v = Yapf().GetVehicle();
 		return HasAnyExtraplanarPortals() && (v->current_order.IsBaseStationOrder() || v->current_order.IsType(OT_GOTO_DEPOT) ||
@@ -1299,8 +1299,8 @@ public:
 		}
 		if (follower.Follow(old_node.GetLastTile(), old_node.GetLastTrackdir())) {
 			Yapf().AddMultipleNodes(&old_node, follower);
-		} else if (this->CanExpandUnderground()) {
-			ExpandUndergroundRailEdges(Yapf(), old_node, true);
+		} else if (this->CanExpandExtraplanar()) {
+			ExpandExtraplanarRailEdges(Yapf(), old_node, true);
 		}
 	}
 

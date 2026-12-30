@@ -168,13 +168,15 @@ bool IsApproachToReservedUndergroundExit(TileIndex tile, Trackdir td)
 	if (GetExtraplanarReservations().Claims().empty()) return false;
 	const TileIndex portal = GetUndergroundApproach(tile, td);
 	if (portal == INVALID_TILE) return false;
+	const auto info = GetExtraplanarPortalInfo(portal);
+	if (!info.has_value()) return false;
 	const auto direction = TrackdirToExitdir(td);
 	const auto offset = TileIndexDiffCByDiagDir(direction);
 	const int x = int(TileX(tile) * TILE_SIZE + TILE_SIZE / 2) + offset.x * (int(TILE_SIZE / 2) - (offset.x > 0));
 	const int y = int(TileY(tile) * TILE_SIZE + TILE_SIZE / 2) + offset.y * (int(TILE_SIZE / 2) - (offset.y > 0));
-	const int level = GetTileZ(portal);
-	return abs(GetSlopePixelZ(x, y, true) - level * int(TILE_HEIGHT)) <= 1 &&
-			GetExtraplanarReservations().IsDirectionReserved(portal, level, DiagDirToDiagTrackdir(ReverseDiagDir(direction)));
+	const int surface_level = info->surface_level;
+	return abs(GetSlopePixelZ(x, y, true) - surface_level * int(TILE_HEIGHT)) <= 1 &&
+			GetExtraplanarReservations().IsDirectionReserved(portal, info->level, DiagDirToDiagTrackdir(ReverseDiagDir(direction)));
 }
 
 /**
@@ -2704,9 +2706,11 @@ static PBSWaitingPositionRestrictedSignalState GetLegacyEntranceEnd(const Train 
 {
 	const auto mouth = GetUndergroundApproach(approach, td);
 	if (mouth == INVALID_TILE) return {};
-	const auto level = static_cast<int16_t>(GetTileZ(mouth));
+	const auto info = GetExtraplanarPortalInfo(mouth);
+	if (!info.has_value()) return {};
+	const auto level = info->level;
 	const auto rail = _buried_tracks.find({level, mouth});
-	if (rail == _buried_tracks.end() || GetBuriedLegacySignal({mouth, td, level, level}) != BuriedLegacySignal::EntranceEnd ||
+	if (rail == _buried_tracks.end() || GetBuriedLegacySignal(MakeExtraplanarPortalStep(*info, false)) != BuriedLegacySignal::EntranceEnd ||
 			!CanUseUndergroundEntrance(v, mouth)) return {};
 	const auto *program = GetBuriedSignalProgram(rail->second, TrackdirToTrack(td));
 	if (program == nullptr) return {};
@@ -2715,7 +2719,7 @@ static PBSWaitingPositionRestrictedSignalState GetLegacyEntranceEnd(const Train 
 		const auto &path = claim->second;
 		const auto booked = std::span(path.route).subspan(path.first, path.end - path.first);
 		if (std::ranges::any_of(booked, [&](const auto &piece) {
-			return piece.tile == mouth && piece.direction == td && piece.entry_level == level && IsBuriedPortal(piece);
+			return piece.tile == mouth && piece.direction == td && piece.exit_level == level && IsBuriedPortal(piece);
 		})) return {};
 	}
 	PBSWaitingPositionRestrictedSignalState endpoint;

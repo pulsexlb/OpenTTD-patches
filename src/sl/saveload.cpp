@@ -4303,7 +4303,7 @@ struct ThreadedLoadFilter : LoadFilter {
  * @param load_check Whether to perform the checking ("preview") or actually load the game.
  * @return Return the result of the action. #SaveLoadResult::Ok or #SaveLoadResult::ReInit ("unload" the game)
  */
-static SaveLoadResult DoLoad(std::shared_ptr<LoadFilter> reader, bool load_check)
+static SaveLoadResult DoLoad(std::shared_ptr<LoadFilter> reader, bool load_check, bool skip_afterload = false)
 {
 	_sl.lf = std::move(reader);
 
@@ -4412,12 +4412,14 @@ static SaveLoadResult DoLoad(std::shared_ptr<LoadFilter> reader, bool load_check
 	if (!load_check) {
 		ResetSaveloadData();
 
-		/* Old maps were hardcoded to 256x256 and thus did not contain
-		 * any mapsize information. Pre-initialize to 256x256 to not to
-		 * confuse old games */
-		InitializeGame(256, 256, true, true);
+		if (!skip_afterload) {
+			/* Old maps were hardcoded to 256x256 and thus did not contain
+			 * any mapsize information. Pre-initialize to 256x256 to not to
+			 * confuse old games */
+			InitializeGame(256, 256, true, true);
 
-		GamelogReset();
+			GamelogReset();
+		}
 
 		if (IsSavegameVersionBefore(SLV_4)) {
 			/*
@@ -4521,7 +4523,7 @@ static SaveLoadResult DoLoad(std::shared_ptr<LoadFilter> reader, bool load_check
 				_load_check_data.version_name += fmt::format(", upstream version: {}", _sl_xv_upstream_version);
 			}
 		}
-	} else {
+	} else if (!skip_afterload) {
 		GamelogStartAction(GamelogActionType::Load);
 
 		/* After loading fix up savegame for any internal changes that
@@ -4554,6 +4556,17 @@ SaveLoadResult LoadWithFilter(std::shared_ptr<LoadFilter> reader)
 		/* Skip the "colour" character */
 		Debug(sl, 0, "{}{}", strip_leading_colours(GetSaveLoadErrorType().GetDecodedString()), GetSaveLoadErrorMessage().GetDecodedString());
 
+		return SaveLoadResult::ReInit;
+	}
+}
+
+SaveLoadResult LoadWithFilterChunksOnly(std::shared_ptr<LoadFilter> reader)
+{
+	try {
+		_sl.action = SaveLoadAction::Load;
+		return DoLoad(std::move(reader), false, true);
+	} catch (...) {
+		ClearSaveLoadState();
 		return SaveLoadResult::ReInit;
 	}
 }
