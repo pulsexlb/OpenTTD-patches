@@ -4966,7 +4966,9 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		Order via;
 		via.MakeGoToWaypoint(marker->index);
 		via.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+		REQUIRE(OrderList::GetNumItems() == 0);
 		slow->orders = OrderList::Create(Order(via), slow);
+		auto clear_orders = scope_guard([this] { DeleteVehicleOrders(slow); });
 		slow->orders->InsertOrderAt(Order(slow->current_order), 1);
 		slow->primary_order = slow->orders->index;
 		slow->cur_real_order_index = 0;
