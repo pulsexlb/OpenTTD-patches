@@ -2060,11 +2060,11 @@ STR_ORDER_COUPLE_SERVICE_NUMBER_SUFFIX                         :；车次 {STRIN
 STR_COUPLE_DIAGNOSTIC_SERVICE_NUMBER                           :车次不匹配
 STR_ORDER_LIST_EDIT                                             :{BLACK}编辑
 STR_ORDER_LIST_DELETE                                           :{BLACK}删除
-STR_ORDER_LIST_DELETE_TOOLTIP                                   :{BLACK}删除选中的调度表
+STR_ORDER_LIST_DELETE_TOOLTIP                                   :{BLACK}删除选中的调度表或分组
 STR_ORDER_LIST_PUBLIC                                           :{BLACK}公开
-STR_ORDER_LIST_PUBLIC_TOOLTIP                                   :{BLACK}切换调度表的可见性。公开的调度表会对其他公司显示。
-STR_ORDER_LIST_MAKE_PUBLIC                                      :{BLACK}设为公开
-STR_ORDER_LIST_MAKE_PRIVATE                                     :{BLACK}设为私有
+STR_ORDER_LIST_PUBLIC_TOOLTIP                                   :{BLACK}请选择一张调度表来切换公开或私有
+STR_ORDER_LIST_MAKE_PUBLIC                                      :{BLACK}当前为私有。点击设为公开，允许其他公司使用这张调度表。
+STR_ORDER_LIST_MAKE_PRIVATE                                     :{BLACK}当前为公开。点击设为私有，其他公司调度表中对此表的引用将被清除。
 STR_ORDER_LIST_LIST_TOOLTIP                                     :{BLACK}点击编辑按钮在订单窗口打开该调度表。把调度表或分组拖到分组上，可将其移入该分组。
 STR_ORDER_LIST_QUERY_RENAME                                     :{WHITE}重命名调度表
 STR_ORDER_LIST_DEFAULT_NAME                                     :调度表 {NUM}
@@ -3233,3 +3233,5 @@ STR_CONFIG_SETTING_DISTRIBUTION_PAX_HELPTEXT                    :假设有交通
 
 STR_ORDER_LIST_MANAGE                                           :管理调度表
 STR_ORDER_LIST_TRAIN_COUNT                                      :{WHITE}执行调度的列车（显示 {COMMA} / 共 {COMMA}）
+STR_ORDER_LIST_RENAME_TOOLTIP                                   :{BLACK}重命名选中的调度表或分组
+STR_ORDER_LIST_PUBLIC_IN_USE_TOOLTIP                            :{BLACK}当前为公开。其他公司的车辆正在使用这张调度表，暂时不能设为私有。

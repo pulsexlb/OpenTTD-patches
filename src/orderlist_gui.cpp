@@ -27,6 +27,7 @@
 #include "window_gui.h"
 #include "window_func.h"
 #include "gfx_func.h"
+#include "palette_func.h"
 #include "zoom_func.h"
 #include "textbuf_gui.h"
 #include "strings_func.h"
@@ -41,6 +42,10 @@
 #include "widgets/orderlist_widget.h"
 #include "table/sprites.h"
 #include "table/strings.h"
+
+static constexpr int SCHEDULE_BUTTON_WIDTH = 29;
+static constexpr int SCHEDULE_BUTTON_HEIGHT = 28;
+static constexpr int SCHEDULE_FOOTER_DIVIDER = SCHEDULE_BUTTON_HEIGHT / 3;
 
 static constexpr NWidgetPart _nested_orderlist_widgets[] = {
 	NWidget(NWID_HORIZONTAL),
@@ -64,6 +69,24 @@ static constexpr NWidgetPart _nested_orderlist_widgets[] = {
 						SetFill(1, 0), SetResize(1, 1), SetScrollbar(WID_OL_SCROLLBAR),
 				NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_OL_SCROLLBAR),
 			EndContainer(),
+			NWidget(NWID_HORIZONTAL),
+				NWidget(WWT_PUSHBTN, Colours::Grey, WID_OL_NEW), SetMinimalSize(SCHEDULE_BUTTON_WIDTH, SCHEDULE_BUTTON_HEIGHT), SetFill(0, 1),
+						SetToolTip(STR_ORDER_LIST_NEW_TOOLTIP),
+				NWidget(WWT_PUSHBTN, Colours::Grey, WID_OL_DELETE), SetMinimalSize(SCHEDULE_BUTTON_WIDTH, SCHEDULE_BUTTON_HEIGHT), SetFill(0, 1),
+						SetToolTip(STR_ORDER_LIST_DELETE_TOOLTIP),
+				NWidget(WWT_PUSHBTN, Colours::Grey, WID_OL_RENAME), SetMinimalSize(SCHEDULE_BUTTON_WIDTH, SCHEDULE_BUTTON_HEIGHT), SetFill(0, 1),
+						SetToolTip(STR_ORDER_LIST_RENAME_TOOLTIP),
+				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_NEW_GROUP), SetFill(0, 1),
+						SetStringTip(STR_ORDER_LIST_NEW_GROUP, STR_ORDER_LIST_NEW_GROUP_TOOLTIP),
+				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_COLLAPSE_ALL), SetFill(0, 1),
+						SetStringTip(STR_GROUP_COLLAPSE_ALL, STR_GROUP_COLLAPSE_ALL),
+				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_EXPAND_ALL), SetFill(0, 1),
+						SetStringTip(STR_GROUP_EXPAND_ALL, STR_GROUP_EXPAND_ALL),
+				/* Keep extra height in the schedule list when train rows are taller. */
+				NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(0, SCHEDULE_BUTTON_HEIGHT), SetFill(1, 0), SetResize(1, 0), EndContainer(),
+				NWidget(WWT_PANEL, Colours::Grey, WID_OL_PUBLIC), SetMinimalSize(SCHEDULE_BUTTON_WIDTH, SCHEDULE_BUTTON_HEIGHT), SetFill(0, 1),
+						SetToolTip(STR_ORDER_LIST_PUBLIC_TOOLTIP), EndContainer(),
+			EndContainer(),
 		EndContainer(),
 		NWidget(NWID_VERTICAL),
 			NWidget(NWID_HORIZONTAL),
@@ -77,21 +100,12 @@ static constexpr NWidgetPart _nested_orderlist_widgets[] = {
 						SetFill(1, 0), SetResize(1, 1), SetScrollbar(WID_OL_TRAINS_SCROLL),
 				NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_OL_TRAINS_SCROLL),
 			EndContainer(),
-		EndContainer(),
-	EndContainer(),
-
-	NWidget(WWT_PANEL, Colours::Grey),
-		NWidget(NWID_HORIZONTAL),
+			/* Match the slot manager's split footer while reserving the full height of our toolbar. */
+			NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(1, SCHEDULE_FOOTER_DIVIDER), SetFill(1, 1), SetResize(1, 0), EndContainer(),
 			NWidget(NWID_HORIZONTAL),
-				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_NEW), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_ORDER_LIST_NEW, STR_ORDER_LIST_NEW_TOOLTIP),
-				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_NEW_GROUP), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_ORDER_LIST_NEW_GROUP, STR_ORDER_LIST_NEW_GROUP_TOOLTIP),
-				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_COLLAPSE_ALL), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_GROUP_COLLAPSE_ALL, STR_GROUP_COLLAPSE_ALL),
-				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_EXPAND_ALL), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_GROUP_EXPAND_ALL, STR_GROUP_EXPAND_ALL),
-				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_RENAME), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_BUTTON_RENAME, STR_NULL),
-				NWidget(WWT_TEXTBTN, Colours::Grey, WID_OL_PUBLIC), SetResize(1, 0), SetFill(1, 0), SetToolTip(STR_ORDER_LIST_PUBLIC_TOOLTIP),
-				NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_OL_DELETE), SetResize(1, 0), SetFill(1, 0), SetStringTip(STR_ORDER_LIST_DELETE, STR_ORDER_LIST_DELETE_TOOLTIP),
+				NWidget(WWT_PANEL, Colours::Grey), SetMinimalSize(0, SCHEDULE_BUTTON_HEIGHT - SCHEDULE_FOOTER_DIVIDER), SetFill(1, 1), SetResize(1, 0), EndContainer(),
+				NWidget(WWT_RESIZEBOX, Colours::Grey),
 			EndContainer(),
-			NWidget(WWT_RESIZEBOX, Colours::Grey),
 		EndContainer(),
 	EndContainer(),
 };
@@ -104,6 +118,112 @@ static WindowDesc _orderlist_desc(__FILE__, __LINE__,
 );
 
 typedef GUIList<const OrderList *, const bool &> GUIOrderList;
+
+/** Draw on a logical pixel grid, scaling both edges together at fractional GUI scales. */
+static void DrawScheduleButtonIcon(const Rect &r, WidgetID widget, bool is_public)
+{
+	const int x = CentreBounds(r.left, r.right, ScaleGUITrad(22));
+	const int y = CentreBounds(r.top, r.bottom, ScaleGUITrad(20));
+	auto fill = [x, y](int left, int top, int width, int height, PixelColour colour) {
+		GfxFillRect(x + ScaleGUITrad(left), y + ScaleGUITrad(top),
+				x + ScaleGUITrad(left + width) - 1, y + ScaleGUITrad(top + height) - 1, colour);
+	};
+
+	if (widget == WID_OL_PUBLIC) {
+		/* The shackle opens to the right. Its shape distinguishes the states even without colour. */
+		const int left = is_public ? 2 : 4;
+		const int bow = left + (is_public ? 10 : 2);
+		const int top = is_public ? 0 : 2;
+		const Colours colour = is_public ? Colours::Green : Colours::Orange;
+		fill(bow + 2, top, 6, 4, PC_BLACK);
+		fill(bow + 1, top + 1, 8, 3, PC_BLACK);
+		fill(bow, top + 3, 4, 7 - top, PC_BLACK);
+		fill(bow + 6, top + 3, 4, is_public ? 4 : 5, PC_BLACK);
+		fill(bow + 2, top + 1, 6, 2, PC_GREY);
+		fill(bow + 1, top + 3, 2, 6 - top, PC_GREY);
+		fill(bow + 7, top + 3, 2, is_public ? 3 : 4, PC_GREY);
+		fill(bow + 3, top + 1, 4, 1, PC_WHITE);
+		fill(bow + 1, top + 3, 1, 3, PC_WHITE);
+		fill(bow + 7, top + 3, 1, 2, PC_WHITE);
+
+		fill(left, 8, 14, 11, PC_BLACK);
+		fill(left + 1, 9, 12, 9, GetColourGradient(colour, Shade::Dark));
+		fill(left + 1, 9, 11, 8, GetColourGradient(colour, Shade::Lightest));
+		fill(left + 2, 10, 10, 7, is_public ? PC_GREEN : GetColourGradient(colour, Shade::Normal));
+		fill(left + 5, 11, 4, 3, PC_BLACK);
+		fill(left + 6, 14, 2, 2, PC_BLACK);
+		return;
+	}
+
+	/* Use the same ring-bound schedule under all three actions. */
+	const bool rename = widget == WID_OL_RENAME;
+	fill(1, 2, 15, 17, PC_VERY_DARK_BLUE);
+	fill(2, 3, 13, 15, PC_LIGHT_BLUE);
+	fill(2, 3, 13, 3, GetColourGradient(Colours::Blue, Shade::Normal));
+	fill(2, 6, 12, 11, PC_WHITE);
+	for (int tab : {4, 11}) {
+		fill(tab, 0, 3, 5, PC_BLACK);
+		fill(tab + 1, 1, 1, 3, PC_WHITE);
+	}
+	for (int line : {7, 10, 13}) {
+		fill(3, line, 2, 2, PC_DARK_BLUE);
+		fill(6, line, rename && line == 13 ? 2 : 7, 1, PC_DARK_GREY);
+	}
+	if (widget == WID_OL_NEW) {
+		fill(13, 7, 5, 13, PC_BLACK);
+		fill(9, 11, 13, 5, PC_BLACK);
+		fill(14, 8, 3, 11, PC_GREEN);
+		fill(10, 12, 11, 3, PC_GREEN);
+		fill(14, 8, 1, 5, GetColourGradient(Colours::Green, Shade::Lightest));
+		fill(10, 12, 4, 1, GetColourGradient(Colours::Green, Shade::Lightest));
+	} else if (widget == WID_OL_DELETE) {
+		for (int i = 0; i < 9; ++i) {
+			fill(9 + i, 7 + i, 5, 5, PC_VERY_DARK_RED);
+			fill(17 - i, 7 + i, 5, 5, PC_VERY_DARK_RED);
+		}
+		for (int i = 0; i < 9; ++i) {
+			fill(10 + i, 8 + i, 3, 3, PC_RED);
+			fill(18 - i, 8 + i, 3, 3, PC_RED);
+		}
+	} else if (rename) {
+		/* Adjacent rows share black pixels on both sides, down to the graphite point. */
+		static constexpr std::string_view pencil[] = {
+			".........####.",
+			"........##rr##",
+			".......##wrrr#",
+			"......##ywgrr#",
+			".....##yyogg##",
+			"....##yyooo##.",
+			"...##yyooo##..",
+			"..##yyooo##...",
+			"..#yyooo##....",
+			".##tyoo##.....",
+			".#ttto##......",
+			"##tt###.......",
+			"#####.........",
+			"##............",
+		};
+		for (size_t row = 0; row < std::size(pencil); ++row) {
+			const auto line = pencil[row];
+			for (size_t col = 0, end; col < line.size(); col = end) {
+				end = col + 1;
+				while (end < line.size() && line[end] == line[col]) ++end;
+				PixelColour ink;
+				switch (line[col]) {
+					case '#': ink = PC_BLACK; break;
+					case 'r': ink = PC_RED; break;
+					case 'w': ink = PC_WHITE; break;
+					case 'g': ink = PC_GREY; break;
+					case 'y': ink = PC_YELLOW; break;
+					case 'o': ink = PC_ORANGE; break;
+					case 't': ink = PC_LIGHT_YELLOW; break;
+					default: continue;
+				}
+				fill(8 + static_cast<int>(col), 3 + static_cast<int>(row), static_cast<int>(end - col), 1, ink);
+			}
+		}
+	}
+}
 
 struct OrderListWindow : BaseVehicleListWindow {
 	std::map<OrderListID, uint> train_counts;    ///< Counts before cargo filtering, including collapsed children.
@@ -282,6 +402,7 @@ public:
 		this->vscroll = this->GetScrollbar(WID_OL_TRAINS_SCROLL);
 		this->schedule_scroll = this->GetScrollbar(WID_OL_SCROLLBAR);
 		this->FinishInitNested();
+		this->owner = this->vli.company;
 
 		this->orders.SetListing(this->last_sorting);
 		this->orders.SetSortFuncs(OrderListWindow::sorter_funcs);
@@ -559,23 +680,32 @@ public:
 		this->SetWidgetDisabledState(WID_OL_NEW_GROUP, no_company);
 
 		const OrderList *ol = this->GetSelectedOrderList();
-		if (ol != nullptr && ol->GetCompany() == _local_company) {
-			this->SetWidgetsDisabledState(false, WID_OL_RENAME, WID_OL_PUBLIC, WID_OL_DELETE);
-			this->GetWidget<NWidgetCore>(WID_OL_PUBLIC)->SetString(ol->IsPublic() ? STR_ORDER_LIST_MAKE_PRIVATE : STR_ORDER_LIST_MAKE_PUBLIC);
-			/* A public list can be made private unless another company's vehicles
-			 * are actively using it. Schedules that merely reference it are reset
-			 * when it becomes private. */
-			this->SetWidgetDisabledState(WID_OL_PUBLIC, ol->IsScheduleGroup() || (ol->IsPublic() && OrderListIsUsedByOtherCompany(ol)));
-		} else {
-			this->SetWidgetsDisabledState(true, WID_OL_RENAME, WID_OL_PUBLIC, WID_OL_DELETE);
-			this->GetWidget<NWidgetCore>(WID_OL_PUBLIC)->SetString(STR_ORDER_LIST_MAKE_PUBLIC);
-		}
+		const bool owned = ol != nullptr && ol->GetCompany() == _local_company;
+		const bool schedule = ol != nullptr && !ol->IsScheduleGroup();
+		const bool is_public = schedule && ol->IsPublic();
+		const bool in_use = owned && is_public && OrderListIsUsedByOtherCompany(ol);
+		this->SetWidgetsDisabledState(!owned, WID_OL_RENAME, WID_OL_DELETE);
+		this->SetWidgetDisabledState(WID_OL_PUBLIC, !owned || !schedule || in_use);
+		this->SetWidgetLoweredState(WID_OL_PUBLIC, is_public);
+
+		/* Show the current visibility on the button and the available action in the tooltip. */
+		StringID tip = STR_ORDER_LIST_PUBLIC_TOOLTIP;
+		if (owned && schedule) tip = is_public ? STR_ORDER_LIST_MAKE_PRIVATE : STR_ORDER_LIST_MAKE_PUBLIC;
+		if (in_use) tip = STR_ORDER_LIST_PUBLIC_IN_USE_TOOLTIP;
+		this->GetWidget<NWidgetCore>(WID_OL_PUBLIC)->SetToolTip(tip);
 		this->DrawWidgets();
 	}
 
 	virtual void DrawWidget(const Rect &r, WidgetID widget) const override
 	{
 		switch (widget) {
+			case WID_OL_NEW:
+			case WID_OL_DELETE:
+			case WID_OL_RENAME:
+			case WID_OL_PUBLIC:
+				DrawScheduleButtonIcon(r, widget, this->IsWidgetLowered(WID_OL_PUBLIC));
+				break;
+
 			case WID_OL_TRAIN_SORT_ORDER:
 				this->DrawSortButton(widget, this->vehgroups.IsDescSortOrder());
 				break;
@@ -725,22 +855,6 @@ public:
 				this->edit_btn_spr_dim = GetSpriteSize(SPR_RENAME);
 				resize.height = this->ScheduleRowHeight();
 				size.height = resize.height * 6;
-				break;
-
-			case WID_OL_NEW:
-				size = adddim(GetStringBoundingBox(STR_ORDER_LIST_NEW), padding);
-				break;
-
-			case WID_OL_RENAME:
-				size = adddim(GetStringBoundingBox(STR_BUTTON_RENAME), padding);
-				break;
-
-			case WID_OL_PUBLIC:
-				size = adddim(maxdim(GetStringBoundingBox(STR_ORDER_LIST_MAKE_PUBLIC), GetStringBoundingBox(STR_ORDER_LIST_MAKE_PRIVATE)), padding);
-				break;
-
-			case WID_OL_DELETE:
-				size = adddim(GetStringBoundingBox(STR_ORDER_LIST_DELETE), padding);
 				break;
 		}
 	}

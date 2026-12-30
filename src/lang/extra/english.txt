@@ -2106,7 +2106,7 @@ STR_SORT_BY_DATE                                                :Date
 # Order list manager window
 STR_ORDER_LIST_CAPTION                                          :{WHITE}Order lists
 STR_ORDER_LIST_NEW                                              :{BLACK}New
-STR_ORDER_LIST_NEW_TOOLTIP                                      :{BLACK}Create a new order list
+STR_ORDER_LIST_NEW_TOOLTIP                                      :{BLACK}Create a new schedule
 STR_ORDER_LIST_NEW_GROUP                                        :{BLACK}New schedule group
 STR_ORDER_LIST_NEW_GROUP_TOOLTIP                                :{BLACK}Create a schedule group inside the selected group. Groups can contain schedules and subgroups.
 STR_ORDER_LIST_ALL_SCHEDULES                                    :All schedules
@@ -2133,11 +2133,11 @@ STR_ORDER_COUPLE_SERVICE_NUMBER_SUFFIX                         :; service number
 STR_COUPLE_DIAGNOSTIC_SERVICE_NUMBER                           :Service number does not match
 STR_ORDER_LIST_EDIT                                             :{BLACK}Edit
 STR_ORDER_LIST_DELETE                                           :{BLACK}Delete
-STR_ORDER_LIST_DELETE_TOOLTIP                                   :{BLACK}Delete the selected order list
+STR_ORDER_LIST_DELETE_TOOLTIP                                   :{BLACK}Delete the selected schedule or group
 STR_ORDER_LIST_PUBLIC                                           :{BLACK}Public
-STR_ORDER_LIST_PUBLIC_TOOLTIP                                   :{BLACK}Toggle the visibility of an order list. A public order list will be shown to the other companies.
-STR_ORDER_LIST_MAKE_PUBLIC                                      :{BLACK}Make public
-STR_ORDER_LIST_MAKE_PRIVATE                                     :{BLACK}Make private
+STR_ORDER_LIST_PUBLIC_TOOLTIP                                   :{BLACK}Select a schedule to change its visibility
+STR_ORDER_LIST_MAKE_PUBLIC                                      :{BLACK}Private. Click to let other companies use this schedule
+STR_ORDER_LIST_MAKE_PRIVATE                                     :{BLACK}Public. Click to make this schedule private. This clears references from other companies' schedules
 STR_ORDER_LIST_LIST_TOOLTIP                                     :{BLACK}Click the edit button to open the order list in the order window. Drag a schedule or group onto a group to move it there.
 STR_ORDER_LIST_QUERY_RENAME                                     :{WHITE}Rename order list
 STR_ORDER_LIST_DEFAULT_NAME                                     :Order list {NUM}
@@ -3318,3 +3318,5 @@ STR_CONFIG_SETTING_DISTRIBUTION_PAX_HELPTEXT                    :"Symmetric" mea
 
 STR_ORDER_LIST_MANAGE                                           :Manage schedules
 STR_ORDER_LIST_TRAIN_COUNT                                      :{WHITE}Trains shown ({COMMA} of {COMMA})
+STR_ORDER_LIST_RENAME_TOOLTIP                                   :{BLACK}Rename the selected schedule or group
+STR_ORDER_LIST_PUBLIC_IN_USE_TOOLTIP                            :{BLACK}Public. This schedule cannot be made private while another company's vehicles are using it
