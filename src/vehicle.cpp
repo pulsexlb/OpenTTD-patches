@@ -232,7 +232,8 @@ void VehicleServiceInDepot(Vehicle *v)
 				u->vcache.cached_max_speed = rvi.max_speed;
 			}
 		}
-		if (t->IsFrontEngine()) {
+		/* A wagon can lead a train as well. */
+		if (t->IsPrimaryVehicle()) {
 			t->flags.Reset(VehicleRailFlag::BreakdownBraking);
 			t->flags.Reset(VehicleRailFlagsIsBroken);
 			/* Cache recomputation always runs on the chain head. */

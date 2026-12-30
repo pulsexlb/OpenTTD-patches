@@ -179,7 +179,8 @@ static TrackdirBits GetBuriedRoadTrackdirs(const BuriedRoad &piece, const RoadVe
 	}
 	if (piece.stop_kind == 2) {
 		/* A bay admits its own vehicle type from its open side only, and no articulated vehicle. */
-		if (piece.stop_type != (v->IsBus() ? 0 : 1) || v->HasArticulatedPart() || !IsValidDiagDirection(piece.bay_dir)) return TRACKDIR_BIT_NONE;
+		const RoadVehicle *front = v->First(); // Only the first part knows what the whole vehicle is.
+		if (piece.stop_type != (front->IsBus() ? 0 : 1) || front->HasArticulatedPart() || !IsValidDiagDirection(piece.bay_dir)) return TRACKDIR_BIT_NONE;
 		return TrackdirToTrackdirBits(DiagDirToDiagTrackdir(ReverseDiagDir(piece.bay_dir)));
 	}
 	RoadBits bits = static_cast<RoadBits>(piece.bits & ROAD_ALL.base());
@@ -1116,6 +1117,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 			if (road->second.IsDepot()) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
 			if (road->second.roadtype != static_cast<uint8_t>(rt) || road->second.uphill != DiagDirection::Invalid) return CMD_ERROR;
 			if (road->second.stop_kind != 0) return CommandCost(STR_ERROR_ALREADY_BUILT);
+			if (auto free = EnsureNoVehicleOnBuriedRoad(road->second); free.Failed()) return free;
 		}
 		auto ret = CmdBuriedRoad(flags, tile, tile, static_cast<uint8_t>(rt), stop_bits.base(), level, false);
 		if (ret.Failed()) return ret;
@@ -1125,6 +1127,8 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 		if (road->second.IsDepot()) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_STOP_FIRST);
 		if (road->second.roadtype != static_cast<uint8_t>(rt) || road->second.uphill != DiagDirection::Invalid) return CMD_ERROR;
 		if (road->second.stop_kind != 0) return CommandCost(STR_ERROR_ALREADY_BUILT);
+		/* As on the surface. A stop takes the bends away, and the rear parts of a vehicle that is just driving round one would not find their way any more. */
+		if (auto free = EnsureNoVehicleOnBuriedRoad(road->second); free.Failed()) return free;
 	}
 
 	/* Authority and station allocation in memory only: no map tile is changed. */

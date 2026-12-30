@@ -906,6 +906,8 @@ static CommandCost ReplaceTrainChain(Vehicle **chain, DoCommandFlags flags, bool
 		return CMD_ERROR;
 	}
 	Train *new_primary = Train::From(primary_item->GetVehicle());
+	/* A wagon can lead a train as well, and a wagon is built without the mark of a stopped train. */
+	new_primary->vehstatus.Set(VehState::Stopped);
 	std::vector<Train *> final_members;
 	std::vector<Train *> final_units;
 	/* One entry per physical half/range. Replacing both dual halves together

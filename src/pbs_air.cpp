@@ -2312,13 +2312,16 @@ void AfterLoadAircraftReservations(bool migrate, bool migrate_virtual)
 		}
 		if (!desired.empty()) SlErrorCorrupt("Incomplete saved aircraft virtual reservation");
 		/* Current occupancy may also contain a resting/origin track; any tile
-		 * ahead, however, must be part of the acquired virtual route. */
+		 * ahead, however, must be part of the acquired virtual route. The one
+		 * exception is a helicopter on approach: it claims its landing tile from
+		 * the air, before it has a route and while it is over another tile. */
+		const TileIndex claimed_from_air = v->IsHelicopter() && v->IsAircraftFlying() && v->planned_path.empty() ? v->GetNextTile() : INVALID_TILE;
 		for (const auto &record : v->reserved_path) {
 			TrackBits virtual_tracks = v->ignore_airport_reservations ? TRACK_BIT_NONE : TrackdirBitsToTrackBits(AircraftOwnedVirtualTrackdirs(v, record.tile));
 			if (v->ignore_airport_reservations) {
 				for (const auto &virtual_record : v->virtual_path) { if (virtual_record.tile == record.tile) virtual_tracks |= TrackdirBitsToTrackBits(virtual_record.trackdirs); }
 			}
-			if (record.tile != v->tile && (virtual_tracks & record.tracks) != record.tracks) {
+			if (record.tile != v->tile && record.tile != claimed_from_air && (virtual_tracks & record.tracks) != record.tracks) {
 				SlErrorCorrupt("Aircraft real reservation lies outside its virtual route");
 			}
 		}

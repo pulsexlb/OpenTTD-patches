@@ -78,9 +78,9 @@ OrderBackup::OrderBackup(OrderBackupID index, const Vehicle *v, ClientID user) :
  */
 void OrderBackup::DoRestore(Vehicle *v)
 {
-	/* If we had shared orders, recover that */
+	/* If we had shared orders, recover that. Orders are for trains only, never for a vehicle that has left the lead to another one since. */
 	if (this->clone != nullptr) {
-		Command<Commands::CloneOrder>::Do(DoCommandFlag::Execute, CO_SHARE, v->index, this->clone->index);
+		if (this->clone->Primary() == this->clone) Command<Commands::CloneOrder>::Do(DoCommandFlag::Execute, CO_SHARE, v->index, this->clone->index);
 	} else if (!this->orders.empty() && OrderList::CanAllocateItem()) {
 		v->orders = OrderList::Create(std::move(this->orders), v);
 		v->primary_order = v->orders->index;
@@ -271,8 +271,9 @@ void OrderBackup::ResetWorkshop(DepotID workshop)
 	assert(v != nullptr);
 	for (OrderBackup *ob : OrderBackup::Iterate()) {
 		if (ob->clone == v) {
-			/* Get another item in the shared list. */
-			ob->clone = (v->FirstShared() == v) ? v->NextShared() : v->FirstShared();
+			/* Get another item in the shared list. A vehicle without orders is in no such list:
+			 * FirstShared() then is the first vehicle of its train, which can be a mere wagon. */
+			ob->clone = v->orders == nullptr ? nullptr : (v->FirstShared() == v) ? v->NextShared() : v->FirstShared();
 			/* But if that isn't there, remove it. */
 			if (ob->clone == nullptr) delete ob;
 		}

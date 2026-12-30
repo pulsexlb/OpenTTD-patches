@@ -19,6 +19,7 @@ add_test_files(
     mock_spritecache.cpp
     mock_spritecache.h
     serialisation.cpp
+    signal_buffer.cpp
     string_consumer.cpp
     string_func.cpp
     strings_func.cpp
@@ -32,8 +33,11 @@ add_test_files(
     test_window_desc.cpp
     tilearea.cpp
     train_decouple.cpp
+    train_depot_move.cpp
     underground_conversion.cpp
     underground_reservations.cpp
+    underground_road_traffic.cpp
     underground_undo.cpp
+    underground_vehicles.cpp
     utf8.cpp
 )

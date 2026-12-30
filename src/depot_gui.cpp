@@ -158,11 +158,9 @@ static const Vehicle *GetUnitChainFront(const Vehicle *v)
 	/* Both halves of a dual-headed engine carry the same unit_main, but vanilla
 	 * treats them as two single vehicles. Resolving the rear half to the front
 	 * would move the drop in front of the whole engine instead of allowing a
-	 * wagon to be inserted between the halves. */
-	if (v->IsMultiheadedVehicle()) {
-		while (v->Previous() != nullptr && v->Previous()->IsArticulatedPart()) v = v->Previous();
-		return v;
-	}
+	 * wagon to be inserted between the halves. Articulated parts in front of a
+	 * half are a neighbour's. */
+	if (v->IsMultiheadedVehicle()) return v;
 	const Vehicle *main = v->GetUnitMain();
 	while (v->Previous() != nullptr && v->Previous()->GetUnitMain() == main) v = v->Previous();
 	return v;

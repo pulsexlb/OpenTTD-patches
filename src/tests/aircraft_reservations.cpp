@@ -1171,3 +1171,41 @@ TEST_CASE("Erasing a ghost aircraft reservation does not erase another owner")
 	CHECK(HasAircraftTileReservation(owner, tile, TRACK_BIT_X));
 	CHECK(GetReservedAirportTracks(tile) == TRACK_BIT_X);
 }
+
+TEST_CASE("A helicopter on approach keeps its landing tile through save and load")
+{
+	extern void HandleAircraftFlying(Aircraft *v);
+	REQUIRE(Engine::GetNumItems() == 0);
+	AllocateMap(64, 64);
+	ClearAircraftReservationIndexes();
+	auto cleanup = scope_guard([] { ClearAircraftReservationIndexes(); _vehicle_pool.CleanPool(); _engine_pool.CleanPool(); _station_pool.CleanPool(); DeallocateMap(); });
+	Station *st = MakeReservationAirport(TRACK_BIT_X);
+	const TileIndex pad = TileXY(15, 10);
+	SetAirportTileType(pad, ATT_APRON_HELIPAD);
+	st->airport.helipads = {pad};
+	Engine *engine = Engine::Create(VehicleType::Aircraft, 0);
+	engine->VehInfo<AircraftVehicleInfo>().subtype = AIR_HELICOPTER;
+	Aircraft *heli = MakeReservationAircraft(pad);
+	heli->subtype = AIR_HELICOPTER;
+	heli->engine_type = heli->Next()->engine_type = engine->index;
+	heli->current_order.MakeGoToStation(st->index);
+	heli->state = AS_ON_HOLD_WAITING;
+	heli->x_pos = TileX(pad) * TILE_SIZE + 8;
+	heli->y_pos = TileY(pad) * TILE_SIZE + 8;
+	heli->targetairport = st->index;
+	HandleAircraftFlying(heli);
+	REQUIRE(heli->state == AS_ON_HOLD_APPROACHING);
+	REQUIRE(heli->planned_path.empty());
+	REQUIRE(HasAircraftTileReservation(heli, pad, TRACK_BIT_X));
+
+	/* It flies on over another tile while the game is saved. */
+	heli->tile = TileXY(12, 11);
+	CHECK_NOTHROW(AfterLoadAircraftReservations(false));
+	CHECK(HasAircraftTileReservation(heli, pad, TRACK_BIT_X));
+	CHECK(heli->allocated_terminal == pad);
+
+	/* Only the tile it is going to land on may be booked from the air. */
+	SetAirportTracksReservation(TileXY(18, 11), TRACK_BIT_X);
+	heli->reserved_path.push_back({TileXY(18, 11), TRACK_BIT_X});
+	CHECK_THROWS(AfterLoadAircraftReservations(false));
+}
