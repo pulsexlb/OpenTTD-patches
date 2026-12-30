@@ -13,12 +13,12 @@
 #include <vector>
 #include "company_type.h"
 #include "depot_type.h"
+#include "extraplanar_rail_type.h"
 #include "map_type.h"
 
 struct Order;
 struct Vehicle;
 struct Train;
-struct UndergroundRouteStep;
 
 /** Resolve a buried workshop from an order destination DepotID. */
 const Depot *GetOrderedBuriedRailDepot(const Order &order);
@@ -26,6 +26,9 @@ const Depot *GetOrderedBuriedRailDepot(const Order &order);
 /** Resolve the buried workshop occupying this exact rail tile and level. */
 const Depot *FindBuriedRailDepot(TileIndex tile, int16_t level);
 Depot *GetBuriedRailDepot(TileIndex tile, int16_t level);
+
+/** Restore the pre-v23 track link for persisted waypoint-backed workshops. */
+bool MigrateLegacyBuriedRailDepots();
 
 /** Owner of a depot, read from the buried rail for underground workshops. */
 Owner GetDepotOwner(const Depot &depot);

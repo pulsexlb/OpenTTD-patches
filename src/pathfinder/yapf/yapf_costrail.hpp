@@ -678,6 +678,16 @@ public:
 
 		const Train *v = Yapf().GetVehicle();
 
+		/* A protected underground end is terminal. Its key is the outlet
+		 * identifying the route, never a surface tile to traverse or charge. */
+		if (n.extraplanar_signal_end != 0) {
+			const int64_t cost = parent_cost + int64_t{n.extraplanar_signal_end} * YAPF_TILE_LENGTH + static_cast<int64_t>(n.underground_penalty);
+			if (!std::in_range<int>(cost)) return false;
+			n.cost = static_cast<int>(cost);
+			n.SetLastTileTrackdir(n.key.tile, n.key.td);
+			return true;
+		}
+
 		/* start at n.key.tile / n.key.td and walk to the end of segment */
 		TILE cur(n.key.tile, n.key.td);
 
@@ -928,7 +938,11 @@ no_entry_cost: // jump here at the beginning if the node has no parent (it is th
 			TILE next(follower_local.new_tile, (Trackdir)FindFirstBit(follower_local.new_td_bits));
 
 			if (TrackFollower::DoTrackMasking() && IsTileType(next.tile, TileType::Railway)) {
-				if (HasSignalOnTrackdir(next.tile, next.td) && IsPbsSignal(GetSignalType(next.tile, TrackdirToTrack(next.td)))) {
+				if (IsRailDepotImpassableForTrain(v, next.tile)) {
+					/* Match IsSafeWaitingPosition: the last track before a
+					 * non-target depot is the end of this usable line. */
+					end_segment_reason.Set(EndSegmentReason::SafeTile);
+				} else if (HasSignalOnTrackdir(next.tile, next.td) && IsPbsSignal(GetSignalType(next.tile, TrackdirToTrack(next.td)))) {
 					/* Possible safe tile. */
 					if (IsNoEntrySignal(next.tile, TrackdirToTrack(next.td))) {
 						if (likely(_settings_game.pf.back_of_one_way_pbs_waiting_point)) {

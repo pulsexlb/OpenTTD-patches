@@ -21,6 +21,16 @@
 #include <map>
 #include <memory>
 
+/** Compare close, timed alternatives within the existing transfer and
+ * arrival budgets. Waiting is already included in the arrival forecast. */
+struct PassengerRouteCost {
+	int64_t arrival;
+	uint64_t distance;
+	int64_t connection_risk;
+
+	int64_t Score(int64_t minute, uint64_t reference) const;
+};
+
 struct PassengerJourney {
 	VehicleID train = VehicleID::Invalid();
 	StationID alight = StationID::Invalid();
@@ -70,6 +80,7 @@ class PassengerSeatInventory {
 		/** Drop held seats the packet no longer covers after it lost cargo. */
 		static void ReleaseRetained(CargoPacket &packet);
 	bool Cancel(const CargoPacket &packet, bool station_sale);
+	void ShortenReservation(CargoPacket &packet, StationID stop);
 	CargoPacket *ExtendReservation(CargoPacket &packet, StationID stop, uint start, uint end);
 };
 
@@ -245,6 +256,7 @@ public:
 		const Service &GetService(const Vehicle &v, bool refresh = false);
 	public:
 		explicit ReplayCache(bool isolated = true) : isolated(isolated) {}
+		const std::vector<Call> &Calls(const Vehicle &v, bool refresh) { return this->GetService(v, refresh).calls; }
 		std::string_view BookedNumber(const PassengerTicket &ticket, StationID station);
 		PassengerJourney Choose(const PassengerRouteHint &hint, StationID from, PassengerSeatInventory &seats, std::string &number, bool station_sale, bool held = false);
 	};
@@ -263,6 +275,10 @@ struct PassengerBoarding {
 	/** For each passenger origin, the first rail leg on an unrestricted flow path to each destination. */
 	std::map<StationID, robin_hood::unordered_flat_map<StationID, StationID>> interchange_by_origin;
 	std::vector<StationID> onward_hops;
+	/** Forecast indices only, scoped to this station's single sale pass.
+	 * Never store seat availability, prices or a group's final choice here. */
+	using FeederKey = std::tuple<VehicleID, VehicleOrderID, uint8_t, StationID, StationID, bool>;
+	std::map<FeederKey, std::vector<size_t>> feeder_stops;
 	struct LaterStop { StationID station; uint offset; bool deliver; };
 	std::map<std::tuple<VehicleID, VehicleOrderID, StationID>, std::vector<LaterStop>> later_stops;
 	struct OnwardSearch {
@@ -273,6 +289,7 @@ struct PassengerBoarding {
 	std::map<StationID, OnwardSearch> onward_distances;
 	uint OnwardDistance(StationID from, StationID to, uint max_hops);
 	LaterStop BetterInterchange(const PassengerTicket &ticket, StationID destination, uint &start);
+	StationID EarlierInterchange(const PassengerTicket &ticket, StationID origin, StationID destination, uint count);
 	PassengerTicket extended_ticket;
 	const PassengerTicket &FallbackTicket(StationID stop, StationID destination);
 	robin_hood::unordered_flat_map<uint64_t, bool> valid_rides;

@@ -129,6 +129,7 @@
 #	include <emscripten/html5.h>
 #endif
 
+#include "pxp_relief.h"
 #include "safeguards.h"
 
 void CallLandscapeTick();
@@ -1335,6 +1336,7 @@ static void UpdateSocialIntegration(GameMode game_mode)
 
 void SwitchToMode(SwitchMode new_mode)
 {
+	if (new_mode != SwitchMode::SaveGame) RailRelief::Reset();
 	/* If we are saving something, the network stays in its current state */
 	if (new_mode != SwitchMode::SaveGame) {
 		/* If the network is active, make it not-active */
@@ -1861,6 +1863,7 @@ void GameLoop()
 		StateGameLoop();
 	}
 	ExecuteCommandQueue();
+	RailRelief::Tick();
 
 	if (DebugPort::Enabled() && !HasModalProgress()) {
 		const char *mode = _game_mode == GameMode::Normal ? "game" : _game_mode == GameMode::Editor ? "editor" : "menu";

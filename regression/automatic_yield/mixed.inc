@@ -6,6 +6,15 @@ std::vector<uint> mixed_platform_rows;
 std::vector<uint> mixed_ordinary_rows;
 uint mixed_clear_x = 90;
 
+/* Under original braking the slow train reserves the turnout from x=44.
+ * Dispatch the follower in time to reach the real approach detector before
+ * that decision. Realistic braking keeps its existing timetable. */
+bool MixedExpressDue()
+{
+	const int launch = _settings_game.vehicle.train_braking_model == TBM_ORIGINAL ? 41 : 46;
+	return demo_slow->GetMovingFront()->x_pos >= launch * TILE_SIZE;
+}
+
 void MixedPlatform(uint row, StationID join = StationID::Invalid())
 {
  DemoRequire(CmdBuildRailStation(DoCommandFlag::Execute,TileXY(69,row),RAILTYPE_RAIL,Axis::X,1,5,StationClassID{0},0,join,false),"mixed compatible platform");
@@ -150,7 +159,7 @@ void MixedTick()
  }
  if(n==1&&std::getenv("PXP_STRICT_DEBUG"))_debug_levels[size_t(DebugLevelID::yapf)]=7;
  const bool timed_for_approach = !mode.starts_with("mixed-rejoin-") && (scheduled || mode.ends_with("-signals"));
- const bool start_express = timed_for_approach ? demo_slow->GetMovingFront()->x_pos >= 46 * TILE_SIZE :
+ const bool start_express = timed_for_approach ? MixedExpressDue() :
      n == (independent ? 100u : mode.starts_with("mixed-rejoin-") ? 150u : 400u);
  if(!reload&&!started&&start_express){
   started=true;DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,demo_fast->index,true),"start mixed express");fprintf(demo_log,"MIXED START_FAST %u\n",n);
@@ -277,7 +286,7 @@ void MixedCandidateTick()
  }
  n++;demo_tick=n;
  if(n==1&&std::getenv("PXP_STRICT_DEBUG"))_debug_levels[size_t(DebugLevelID::yapf)]=7;
- if(!reload&&!started&&demo_slow->GetMovingFront()->x_pos>=46*TILE_SIZE){
+ if(!reload&&!started&&MixedExpressDue()){
   started=true;DemoRequire(CmdStartStopVehicle(DoCommandFlag::Execute,demo_fast->index,true),"start mixed candidate express");
  }
  const uint x=TileX(demo_slow->tile),row=TileY(demo_slow->tile);

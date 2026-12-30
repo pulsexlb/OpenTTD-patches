@@ -948,7 +948,11 @@ struct DepotWindow : Window {
 				break;
 
 			case WID_D_LOCATION:
-				if (_ctrl_pressed) {
+				if (this->type == VehicleType::Train) {
+					const Depot *depot = this->Workshop();
+					if (this->workshop != DepotID::Invalid() && depot == nullptr) break;
+					LocateTrainDepot(this->depot_tile, depot != nullptr ? depot->buried_level : INT16_MIN, _ctrl_pressed);
+				} else if (_ctrl_pressed) {
 					ShowExtraViewportWindow(this->depot_tile);
 				} else {
 					ScrollMainWindowToTile(this->depot_tile);

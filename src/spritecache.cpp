@@ -386,6 +386,73 @@ static bool PadSprites(SpriteLoader::SpriteCollection &sprite, LowZoomLevels spr
 	return true;
 }
 
+/**
+ * A cropped slope and the adjoining tile can start on different sub-pixel
+ * rows. Sampling every other row from the top of each image may skip the
+ * only opaque texel on their shared edge. A normal-zoom foundation beside
+ * a high-resolution slope can leave the same hole, even without resizing.
+ *
+ * Use the sprite origin to find the corresponding normal-zoom row. Only
+ * borrow solid ground from that row and the columns sampled by this pixel.
+ * Copy the whole sample, including its palette mapping.
+ */
+static void BackGroundSpriteEdges(const SpriteLoader::Sprite &src, ZoomLevel source, SpriteLoader::Sprite &dst, ZoomLevel zoom)
+{
+	const int scale = UnScaleByZoom(ZOOM_BASE, source);
+	const int span = std::min(scale, 1 << std::max(0, int(zoom - source)));
+	auto source_pos = [=](int pos) { return UnScaleByZoomLower(ScaleByZoom(pos, zoom), source); };
+	auto normal_pos = [=](int pos) { return UnScaleByZoomLower(ScaleByZoom(pos, zoom), ZoomLevel::Normal); };
+
+	for (int y = 0; y < dst.height; ++y) {
+		/* A raised corner can project above the flat tile, never below its front edges.
+		 * From the widest row the diamond narrows by two columns on either side per row.
+		 * Backing outside it would paint over the neighbouring track on a lower foundation. */
+		constexpr int half_width = TILE_PIXELS;
+		const int inset = std::max(0, 2 * (normal_pos(y + dst.y_offs) + 1) - half_width);
+		if (inset >= half_width) break;
+		const int top = (source_pos(y + dst.y_offs) & ~(scale - 1)) - src.y_offs;
+		const int bottom = std::min<int>(top + scale, src.height);
+		for (int x = 0; x < dst.width; ++x) {
+			auto &pixel = dst.data[y * dst.width + x];
+			if (pixel.a == 255) continue;
+			const int column = normal_pos(x + dst.x_offs) + half_width - 1;
+			if (column < inset || column >= 2 * half_width - inset) continue;
+
+			const int left = source_pos(x + dst.x_offs) - src.x_offs;
+			const int right = std::min<int>(left + span, src.width);
+			for (int sy = std::max(0, top); sy < bottom && pixel.a != 255; ++sy) {
+				for (int sx = std::max(0, left); sx < right; ++sx) {
+					const auto &sample = src.data[sy * src.width + sx];
+					if (sample.a != 255) continue;
+					pixel = sample;
+					break;
+				}
+			}
+		}
+	}
+}
+
+/** Close stale-frame seams in solid terrain bases only, before encoding the sprite cache. */
+void RestoreGroundSpriteCoverage(SpriteID id, SpriteLoader::SpriteCollection &sprites, LowZoomLevels loaded, LowZoomLevels requested)
+{
+	constexpr SpriteID slope_count = SPR_FLAT_1_THIRD_GRASS_TILE - SPR_FLAT_BARE_LAND;
+	if (!IsInsideMM(id, SPR_FLAT_BARE_LAND, SPR_FLAT_WATER_TILE) &&
+			!IsInsideMM(id, SPR_FARMLAND_BARE, SPR_FARMLAND_HAYPACKS + slope_count) &&
+			!IsInsideMM(id, SPR_FLAT_1_QUART_SNOW_DESERT_TILE, SPR_FLAT_SNOW_DESERT_TILE + slope_count)) return;
+
+	/* Process derived images first. Never propagate a repair across authored zoom levels. */
+	for (ZoomLevel zoom = ZoomLevel::SpriteEnd; zoom-- > ZoomLevel::Min; ) {
+		if (!requested.Test(zoom) || sprites[zoom].data == nullptr) continue;
+		ZoomLevel source = zoom;
+		while (source > ZoomLevel::Min && !loaded.Test(source)) source--;
+		if (!loaded.Test(source)) source = loaded.FindFirstBit();
+		if (source >= ZoomLevel::Normal) continue;
+		const auto &src = sprites[source];
+		if (src.data == nullptr || ScaleByZoom(src.width, source) != 2 * TILE_PIXELS * ZOOM_BASE) continue;
+		BackGroundSpriteEdges(src, source, sprites[zoom], zoom);
+	}
+}
+
 static bool ResizeSprites(SpriteLoader::SpriteCollection &sprite, LowZoomLevels sprite_avail, SpriteEncoder *encoder, LowZoomLevels zoom_levels)
 {
 	ZoomLevel first_avail = sprite_avail.FindFirstBit();
@@ -605,6 +672,8 @@ static void *ReadSprite(const SpriteCache *sc, SpriteID id, SpriteType sprite_ty
 	}
 
 	if (sprite_type == SpriteType::Normal) {
+		RestoreGroundSpriteCoverage(id, sprite, load_result.loaded_sprites, zoom_levels);
+
 		/* Remove unwanted zoom levels before encoding */
 		for (ZoomLevel zoom = ZoomLevel::Begin; zoom != ZoomLevel::SpriteEnd; zoom++) {
 			if (!zoom_levels.Test(zoom)) sprite[zoom].data = nullptr;
