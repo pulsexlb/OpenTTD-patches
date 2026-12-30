@@ -79,13 +79,18 @@
 
 #include "safeguards.h"
 
-/** The same arrow glyph and indentation as the slot list, without a colour swatch per plan. */
-static std::string GetScheduleChoiceName(const OrderList &ol, bool collapsed = false)
+static std::string GetScheduleGroupArrow(bool collapsed)
+{
+	const auto [glyph, length] = EncodeUtf8(collapsed ? (_current_text_dir == TD_RTL ? SCC_LEFT_ARROW : SCC_RIGHT_ARROW) : SCC_DOWN_ARROW);
+	return std::string(glyph, length);
+}
+
+/** The attached dropdown shows groups expanded and includes the arrow in the label. */
+static std::string GetScheduleChoiceName(const OrderList &ol)
 {
 	std::string name = GetOrderListDisplayName(&ol);
 	if (!ol.IsScheduleGroup()) return name;
-	const auto [glyph, length] = EncodeUtf8(collapsed ? (_current_text_dir == TD_RTL ? SCC_LEFT_ARROW : SCC_RIGHT_ARROW) : SCC_DOWN_ARROW);
-	return std::string(glyph, length) + " " + name;
+	return GetScheduleGroupArrow(false) + " " + name;
 }
 
 enum CargoTypeOrdersWindowVariant {
@@ -5313,7 +5318,6 @@ public:
 			case WID_O_SEL_OCCUPANCY:
 			case WID_O_ORDER_LIST:
 				resize.height = GetCharacterHeight(FontSize::Normal);
-				if (!this->HasVehicle()) resize.height += WidgetDimensions::scaled.bevel.Vertical();
 				size.height = 6 * resize.height + padding.height;
 				break;
 
@@ -8568,22 +8572,30 @@ struct DecoupleSchedulePickerWindow : Window {
 				for (int i = this->vscroll->GetPosition(); this->vscroll->IsVisible(i) && i < this->vscroll->GetCount(); ++i, y += height) {
 					const auto &row = this->list[i];
 					Rect text = ir.WithY(y, y + height - 1);
+					if (i > this->vscroll->GetPosition()) {
+						DropDownListDividerItem(-1).Draw(text.WithY(y - 1, y), {}, false, -1, Colours::Grey);
+					}
+					const int text_y = CentreBounds(text.top, text.bottom, GetCharacterHeight(FontSize::Normal));
 					std::string name;
 					if (row.IsHeading()) {
 						if (!Company::IsValidID(row.company)) continue;
-						if (i > this->vscroll->GetPosition()) {
-							DropDownListDividerItem(-1).Draw(text.WithY(y - 1, y), {}, false, -1, Colours::Grey);
-						}
 						DrawCompanyIcon(row.company, text.WithWidth(icon.width, rtl).left, CentreBounds(text.top, text.bottom, icon.height));
-						text = text.Indent(icon.width + WidgetDimensions::scaled.hsep_normal, rtl);
 						name = GetString(STR_COMPANY_NAME_COMPANY_NUM, row.company, row.company);
 					} else {
 						const OrderList *ol = OrderList::GetIfValid(row.id);
 						if (ol == nullptr) continue;
-						text = text.Indent(std::min<uint>(row.depth * WidgetDimensions::scaled.hsep_indent, ir.Width() / 2), rtl);
-						name = GetScheduleChoiceName(*ol, this->collapsed.contains(row.id) && this->string_filter.IsEmpty());
+						/* A plan shares its parent group's text column. Only nested groups add an indent. */
+						const uint depth = !ol->IsScheduleGroup() && row.depth > 0 ? row.depth - 1 : row.depth;
+						text = text.Indent(std::min<uint>(depth * WidgetDimensions::scaled.hsep_indent, ir.Width() / 2), rtl);
+						if (ol->IsScheduleGroup()) {
+							const Rect arrow = text.WithWidth(icon.width, rtl);
+							const bool collapsed = this->collapsed.contains(row.id) && this->string_filter.IsEmpty();
+							DrawString(arrow.left, arrow.right, text_y, GetScheduleGroupArrow(collapsed), TextColour::Black, AlignmentH::Centre);
+						}
+						name = GetOrderListDisplayName(ol);
 					}
-					DrawString(text.left, text.right, CentreBounds(text.top, text.bottom, GetCharacterHeight(FontSize::Normal)), name, TextColour::Black);
+					text = text.Indent(icon.width + WidgetDimensions::scaled.hsep_normal, rtl);
+					DrawString(text.left, text.right, text_y, name, TextColour::Black);
 				}
 				break;
 			}
