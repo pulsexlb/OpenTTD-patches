@@ -3315,3 +3315,6 @@ STR_UNDERGROUND_ROUTE_INCOMPLETE :Connect a continuous unbranched track of the s
 ##override on
 STR_CONFIG_SETTING_DISTRIBUTION_PAX_HELPTEXT                    :"Symmetric" means that roughly the same number of passengers will go from a station A to a station B as from B to A. "Asymmetric" means that arbitrary numbers of passengers can go in either direction. "Manual" means that no automatic distribution will take place for passengers. In fixed final destination mode, groups retain their final station across transfers.
 ##override off
+
+STR_ORDER_LIST_MANAGE                                           :Manage schedules
+STR_ORDER_LIST_TRAIN_COUNT                                      :{WHITE}Trains shown ({COMMA} of {COMMA})

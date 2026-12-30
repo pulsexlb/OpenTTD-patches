@@ -14,6 +14,7 @@
 #include "textbuf_gui.h"
 #include "command_func.h"
 #include "vehicle_gui_base.h"
+#include "orderlist_gui.h"
 #include "viewport_func.h"
 #include "newgrf_text.h"
 #include "newgrf_debug.h"
@@ -320,7 +321,12 @@ void BaseVehicleListWindow::BuildVehicleList()
 	this->vehgroups.clear();
 
 	GenerateVehicleSortList(&this->vehicles, this->vli);
+	this->BuildVehicleGroups();
+}
 
+/** Group and filter an already populated vehicle list. Clear the old groups before changing its backing storage. */
+void BaseVehicleListWindow::BuildVehicleGroups()
+{
 	CargoTypes used{};
 	for (const Vehicle *v : this->vehicles) {
 		for (const Vehicle *u = v; u != nullptr; u = u->Next()) {
@@ -518,6 +524,9 @@ Dimension BaseVehicleListWindow::GetActionDropdownSize(bool show_autoreplace, bo
 	}
 
 	d = maxdim(d, GetStringBoundingBox(STR_VEHICLE_LIST_CREATE_GROUP));
+	if (this->vli.vtype == VehicleType::Train && (this->vli.type == VehicleListType::Company || this->vli.type == VehicleListType::Group)) {
+		d = maxdim(d, GetStringBoundingBox(STR_ORDER_LIST_MANAGE));
+	}
 
 	return d;
 }
@@ -604,6 +613,9 @@ DropDownList BaseVehicleListWindow::BuildActionDropdownList(bool show_autoreplac
 	list.push_back(MakeDropDownListStringItem(STR_TRACE_RESTRICT_SLOT_MANAGE, ADI_TRACERESTRICT_SLOT_MGMT, false));
 	if (_settings_client.gui.show_adv_tracerestrict_features) {
 		list.push_back(MakeDropDownListStringItem(STR_TRACE_RESTRICT_COUNTER_MANAGE, ADI_TRACERESTRICT_COUNTER_MGMT, false));
+	}
+	if (this->vli.vtype == VehicleType::Train && (this->vli.type == VehicleListType::Company || this->vli.type == VehicleListType::Group)) {
+		list.push_back(MakeDropDownListStringItem(STR_ORDER_LIST_MANAGE, ADI_ORDER_LIST_MGMT, false));
 	}
 	if (change_order_str != 0) {
 		list.push_back(MakeDropDownListStringItem(change_order_str, ADI_CHANGE_ORDER, disable));
@@ -2960,6 +2972,10 @@ public:
 						ShowTraceRestrictCounterWindow(this->owner);
 						break;
 					}
+
+					case ADI_ORDER_LIST_MGMT:
+						ShowOrderListManager();
+						break;
 
 					case ADI_EXPORT_ORDERS:
 						ShowSaveLoadDialog(AbstractFileType::Orderlist, SaveLoadOperation::Save, this->vli);

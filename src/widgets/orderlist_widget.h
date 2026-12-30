@@ -26,6 +26,12 @@ enum OrderListWidgets : WidgetID {
 	WID_OL_DELETE,          ///< Delete the selected order list.
 	WID_OL_COLLAPSE_ALL,    ///< Collapse schedule groups.
 	WID_OL_EXPAND_ALL,      ///< Expand schedule groups.
+	WID_OL_TRAIN_SORT_ORDER, ///< Reverse the order of the train list.
+	WID_OL_TRAIN_SORT_BY,    ///< Train list sort criteria.
+	WID_OL_TRAIN_CARGO,      ///< Train list cargo filter.
+	WID_OL_TRAIN_COUNT,      ///< Number of matching trains.
+	WID_OL_TRAINS,           ///< Trains executing the selected schedule.
+	WID_OL_TRAINS_SCROLL,    ///< Scrollbar for the train list.
 };
 
 #endif /* WIDGETS_ORDERLIST_WIDGET_H */

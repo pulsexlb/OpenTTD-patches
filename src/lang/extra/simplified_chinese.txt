@@ -3230,3 +3230,6 @@ STR_UNDERGROUND_ROUTE_INCOMPLETE :两个洞口之间需要连续、无分岔且�
 ##override on
 STR_CONFIG_SETTING_DISTRIBUTION_PAX_HELPTEXT                    :假设有交通路线连接甲、乙两站。“对称”指甲站往乙站的旅客数量与乙站往甲站的旅客数量大致相同。“不对称”指任何一站往另一站的旅客数量皆由系统随意决定。“手动”指系统不会自动分配旅客的目的地。选择“按最终目的站分配”后，每组旅客出发时确定最终目的站，分批上车或换乘后继续前往同一站。
 ##override off
+
+STR_ORDER_LIST_MANAGE                                           :管理调度表
+STR_ORDER_LIST_TRAIN_COUNT                                      :{WHITE}执行调度的列车（显示 {COMMA} / 共 {COMMA}）
