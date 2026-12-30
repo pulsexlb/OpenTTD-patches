@@ -1503,9 +1503,12 @@ int ClassifyUndergroundRailDrag(TileIndex start, TileIndex end, Track track, int
 {
 	Trackdir td = TrackToTrackdir(track);
 	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return -1;
-	const bool exposed = GetTileMaxZ(start) <= level;
+	const auto is_surface = [level](TileIndex tile) {
+		return GetTileMaxZ(tile) <= level && FindExtraplanarInfraCell(level, tile) == nullptr;
+	};
+	const bool exposed = is_surface(start);
 	for (TileIndex tile = start; ; ) {
-		if (!IsValidTile(tile) || (GetTileMaxZ(tile) <= level) != exposed) return -1;
+		if (!IsValidTile(tile) || is_surface(tile) != exposed) return -1;
 		if (tile == end) return exposed ? 1 : 0;
 		tile += ToTileIndexDiff(_trackdelta[td]);
 		if (!IsDiagonalTrackdir(td)) td = GetOtherTrackdir(td);
@@ -3167,11 +3170,12 @@ static CommandCost CheckBuriedRailConversionOccupancy(TileIndex tile, int floor,
 /** Handle a layered piece, or remap a native span's selected interior to its mouth. */
 static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flags, TileIndex &tile, Track &track, RailType to_type, int16_t level)
 {
-	const bool surface = IsSurfaceTileVisibleAtLevel(tile, level);
+	const bool bridge_voxel = level != INT16_MIN && FindExtraplanarInfraCell(level, tile) != nullptr;
+	const bool surface = !bridge_voxel && IsSurfaceTileVisibleAtLevel(tile, level);
 	const auto mouth = surface ? _unfinished_portals.find(tile) : _unfinished_portals.end();
 	if (surface && mouth == _unfinished_portals.end()) return std::nullopt;
-	const int floor = surface ? GetTileZ(tile) : GetUndergroundGround(level, tile).second;
-	auto buried = surface ? _buried_tracks.find({floor, tile}) : FindBuriedTile(floor, tile);
+	const int floor = surface ? GetTileZ(tile) : (bridge_voxel ? int(level) : GetUndergroundGround(level, tile).second);
+	auto buried = (surface || bridge_voxel) ? _buried_tracks.find({floor, tile}) : FindBuriedTile(floor, tile);
 	BuriedTrack *rail = buried == _buried_tracks.end() ? nullptr : &buried->second;
 	const CommandCost no_track(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
 	TrackBits bits;
@@ -5789,6 +5793,29 @@ extern const TileTypeProcs _tile_type_rail_procs = {
 	.terraform_tile_proc = TerraformTile_Rail,
 };
 
+void DrawExtraplanarSignals(const TileInfo *ti, const ExtraplanarRailPiece &track, TrackBits pieces)
+{
+	if (pieces == TRACK_BIT_NONE || track.signals == 0) return;
+	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track.label));
+	if (rt == INVALID_RAILTYPE) return;
+	const RailTypeInfo *rti = GetRailTypeInfo(rt);
+	static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,
+			SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,SIGNAL_TO_NORTHEAST,SIGNAL_TO_NORTHWEST,SIGNAL_TO_EAST,SIGNAL_TO_EAST,SIGNAL_TO_SOUTH,SIGNAL_TO_SOUTH};
+	for (Trackdir td : SetTrackdirBitIterator(static_cast<TrackdirBits>(track.signals))) {
+		const Track tr = TrackdirToTrack(td);
+		if (!HasTrack(pieces, tr)) continue;
+		const uint8_t aspect = _underground_reservations.GetSignalAspect(track.tile, track.level, td);
+		const bool green = aspect != 0;
+		const auto type = HasBit(track.one_way, tr) ? SignalType::PathOneWay : SignalType::Path;
+		const SignalVariant variant = HasBit(track.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric;
+		const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z).sprite;
+		const SpriteID sprite = custom.sprite != 0 ? custom.sprite + images[td] : SPR_SIGNALS_BASE - 16 + to_underlying(type) * 16 + HasBit(track.semaphore, tr) * 64 + images[td] * 2 + green + 64;
+		uint x, y;
+		GetSignalXYByTrackdir(track.tile, td, false, x, y);
+		AddSortableSpriteToDraw(sprite, custom.sprite != 0 ? custom.pal : PAL_NONE, x, y, ti->z + GetPartialPixelZ(x & 15, y & 15, ti->tileh), {{}, {1, 1, 10}, {}});
+	}
+}
+
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 {
 	if (pieces == TRACK_BIT_NONE) return;
@@ -5825,23 +5852,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 			}
 		}
 	}
-	if (!depot && track.signals != 0) {
-		static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,
-				SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,SIGNAL_TO_NORTHEAST,SIGNAL_TO_NORTHWEST,SIGNAL_TO_EAST,SIGNAL_TO_EAST,SIGNAL_TO_SOUTH,SIGNAL_TO_SOUTH};
-		for (Trackdir td : SetTrackdirBitIterator(static_cast<TrackdirBits>(track.signals))) {
-			const Track tr = TrackdirToTrack(td);
-			if (!HasTrack(pieces, tr)) continue;
-			const uint8_t aspect = _underground_reservations.GetSignalAspect(track.tile, track.level, td);
-			const bool green = aspect != 0;
-			const auto type = HasBit(track.one_way,tr) ? SignalType::PathOneWay : SignalType::Path;
-			const SignalVariant variant = HasBit(track.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric;
-			const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z).sprite;
-			const SpriteID sprite = custom.sprite != 0 ? custom.sprite + images[td] : SPR_SIGNALS_BASE - 16 + to_underlying(type) * 16 + HasBit(track.semaphore,tr) * 64 + images[td] * 2 + green + 64;
-			uint x,y;
-			GetSignalXYByTrackdir(track.tile, td, false, x, y);
-			AddSortableSpriteToDraw(sprite, custom.sprite != 0 ? custom.pal : PAL_NONE, x, y, ti->z + GetPartialPixelZ(x & 15,y & 15,ti->tileh), {{},{1,1,10},{}});
-		}
-	}
+	if (!depot) DrawExtraplanarSignals(ti, track, pieces);
 	if (!depot) DrawBuriedRailCatenary(ti, track, pieces, rt);
 	if (rti->UsesOverlay()) {
 		DrawTrackBitsOverlay(ti, pieces, rti, RailGroundType::Barren, false, Corner::Invalid, Corner::Invalid, true);

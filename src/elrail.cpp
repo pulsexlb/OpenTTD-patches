@@ -67,6 +67,7 @@
 #include "newgrf_railtype.h"
 #include "newgrf_station.h"
 #include "station_base.h"
+#include "extraplanar_infra.h"
 #include "underground_rail.h"
 
 #include "table/elrail_data.h"
@@ -322,6 +323,8 @@ struct BuriedCatenaryRail {
 	TrackBits tracks;
 	Slope slope;
 	int z;
+	int level = 0;
+	bool is_bridge = false;
 	bool pylons = true;
 	bool wires = true;
 
@@ -335,7 +338,14 @@ struct BuriedCatenaryRail {
 static BuriedCatenaryRail GetBuriedCatenaryRail(const BuriedTrack &rail, TrackBits tracks)
 {
 	BuriedCatenaryRail geometry{rail.tile, tracks,
-			rail.uphill == DiagDirection::Invalid ? SLOPE_FLAT : InclinedSlope(rail.uphill), rail.level * int(TILE_HEIGHT)};
+			rail.uphill == DiagDirection::Invalid ? SLOPE_FLAT : InclinedSlope(rail.uphill), rail.level * int(TILE_HEIGHT), rail.level};
+	if (const auto *infra = FindExtraplanarInfraCell(rail.level, rail.tile); infra != nullptr && infra->IsBridge()) {
+		geometry.is_bridge = true;
+		if (infra->kind == ExtraplanarInfraKind::BridgeHeadRamp) {
+			geometry.slope = InclinedSlope(infra->portal_inward);
+			geometry.z = (rail.level - 1) * int(TILE_HEIGHT);
+		}
+	}
 	/* Diagonal platforms use the unobstructed stock layout. */
 	if (rail.facility == UINT16_MAX || rail.platform_bits != 0) return geometry;
 	const BaseStation *station = BaseStation::GetIfValid(StationID{rail.facility});
@@ -355,7 +365,23 @@ static std::optional<BuriedCatenaryRail> GetBuriedCatenaryNeighbour(const Buried
 	const DiagDirection edge = ReverseDiagDir(direction);
 	if ((home.tracks & DiagdirReachesTracks(edge)) == TRACK_BIT_NONE || (!home.pylons && !home.wires)) return std::nullopt;
 	const TileIndex tile = AddTileIndexDiffCWrap(home.tile, TileIndexDiffCByDiagDir(direction));
-	if (!IsValidTile(tile) || IsSurfaceTileVisibleAtLevel(tile, _rail_slice_level)) return std::nullopt;
+	if (!IsValidTile(tile)) return std::nullopt;
+
+	if (home.is_bridge) {
+		const auto *nb_infra = FindExtraplanarInfraCell(home.level, tile);
+		if (nb_infra == nullptr || !nb_infra->IsBridge()) return std::nullopt;
+		const auto *track = FindExtraplanarRailPieceConst(home.level, tile);
+		if (track == nullptr) return std::nullopt;
+		const TrackBits pieces = static_cast<TrackBits>(track->bits);
+		if ((pieces & DiagdirReachesTracks(direction)) == TRACK_BIT_NONE) return std::nullopt;
+		const RailType type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track->label));
+		if (type == INVALID_RAILTYPE || !HasRailCatenary(type)) return std::nullopt;
+		const auto neighbour = GetBuriedCatenaryRail(*track, pieces);
+		if ((!neighbour.pylons && !neighbour.wires) || home.EdgeZ(direction) != neighbour.EdgeZ(edge)) return std::nullopt;
+		return neighbour;
+	}
+
+	if (IsSurfaceTileVisibleAtLevel(tile, _rail_slice_level)) return std::nullopt;
 
 	const auto [track, pieces] = GetBuriedTrackForView(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 	/* Portal roofs are separate sprites; they never place a shared pylon. */

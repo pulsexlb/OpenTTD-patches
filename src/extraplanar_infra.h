@@ -8,6 +8,7 @@
 #include <map>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include "bridge.h"
 #include "company_type.h"
@@ -15,6 +16,8 @@
 #include "extraplanar_rail.h"
 #include "tile_type.h"
 #include "track_type.h"
+
+struct TileInfo;
 
 /** Structural carrier kind for an extraplanar (level, tile) voxel. */
 enum class ExtraplanarInfraKind : uint8_t {
@@ -110,6 +113,19 @@ const ExtraplanarInfraCell *FindExtraplanarInfraCell(int level, TileIndex tile);
 const ExtraplanarBridgeSpan *FindExtraplanarBridgeSpan(uint32_t span_id);
 const ExtraplanarInfraCell *FindExtraplanarBridgeHead(TileIndex tile);
 bool HasAnyExtraplanarBridgeHeads();
+
+/** Return all elevated BridgeDeck cells above a tile, sorted ascending by level. */
+std::vector<const ExtraplanarInfraCell *> GetExtraplanarBridgeDecksAt(TileIndex tile);
+/** Return all bridge infra levels (deck or head) at a tile, sorted ascending. */
+std::vector<int> GetExtraplanarBridgeLevelsAt(TileIndex tile);
+/** Return the highest bridge level (deck or head) at a tile, or INT_MIN if none. */
+int GetMaxExtraplanarBridgeLevelAt(TileIndex tile);
+
+/** Render all elevated extraplanar bridge middle spans above a tile (called from DrawBridgeMiddle). */
+void DrawExtraplanarBridgesOnTile(const TileInfo *ti);
+/** Render an extraplanar bridgehead occupying an OBJECT_OWNED_LAND surface tile. */
+void DrawExtraplanarBridgeHead(TileInfo *ti, const ExtraplanarInfraCell &head);
+
 uint16_t GetExtraplanarBridgeSpeedLimit(int level, TileIndex tile);
 uint16_t GetExtraplanarBridgeSpeedLimit(const ExtraplanarRouteStep &step);
 uint16_t GetExtraplanarBridgeSpeedLimitAtPixelZ(TileIndex tile, int pixel_z);

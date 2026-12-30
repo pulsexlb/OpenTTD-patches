@@ -876,3 +876,68 @@ TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - EBRG saveload
 	REQUIRE(reloaded_sig != nullptr);
 	CHECK(reloaded_sig->signals == expected_signals);
 }
+
+int ClassifyUndergroundRailDrag(TileIndex start, TileIndex end, Track track, int level);
+
+TEST_CASE_METHOD(ExtraplanarBridgeE2EFixture, "ExtraplanarBridge - Stage 2D deck index, drag classification, QueryCost, and rail conversion", "[extraplanar-infra][extraplanar-bridge][ui]")
+{
+	SetFlatMapHeight(2);
+	/* Raise north/south embankments for a stacked upper bridge at level 5 over a lower bridge at level 3. */
+	for (uint x = 14; x <= 18; ++x) {
+		for (uint y = 8; y <= 12; ++y) SetTileHeight(TileXY(x, y), 3);
+		for (uint y = 8; y <= 11; ++y) SetTileHeight(TileXY(x, y), 4);
+		for (uint y = 19; y <= 23; ++y) SetTileHeight(TileXY(x, y), 3);
+		for (uint y = 20; y <= 23; ++y) SetTileHeight(TileXY(x, y), 4);
+	}
+
+	const TileIndex low_n = TileXY(12, 15);
+	const TileIndex low_s = TileXY(20, 15);
+	const TileIndex high_n = TileXY(16, 10);
+	const TileIndex high_s = TileXY(16, 21);
+	const TileIndex cross = TileXY(16, 15);
+
+	/* QueryCost returns 0 on clear flat terrain (no bridge-type price included in QueryCost). */
+	const CommandCost query_cost = CmdBuildExtraplanarBridge(DoCommandFlag::QueryCost, low_s, low_n, 0, INT16_MIN);
+	REQUIRE(query_cost.Succeeded());
+	CHECK(query_cost.GetCost() == 0);
+
+	REQUIRE(CmdBuildExtraplanarBridge(DoCommandFlag::Execute, low_s, low_n, 0, INT16_MIN).Succeeded());
+	REQUIRE(CmdBuildExtraplanarBridge(DoCommandFlag::Execute, high_s, high_n, 0, INT16_MIN).Succeeded());
+
+	/* Stacked bridge deck index returns both decks sorted ascending by level, and max level matches upper deck. */
+	const auto decks = GetExtraplanarBridgeDecksAt(cross);
+	REQUIRE(decks.size() == 2);
+	CHECK(decks[0]->level == 3);
+	CHECK(decks[1]->level == 5);
+	CHECK(GetMaxExtraplanarBridgeLevelAt(cross) == 5);
+	CHECK(GetExtraplanarBridgeLevelsAt(low_n) == std::vector<int>{3});
+	CHECK(GetExtraplanarBridgeDecksAt(low_n).empty()); // Bridgehead, not middle deck.
+
+	/* ClassifyUndergroundRailDrag routes pure aerial bridge drags to BuriedTrack (0), surface to (1), mixed to (-1). */
+	CHECK(ClassifyUndergroundRailDrag(low_n, low_s, TRACK_X, 3) == 0);
+	CHECK(ClassifyUndergroundRailDrag(TileXY(13, 15), TileXY(19, 15), TRACK_X, 3) == 0);
+	CHECK(ClassifyUndergroundRailDrag(TileXY(10, 15), TileXY(11, 15), TRACK_X, 3) == 1);
+	CHECK(ClassifyUndergroundRailDrag(TileXY(10, 15), TileXY(14, 15), TRACK_X, 3) == -1);
+
+	/* Lay tracks on the lower bridge and convert railtype via CmdConvertBuriedRail (both area and track mode). */
+	AutoRestoreBackup<bool> elrails_enabled{_settings_game.vehicle.disable_elrails, false};
+	company->avail_railtypes.Set(RAILTYPE_ELECTRIC);
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, low_s, low_n, RAILTYPE_RAIL, TRACK_X, 3, false).Succeeded());
+	const uint32_t elrail_label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_ELECTRIC)->label);
+	REQUIRE(CmdConvertBuriedRail(DoCommandFlag::Execute, low_s, low_n, RAILTYPE_ELECTRIC, 3, INVALID_TRACK, false).Succeeded());
+	for (uint x = 12; x <= 20; ++x) {
+		const auto *piece = GetExtraplanarRailPieceExact(3, TileXY(x, 15));
+		REQUIRE(piece != nullptr);
+		CHECK(piece->label == elrail_label);
+	}
+
+	/* Single-track conversion back to standard rail also works on a bridge deck tile. */
+	const uint32_t rail_label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
+	REQUIRE(CmdConvertBuriedRail(DoCommandFlag::Execute, cross, cross, RAILTYPE_RAIL, 3, TRACK_X, false).Succeeded());
+	CHECK(GetExtraplanarRailPieceExact(3, cross)->label == rail_label);
+
+	/* Removing the upper bridge cleans the per-tile level index cleanly. */
+	REQUIRE(CmdRemoveExtraplanarBridge(DoCommandFlag::Execute, cross, 5).Succeeded());
+	CHECK(GetMaxExtraplanarBridgeLevelAt(cross) == 3);
+	CHECK(GetExtraplanarBridgeDecksAt(cross).size() == 1);
+}

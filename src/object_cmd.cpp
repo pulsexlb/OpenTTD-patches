@@ -598,6 +598,13 @@ static void DrawTile_Object(TileInfo *ti, DrawTileProcParams params)
 			return;
 		}
 	}
+	if (HasAnyExtraplanarBridgeHeads()) {
+		if (const auto *head = FindExtraplanarBridgeHead(ti->tile); head != nullptr) {
+			DrawExtraplanarBridgeHead(ti, *head);
+			DrawBridgeMiddle(ti);
+			return;
+		}
+	}
 	const Object *obj = Object::GetByTile(ti->tile);
 	ObjectType type = obj->type;
 	const ObjectSpec *spec = ObjectSpec::Get(type);
@@ -685,6 +692,17 @@ static void DrawTile_Object(TileInfo *ti, DrawTileProcParams params)
 static int GetSlopePixelZ_Object(TileIndex tile, uint x, uint y, [[maybe_unused]] bool ground_vehicle)
 {
 	if (IsObjectType(tile, OBJECT_OWNED_LAND)) {
+		if (HasAnyExtraplanarBridgeHeads()) {
+			if (const auto *head = FindExtraplanarBridgeHead(tile); head != nullptr) {
+				auto [tileh, z] = GetTilePixelSlope(tile);
+				z += ApplyPixelFoundationToSlope(GetBridgeFoundation(tileh, head->bridge_axis), tileh);
+				if (ground_vehicle) {
+					if (head->kind == ExtraplanarInfraKind::BridgeHeadFlat) return head->level * int(TILE_HEIGHT);
+					return z + GetPartialPixelZ(x & 0xF, y & 0xF, InclinedSlope(head->portal_inward));
+				}
+				return z + GetPartialPixelZ(x & 0xF, y & 0xF, tileh);
+			}
+		}
 		auto [tileh, z] = GetTilePixelSlope(tile);
 
 		return z + GetPartialPixelZ(x & 0xF, y & 0xF, tileh);
@@ -696,6 +714,11 @@ static int GetSlopePixelZ_Object(TileIndex tile, uint x, uint y, [[maybe_unused]
 /** @copydoc GetFoundationProc */
 Foundation GetFoundation_Object(TileIndex tile, Slope tileh)
 {
+	if (HasAnyExtraplanarBridgeHeads()) {
+		if (const auto *head = FindExtraplanarBridgeHead(tile); head != nullptr) {
+			return GetBridgeFoundation(tileh, head->bridge_axis);
+		}
+	}
 	if (tileh == SLOPE_FLAT) return Foundation::None;
 	switch (GetObjectEffectiveFoundationType(tile)) {
 		case OEFT_NONE:

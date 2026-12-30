@@ -43,6 +43,7 @@
 #include "road_gui.h"
 #include "town.h"
 #include "terraform_cmd.h"
+#include "extraplanar_infra.h"
 #include "underground_rail.h"
 #include "underground_road.h"
 #include "tunnelbridge_cmd.h"
@@ -276,6 +277,12 @@ bool GUIPlaceProcDragXY(ViewportDragDropSelectionProcess proc, TileIndex start_t
 		case DDSP_DEMOLISH_AREA: {
 			_buried_demolish_command.reset();
 			if (_underground_rail_view) {
+				if (start_tile == end_tile) {
+					if (const auto *infra = FindExtraplanarInfraCell(_rail_slice_level, start_tile); infra != nullptr && infra->IsBridge()) {
+						Command<Commands::RemoveExtraplanarBridge>::Post(STR_ERROR_CAN_T_CLEAR_THIS_AREA, CommandCallback::PlaySound_EXPLOSION, start_tile, int16_t(_rail_slice_level));
+						return true;
+					}
+				}
 				bool buried = false, surface = false, confirm = false;
 				for (OrthogonalOrDiagonalTileIterator it(start_tile, end_tile, _ctrl_pressed); *it != INVALID_TILE; ++it) {
 					if (int(GetTileMaxZ(*it)) <= _rail_slice_level) { surface = true; continue; }

@@ -5,6 +5,7 @@
 #include "extraplanar_infra.h"
 
 #include <algorithm>
+#include <climits>
 #include <vector>
 #include "direction_func.h"
 #include "map_func.h"
@@ -17,6 +18,7 @@
 ExtraplanarInfraMap _extraplanar_infra;
 ExtraplanarBridgeSpanMap _extraplanar_bridge_spans;
 static std::map<TileIndex, int16_t> _extraplanar_bridge_head_levels;
+static std::multimap<TileIndex, int16_t> _extraplanar_bridge_levels_by_tile;
 static uint32_t _next_extraplanar_bridge_span_id = 1;
 
 void ClearExtraplanarInfra()
@@ -24,6 +26,7 @@ void ClearExtraplanarInfra()
 	_extraplanar_infra.clear();
 	_extraplanar_bridge_spans.clear();
 	_extraplanar_bridge_head_levels.clear();
+	_extraplanar_bridge_levels_by_tile.clear();
 	_next_extraplanar_bridge_span_id = 1;
 }
 
@@ -111,6 +114,7 @@ uint32_t AddExtraplanarBridgeSpan(ExtraplanarBridgeSpan span)
 			cell.portal_inward = DiagDirection::Invalid;
 		}
 		_extraplanar_infra.emplace(std::make_pair(int(span.deck_level), t), cell);
+		_extraplanar_bridge_levels_by_tile.emplace(t, span.deck_level);
 	}
 	return span.id;
 }
@@ -129,6 +133,13 @@ bool RemoveExtraplanarBridgeSpan(uint32_t span_id)
 		const auto cell_it = _extraplanar_infra.find({span.deck_level, t});
 		if (cell_it != _extraplanar_infra.end() && cell_it->second.span_id == span_id) {
 			_extraplanar_infra.erase(cell_it);
+			auto [first, last] = _extraplanar_bridge_levels_by_tile.equal_range(t);
+			for (auto lit = first; lit != last; ++lit) {
+				if (lit->second == span.deck_level) {
+					_extraplanar_bridge_levels_by_tile.erase(lit);
+					break;
+				}
+			}
 		}
 	}
 	_extraplanar_bridge_head_levels.erase(span.north_end);
@@ -162,6 +173,48 @@ const ExtraplanarInfraCell *FindExtraplanarBridgeHead(TileIndex tile)
 bool HasAnyExtraplanarBridgeHeads()
 {
 	return !_extraplanar_bridge_head_levels.empty();
+}
+
+std::vector<const ExtraplanarInfraCell *> GetExtraplanarBridgeDecksAt(TileIndex tile)
+{
+	std::vector<const ExtraplanarInfraCell *> decks;
+	if (_extraplanar_bridge_levels_by_tile.empty() || !IsValidTile(tile)) return decks;
+
+	auto [first, last] = _extraplanar_bridge_levels_by_tile.equal_range(tile);
+	for (auto it = first; it != last; ++it) {
+		const auto cell_it = _extraplanar_infra.find({int(it->second), tile});
+		if (cell_it != _extraplanar_infra.end() && cell_it->second.kind == ExtraplanarInfraKind::BridgeDeck) {
+			decks.push_back(&cell_it->second);
+		}
+	}
+	std::sort(decks.begin(), decks.end(), [](const ExtraplanarInfraCell *a, const ExtraplanarInfraCell *b) {
+		return a->level < b->level;
+	});
+	return decks;
+}
+
+std::vector<int> GetExtraplanarBridgeLevelsAt(TileIndex tile)
+{
+	std::vector<int> levels;
+	if (_extraplanar_bridge_levels_by_tile.empty() || !IsValidTile(tile)) return levels;
+
+	auto [first, last] = _extraplanar_bridge_levels_by_tile.equal_range(tile);
+	for (auto it = first; it != last; ++it) {
+		levels.push_back(it->second);
+	}
+	std::sort(levels.begin(), levels.end());
+	return levels;
+}
+
+int GetMaxExtraplanarBridgeLevelAt(TileIndex tile)
+{
+	if (_extraplanar_bridge_levels_by_tile.empty() || !IsValidTile(tile)) return INT_MIN;
+	auto [first, last] = _extraplanar_bridge_levels_by_tile.equal_range(tile);
+	int best = INT_MIN;
+	for (auto it = first; it != last; ++it) {
+		if (it->second > best) best = it->second;
+	}
+	return best;
 }
 
 uint16_t GetExtraplanarBridgeSpeedLimit(int level, TileIndex tile)

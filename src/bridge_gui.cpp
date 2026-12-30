@@ -93,6 +93,7 @@ private:
 	TileIndex end_tile = INVALID_TILE;
 	TransportType transport_type = TransportType::Invalid;
 	uint8_t road_rail_type = 0;
+	bool extraplanar = false;
 	GUIBridgeList bridges{};
 	int icon_width = 0; ///< Scaled width of the the bridge icon sprite.
 	Scrollbar *vscroll = nullptr;
@@ -121,6 +122,11 @@ private:
 			case TransportType::Rail: _last_railbridge_type = type; break;
 			case TransportType::Road: _last_roadbridge_type = type; break;
 			default: break;
+		}
+		if (this->extraplanar && this->transport_type == TransportType::Rail) {
+			Command<Commands::BuildExtraplanarBridge>::Post(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE, CommandCallback::PlaySound_CONSTRUCTION_RAIL,
+					this->end_tile, this->start_tile, type, INT16_MIN);
+			return;
 		}
 		Command<Commands::BuildBridge>::Post(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE, CommandCallback::BuildBridge,
 					this->end_tile, this->start_tile, this->transport_type, type, this->road_rail_type, BuildBridgeFlags::None);
@@ -160,11 +166,12 @@ private:
 	}
 
 public:
-	BuildBridgeWindow(WindowDesc &desc, TileIndex start, TileIndex end, TransportType transport_type, uint8_t road_rail_type, GUIBridgeList &&bl) : Window(desc),
+	BuildBridgeWindow(WindowDesc &desc, TileIndex start, TileIndex end, TransportType transport_type, uint8_t road_rail_type, GUIBridgeList &&bl, bool extraplanar = false) : Window(desc),
 		start_tile(start),
 		end_tile(end),
 		transport_type(transport_type),
 		road_rail_type(road_rail_type),
+		extraplanar(extraplanar),
 		bridges(std::move(bl))
 	{
 		this->CreateNestedTree();
@@ -361,12 +368,13 @@ static WindowDesc _build_bridge_desc(__FILE__, __LINE__,
  * @param transport_type The transport type
  * @param road_rail_type The road/rail type
  */
-void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transport_type, uint8_t road_rail_type)
+void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transport_type, uint8_t road_rail_type, bool extraplanar)
 {
 	CloseWindowByClass(WindowClass::BuildBridge);
 
 	/* The bridge length without ramps. */
 	const uint bridge_len = GetTunnelBridgeLength(start, end);
+	const bool extraplanar_rail = extraplanar && transport_type == TransportType::Rail;
 
 	/* If Ctrl is being pressed, check whether the last bridge built is available
 	 * If so, return this bridge type. Otherwise continue normally.
@@ -380,14 +388,20 @@ void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transpo
 		default: break; // water ways and air routes don't have bridge types
 	}
 	if (_ctrl_pressed && CheckBridgeAvailability(last_bridge_type, bridge_len).Succeeded()) {
-		Command<Commands::BuildBridge>::Post(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE, CommandCallback::BuildBridge, end, start, transport_type, last_bridge_type, road_rail_type, BuildBridgeFlags::None);
+		if (extraplanar_rail) {
+			Command<Commands::BuildExtraplanarBridge>::Post(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE, CommandCallback::PlaySound_CONSTRUCTION_RAIL, end, start, last_bridge_type, INT16_MIN);
+		} else {
+			Command<Commands::BuildBridge>::Post(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE, CommandCallback::BuildBridge, end, start, transport_type, last_bridge_type, road_rail_type, BuildBridgeFlags::None);
+		}
 		return;
 	}
 
 	/* only query bridge building possibility once, result is the same for all bridges,
 	 * unless the result is bridge too low for station or pillars obstruct station, in which case it is bridge-type dependent.
 	 * returns CMD_ERROR on failure, and price on success */
-	CommandCost ret = Command<Commands::BuildBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildBridge>()).Set(DoCommandFlag::QueryCost), end, start, transport_type, 0, road_rail_type, BuildBridgeFlags::None);
+	CommandCost ret = extraplanar_rail
+			? Command<Commands::BuildExtraplanarBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildExtraplanarBridge>()).Set(DoCommandFlag::QueryCost), end, start, 0, INT16_MIN)
+			: Command<Commands::BuildBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildBridge>()).Set(DoCommandFlag::QueryCost), end, start, transport_type, 0, road_rail_type, BuildBridgeFlags::None);
 
 	auto is_per_bridge_type_error_string = [](StringID error_msg) -> bool {
 		switch (error_msg.base()) {
@@ -431,7 +445,7 @@ void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transpo
 
 				break;
 			}
-			case TransportType::Rail: infra_cost = (bridge_len + 2) * RailBuildCost((RailType)road_rail_type); break;
+			case TransportType::Rail: infra_cost = extraplanar_rail ? Money{0} : (bridge_len + 2) * RailBuildCost((RailType)road_rail_type); break;
 			default: break;
 		}
 
@@ -440,7 +454,7 @@ void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transpo
 			CommandCost type_check = CheckBridgeAvailability(brd_type, bridge_len);
 			if (type_check.Succeeded()) {
 				/* Re-check bridge building possibility if initial bridge building query indicated a bridge type dependent failure */
-				if (query_per_bridge_type && Command<Commands::BuildBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildBridge>()).Set(DoCommandFlag::QueryCost), end, start, transport_type, brd_type, road_rail_type, BuildBridgeFlags::None).Failed()) continue;
+				if (query_per_bridge_type && !extraplanar_rail && Command<Commands::BuildBridge>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildBridge>()).Set(DoCommandFlag::QueryCost), end, start, transport_type, brd_type, road_rail_type, BuildBridgeFlags::None).Failed()) continue;
 				/* bridge is accepted, add to list */
 				BuildBridgeData &item = bl.emplace_back();
 				item.index = brd_type;
@@ -455,7 +469,7 @@ void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transpo
 	}
 
 	if (!bl.empty()) {
-		new BuildBridgeWindow(_build_bridge_desc, start, end, transport_type, road_rail_type, std::move(bl));
+		new BuildBridgeWindow(_build_bridge_desc, start, end, transport_type, road_rail_type, std::move(bl), extraplanar_rail);
 	} else {
 		ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_BUILD_BRIDGE_HERE), TileX(end) * TILE_SIZE, TileY(end) * TILE_SIZE, ret);
 	}

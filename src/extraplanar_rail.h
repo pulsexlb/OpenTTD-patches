@@ -18,6 +18,7 @@
 #include "tile_type.h"
 #include "track_type.h"
 
+struct TileInfo;
 struct Train;
 
 enum class ExtraplanarLegacySignal : uint8_t {
@@ -114,6 +115,9 @@ const ExtraplanarRailPiece *GetExtraplanarRailPieceExact(int level, TileIndex ti
 bool HasExtraplanarRailPiece(int level, TileIndex tile);
 /** Movement length of one directed extraplanar rail piece. */
 int ExtraplanarTrackLength(const ExtraplanarRouteStep &step);
+
+/** Render signals on an extraplanar rail piece at ti->z / ti->tileh. */
+void DrawExtraplanarSignals(const TileInfo *ti, const ExtraplanarRailPiece &track, TrackBits pieces);
 
 /** A physical surfaced rail span (native tunnel or bridge) between two portal tiles.
  * Its interior leaves the normal track-tile plane, like a layered rail. */

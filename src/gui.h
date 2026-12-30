@@ -68,7 +68,7 @@ void ShowExtraViewportWindowForTileUnderCursor();
 void ShowModifierKeyToggleWindow();
 
 /* bridge_gui.cpp */
-void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transport_type, uint8_t bridge_type);
+void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transport_type, uint8_t bridge_type, bool extraplanar = false);
 
 /* music_gui.cpp */
 void ShowMusicWindow();
