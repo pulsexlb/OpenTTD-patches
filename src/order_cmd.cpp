@@ -4756,10 +4756,23 @@ static bool CheckAircraftOrderDistance(const Aircraft *v_new, const Vehicle *v_o
 	return true;
 }
 
+/** The kinds of road at a depot for road vehicles. Below the ground it has a road of its own, and the land above it says nothing about that. */
+static RoadTypes GetRoadTypesOfDepot(const Depot &depot)
+{
+	if (!depot.IsBuried()) return GetPresentRoadTypes(depot.xy);
+	RoadTypes types;
+	const auto road = _buried_roads.find({depot.buried_level, depot.xy});
+	if (road != _buried_roads.end() && road->second.roadtype < ROADTYPE_END) types.Set(static_cast<RoadType>(road->second.roadtype));
+	return types;
+}
+
 static void CheckAdvanceVehicleOrdersAfterClone(Vehicle *v, DoCommandFlags flags)
 {
 	const Company *owner = Company::GetIfValid(v->owner);
-	if (!owner || !owner->settings.advance_order_on_clone || !v->IsInDepot() || !IsDepotTile(v->tile)) return;
+	if (!owner || !owner->settings.advance_order_on_clone || !v->IsInDepot()) return;
+	/* A depot below the ground counts, and not one that may lie above it. */
+	const auto workshop = GetBuriedDepotOf(v);
+	if (!workshop.has_value() || (*workshop == DepotID::Invalid() && !IsDepotTile(v->tile))) return;
 
 	std::vector<VehicleOrderID> target_orders;
 
@@ -4771,10 +4784,11 @@ static void CheckAdvanceVehicleOrdersAfterClone(Vehicle *v, DoCommandFlags flags
 				target_orders.push_back(idx);
 			}
 		}
-	} else if (GetDepotVehicleType(v->tile) == v->type) {
+	} else if (*workshop != DepotID::Invalid() || GetDepotVehicleType(v->tile) == v->type) {
+		const DestinationID here = *workshop != DepotID::Invalid() ? DestinationID(*workshop) : GetDepotDestinationIndex(v->tile);
 		for (VehicleOrderID idx = 0; idx < order_count; idx++) {
 			const Order *o = v->GetOrder(idx);
-			if (o->IsType(OT_GOTO_DEPOT) && o->GetDestination() == GetDepotDestinationIndex(v->tile)) {
+			if (o->IsType(OT_GOTO_DEPOT) && o->GetDestination() == here) {
 				target_orders.push_back(idx + 1 < order_count ? idx + 1 : 0);
 			}
 		}
@@ -4989,7 +5003,7 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 				}
 				if (OrderGoesToRoadDepot(dst, order)) {
 					const Depot *dp = Depot::GetIfValid(order->GetDestination().ToDepotID());
-					if (dp != nullptr && (GetPresentRoadTypes(dp->xy) & RoadVehicle::From(dst)->compatible_roadtypes).None()) {
+					if (dp != nullptr && (GetRoadTypesOfDepot(*dp) & RoadVehicle::From(dst)->compatible_roadtypes).None()) {
 						return CommandCost::DualErrorMessage(STR_ERROR_CAN_T_COPY_SHARE_ORDER, RoadTypeIsTram(RoadVehicle::From(dst)->roadtype) ? STR_ERROR_NO_STOP_COMPATIBLE_TRAM_TYPE : STR_ERROR_NO_STOP_COMPATIBLE_ROAD_TYPE);
 					}
 				}
@@ -5089,7 +5103,7 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 				}
 				if (OrderGoesToRoadDepot(dst, order)) {
 					const Depot *dp = Depot::GetIfValid(order->GetDestination().ToDepotID());
-					if (dp != nullptr && (GetPresentRoadTypes(dp->xy) & RoadVehicle::From(dst)->compatible_roadtypes).None()) {
+					if (dp != nullptr && (GetRoadTypesOfDepot(*dp) & RoadVehicle::From(dst)->compatible_roadtypes).None()) {
 						return CommandCost::DualErrorMessage(STR_ERROR_CAN_T_COPY_SHARE_ORDER, RoadTypeIsTram(RoadVehicle::From(dst)->roadtype) ? STR_ERROR_NO_STOP_COMPATIBLE_TRAM_TYPE : STR_ERROR_NO_STOP_COMPATIBLE_ROAD_TYPE);
 					}
 				}

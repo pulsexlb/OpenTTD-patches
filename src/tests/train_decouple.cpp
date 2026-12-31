@@ -11106,9 +11106,27 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Drive-through buried depots between bac
 	CHECK(ChooseThroughBuriedRailDepot(*slow, *a) == a);
 	CHECK(slow->tile == tile_a);
 
-	/* Full tick run through the pair. */
+	/* Full tick run through the pair. A train that may not flip over goes out with the end first that came in last, and the rest of it has to follow. */
+	const bool longer = GENERATE(false, true);
+	if (longer) {
+		_settings_game.difficulty.train_flip_reverse_allowed = TrainFlipReversingAllowed::None;
+		slow->SetNext(medium);
+		medium->ClearFrontEngine();
+		for (Train *u : {slow, medium}) u->gcache.cached_veh_length = VEHICLE_LENGTH;
+		slow->gcache.cached_total_length = 2 * VEHICLE_LENGTH;
+	}
 	_settings_game.vehicle.drive_through_train_depot = true;
 	set_sheltered(*a);
+	if (longer) {
+		medium->tile = slow->tile;
+		medium->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);
+		medium->track = TRACK_BIT_DEPOT;
+		medium->vehstatus.Set(VehState::Hidden);
+		medium->vehicle_flags.Set(VehicleFlag::DrivingBackwards);
+		medium->x_pos = slow->x_pos;
+		medium->y_pos = slow->y_pos;
+		medium->UpdatePosition();
+	}
 	slow->vehicle_flags.Set(VehicleFlag::DrivingBackwards);
 	slow->flags.Set(VehicleRailFlag::Reversed);
 	slow->current_order.MakeGoToWaypoint(behind->index);
@@ -11120,8 +11138,16 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Drive-through buried depots between bac
 	slow->gcache.cached_weight = 100;
 	slow->vehstatus.Reset(VehState::Stopped);
 	BindTrainPrimary(slow, slow);
+	if (longer) REQUIRE(slow->GetMovingFront() == medium);
 	for (int i = 0; i < 100 && slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot); ++i) {
 		REQUIRE(slow->Tick());
+	}
+	if (longer) {
+		CHECK(slow->GetMovingFront() == slow);
+		CHECK(medium->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
+		for (int i = 0; i < 100 && medium->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot); ++i) REQUIRE(slow->Tick());
+		CHECK_FALSE(medium->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
+		CHECK(medium->tile == tile_b);
 	}
 	CHECK(slow->tile == tile_b);
 	CHECK_FALSE(slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
@@ -11586,4 +11612,98 @@ TEST_CASE_METHOD(BridgeDeckTrainFixture, "Train fit - a consist on the bridge ra
 	head->SetNext(tail);
 
 	CHECK_FALSE(TrainFitStation(head));
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "A train that is told to turn round and stands astride a mouth goes on", "[underground-movement]")
+{
+	Train *middle = MakeTrain(), *rear = MakeTrain();
+	for (Train *wagon : {middle, rear}) {
+		wagon->ClearEngine();
+		wagon->SetWagon();
+		wagon->owner = moving->owner;
+		wagon->direction = moving->direction;
+		wagon->track = TRACK_BIT_X;
+		wagon->tile = moving->tile;
+		wagon->y_pos = moving->y_pos;
+	}
+	moving->SetNext(middle);
+	middle->SetNext(rear);
+	BindTrainPrimary(moving, moving);
+	PlaceBuried(moving, 20, 12);
+	middle->x_pos = moving->x_pos - VEHICLE_LENGTH;
+	rear->x_pos = middle->x_pos - VEHICLE_LENGTH;
+	for (Train *wagon : {middle, rear}) wagon->z_pos = moving->z_pos;
+	rear->vehstatus.Set(VehState::Hidden);
+	rear->flags.Set(VehicleRailFlag::OnBuriedTrack);
+
+	/* The part in the middle is not inside. The train cannot turn there, and it does not wait there for ever either. */
+	const Direction ahead = moving->GetMovingDirection();
+	moving->flags.Set(VehicleRailFlag::Reversing);
+	REQUIRE(CmdReverseTrainDirection(DoCommandFlag::Execute, moving->index, false).Succeeded());
+	CHECK(moving->GetMovingDirection() == ahead);
+	CHECK_FALSE(moving->flags.Test(VehicleRailFlag::Reversing));
+}
+
+/** A line with a passage below ground in it. A train stands before the passage and has booked its way through it, up to the end of the line. */
+class PassageFixture : public AutomaticYieldFixture {
+protected:
+	static constexpr uint ROW = 20, IN = 10, OUT = 15, END = 40;
+
+	PassageFixture()
+	{
+		for (uint x = 1; x <= END; ++x) if (x < IN || x > OUT) MakeRailNormal(TileXY(x, ROW), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		for (uint x = IN + 1; x <= OUT; ++x) for (uint y : {ROW, ROW + 1}) SetTileHeight(TileXY(x, y), 1);
+		for (uint x : {IN, OUT}) _unfinished_portals.emplace(TileXY(x, ROW), 0);
+		const auto passage = Passage();
+		REQUIRE(IsBuriedPortal(passage.front()));
+		REQUIRE_FALSE(IsBuriedPortalExit(passage.front()));
+		REQUIRE(IsBuriedPortalExit(passage.back()));
+
+		Place(slow, 5, ROW);
+		for (uint x = 5; x <= END; ++x) if (x < IN || x > OUT) REQUIRE(TryReserveRailTrack(TileXY(x, ROW), TRACK_X));
+		REQUIRE(_underground_reservations.Restore(slow->index, passage, 0));
+		_underground_reservations.SetJoinedExit(slow->index, TileXY(OUT, ROW));
+	}
+
+	~PassageFixture() { _unfinished_portals.clear(); }
+
+	/** The way below ground, from its entrance to its exit. */
+	static std::vector<UndergroundRouteStep> Passage(uint to = OUT)
+	{
+		std::vector<UndergroundRouteStep> passage;
+		for (uint x = IN; x <= to; ++x) passage.push_back({TileXY(x, ROW), TRACKDIR_X_SW, 0, 0});
+		return passage;
+	}
+
+	/** The passage is booked only up to a signal in it, so it has no way out yet, and nothing behind it is the train's. */
+	void BookUpToSignal()
+	{
+		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, OUT - IN + 1));
+		REQUIRE(_underground_reservations.Restore(slow->index, Passage(), 0, 3));
+	}
+
+	void GoBelow(Train *v, uint x)
+	{
+		this->Place(v, x, ROW);
+		v->vehstatus.Set(VehState::Hidden);
+		v->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	}
+
+	/** How many pieces are booked between two tiles of the line. */
+	static uint Booked(uint from, uint to)
+	{
+		uint n = 0;
+		for (uint x = from; x <= to; ++x) if (GetReservedTrackbits(TileXY(x, ROW)) != TRACK_BIT_NONE) ++n;
+		return n;
+	}
+};
+
+TEST_CASE_METHOD(PassageFixture, "A train below the ground keeps its hands off the surface above the depot it came from")
+{
+	this->BookUpToSignal();
+	this->GoBelow(slow, 12);
+	slow->tile = TileXY(25, ROW);
+	const uint booked = Booked(1, END);
+	FreeTrainTrackReservation(slow);
+	CHECK(Booked(1, END) == booked);
 }

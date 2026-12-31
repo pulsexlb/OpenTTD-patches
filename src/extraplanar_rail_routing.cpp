@@ -1262,10 +1262,15 @@ RailType Train::GetUndergroundRunningRailType() const
 		return rail != nullptr ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label)) : INVALID_RAILTYPE;
 	}
 	if (IsTrainOnExtraplanarRail(this)) {
-		const auto *segment = FindExtraplanarRailPieceConst(GetExtraplanarDisplayLevel(this->z_pos), TileVirtXY(this->x_pos, this->y_pos));
+		const TileIndex here = TileVirtXY(this->x_pos, this->y_pos);
+		const auto *segment = FindExtraplanarRailPieceConst(GetExtraplanarDisplayLevel(this->z_pos), here);
 		if (segment != nullptr) return GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(segment->label));
-		const auto portal_type = GetExtraplanarPortalRailType(this->tile);
-		if (portal_type != INVALID_RAILTYPE) return portal_type;
+		/* A mouth is no buried track, so it is asked by its place. The tile of a part below the ground is where it set out from:
+		 * another mouth, or a depot, and there an electric engine that leaves the hill would find no wires and stop for good. */
+		for (TileIndex tile : {here, this->tile}) {
+			const auto portal_type = GetExtraplanarPortalRailType(tile);
+			if (portal_type != INVALID_RAILTYPE) return portal_type;
+		}
 	}
 	return GetRailTypeByTrackBit(this->tile, this->track);
 }
@@ -1594,6 +1599,11 @@ bool ReplanBlockedUndergroundSignal(const Train *train)
 	const auto &claim = GetExtraplanarReservations().Claims().at(train->index);
 	if (claim.end >= claim.route.size()) return false;
 	const auto pending = std::span(claim.route).subspan(claim.end);
+	/* Track that has gone does not come back by waiting for it. */
+	if (std::ranges::any_of(pending, IsExtraplanarRailMissing)) {
+		GetExtraplanarReservations().DropPlan(train->index);
+		return false;
+	}
 	const bool can_detour = train->cur_speed == 0 && (HasBuriedStationDestination(train) || train->current_order.IsType(OT_GOTO_DEPOT));
 	const bool opposing = can_detour && HasOpposingBuriedReservation(train, pending);
 	const bool wrong_way = can_detour && std::ranges::any_of(pending, IsWrongWayBuriedSignal);

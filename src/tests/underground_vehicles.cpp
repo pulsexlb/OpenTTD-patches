@@ -277,3 +277,154 @@ TEST_CASE_METHOD(VehiclesBelowFixture, "A vehicle that is bought only to learn i
 	CHECK(from->passenger_misses.empty());
 }
 
+TEST_CASE_METHOD(VehiclesBelowFixture, "A train that is led from behind gives its booked way back when it goes", "[vehicles-below]")
+{
+	AutoRestoreBackup sharing(_settings_game.economy.infrastructure_sharing[to_underlying(VehicleType::Train)], true);
+	AutoRestoreBackup<RailTypes> kinds{const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->indirect_compatible_railtypes, RailTypes{RAILTYPE_RAIL}};
+	for (uint x = 10; x < 24; x++) MakeRailNormal(TileXY(x, 20), company->index, TRACK_BIT_X, RAILTYPE_RAIL);
+	const std::string_view row = GENERATE("Ew", "wE");
+	CAPTURE(row);
+	const std::vector<Train *> v = MakeTrain(row, TileXY(14, 20), 0, false);
+	REQUIRE(v[row.find('E')]->Primary() == v[row.find('E')]);
+	GroupStatistics::UpdateAfterLoad();
+	for (Train *u : v) u->compatible_railtypes = u->railtypes = RAILTYPE_RAIL;
+	/* The way ahead: the front looks to higher X. */
+	for (uint x = 14; x < 19; x++) REQUIRE(TryReserveRailTrack(TileXY(x, 20), TRACK_X));
+	ConsoleRemoveVehicle(v[0]->index);
+	CHECK(Train::GetNumItems() == 0);
+	for (uint x = 10; x < 24; x++) { CAPTURE(x); CHECK(GetReservedTrackbits(TileXY(x, 20)) == TRACK_BIT_NONE); }
+}
+
+TEST_CASE_METHOD(VehiclesBelowFixture, "Below the ground - the sea floods what stands above and leaves alone what is below", "[underground][vehicles-below]")
+{
+	const TileIndex sea = TileXY(20, 20), land = TileXY(21, 20);
+	MakeSea(sea);
+	const bool train = GENERATE(true, false), below = GENERATE(true, false);
+	CAPTURE(train, below);
+	Vehicle *v;
+	if (train) {
+		if (below) TrainDepotBelow(land);
+		v = MakeTrain("Ew", land, below ? LEVEL : 0, below)[0];
+		if (!below) for (Vehicle *u = v; u != nullptr; u = u->Next()) u->vehstatus.Reset(VehState::Hidden);
+	} else {
+		if (below) RoadDepotBelow(land);
+		v = MakeBus(land, below ? LEVEL : INT16_MIN, below);
+	}
+	TileLoop_Water(sea);
+	REQUIRE(IsWaterTile(land));
+	for (const Vehicle *u = v; u != nullptr; u = u->Next()) CHECK(u->vehstatus.Test(VehState::Crashed) == !below);
+}
+
+TEST_CASE_METHOD(VehiclesBelowFixture, "Below the ground - the small UFO cannot reach a road vehicle there", "[underground][vehicles-below]")
+{
+	const TileIndex tile = TileXY(20, 20);
+	const bool below = GENERATE(true, false);
+	CAPTURE(below);
+	RoadVehicle *v = MakeBus(tile, below ? LEVEL : INT16_MIN, false);
+	DisasterVehicle *ufo = DisasterVehicle::Create(v->x_pos, v->y_pos, Direction::SW, ST_SMALL_UFO);
+	ufo->state = 1; // It has chosen its target.
+	ufo->dest_tile = TileIndex{v->index.base()};
+	ufo->z_pos = v->z_pos + 4;
+	for (uint i = 0; i < 400 && DisasterVehicle::GetNumItems() != 0; i++) if (!ufo->Tick()) break;
+	CHECK((v->crashed_ctr != 0) == !below);
+	CHECK((v->breakdown_ctr != 0) == !below);
+}
+
+TEST_CASE_METHOD(VehiclesBelowFixture, "Below the ground - the track of a depot becomes another kind only if the trains in it can use that", "[underground][vehicles-below]")
+{
+	const TileIndex tile = TileXY(20, 20);
+	TrainDepotBelow(tile);
+	locomotive->VehInfo<RailVehicleInfo>().railtypes = locomotive->VehInfo<RailVehicleInfo>().intended_railtypes = RAILTYPE_ELECTRIC;
+	const bool inside = GENERATE(true, false);
+	CAPTURE(inside);
+	Train *v = nullptr;
+	if (inside) {
+		v = MakeTrain("Ew", tile, LEVEL, true)[0];
+		v->ConsistChanged(CCF_ARRANGE);
+		REQUIRE(v->compatible_railtypes.Test(RAILTYPE_ELECTRIC));
+		REQUIRE_FALSE(v->compatible_railtypes.Test(RAILTYPE_MONO));
+		CHECK(v->gcache.cached_power == 0);
+	}
+	const auto label = [&]() { return _buried_tracks.at({LEVEL, tile}).label; };
+	const auto convert = [&](RailType to) { return CmdConvertBuriedRail(DoCommandFlag::Execute, tile, tile, to, LEVEL, INVALID_TRACK, false); };
+	const auto mono = convert(RAILTYPE_MONO);
+	CHECK(mono.Succeeded() == !inside);
+	if (inside) CHECK(mono.GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+	CHECK(label() == FlattenNewGRFLabel(GetRailTypeInfo(inside ? RAILTYPE_RAIL : RAILTYPE_MONO)->label));
+	CHECK(convert(RAILTYPE_ELECTRIC).Succeeded());
+	CHECK(label() == FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_ELECTRIC)->label));
+	/* It has its power now, without having moved. */
+	if (inside) CHECK(v->gcache.cached_power == 1000);
+	/* And back again, as on the surface, where it loses its power. */
+	CHECK(convert(RAILTYPE_RAIL).Succeeded());
+	if (inside) CHECK(v->gcache.cached_power == 0);
+}
+
+TEST_CASE_METHOD(VehiclesBelowFixture, "Below the ground - the track of a depot becomes electric while wagons without an engine stand in it", "[underground][vehicles-below]")
+{
+	const TileIndex tile = TileXY(20, 20);
+	TrainDepotBelow(tile);
+	Train *v = MakeTrain("ww", tile, LEVEL, true)[0];
+	REQUIRE(v->IsFreeWagon());
+	v->ConsistChanged(CCF_ARRANGE);
+	CHECK(CmdConvertBuriedRail(DoCommandFlag::Execute, tile, tile, RAILTYPE_ELECTRIC, LEVEL, INVALID_TRACK, false).Succeeded());
+	CHECK(_buried_tracks.at({LEVEL, tile}).label == FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_ELECTRIC)->label));
+	CHECK(CmdConvertBuriedRail(DoCommandFlag::Execute, tile, tile, RAILTYPE_MONO, LEVEL, INVALID_TRACK, false).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+}
+
+TEST_CASE_METHOD(VehiclesBelowFixture, "Below the ground - a train in a depot is not turned round", "[underground][vehicles-below]")
+{
+	const TileIndex tile = TileXY(20, 20);
+	const bool below = GENERATE(true, false);
+	CAPTURE(below);
+	if (below) TrainDepotBelow(tile); else MakeRailDepot(tile, company->index, Depot::Create(tile)->index, DiagDirection::SW, RAILTYPE_RAIL);
+	const std::vector<Train *> v = MakeTrain("EwE", tile, below ? LEVEL : 0, true);
+	GroupStatistics::UpdateAfterLoad();
+	REQUIRE(CmdReverseTrainDirection(DoCommandFlag::Execute, v[0]->index, false).Succeeded());
+	CHECK_FALSE(v[0]->vehicle_flags.Test(VehicleFlag::DrivingBackwards));
+	CHECK_FALSE(v[0]->flags.Test(VehicleRailFlag::Reversed));
+	CHECK(v[0]->Next() == v[1]);
+	CHECK(v[1]->Next() == v[2]);
+}
+
+TEST_CASE_METHOD(VehiclesBelowFixture, "Below the ground - orders that lead to a depot there are copied and shared", "[underground][vehicles-below]")
+{
+	const Depot *depot = RoadDepotBelow(TileXY(20, 20)), *other = RoadDepotBelow(TileXY(24, 20));
+	RoadVehicle *from = MakeBus(TileXY(20, 20), LEVEL, true), *to = MakeBus(TileXY(24, 20), LEVEL, true);
+	const CloneOptions how = GENERATE(CO_COPY, CO_SHARE);
+	CAPTURE(how);
+	GiveOrders(from, {ToDepot(depot), ToDepot(other), ToDepot(depot)});
+	company->settings.advance_order_on_clone = GENERATE(true, false);
+	/* A depot on the surface above says nothing about the one below. */
+	if (GENERATE(true, false)) MakeRoadDepot(TileXY(24, 20), company->index, Depot::Create(TileXY(24, 20))->index, DiagDirection::SW, ROADTYPE_TRAM);
+
+	REQUIRE(CmdCloneOrder(DoCommandFlag::Execute, how, to->index, from->index).Succeeded());
+	REQUIRE(to->GetNumOrders() == 3);
+	CHECK(to->cur_real_order_index == (company->settings.advance_order_on_clone ? 2 : 0));
+
+	/* A vehicle for which that road is no way still gets no such orders. */
+	RoadVehicle *tram = MakeBus(TileXY(24, 20), LEVEL, true);
+	tram->compatible_roadtypes = ROADTYPE_TRAM;
+	CHECK(CmdCloneOrder(DoCommandFlag::Execute, how, tram->index, from->index).Failed());
+}
+
+TEST_CASE_METHOD(VehiclesBelowFixture, "Below the ground - the orders kept from a sale go with the window of that depot and with no other", "[underground][vehicles-below]")
+{
+	const TileIndex tile = TileXY(20, 20);
+	const Depot *depot = TrainDepotBelow(tile);
+	const bool below = GENERATE(true, false);
+	CAPTURE(below);
+	if (!below) MakeRailDepot(tile, company->index, Depot::Create(tile)->index, DiagDirection::SW, RAILTYPE_RAIL);
+	Train *v = MakeTrain("E", tile, below ? LEVEL : 0, true)[0];
+	GiveOrders(v, {ToDepot(depot)});
+	CHECK(GetBuriedDepotOf(v) == (below ? depot->index : DepotID::Invalid()));
+	OrderBackup::Backup(v, ClientID::Server);
+	REQUIRE(OrderBackup::GetNumItems() == 1);
+	OrderBackup::Reset(tile, false, below ? DepotID::Invalid() : depot->index);
+	CHECK(OrderBackup::GetNumItems() == 1);
+	OrderBackup::Reset(TileXY(21, 20), false, below ? depot->index : DepotID::Invalid());
+	CHECK(OrderBackup::GetNumItems() == 1);
+	OrderBackup::Reset(tile, false, below ? depot->index : DepotID::Invalid());
+	CHECK(OrderBackup::GetNumItems() == 0);
+}
+

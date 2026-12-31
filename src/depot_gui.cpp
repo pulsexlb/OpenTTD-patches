@@ -371,6 +371,7 @@ struct DepotWindow : Window {
 	{
 		CloseWindowById(WindowClass::BuildVehicle, this->window_number);
 		if (this->workshop != DepotID::Invalid()) {
+			OrderBackup::Reset(this->depot_tile, true, this->workshop);
 			this->Window::Close();
 			return;
 		}
@@ -1454,10 +1455,11 @@ void ShowBuriedDepotWindow(const Depot &depot)
 }
 
 /**
- * Removes the highlight of a vehicle in a depot window
- * @param *v Vehicle to remove all highlights from
+ * The window of the depot in which a vehicle stands: one below the ground has a window of its own, whatever lies above it.
+ * @param v The vehicle.
+ * @return The number of the window.
  */
-static WindowNumber VehicleDepotWindowNumber(const Vehicle *v)
+uint32_t VehicleDepotWindowNumber(const Vehicle *v)
 {
 	if (v->type == VehicleType::Train) {
 		if (const auto *depot = GetShelteredBuriedRailDepot(*Train::From(v))) return BuriedDepotWindowNumber(depot->index);
@@ -1472,6 +1474,20 @@ void InvalidateVehicleDepotWindow(const Vehicle *v)
 	InvalidateWindowData(WindowClass::VehicleDepot, VehicleDepotWindowNumber(v));
 }
 
+void CloseWindowsOfBuriedDepot(const Depot &depot)
+{
+	/* The orders kept from a sale there go first. Else the closing window would give a command for them, and this is a part of one. */
+	OrderBackup::ResetWorkshop(depot.index);
+	CloseBuriedDepotVehicleList(depot);
+	CloseAllWindowsById(WindowClass::DepartureBoard, BuriedDepotBoardNumber(depot.index));
+	CloseWindowById(WindowClass::VehicleDepot, BuriedDepotWindowNumber(depot.index));
+	CloseWindowById(WindowClass::BuildVehicle, BuriedDepotWindowNumber(depot.index));
+}
+
+/**
+ * Removes the highlight of a vehicle in a depot window
+ * @param *v Vehicle to remove all highlights from
+ */
 void DeleteDepotHighlightOfVehicle(const Vehicle *v)
 {
 	DepotWindow *w;

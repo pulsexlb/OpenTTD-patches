@@ -689,7 +689,7 @@ CommandCost CmdRefitVehicle(DoCommandFlags flags, VehicleID veh_id, CargoType ne
 		if (HasBit(front->subtype, GVSF_VIRTUAL)) {
 			SetWindowClassesDirty(WindowClass::TemplateReplacementCreateTemplate);
 		} else {
-			SetWindowDirty(WindowClass::VehicleDepot, front->tile.base());
+			SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(front));
 		}
 	} else {
 		/* Always invalidate the cache; querycost might have filled it. */

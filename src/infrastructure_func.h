@@ -28,6 +28,7 @@ void PayDailyTrackSharingFee(Train *v);
 
 bool CheckSharingChangePossible(VehicleType type, bool new_value);
 void HandleSharingCompanyDeletion(Owner owner);
+bool HandleRemovedWayBelowGround(Vehicle &v, Owner owner);
 void UpdateAllBlockSignals(Owner owner = INVALID_OWNER);
 
 inline bool IsTrainCouplingAllowed(Owner first_owner, Owner second_owner)

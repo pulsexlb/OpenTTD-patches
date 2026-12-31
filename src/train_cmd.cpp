@@ -6030,9 +6030,9 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 		}
 		return;
 	}
-	if (IsRailDepotTile(moving_front->tile)) {
+	if (IsRailDepotTile(moving_front->tile) || moving_front->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
 		if (IsWholeTrainInsideDepot(first)) return;
-		InvalidateWindowData(WindowClass::VehicleDepot, moving_front->tile.base());
+		InvalidateVehicleDepotWindow(moving_front);
 	}
 
 	if (_local_company == consist->owner && (consist->current_order.IsType(OT_LOADING_ADVANCE) || moving_front->flags.Test(VehicleRailFlag::BeyondPlatformEnd))) {
@@ -6082,6 +6082,8 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 					DebugBuriedTrain(consist, 1, "buried-reverse: still spans a portal; front=({},{},{}) rear=({},{},{})",
 							moving_front->x_pos, moving_front->y_pos, moving_front->z_pos, moving_back->x_pos, moving_back->y_pos, moving_back->z_pos);
 				}
+				/* A train that was asked to turn while it was still moving can come to a stand astride the portal. It would stay there for good: go on instead. */
+				consist->flags.Reset(VehicleRailFlag::Reversing);
 				return;
 			}
 			/* A physical swap must not move a wagon off a curve or a grade. */
@@ -6379,7 +6381,7 @@ CommandCost CmdReverseTrainDirection(DoCommandFlags flags, VehicleID veh_id, boo
 			v->flags.Flip(VehicleRailFlag::Flipped);
 
 			front->ConsistChanged(CCF_ARRANGE);
-			SetWindowDirty(WindowClass::VehicleDepot, front->tile.base());
+			SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(front));
 			SetWindowDirty(WindowClass::VehicleDetails, front->index);
 			SetWindowDirty(WindowClass::VehicleView, front->index);
 			DirtyVehicleListWindowForVehicle(front);
@@ -6391,6 +6393,10 @@ CommandCost CmdReverseTrainDirection(DoCommandFlags flags, VehicleID veh_id, boo
 			const bool front_inside = IsTrainInsideRailTunnel(v->GetMovingFront());
 			const bool rear_inside = IsTrainInsideRailTunnel(v->GetMovingBack());
 			if (front_inside != rear_inside) return CommandCost(STR_UNDERGROUND_REVERSE_STRADDLING_PORTAL);
+			/* One that is on its way into a depot or out of it goes on, too. */
+			const bool front_sheltered = v->GetMovingFront()->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
+			const bool rear_sheltered = v->GetMovingBack()->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
+			if (front_sheltered != rear_sheltered) return CommandCost(STR_UNDERGROUND_REVERSE_STRADDLING_PORTAL);
 		}
 		if (v->vehstatus.Test(VehState::Crashed) || v->flags.Test(VehicleRailFlag::BreakdownStopped)) return CMD_ERROR;
 
@@ -7192,6 +7198,8 @@ static bool ReleaseUnsignalledCrossing(const Train *v, TileIndex &tile, Trackdir
 /** Resolve a physical reservation anchor without guessing a different track on a stale vehicle tile. */
 static Trackdir GetTrainReservationAnchor(const Train *part)
 {
+	/* A train that has left a depot below the ground still has the tile of that depot, and what lies on the surface there is not its own. */
+	if (IsTrainInUndergroundLayer(part)) return INVALID_TRACKDIR;
 	const TileIndex tile = part->tile;
 	if (!IsValidTile(tile)) return INVALID_TRACKDIR;
 	if (part->track == TRACK_BIT_DEPOT) return IsRailDepotTile(tile) ? part->GetVehicleTrackdir() : INVALID_TRACKDIR;
@@ -7585,7 +7593,7 @@ static void HoldWaitingTrainBody(Train *consist, const TrainHoldReservation *bef
 
 	/* Keep every physical body tile held, even if the forward path was ambiguous. */
 	for (Train *u = consist->First(); u != nullptr; u = u->Next()) {
-		if (u->IsVirtualOrCarried() || !IsValidTile(u->tile) || (u->track & (TRACK_BIT_WORMHOLE | TRACK_BIT_DEPOT)) != TRACK_BIT_NONE) continue;
+		if (u->IsVirtualOrCarried() || !IsValidTile(u->tile) || IsTrainInUndergroundLayer(u) || (u->track & (TRACK_BIT_WORMHOLE | TRACK_BIT_DEPOT)) != TRACK_BIT_NONE) continue;
 		const Trackdir td = u->GetVehicleTrackdir();
 		if (!IsValidTrackdir(td)) continue;
 		const Track track = TrackdirToTrack(td);
@@ -16147,10 +16155,10 @@ static void DeleteLastWagon(Train *v)
 		 * If v == first, then it is updated in PreDestructor(). */
 
 		if (first->track == TRACK_BIT_DEPOT) {
-			SetWindowDirty(WindowClass::VehicleDepot, first->tile.base());
+			SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(first));
 		}
 		if (v->track == TRACK_BIT_DEPOT) {
-			SetWindowDirty(WindowClass::VehicleDepot, v->tile.base());
+			SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(v));
 		}
 		v->last_station_visited = first->last_station_visited; // for PreDestructor
 	}
@@ -16680,6 +16688,13 @@ static bool StillWaitingAtBuriedEntrance(Train *consist)
 		DebugBuriedPortalWait(front, "entry-reservation", gp.new_tile, gp.old_tile, td);
 		return true;
 	}
+	/* The passage is booked for it now. So it does not wait any more: else only the retry of a waiting train could take that mark away again,
+	 * and that one asks for a way behind the end of the booked one. If that ends at the next passage, the train would stand here for good. */
+	if (consist->flags.Test(VehicleRailFlag::Stuck) && GetExtraplanarReservations().Claims().contains(consist->index)) {
+		consist->flags.Reset({VehicleRailFlag::Stuck, VehicleRailFlag::WaitingRestriction});
+		consist->wait_counter = 0;
+		SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+	}
 	return false;
 }
 
@@ -16860,6 +16875,11 @@ static bool StayInBuriedWorkshop(Train &train, bool mode)
 		train.SetLastSpeed();
 		return true;
 	}
+	/* It was told to turn round while it drove in. Now the whole train is inside, and there is nothing left to turn. */
+	if (train.flags.Test(VehicleRailFlag::Reversing)) {
+		train.flags.Reset(VehicleRailFlag::Reversing);
+		SetWindowWidgetDirty(WindowClass::VehicleView, train.index, WID_VV_START_STOP);
+	}
 	if (train.gcache.cached_power == 0 || train.IsWaitingForUnbunching()) return true;
 	/* Advance orders and coupling holds only once per tick. Both halves
 	 * count towards the native departure interval once a route is ready. */
@@ -16885,6 +16905,7 @@ static bool StayInBuriedWorkshop(Train &train, bool mode)
 		depot = through;
 		tile = depot->xy;
 		level = depot->buried_level;
+		front = train.GetMovingFront(); // It leaves through the other door, so its other end can go first now.
 	}
 	/* Reaching the ordered buried workshop through a connected pair completes
 	 * arrival here, mirroring the surface re-enter path for the depot tile. */
@@ -16900,6 +16921,9 @@ static bool StayInBuriedWorkshop(Train &train, bool mode)
 			return GetBuriedPlatformPosition(step, id.base()).has_value();
 		}));
 	}
+	VehicleServiceInDepot(&train);
+	train.LeaveUnbunchingDepot();
+	DirtyVehicleListWindowForVehicle(&train);
 	LeaveBuriedWorkshop(*front, route.front());
 	train.wait_counter = 0;
 	train.progress = 0;
@@ -17810,11 +17834,12 @@ void DeleteVisibleTrain(Train *v)
 	const bool sheltered = front->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
 	const bool underground = IsTrainOnBuriedRail(front);
 	/* Only a joined exit can lead from a buried train onto a surface reservation. */
-	const auto claim = GetExtraplanarReservations().Claims().find(v->index);
+	Train *leader = v->Primary()->IsPrimaryVehicle() ? v->Primary() : v; // It has booked the way, and it need not be the first vehicle.
+	const auto claim = GetExtraplanarReservations().Claims().find(leader->index);
 	if (!sheltered && (!underground || (claim != GetExtraplanarReservations().Claims().end() && claim->second.joined_exit != INVALID_TILE))) {
-		FreeTrainTrackReservation(v);
+		FreeTrainTrackReservation(leader);
 	}
-	TileIndex crossing = sheltered || underground ? INVALID_TILE : TrainApproachingCrossingTile(v);
+	TileIndex crossing = sheltered || underground ? INVALID_TILE : TrainApproachingCrossingTile(front);
 
 	/* delete train from back to front */
 	Train *u;

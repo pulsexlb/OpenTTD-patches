@@ -31,6 +31,9 @@
 #include "clear_map.h"
 #include "tree_map.h"
 #include "aircraft.h"
+#include "train.h"
+#include "roadveh.h"
+#include "underground_rail.h"
 #include "air.h"
 #include "air_map.h"
 #include "effectvehicle_func.h"
@@ -1241,6 +1244,8 @@ static void FloodVehicleProc(Vehicle *v, int z)
 	if (v->vehstatus.Test(VehState::Crashed)) return;
 
 	if (v->z_pos > z) return;
+	/* What is below the ground stays dry there, whatever becomes of the land above it. */
+	if (v->type == VehicleType::Train ? IsTrainInUndergroundLayer(Train::From(v)) : RoadVehicle::From(v)->buried_level != INT16_MIN) return;
 	FloodVehicle(v->First());
 }
 

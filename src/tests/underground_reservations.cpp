@@ -17,13 +17,27 @@
 #include "../table/strings.h"
 #include "../tunnelbridge_cmd.h"
 #include "../underground_reservation.h"
+#include "../infrastructure_func.h"
+#include "../rail.h"
 #include "../sl/extended_ver_sl.h"
+#include "../train.h"
 
 #include "../safeguards.h"
 
 static UndergroundRouteStep StraightPiece(uint x, int16_t level = -2)
 {
 	return {TileXY(x, 10), TRACKDIR_X_SW, level, level};
+}
+
+/** Every kind of track on the tiles that the pieces of these tests lie on: only what is there can be booked. */
+static void LayTracks()
+{
+	REQUIRE(_buried_tracks.empty());
+	for (int16_t level : {-2, -1}) {
+		for (uint x = 9; x <= 21; x++) for (uint y = 8; y <= 12; y++) {
+			_buried_tracks.emplace(std::pair{level, TileXY(x, y)}, BuriedTrack{TileXY(x, y), level, 0, TRACK_BIT_ALL, 0});
+		}
+	}
 }
 
 TEST_CASE("Underground cut shares one exact physical piece", "[underground-reservations]")
@@ -103,7 +117,8 @@ TEST_CASE("Underground split and merge reject outside reservations without chang
 TEST_CASE("A blocked underground redirect retains the shared cut and old continuation", "[underground-reservations]")
 {
 	AllocateMap(64, 64);
-	auto cleanup = scope_guard([] { DeallocateMap(); });
+	LayTracks();
+	auto cleanup = scope_guard([] { _buried_tracks.clear(); DeallocateMap(); });
 	UndergroundReservations reservations;
 	const VehicleID rear{1}, front{2}, third{3};
 	const std::vector path{StraightPiece(10), StraightPiece(11), StraightPiece(12), StraightPiece(13), StraightPiece(14)};
@@ -140,7 +155,8 @@ TEST_CASE("A blocked underground redirect retains the shared cut and old continu
 TEST_CASE("Underground coupling only shares the selected final piece", "[underground-reservations]")
 {
 	AllocateMap(64, 64);
-	auto cleanup = scope_guard([] { DeallocateMap(); });
+	LayTracks();
+	auto cleanup = scope_guard([] { _buried_tracks.clear(); DeallocateMap(); });
 	UndergroundReservations reservations;
 	const VehicleID moving{1}, waiting{2}, third{3};
 	const auto start = StraightPiece(10), next = StraightPiece(11), goal = StraightPiece(12), beyond = StraightPiece(13);
@@ -174,7 +190,8 @@ TEST_CASE("Underground coupling only shares the selected final piece", "[undergr
 TEST_CASE("Buried continuation does not treat an opposing plan as a reservation", "[underground-reservations]")
 {
 	AllocateMap(64, 64);
-	auto cleanup = scope_guard([] { DeallocateMap(); });
+	LayTracks();
+	auto cleanup = scope_guard([] { _buried_tracks.clear(); DeallocateMap(); });
 	UndergroundReservations reservations;
 	const VehicleID a{1}, b{2};
 	const std::vector suffix{StraightPiece(11), StraightPiece(12)};
@@ -223,7 +240,8 @@ TEST_CASE("Underground batch restore rejects undeclared or malformed overlaps", 
 TEST_CASE("Underground coupling contact survives a batch restore", "[underground-reservations]")
 {
 	AllocateMap(64, 64);
-	auto cleanup = scope_guard([] { DeallocateMap(); });
+	LayTracks();
+	auto cleanup = scope_guard([] { _buried_tracks.clear(); DeallocateMap(); });
 	UndergroundReservations reservations;
 	const VehicleID moving{1}, waiting{2};
 	const auto start = StraightPiece(10), goal = StraightPiece(11);
@@ -467,4 +485,133 @@ TEST_CASE_METHOD(PortalSignalFixture, "A plan that was dropped stays dropped in 
 	_underground_reservations.ClearSuffixDiscarded(train);
 	SlXvSetCurrentState();
 	CHECK(_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] < 24);
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "A train in a mouth stands on the track of that mouth, wherever it set out from", "[buried-rail-type]")
+{
+	if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
+	const auto drop_vehicles = scope_guard([]() { _vehicle_pool.CleanPool(); });
+	const auto label = [](RailType railtype) { return FlattenNewGRFLabel(GetRailTypeInfo(railtype)->label); };
+	const TileIndex left = TileXY(12, 10), right = TileXY(20, 10), depot = TileXY(15, 10);
+	for (auto &[place, rail] : _buried_tracks) rail.label = label(RAILTYPE_ELECTRIC);
+	_unfinished_portals.at(left) = label(RAILTYPE_MONO);
+	_unfinished_portals.at(right) = label(RAILTYPE_ELECTRIC);
+
+	Train *part = Train::Create();
+	part->owner = _current_company;
+	part->track = TRACK_BIT_X;
+	part->vehstatus.Set(VehState::Hidden);
+	part->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	const auto railtype_at = [&](TileIndex tile, int level) {
+		part->x_pos = TileX(tile) * TILE_SIZE + TILE_SIZE / 2;
+		part->y_pos = TileY(tile) * TILE_SIZE + TILE_SIZE / 2;
+		part->z_pos = level * TILE_HEIGHT;
+		return part->GetRunningRailType();
+	};
+
+	/* The tile of a part below the ground stays the one from which it set out: a depot down there, or the mouth by which it came in. */
+	for (const TileIndex from : {depot, left, right}) {
+		CAPTURE(from);
+		part->tile = from;
+		CHECK(railtype_at(right, 1) == RAILTYPE_ELECTRIC);
+		CHECK(railtype_at(left, 0) == RAILTYPE_MONO);
+		CHECK(railtype_at(TileXY(16, 10), 0) == RAILTYPE_ELECTRIC);
+	}
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "A way below the ground ends where the track of a company ends that goes", "[underground-reservations]")
+{
+	AutoRestoreBackup sharing(_settings_game.economy.infrastructure_sharing[to_underlying(VehicleType::Train)], true);
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, TBM_ORIGINAL);
+	const auto facing = TrackToTrackdir(TRACK_X);
+	const CompanyID other = Company::Create()->index;
+	Train *v = Train::Create();
+	auto cleanup = scope_guard([] { _vehicle_pool.CleanPool(); });
+	v->owner = _current_company;
+	v->track = TRACK_BIT_X;
+	v->SetFrontEngine();
+	v->x_pos = 15 * TILE_SIZE + 8;
+	v->y_pos = 10 * TILE_SIZE + 8;
+	std::vector<UndergroundRouteStep> route;
+	for (uint x = 13; x <= 16; x++) route.push_back({TileXY(x, 10), facing, 0, 0});
+	/* What of the way goes with the other company, and how much of it was booked. */
+	struct Case { uint from, to, booked; size_t first, left; bool planned_anew; };
+	const Case c = GENERATE(Case{17, 17, 2, 0, 4, false}, Case{15, 16, 2, 0, 2, true}, Case{16, 16, 4, 0, 3, false}, Case{13, 13, 4, 1, 4, false}, Case{13, 14, 4, 2, 4, false});
+	CAPTURE(c.from, c.to, c.booked);
+	for (uint x = c.from; x <= c.to; x++) for (auto &[key, rail] : _buried_tracks) if (key.second == TileXY(x, 10)) rail.owner = other.base();
+	REQUIRE(_underground_reservations.Restore(v->index, route, 0, c.booked));
+	CHECK_FALSE(HandleRemovedWayBelowGround(*v, other));
+	const auto &claim = _underground_reservations.Claims().at(v->index);
+	CHECK(claim.first == c.first);
+	CHECK(claim.route.size() == c.left);
+	CHECK(claim.suffix_discarded == c.planned_anew);
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "Whoever has planned to go over track below the ground plans anew when it is taken away", "[buried-signals]")
+{
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	const auto facing = TrackToTrackdir(TRACK_X);
+	const auto step = [facing](uint x) { return UndergroundRouteStep{TileXY(x, 10), facing, 0, 0}; };
+	/* The signal at 14 is the end of what is booked. */
+	REQUIRE(Command<Commands::BuriedSignal>::Do(DoCommandFlag::Execute, TileXY(14, 10), TileXY(14, 10), 0, TRACK_X, to_underlying(SignalType::Path),
+			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}).Succeeded());
+	const VehicleID train{42};
+	REQUIRE(_underground_reservations.Restore(train, {step(13), step(14), step(15), step(16)}, 0, 1));
+	const auto &claim = _underground_reservations.Claims().at(train);
+	const auto remove = [](uint x, DoCommandFlags flags) { return CmdBuriedTrack(flags, TileXY(x, 10), TileXY(x, 10), RAILTYPE_RAIL, TRACK_X, 0, true); };
+	CHECK(remove(13, DoCommandFlag::Execute).GetErrorMessage() == STR_ERROR_UNDERGROUND_TRACK_RESERVED);
+
+	const uint gone = GENERATE(0u, 15u, 16u);
+	CAPTURE(gone);
+	if (gone != 0) {
+		REQUIRE(remove(gone, {}).Succeeded());
+		CHECK(claim.route.size() == 4);
+		SECTION("somebody takes it away") {
+			REQUIRE(remove(gone, DoCommandFlag::Execute).Succeeded());
+			CHECK(claim.route.size() == 1);
+			CHECK(claim.suffix_discarded);
+		}
+		SECTION("it goes in another way") {
+			_buried_tracks.erase({0, TileXY(gone, 10)});
+			CHECK_FALSE(_underground_reservations.ExtendAtSignal(train));
+		}
+	}
+	_underground_reservations.ExtendAtSignal(train);
+	CHECK(claim.end == (gone == 0 ? 4 : 1));
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "A train that has not come in yet keeps nothing below the ground when the company of the mouth goes", "[underground-reservations]")
+{
+	AutoRestoreBackup sharing(_settings_game.economy.infrastructure_sharing[to_underlying(VehicleType::Train)], true);
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, TBM_ORIGINAL);
+	const CompanyID other = Company::Create()->index;
+	Train *v = Train::Create();
+	auto cleanup = scope_guard([] { _vehicle_pool.CleanPool(); });
+	v->owner = _current_company;
+	v->track = TRACK_BIT_X;
+	v->SetFrontEngine();
+	v->tile = TileXY(11, 10);
+	v->x_pos = 11 * TILE_SIZE + 8;
+	v->y_pos = 10 * TILE_SIZE + 8;
+	SetTileOwner(TileXY(12, 10), other);
+	std::vector<UndergroundRouteStep> route;
+	for (uint x = 12; x <= 16; x++) route.push_back({TileXY(x, 10), TRACKDIR_X_SW, 0, 0});
+	REQUIRE(IsBuriedPortal(route.front()));
+	REQUIRE(_underground_reservations.Restore(v->index, route, 0, 4));
+	CHECK_FALSE(HandleRemovedWayBelowGround(*v, other));
+	CHECK_FALSE(_underground_reservations.Claims().contains(v->index));
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "Whoever has planned to go up a ramp plans anew when it is taken away, from its upper end as well as from its lower one", "[buried-signals]")
+{
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	const std::vector<UndergroundRouteStep> route{{TileXY(15, 10), TRACKDIR_X_SW, 0, 0}, {TileXY(16, 10), TRACKDIR_X_SW, 0, 0}, {TileXY(17, 10), TRACKDIR_X_SW, 0, 1}, {TileXY(18, 10), TRACKDIR_X_SW, 1, 1}};
+	const VehicleID train{42};
+	REQUIRE(_underground_reservations.Restore(train, route, 0, 1));
+	const int16_t level = GENERATE(as<int16_t>{}, 0, 1);
+	CAPTURE(level);
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, TileXY(17, 10), TileXY(17, 10), RAILTYPE_RAIL, TRACK_X, level, true).Succeeded());
+	const auto &claim = _underground_reservations.Claims().at(train);
+	CHECK(claim.route.size() == 1);
+	CHECK(claim.suffix_discarded);
 }

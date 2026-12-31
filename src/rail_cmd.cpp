@@ -1733,6 +1733,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 				RecordBlueprintUndoRailTrack(t, added_track, rt);
 			}
 		}
+		if (remove) _underground_reservations.DropPlansOverMissingRail();
 		NotifyBuriedTrackLayoutChange();
 		InvalidateAutoYieldAreas();
 		MarkAllViewportMapLandscapesDirty();
@@ -3128,22 +3129,42 @@ static bool ShouldConvertRailType(RailType from, RailType to)
 	return from != to && !(_settings_game.vehicle.disable_elrails && to == RAILTYPE_RAIL && from == RAILTYPE_ELECTRIC);
 }
 
-/** A layered train must keep both its booked path and the compatible continuation it will reserve next. */
-static CommandCost CheckBuriedRailConversionOccupancy(TileIndex tile, int floor, TrackBits bits)
+/** Can a train go on when the track that it is on, or that it has planned to use, becomes another kind? */
+static bool CanTrainUseConvertedRail(const Train *v, RailType from_type, RailType to_type)
 {
-	if ((_underground_reservations.GetReservedTracks(tile, floor) & bits) != TRACK_BIT_NONE) {
-		return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
-	}
-	for (const auto &[id, claim] : _underground_reservations.Claims()) {
-		if (std::any_of(claim.route.begin() + claim.end, claim.route.end(), [&](const auto &step) {
+	if (!v->compatible_railtypes.Test(to_type) || !HasPowerOnRail(v->railtypes, to_type)) return false;
+	/* It has planned its braking for the speed limit of the old track. */
+	return _settings_game.vehicle.train_braking_model != TBM_REALISTIC || (uint)(GetRailTypeInfo(from_type)->max_speed - 1) <= (uint)(GetRailTypeInfo(to_type)->max_speed - 1);
+}
+
+/** A layered train must keep both its booked path and the compatible continuation it will reserve next. Rails that it can use as well do not take them away. */
+static CommandCost CheckBuriedRailConversionOccupancy(TileIndex tile, int floor, TrackBits bits, RailType from_type, RailType to_type)
+{
+	for (const auto &[id, claim] : GetExtraplanarReservations().Claims()) {
+		if (std::none_of(claim.route.begin() + claim.first, claim.route.end(), [&](const auto &step) {
 			return step.tile == tile && std::min(step.entry_level, step.exit_level) == floor && HasBit(bits, TrackdirToTrack(step.direction));
-		})) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+		})) continue;
+		const Train *v = Train::GetIfValid(id);
+		if (v == nullptr || !CanTrainUseConvertedRail(v, from_type, to_type)) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 	}
 	return CommandCost();
 }
 
-/** Handle a layered piece, or remap a native span's selected interior to its mouth. */
-static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flags, TileIndex &tile, Track &track, RailType to_type, int16_t level)
+/** The trains in a depot below the ground. They have booked nothing, so no claim names them. */
+static TrainList TrainsInBuriedDepot(TileIndex tile, int floor)
+{
+	TrainList trains;
+	for (Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+		if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && part->z_pos == floor * static_cast<int>(TILE_HEIGHT)) include(trains, part->First());
+	}
+	return trains;
+}
+
+/**
+ * Handle a layered piece, or remap a native span's selected interior to its mouth.
+ * @param[in,out] affected_trains Gets the trains that stand in a depot whose track becomes another kind.
+ */
+static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flags, TileIndex &tile, Track &track, RailType to_type, int16_t level, TrainList &affected_trains)
 {
 	const bool surface = IsSurfaceTileVisibleAtLevel(tile, level);
 	const auto mouth = surface ? _unfinished_portals.find(tile) : _unfinished_portals.end();
@@ -3182,10 +3203,17 @@ static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flag
 	const Owner owner = surface ? GetTileOwner(tile) : Owner{rail->owner};
 	if (auto ret = CheckOwnership(owner, tile); ret.Failed()) return ret;
 	const int physical_floor = surface ? floor : rail->level;
-	if (auto ret = CheckBuriedRailConversionOccupancy(tile, physical_floor, bits); ret.Failed()) return ret;
+	if (auto ret = CheckBuriedRailConversionOccupancy(tile, physical_floor, bits, from_type, to_type); ret.Failed()) return ret;
+	const DepotID depot = rail != nullptr && rail->IsDepot() ? DepotID{rail->depot} : DepotID::Invalid();
+	if (depot != DepotID::Invalid()) {
+		/* As on the surface: from rails to wires and back everything may stay inside. For any other kind of track nothing may stand there that could not use it. */
+		const TrainList inside = TrainsInBuriedDepot(tile, physical_floor);
+		if (!IsCompatibleRail(from_type, to_type) && std::ranges::any_of(inside, [to_type](const Train *v) { return !v->compatible_railtypes.Test(to_type); })) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+		if (flags.Test(DoCommandFlag::Execute)) for (Train *v : inside) include(affected_trains, v);
+	}
 	if (surface) {
 		for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
-			if (TileVirtXY(part->x_pos, part->y_pos) == tile && part->z_pos == floor * int(TILE_HEIGHT)) {
+			if (TileVirtXY(part->x_pos, part->y_pos) == tile && part->z_pos == floor * int(TILE_HEIGHT) && !CanTrainUseConvertedRail(part->Primary(), from_type, to_type)) {
 				return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
 			}
 		}
@@ -3195,12 +3223,137 @@ static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flag
 		if (surface) mouth->second = label;
 		if (rail != nullptr) rail->label = label;
 		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, physical_floor);
+		if (depot != DepotID::Invalid()) {
+			InvalidateWindowData(WindowClass::VehicleDepot, BuriedDepotWindowNumber(depot));
+			InvalidateWindowData(WindowClass::BuildVehicle, BuriedDepotWindowNumber(depot));
+		}
 	}
 	return CommandCost(ExpensesType::Construction, CountBits(bits) * RailConvertCost(from_type, to_type));
 }
 
+/** A line of track below ground from one mouth to another. */
+struct PassageBelowGround {
+	TileIndex other; ///< The mouth at its other end.
+	std::vector<BuriedTrack *> pieces; ///< What lies between them.
+};
+
+/**
+ * Follow the track below ground from a mouth to the one where it comes out again. The kind of the track makes no difference, for it may have changed on a part of the way only.
+ * @param mouth The mouth to begin at.
+ * @return The line, if there is one and it has no junction and no depot in it.
+ */
+static std::optional<PassageBelowGround> FollowPassageBelowGround(TileIndex mouth)
+{
+	DiagDirection travel = GetInclinedSlopeDirection(GetTileSlope(mouth));
+	if (travel == DiagDirection::Invalid) return std::nullopt;
+	int level = GetTileZ(mouth);
+	PassageBelowGround line{};
+	std::set<const BuriedTrack *> seen;
+	TileIndex tile = mouth;
+	for (uint steps = 0; steps < UINT16_MAX; steps++) {
+		tile = TileAddByDiagDir(tile, travel);
+		if (!IsValidTile(tile)) return std::nullopt;
+		if (_unfinished_portals.contains(tile) && GetTileZ(tile) == level && GetInclinedSlopeDirection(GetTileSlope(tile)) == ReverseDiagDir(travel)) {
+			if (tile == mouth || line.pieces.empty()) return std::nullopt;
+			line.other = tile;
+			return line;
+		}
+		const auto it = FindBuriedTile(level, tile);
+		if (it == _buried_tracks.end()) return std::nullopt;
+		BuriedTrack &rail = it->second;
+		int leaves_at = rail.level;
+		if (rail.uphill != DiagDirection::Invalid) {
+			const bool up = travel == rail.uphill;
+			if ((!up && travel != ReverseDiagDir(rail.uphill)) || level != rail.level + (up ? 0 : 1)) return std::nullopt;
+			if (up) leaves_at++;
+		} else if (level != rail.level) {
+			return std::nullopt;
+		}
+		const auto bits = static_cast<TrackBits>(rail.bits);
+		const TrackBits on = bits & DiagdirReachesTracks(travel);
+		if (rail.IsDepot() || !HasExactlyOneBit(on)) return std::nullopt;
+		travel = TrackdirToExitdir(TrackEnterdirToTrackdir(FindFirstTrack(on), travel));
+		if (!HasExactlyOneBit(bits & DiagdirReachesTracks(ReverseDiagDir(travel)))) return std::nullopt;
+		level = leaves_at;
+		if (seen.insert(&rail).second) line.pieces.push_back(&rail);
+	}
+	return std::nullopt;
+}
+
+/**
+ * Convert a whole passage below ground from one of its mouths, as a tunnel of the original game is converted as a whole. If only its mouths changed,
+ * a train that needs the new kind of track would drive in and be stuck there. A passage with a junction is a railway of its own: that is converted
+ * piece by piece in the view below ground.
+ * @param flags What to do.
+ * @param mouth The mouth that was chosen.
+ * @param to_type The new kind of track.
+ * @param[in,out] done The mouths that need no other look: both ends of this passage are added.
+ * @param[in,out] crossed The pieces that need no other look: another passage may cross this one, and its price counts once.
+ * @return Nothing if this is no such passage, else the cost or an error. Either all of it is converted, or nothing.
+ */
+static std::optional<CommandCost> ConvertPassageBelowGround(DoCommandFlags flags, TileIndex mouth, RailType to_type, std::set<TileIndex> &done, std::set<const BuriedTrack *> &crossed)
+{
+	auto line = FollowPassageBelowGround(mouth);
+	if (!line.has_value()) return std::nullopt;
+	/* Where another line crosses this one, its track would change as well. */
+	for (const BuriedTrack *rail : line->pieces) {
+		const RailType type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
+		if (type == INVALID_RAILTYPE || (!HasExactlyOneBit(static_cast<TrackBits>(rail->bits)) && !IsCompatibleRail(type, to_type))) return std::nullopt;
+	}
+
+	const auto convert = [&](DoCommandFlags what) -> CommandCost {
+		CommandCost cost(ExpensesType::Construction);
+		bool changes = false;
+		TrainList in_depots; // Stays empty, for there is no depot in a passage.
+		for (TileIndex tile : {mouth, line->other}) {
+			Track track = INVALID_TRACK;
+			const auto ret = ConvertSelectedLayeredRail(what, tile, track, to_type, INT16_MIN, in_depots);
+			if (!ret.has_value()) return CMD_ERROR;
+			if (ret->Failed()) {
+				if (ret->GetErrorMessage() == STR_ERROR_NO_SUITABLE_RAILROAD_TRACK) continue; // It is of that kind already.
+				return *ret;
+			}
+			cost.AddCost(ret->GetCost());
+			changes = true;
+		}
+		for (BuriedTrack *rail : line->pieces) {
+			const RailType from_type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
+			if (!ShouldConvertRailType(from_type, to_type)) continue;
+			const auto bits = static_cast<TrackBits>(rail->bits);
+			if (auto ret = CheckOwnership(Owner{rail->owner}, rail->tile); ret.Failed()) return ret;
+			if (auto ret = CheckBuriedRailConversionOccupancy(rail->tile, rail->level, bits, from_type, to_type); ret.Failed()) return ret;
+			cost.AddCost(CountBits(bits) * RailConvertCost(from_type, to_type));
+			changes = true;
+			if (what.Test(DoCommandFlag::Execute)) {
+				rail->label = FlattenNewGRFLabel(GetRailTypeInfo(to_type)->label);
+				MarkTileDirtyByTile(rail->tile, VMDF_NOT_MAP_MODE, 0, rail->level);
+			}
+		}
+		return changes ? cost : CommandCost(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
+	};
+
+	done.insert(mouth);
+	done.insert(line->other);
+	std::erase_if(line->pieces, [&](const BuriedTrack *rail) { return crossed.contains(rail); });
+	/* All or nothing: look at the whole of it before anything changes. */
+	DoCommandFlags look = flags;
+	look.Reset(DoCommandFlag::Execute);
+	CommandCost cost = convert(look);
+	if (cost.Failed()) return cost;
+	crossed.insert(line->pieces.begin(), line->pieces.end());
+	return flags.Test(DoCommandFlag::Execute) ? convert(flags) : cost;
+}
+
+/** The track below ground has changed: an engine there can have power now that had none, or the other way round. */
+static void IncludeTrainsBelowGround(TrainList &trains)
+{
+	for (const auto &[id, claim] : GetExtraplanarReservations().Claims()) {
+		if (Train *v = Train::GetIfValid(id); v != nullptr) include(trains, v->First());
+	}
+}
+
 /** Collect only the exact physical records mirrored by a native span. */
-static CommandCost CollectLaidRailMirrors(TileIndex tile, std::vector<BuriedTrack *> &mirrors)
+static CommandCost CollectLaidRailMirrors(TileIndex tile, std::vector<BuriedTrack *> &mirrors, RailType to_type)
 {
 	if (!IsTunnel(tile)) return CommandCost();
 	const Tunnel &span = *Tunnel::GetByTile(tile);
@@ -3220,7 +3373,7 @@ static CommandCost CollectLaidRailMirrors(TileIndex tile, std::vector<BuriedTrac
 		if (!HasExactlyOneBit(bits) || abs(entry_level - exit_level) > 1 || rail == _buried_tracks.end() ||
 				rail->second.level != floor || rail->second.tile != here || rail->second.owner != GetTileOwner(tile).base() ||
 				rail->second.bits != bits || rail->second.uphill != uphill) return CMD_ERROR;
-		if (auto ret = CheckBuriedRailConversionOccupancy(here, floor, bits); ret.Failed()) return ret;
+		if (auto ret = CheckBuriedRailConversionOccupancy(here, floor, bits, GetRailType(tile), to_type); ret.Failed()) return ret;
 		mirrors.push_back(&rail->second);
 	}
 	return CommandCost();
@@ -3261,15 +3414,21 @@ static CommandCost ConvertRailArea(DoCommandFlags flags, TileIndex tile, TileInd
 	bool changed_layered_rail = false;
 	std::set<TileIndex> spans;
 
+	std::set<TileIndex> passages;
+	std::set<const BuriedTrack *> crossed;
 	OrthogonalOrDiagonalTileIterator iter(area_start, area_end, diagonal);
 	for (; (tile = *iter) != INVALID_TILE; ++iter) {
+		if (passages.contains(tile)) continue;
 		Track any_track = INVALID_TRACK;
-		if (const auto ret = ConvertSelectedLayeredRail(flags, tile, any_track, totype, level); ret.has_value()) {
-			if (ret->Succeeded()) {
+		std::optional<CommandCost> layered;
+		if (level == INT16_MIN && _unfinished_portals.contains(tile)) layered = ConvertPassageBelowGround(flags, tile, totype, passages, crossed);
+		if (!layered.has_value()) layered = ConvertSelectedLayeredRail(flags, tile, any_track, totype, level, affected_trains);
+		if (layered.has_value()) {
+			if (layered->Succeeded()) {
 				found_convertible_track = changed_layered_rail = true;
-				cost.AddCost(ret->GetCost());
-			} else if (ret->GetErrorMessage() != STR_ERROR_NO_SUITABLE_RAILROAD_TRACK) {
-				error = *ret;
+				cost.AddCost(layered->GetCost());
+			} else if (layered->GetErrorMessage() != STR_ERROR_NO_SUITABLE_RAILROAD_TRACK) {
+				error = *layered;
 			}
 			continue;
 		}
@@ -3445,7 +3604,7 @@ static CommandCost ConvertRailArea(DoCommandFlags flags, TileIndex tile, TileInd
 					continue;
 				}
 				std::vector<BuriedTrack *> mirrors;
-				if (CommandCost ret = CollectLaidRailMirrors(tile, mirrors); ret.Failed()) {
+				if (CommandCost ret = CollectLaidRailMirrors(tile, mirrors, totype); ret.Failed()) {
 					error = std::move(ret);
 					continue;
 				}
@@ -3530,6 +3689,7 @@ static CommandCost ConvertRailArea(DoCommandFlags flags, TileIndex tile, TileInd
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (changed_layered_rail) {
+			IncludeTrainsBelowGround(affected_trains);
 			NotifyBuriedTrackLayoutChange();
 			MarkAllViewportMapLandscapesDirty();
 			/* Changing electrification can move supports on adjacent tiles. */
@@ -3587,10 +3747,19 @@ static CommandCost ConvertRailStretch(DoCommandFlags flags, TileIndex end_tile, 
 		if (!IsDiagonalTrackdir(trackdir)) trackdir = GetOtherTrackdir(trackdir);
 		return true;
 	};
+	std::set<TileIndex> passages;
+	std::set<const BuriedTrack *> crossed;
 	do {
 		TileIndex tile = cursor;
 		Track track = TrackdirToTrack(trackdir);
-		if (const auto converted = ConvertSelectedLayeredRail(flags, tile, track, totype, level); converted.has_value()) {
+		if (passages.contains(tile)) continue;
+		std::optional<CommandCost> converted;
+		if (level == INT16_MIN && _unfinished_portals.contains(tile)) {
+			const auto dir = GetInclinedSlopeDirection(GetTileSlope(tile));
+			if (dir != DiagDirection::Invalid && DiagDirToDiagTrack(dir) == track) converted = ConvertPassageBelowGround(flags, tile, totype, passages, crossed);
+		}
+		if (!converted.has_value()) converted = ConvertSelectedLayeredRail(flags, tile, track, totype, level, affected_trains);
+		if (converted.has_value()) {
 			if (converted->Succeeded()) {
 				found_convertible_track = changed_layered_rail = true;
 				cost.AddCost(converted->GetCost());
@@ -3771,7 +3940,7 @@ static CommandCost ConvertRailStretch(DoCommandFlags flags, TileIndex end_tile, 
 					exclude_tiles.insert(tile);
 					exclude_tiles.insert(endtile);
 					CommandCost ret = CheckTileOwnership(endtile);
-					if (ret.Succeeded()) ret = CollectLaidRailMirrors(tile, mirrors);
+					if (ret.Succeeded()) ret = CollectLaidRailMirrors(tile, mirrors, totype);
 					if (ret.Failed()) {
 						error = std::move(ret);
 						continue;
@@ -3872,6 +4041,7 @@ static CommandCost ConvertRailStretch(DoCommandFlags flags, TileIndex end_tile, 
 
 	if (flags.Test(DoCommandFlag::Execute)) {
 		if (changed_layered_rail) {
+			IncludeTrainsBelowGround(affected_trains);
 			NotifyBuriedTrackLayoutChange();
 			MarkAllViewportMapLandscapesDirty();
 			/* Changing electrification can move supports on adjacent tiles. */

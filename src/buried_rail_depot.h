@@ -42,6 +42,8 @@ void ShowBuriedDepotWindow(const Depot &depot);
 void ShowBuriedDepotVehicleList(const Depot &depot);
 void ShowBuriedDepotDepartures(const Depot &depot);
 void CloseBuriedDepotVehicleList(const Depot &depot);
+/** Close everything that shows a depot below the ground, before it goes. */
+void CloseWindowsOfBuriedDepot(const Depot &depot);
 
 /** Stations use untagged IDs and surface boards use bit 31 with a tile. */
 inline int32_t BuriedDepotBoardNumber(DepotID id) { return 0x40000000 | id.base(); }
@@ -60,6 +62,13 @@ struct RailDepotIdentity {
 std::optional<RailDepotIdentity> ResolveRailDepotIdentity(TileIndex tile, std::optional<int16_t> level);
 void BuildRailDepotVehicleList(const RailDepotIdentity &identity, std::vector<const Vehicle *> *engines,
 		std::vector<const Vehicle *> *wagons, bool individual_wagons = false);
+
+/**
+ * The depot below the ground in which a vehicle stands.
+ * @param v The vehicle.
+ * @return Its number, DepotID::Invalid() for a vehicle that is in none, and nothing if it says to be in one that is not there: that must not be taken for the surface.
+ */
+std::optional<DepotID> GetBuriedDepotOf(const Vehicle *v);
 
 /** Resolve an explicitly sheltered vehicle part using its physical tile and height. */
 const Depot *GetShelteredBuriedRailDepot(const Train &part);

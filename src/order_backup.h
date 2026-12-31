@@ -83,7 +83,7 @@ public:
 	static void ResetOfUser(TileIndex tile, ClientID user);
 	static void ResetUser(ClientID user);
 	static void ResetWorkshop(DepotID workshop);
-	static void Reset(TileIndex tile = INVALID_TILE, bool from_gui = true);
+	static void Reset(TileIndex tile = INVALID_TILE, bool from_gui = true, DepotID workshop = DepotID::Invalid());
 
 	static void ClearGroup(GroupID group);
 	static void ClearVehicle(const Vehicle *v);

@@ -142,6 +142,8 @@ std::optional<ExtraplanarRouteStep> GetExtraplanarRailStep(const ExtraplanarRail
 RailType GetExtraplanarPortalRailType(TileIndex portal);
 bool IsExtraplanarPortal(const ExtraplanarRouteStep &step);
 bool IsExtraplanarPortalExit(const ExtraplanarRouteStep &step);
+/** Whether the track of a step has gone. Only what a train has booked is safe from its owner, not what it has merely planned. */
+bool IsExtraplanarRailMissing(const ExtraplanarRouteStep &step);
 
 /** Only a facing, physically contiguous entrance can follow an outlet
  * without an intervening surface reservation. */

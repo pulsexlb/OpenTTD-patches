@@ -447,7 +447,7 @@ uint Vehicle::Crash(bool)
 	InvalidateVehicleListWindows(this->type);
 	SetWindowWidgetDirty(WindowClass::VehicleView, this->index, WID_VV_START_STOP);
 	SetWindowDirty(WindowClass::VehicleDetails, this->index);
-	SetWindowDirty(WindowClass::VehicleDepot, this->GetMovingFront()->tile.base());
+	SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(this->GetMovingFront()));
 
 	delete this->cargo_payment;
 	assert(this->cargo_payment == nullptr); // cleared by ~CargoPayment
