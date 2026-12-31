@@ -251,7 +251,8 @@ bool ClientNetworkCoordinatorSocketHandler::ReceiveGameCoordinatorListing(Packet
 		if (this->invite_check_pending) {
 			this->invite_check_pending = false;
 
-			if (this->invite_check_found) {} else {
+			/* Visibility may have changed while the listing was in flight. */
+			if (!this->invite_check_found && _network_server && _settings_client.network.server_game_type == ServerGameType::Public) {
 				Debug(net, 3, "Invite-code self-check: invite code '{}' is NOT known to the Game Coordinator anymore; forcing reconnect to re-register", _network_server_invite_code);
 				/* The coordinator lost our registration (its TCP connection with us is
 				 * likely still alive, so it will never recover on its own). Close the
@@ -819,8 +820,10 @@ void ClientNetworkCoordinatorSocketHandler::SendReceive()
 		this->SendServerUpdate();
 	}
 
-	/* Periodically verify the Game Coordinator still knows our invite code. */
-	if (_network_server && _network_server_connection_type != ConnectionType::Unknown && _settings_client.network.invite_code_keepalive_interval > 0 && !this->invite_check_pending && std::chrono::steady_clock::now() > this->next_invite_check) {
+	/* Absence from the public listing is expected for invite-only servers. */
+	if (_network_server && _settings_client.network.server_game_type == ServerGameType::Public &&
+			_network_server_connection_type != ConnectionType::Unknown && _settings_client.network.invite_code_keepalive_interval > 0 &&
+			!this->invite_check_pending && std::chrono::steady_clock::now() > this->next_invite_check) {
 		this->CheckInviteCodeRegistration();
 	}
 

@@ -16,6 +16,7 @@
 #include "tracerestrict_overtaking.h"
 #include "tracerestrict_backup.h"
 #include "tracerestrict_cmd.h"
+#include "schedule_group_gui.h"
 #include "command_func.h"
 #include "window_func.h"
 #include "strings_func.h"
@@ -67,6 +68,7 @@ static constexpr uint RECENT_SLOT_HISTORY_SIZE = 8;
 static VehicleTypeIndexArray<jgr::ring_buffer<TraceRestrictSlotID>> _recent_slots;
 static VehicleTypeIndexArray<jgr::ring_buffer<TraceRestrictSlotGroupID>> _recent_slot_groups;
 static jgr::ring_buffer<TraceRestrictCounterID> _recent_counters;
+static jgr::ring_buffer<OrderListID> _recent_schedules;
 
 extern std::array<Sorting, BaseVehicleListWindow::GB_END> _sorting;
 
@@ -133,6 +135,25 @@ void TraceRestrictRecordRecentCounter(TraceRestrictCounterID index)
 	}
 }
 
+/** Recent choices are UI state belonging to the local company, shared across order windows. */
+void RecordRecentSchedule(OrderListID id)
+{
+	const OrderList *ol = OrderList::GetIfValid(id);
+	if (ol != nullptr && ol->GetCompany() == _local_company && ol->IsVisibleToCompany(_local_company)) {
+		RecordRecentSlotOrCounter(_recent_schedules, id);
+	}
+}
+
+void EraseRecentSchedule(OrderListID id)
+{
+	EraseRecentSlotOrCounter(_recent_schedules, id);
+}
+
+std::vector<OrderListID> GetRecentSchedules()
+{
+	return {_recent_schedules.begin(), _recent_schedules.end()};
+}
+
 void TraceRestrictClearRecentSlotsAndCounters()
 {
 	for (auto &it : _recent_slots) {
@@ -142,6 +163,7 @@ void TraceRestrictClearRecentSlotsAndCounters()
 		it.clear();
 	}
 	_recent_counters.clear();
+	_recent_schedules.clear();
 }
 
 /** Widget IDs */

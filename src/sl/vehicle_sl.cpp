@@ -2693,6 +2693,7 @@ struct CoupleClaimSave {
 	uint8_t couple_body_hold;
 	TraceRestrictSlotID wait_couple_acquired_slot = TraceRestrictSlotID::Invalid();
 	VehicleID split_partner = VehicleID::Invalid();
+	CoupleSlotWait wait{};
 };
 
 static std::vector<CoupleClaimSave> _couple_claims;
@@ -2709,8 +2710,9 @@ void Save_CPLM()
 	SlAutolength([]() {
 		std::vector<CoupleClaimSave> claims;
 		for (Train *t : Train::Iterate()) {
-			if (t->couple_target == VehicleID::Invalid() && t->couple_claimant == VehicleID::Invalid() && !t->couple_body_hold && t->wait_couple_acquired_slot == TraceRestrictSlotID::Invalid() && t->split_partner == VehicleID::Invalid()) continue;
-			claims.push_back({t->index, t->couple_target, t->couple_claimant, t->couple_claim_cost, static_cast<uint8_t>(t->couple_body_hold ? 1 : 0), t->wait_couple_acquired_slot, t->split_partner});
+			const CoupleSlotWait *wait = GetCoupleSlotWait(t->index);
+			if (wait == nullptr && t->couple_target == VehicleID::Invalid() && t->couple_claimant == VehicleID::Invalid() && !t->couple_body_hold && t->wait_couple_acquired_slot == TraceRestrictSlotID::Invalid() && t->split_partner == VehicleID::Invalid()) continue;
+			claims.push_back({t->index, t->couple_target, t->couple_claimant, t->couple_claim_cost, static_cast<uint8_t>(t->couple_body_hold ? 1 : 0), t->wait_couple_acquired_slot, t->split_partner, wait != nullptr ? *wait : CoupleSlotWait{}});
 		}
 
 		SlWriteUint32((uint32_t)claims.size());
@@ -2722,6 +2724,11 @@ void Save_CPLM()
 			SlWriteByte(cs.couple_body_hold);
 			SlWriteUint16(cs.wait_couple_acquired_slot.base());
 			SlWriteUint32(cs.split_partner.base());
+			if (SlXvIsFeaturePresent(XSLFI_COUPLE_CLAIM_STATE, 5)) {
+				SlWriteUint16(cs.wait.slot.base());
+				SlWriteUint16(cs.wait.checkpoint.base());
+				SlWriteUint64(cs.wait.since);
+			}
 		}
 	});
 }
@@ -2735,7 +2742,8 @@ void Load_CPLM()
 	const bool wide_ids = SlXvIsFeaturePresent(XSLFI_COUPLE_CLAIM_STATE, 2);
 	const bool has_wait_slot = SlXvIsFeaturePresent(XSLFI_COUPLE_CLAIM_STATE, 3);
 	const bool has_split_partner = SlXvIsFeaturePresent(XSLFI_COUPLE_CLAIM_STATE, 4);
-	const uint32_t record_size = has_split_partner ? 23 : has_wait_slot ? 19 : wide_ids ? 17 : 13;
+	const bool has_queue = SlXvIsFeaturePresent(XSLFI_COUPLE_CLAIM_STATE, 5);
+	const uint32_t record_size = has_queue ? 35 : has_split_partner ? 23 : has_wait_slot ? 19 : wide_ids ? 17 : 13;
 	if (count > VehicleID::End().base() || SlGetFieldLength() != 4ULL + uint64_t(count) * record_size) {
 		SlErrorCorrupt("Invalid couple claim record count");
 	}
@@ -2756,6 +2764,11 @@ void Load_CPLM()
 		cs.couple_body_hold = SlReadByte() != 0;
 		if (has_wait_slot) cs.wait_couple_acquired_slot = TraceRestrictSlotID{SlReadUint16()};
 		if (has_split_partner) cs.split_partner = VehicleID{SlReadUint32()};
+		if (has_queue) {
+			cs.wait.slot = TraceRestrictSlotID{SlReadUint16()};
+			cs.wait.checkpoint = StationID{SlReadUint16()};
+			cs.wait.since = SlReadUint64();
+		}
 	}
 }
 
@@ -2770,6 +2783,7 @@ void SlApplyCoupleClaims()
 		t->couple_body_hold = cs.couple_body_hold != 0;
 		t->wait_couple_acquired_slot = cs.wait_couple_acquired_slot;
 		t->split_partner = cs.split_partner;
+		if (cs.wait.slot != TraceRestrictSlotID::Invalid()) SetCoupleSlotWait(t->index, cs.wait);
 	}
 	for (const CoupleClaimSave &cs : _couple_claims) {
 		if (cs.split_partner == VehicleID::Invalid()) continue;
@@ -2777,6 +2791,7 @@ void SlApplyCoupleClaims()
 		const Train *other = Train::GetIfValid(cs.split_partner);
 		if (t != nullptr && (other == nullptr || other == t || other->split_partner != t->index)) t->split_partner = VehicleID::Invalid();
 	}
+	if (SlXvIsFeatureMissing(XSLFI_COUPLE_CLAIM_STATE, 5)) RestoreLegacyCoupleSlotWaits();
 	_couple_claims.clear();
 }
 

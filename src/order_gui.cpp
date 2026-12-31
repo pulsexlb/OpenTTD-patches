@@ -74,8 +74,24 @@
 #include "querystring_gui.h"
 #include "stringfilter_type.h"
 #include "table/strings.h"
+#include "table/control_codes.h"
+#include "core/utf8.hpp"
 
 #include "safeguards.h"
+
+static std::string GetScheduleGroupArrow(bool collapsed)
+{
+	const auto [glyph, length] = EncodeUtf8(collapsed ? (_current_text_dir == TD_RTL ? SCC_LEFT_ARROW : SCC_RIGHT_ARROW) : SCC_DOWN_ARROW);
+	return std::string(glyph, length);
+}
+
+/** The attached dropdown shows groups expanded and includes the arrow in the label. */
+static std::string GetScheduleChoiceName(const OrderList &ol)
+{
+	std::string name = GetOrderListDisplayName(&ol);
+	if (!ol.IsScheduleGroup()) return name;
+	return GetScheduleGroupArrow(false) + " " + name;
+}
 
 enum CargoTypeOrdersWindowVariant {
 	CTOWV_LOAD   = 0,
@@ -2613,7 +2629,19 @@ static const StringID _order_manage_list_dropdown[] = {
 
 struct OrdersWindow;
 
-void ShowDecoupleSchedulePicker(OrdersWindow &w, bool first, OrderDecoupleOrdersFlags type);
+void ShowDecoupleSchedulePicker(OrdersWindow &w, bool first, OrderDecoupleOrdersFlags type, SchedulePickerMode mode);
+
+/** Capture modifiers at click time, before the dropdown's delayed select callback.
+ * Either the part button or the subsequent schedule action can supply the modifier. */
+struct DecoupleScheduleActionItem : DropDownListCheckedItem {
+	using DropDownListCheckedItem::DropDownListCheckedItem;
+	const SchedulePickerMode opening_mode = GetSchedulePickerMode(_shift_pressed, _ctrl_pressed);
+
+	int OnClick(const Rect &, const Point &) const override
+	{
+		return to_underlying(GetSchedulePickerMode(_shift_pressed, _ctrl_pressed, this->opening_mode));
+	}
+};
 
 /** Variables for conditional orders; this defines the order of appearance in the dropdown box */
 static const OrderConditionVariable _order_conditional_variable[] = {
@@ -4685,16 +4713,6 @@ private:
 		::ShowCoupleDiagnostics(Train::From(this->vehicle)->Primary(), this->OrderAt(this->OrderGetSel()), this->OrderGetSel());
 	}
 
-	void OrderClick_OrdersFirst(int index)
-	{
-		this->OrderClick_OrdersType(index, true);
-	}
-
-	void OrderClick_OrdersSecond(int index)
-	{
-		this->OrderClick_OrdersType(index, false);
-	}
-
 public:
 	/**
 	 * Get the modify-order flag storing a decouple schedule picker selection.
@@ -4709,6 +4727,22 @@ public:
 		return first ? MOF_DECOUPLE_FIRST_SCHEDULE : MOF_DECOUPLE_SECOND_SCHEDULE;
 	}
 
+	/** Shift selects another company's schedules here. It must not turn the selection into a cost estimate. */
+	void ApplyScheduleChoice(ModifyOrderFlags mof, OrderListID id)
+	{
+		if (!this->IsLocalTarget()) return;
+		if (id != OrderListID::Invalid()) {
+			const OrderList *ol = OrderList::GetIfValid(id);
+			if (ol == nullptr || !ol->IsVisibleToCompany(this->TargetOwner())) return;
+		}
+
+		const auto payload = CmdPayload<Commands::ModifyOrder>::Make(this->TargetKind(), this->TargetId(), this->OrderGetSel(), mof, id.base(), CargoType{}, {});
+		if (DoCommandP<Commands::ModifyOrder>(this->CmdTile(), payload, STR_ERROR_CAN_T_MODIFY_THIS_ORDER, CommandCallback::None, 0, DCIF_NO_ESTIMATE) &&
+				id != OrderListID::Invalid()) {
+			RecordRecentSchedule(id);
+		}
+	}
+
 	/**
 	 * Apply a schedule picked in the decouple schedule picker window.
 	 * @param first true for the first part of the train, false for the second
@@ -4717,21 +4751,25 @@ public:
 	 */
 	void DecoupleSchedulePicked(bool first, OrderDecoupleOrdersFlags type, OrderListID id)
 	{
-		this->ModifyOrder(this->OrderGetSel(), this->DecoupleScheduleMof(first, type), id.base());
+		const Order *order = this->OrderAt(this->OrderGetSel());
+		if (order == nullptr || !order->IsType(OT_DECOUPLE)) return;
+		this->ApplyScheduleChoice(this->DecoupleScheduleMof(first, type), id);
 	}
 
 	/**
 	 * Handle a selection in the decouple orders dropdown.
 	 * @param index the selected dropdown index
 	 * @param first true for the first part of the train, false for the second
+	 * @param click_result The picker mode captured when a schedule action was clicked.
 	 */
-	void OrderClick_OrdersType(int index, bool first)
+	void OrderClick_OrdersType(int index, bool first, int click_result)
 	{
 		if (index < 0 || (uint)index >= lengthof(_order_decouple_orders_drowdown_flags)) return;
 		OrderDecoupleOrdersFlags flag = _order_decouple_orders_drowdown_flags[index];
 		if (flag == ODOF_EXECUTE_SCHEDULE || flag == ODOF_LOAD_AND_SCHEDULE) {
 			/* Open the schedule picker window for this part. */
-			ShowDecoupleSchedulePicker(*this, first, flag);
+			auto mode = click_result < 0 ? SchedulePickerMode::Own : static_cast<SchedulePickerMode>(click_result);
+			ShowDecoupleSchedulePicker(*this, first, flag, mode);
 			return;
 		}
 		this->ModifyOrder(this->OrderGetSel(), first ? MOF_FIRST_ORDERS : MOF_SECOND_ORDERS, to_underlying(flag));
@@ -5278,10 +5316,6 @@ public:
 				/* FALL THROUGH */
 
 			case WID_O_SEL_OCCUPANCY:
-				resize.height = GetCharacterHeight(FontSize::Normal);
-				size.height = 6 * resize.height + padding.height;
-				break;
-
 			case WID_O_ORDER_LIST:
 				resize.height = GetCharacterHeight(FontSize::Normal);
 				size.height = 6 * resize.height + padding.height;
@@ -7141,45 +7175,29 @@ public:
 					DropDownList list;
 					int selected = -1;
 					OrderListID current = o->GetDestination().ToOrderListID();
-					list.push_back(MakeDropDownListStringItem(STR_TRACE_RESTRICT_VARIABLE_UNDEFINED, OrderListID::Invalid().base(), false));
-					if (current == OrderListID::Invalid()) selected = OrderListID::Invalid().base();
-
-					/* By default only the company's own schedules are shown; holding <Shift> adds the
-					 * other companies' public schedules, grouped per company like the slot list. */
-					Owner owner = this->TargetOwner();
-					std::vector<ScheduleTreeEntry> tree = GetVisibleScheduleTree(owner);
-					std::map<Owner, std::vector<const ScheduleTreeEntry *>> per_company;
-					for (const ScheduleTreeEntry &entry : tree) {
-						per_company[entry.order_list->GetCompany()].push_back(&entry);
+					const auto mode = GetSchedulePickerMode(_shift_pressed, _ctrl_pressed);
+					if (mode == SchedulePickerMode::Own) {
+						list.push_back(MakeDropDownListStringItem(STR_TRACE_RESTRICT_VARIABLE_UNDEFINED, OrderListID::Invalid().base(), false));
+						if (current == OrderListID::Invalid()) selected = OrderListID::Invalid().base();
 					}
 
-					auto add_entries = [&](const std::vector<const ScheduleTreeEntry *> &entries) {
-						for (const ScheduleTreeEntry *entry : entries) {
-							const OrderList *ol = entry->order_list;
-							std::string name = ol->GetName().empty() ? GetString(STR_ORDER_LIST_DEFAULT_NAME, ol->index.base() + 1) : ol->GetName();
-							if (ol->IsScheduleGroup()) {
-								list.push_back(std::make_unique<DropDownUnselectable<DropDownIcon<DropDownListIndentStringItem>>>(SPR_COMPANY_ICON, GetCompanyPalette(ol->GetCompany()), entry->depth, std::move(name), ol->index.base(), false));
-							} else {
-								list.push_back(std::make_unique<DropDownIcon<DropDownListIndentStringItem>>(SPR_COMPANY_ICON, GetCompanyPalette(ol->GetCompany()), entry->depth, std::move(name), ol->index.base(), false));
-							}
-							if (ol->index == current) selected = ol->index.base();
+					for (const auto &row : GetSchedulePickerRows(this->TargetOwner(), mode)) {
+						if (row.IsHeading()) {
+							if (list.size() > 1) list.push_back(MakeDropDownListDividerItem());
+							auto heading = MakeCompanyDropDownListItem(row.company, false);
+							heading->result = -1;
+							list.push_back(std::move(heading));
+							continue;
 						}
-					};
-
-					auto own = per_company.find(owner);
-					if (own != per_company.end()) add_entries(own->second);
-
-					if (_shift_pressed) {
-						for (const Company *c : Company::Iterate()) {
-							if (c->index == owner) continue;
-							auto it = per_company.find(c->index);
-							if (it == per_company.end() || it->second.empty()) continue;
-
-							if (!list.empty()) list.push_back(MakeDropDownListDividerItem());
-							list.push_back(MakeCompanyDropDownListItem(c->index, false));
-							add_entries(it->second);
+						const OrderList *ol = OrderList::Get(row.id);
+						if (ol->IsScheduleGroup()) {
+							list.push_back(std::make_unique<DropDownUnselectable<DropDownListIndentStringItem>>(row.depth, GetScheduleChoiceName(*ol), -1, false));
+						} else {
+							list.push_back(MakeDropDownListIndentStringItem(row.depth, GetScheduleChoiceName(*ol), row.id.base(), false));
+							if (row.id == current) selected = row.id.base();
 						}
 					}
+					if (list.empty()) list.push_back(MakeDropDownListStringItem(STR_STATION_LIST_NONE, -1, true));
 					ShowDropDownList(this, std::move(list), selected, WID_O_SLOT, 0, DropDownOption::Filterable, DDSF_SHARED);
 					break;
 				}
@@ -7346,7 +7364,13 @@ public:
 				bool first = widget == WID_O_ORDERS_FIRST;
 				DropDownList list;
 				for (uint i = 0; i < lengthof(_order_decouple_orders_drowdown); i++) {
-					list.push_back(MakeDropDownListCheckedItem(i == selected, _order_decouple_orders_drowdown[i], i, false));
+					const auto flag = _order_decouple_orders_drowdown_flags[i];
+					const bool checked = static_cast<int>(i) == selected;
+					if (flag == ODOF_EXECUTE_SCHEDULE || flag == ODOF_LOAD_AND_SCHEDULE) {
+						list.push_back(std::make_unique<DecoupleScheduleActionItem>(0, checked, GetString(_order_decouple_orders_drowdown[i]), i, false, false));
+					} else {
+						list.push_back(MakeDropDownListCheckedItem(checked, _order_decouple_orders_drowdown[i], i, false));
+					}
 				}
 				if (order != nullptr && order->IsType(OT_DECOUPLE)) {
 					bool checked = first ? order->GetDecoupleFirstSameDirExit() : order->GetDecoupleSecondSameDirExit();
@@ -7587,7 +7611,7 @@ public:
 		if (this->goto_type == OPOS_EXTERNAL_RETURN && !this->ExternalPickValid()) ResetObjectToPlace();
 	}
 
-	void OnDropdownSelect(WidgetID widget, int index, int) override
+	void OnDropdownSelect(WidgetID widget, int index, int click_result) override
 	{
 		switch (widget) {
 			case WID_O_AUTO_REFIT_STATE: {
@@ -7719,7 +7743,7 @@ public:
 					if (o != nullptr && o->IsType(OT_DECOUPLE)) this->ModifyOrder(this->OrderGetSel(), MOF_DECOUPLE_FIRST_SAME_DIR, o->GetDecoupleFirstSameDirExit() ? 0 : 1);
 					break;
 				}
-				this->OrderClick_OrdersFirst(index);
+				this->OrderClick_OrdersType(index, true, click_result);
 				break;
 
 			case WID_O_ORDERS_SECOND:
@@ -7733,7 +7757,7 @@ public:
 					if (o != nullptr && o->IsType(OT_DECOUPLE)) this->ModifyOrder(this->OrderGetSel(), MOF_DECOUPLE_SECOND_SAME_DIR, o->GetDecoupleSecondSameDirExit() ? 0 : 1);
 					break;
 				}
-				this->OrderClick_OrdersSecond(index);
+				this->OrderClick_OrdersType(index, false, click_result);
 				break;
 
 			case WID_O_DEPOT_ACTION:
@@ -7873,7 +7897,7 @@ public:
 				const Order *o = OrderAt(this->OrderGetSel());
 				if (o == nullptr) return;
 				if (o->IsExecuteScheduleOrder()) {
-					this->ModifyOrder(this->OrderGetSel(), MOF_EXECUTE_SCHEDULE, index);
+					if (index >= 0) this->ApplyScheduleChoice(MOF_EXECUTE_SCHEDULE, OrderListID(index));
 					break;
 				}
 				if (o->IsType(OT_SLOT_GROUP)) {
@@ -8369,9 +8393,13 @@ public:
 				GuiShowTooltips(this, TraceRestrictPrepareSlotCounterSelectTooltip(this->GetWidget<NWidgetCore>(widget)->GetToolTip(), this->RefType()), close_cond);
 				return true;
 
+			case WID_O_ORDERS_FIRST:
+			case WID_O_ORDERS_SECOND:
+				GuiShowTooltips(this, GetEncodedString(STR_TRACE_RESTRICT_OTHER_COMPANY_TOOLTIP_EXTRA, STR_TRACE_RESTRICT_RECENTLY_USED_TOOLTIP_EXTRA,
+						this->GetWidget<NWidgetCore>(widget)->GetToolTip()), close_cond);
+				return true;
+
 			case WID_O_SLOT: {
-				/* The execute-schedule dropdown has no recently-used (Ctrl) list; its own tooltip
-				 * already describes the Shift behaviour. */
 				const Order *order = OrderAt(this->OrderGetSel());
 				if (order != nullptr && order->IsExecuteScheduleOrder()) return false;
 				GuiShowTooltips(this, TraceRestrictPrepareSlotCounterSelectTooltip(this->GetWidget<NWidgetCore>(widget)->GetToolTip(), this->RefType()), close_cond);
@@ -8430,10 +8458,14 @@ static constexpr NWidgetPart _nested_decouple_schedule_picker_widgets[] = {
 
 	NWidget(NWID_HORIZONTAL),
 		NWidget(WWT_PANEL, Colours::Grey),
-			NWidget(WWT_INSET, Colours::Grey, WID_DSP_LIST), SetFill(1, 1), SetPadding(2, 1, 2, 2), SetResize(1, 0), SetScrollbar(WID_DSP_SCROLL), SetToolTip(STR_ORDER_PICK_SCHEDULE_LIST_TOOLTIP),
+			NWidget(WWT_INSET, Colours::Grey, WID_DSP_LIST), SetFill(1, 1), SetPadding(2, 1, 2, 2), SetResize(1, 1), SetScrollbar(WID_DSP_SCROLL), SetToolTip(STR_ORDER_PICK_SCHEDULE_LIST_TOOLTIP),
 			EndContainer(),
 		EndContainer(),
 		NWidget(NWID_VSCROLLBAR, Colours::Grey, WID_DSP_SCROLL),
+	EndContainer(),
+	NWidget(NWID_HORIZONTAL, NWidContainerFlag::EqualSize),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_DSP_COLLAPSE_ALL), SetFill(1, 0), SetResize(1, 0), SetStringTip(STR_GROUP_COLLAPSE_ALL, STR_GROUP_COLLAPSE_ALL),
+		NWidget(WWT_PUSHTXTBTN, Colours::Grey, WID_DSP_EXPAND_ALL), SetFill(1, 0), SetResize(1, 0), SetStringTip(STR_GROUP_EXPAND_ALL, STR_GROUP_EXPAND_ALL),
 	EndContainer(),
 };
 
@@ -8454,17 +8486,18 @@ struct DecoupleSchedulePickerWindow : Window {
 	bool first = true;                      ///< True when picking for the first part of the train.
 	OrderDecoupleOrdersFlags orders_type = ODOF_EXECUTE_SCHEDULE; ///< Decouple orders type the picked schedule applies to.
 	Owner owner = OWNER_NONE;               ///< Owner the schedule must be visible to.
-	std::vector<OrderListID> list{};        ///< The translation table linking panel rows to their related OrderListID.
-	std::vector<uint> depths{};
+	const SchedulePickerMode mode;          ///< Fixed for the lifetime of this picker, including filtering.
+	std::vector<SchedulePickerRow> list;
 	std::set<OrderListID> collapsed{};
 	StringFilter string_filter;             ///< Filter for schedule names.
 	QueryString filter_editbox;             ///< Filter editbox.
 	Scrollbar *vscroll = nullptr;           ///< Vertical scrollbar of the list of order lists.
 
-	DecoupleSchedulePickerWindow(OrdersWindow *orders_window, bool first, OrderDecoupleOrdersFlags type, Owner owner)
-		: Window(_decouple_schedule_picker_desc), orders_window(orders_window), first(first), orders_type(type), owner(owner),
+	DecoupleSchedulePickerWindow(OrdersWindow *orders_window, bool first, OrderDecoupleOrdersFlags type, Owner owner, SchedulePickerMode mode)
+		: Window(_decouple_schedule_picker_desc), orders_window(orders_window), first(first), orders_type(type), owner(owner), mode(mode),
 		filter_editbox(64 * MAX_CHAR_LENGTH, 64)
 	{
+		this->invalidation_policy = WindowInvalidationPolicy::QueueSingle;
 		this->CreateNestedTree();
 		this->vscroll = this->GetScrollbar(WID_DSP_SCROLL);
 		this->FinishInitNested(orders_window != nullptr ? (WindowNumber)(uint32_t)orders_window->window_number : (WindowNumber)0);
@@ -8491,30 +8524,24 @@ struct DecoupleSchedulePickerWindow : Window {
 
 	void RebuildList()
 	{
-		this->list.clear();
-		this->depths.clear();
+		const bool filtering = !this->string_filter.IsEmpty();
 		std::set<OrderListID> matches;
-		for (OrderListID id : GetVisibleScheduleEntries(this->owner)) {
-			const OrderList *ol = OrderList::Get(id);
-			if (!this->string_filter.IsEmpty()) {
+		if (filtering) {
+			for (const auto &row : GetSchedulePickerRows(this->owner, this->mode)) {
+				if (row.IsHeading()) continue;
+				const OrderList *ol = OrderList::Get(row.id);
 				this->string_filter.ResetState();
-				this->string_filter.AddLine(ol->GetName());
+				this->string_filter.AddLine(GetOrderListDisplayName(ol));
 				if (!this->string_filter.GetState()) continue;
-			}
-			matches.insert(ol->index);
-			/* Keep the folders above a match, including the folders of another company above one of
-			 * its public schedules: they are part of the tree and keep the schedule grouped. */
-			for (OrderListID parent = ol->GetScheduleGroup(); parent != OrderListID::Invalid();) {
-				if (!matches.insert(parent).second) break;
-				const OrderList *group = OrderList::GetIfValid(parent);
-				if (group == nullptr) break;
-				parent = group->GetScheduleGroup();
+				/* Retain the ancestor chain of each matching public or private plan. */
+				while (ol != nullptr && matches.insert(ol->index).second) {
+					ol = OrderList::GetIfValid(ol->GetScheduleGroup());
+				}
 			}
 		}
-		for (const ScheduleTreeEntry &entry : GetVisibleScheduleTree(this->owner, &matches, this->string_filter.IsEmpty() ? &this->collapsed : nullptr)) {
-			this->list.push_back(entry.order_list->index);
-			this->depths.push_back(entry.depth);
-		}
+		this->list = GetSchedulePickerRows(this->owner, this->mode, filtering ? &matches : nullptr, filtering ? nullptr : &this->collapsed);
+		this->SetWidgetDisabledState(WID_DSP_COLLAPSE_ALL, filtering || std::ranges::none_of(this->list, [](const auto &row) { return row.depth > 0; }));
+		this->SetWidgetDisabledState(WID_DSP_EXPAND_ALL, filtering || std::ranges::none_of(this->list, [&](const auto &row) { return this->collapsed.contains(row.id); }));
 		this->vscroll->SetCount((uint)this->list.size());
 		this->SetDirty();
 	}
@@ -8523,9 +8550,36 @@ struct DecoupleSchedulePickerWindow : Window {
 	{
 		switch (widget) {
 			case WID_DSP_LIST:
-				resize.height = std::max<uint>(GetCharacterHeight(FontSize::Normal), GetSpriteSize(SPR_COMPANY_ICON).height);
+				resize.height = std::max<uint>(GetCharacterHeight(FontSize::Normal), GetSpriteSize(SPR_COMPANY_ICON).height) + WidgetDimensions::scaled.dropdowntext.Vertical();
+				size.height = 5 * resize.height + WidgetDimensions::scaled.framerect.Vertical();
 				break;
 		}
+	}
+
+	/** Frame the visible part of each top-level group, keeping the normal row height and hit area. */
+	Rect DrawGroupRow(const Rect &r, int i, bool group, bool rtl) const
+	{
+		const auto &row = this->list[i];
+		const bool first = row.depth == 0 || i == this->vscroll->GetPosition();
+		const bool last = i + 1 == this->vscroll->GetCount() || !this->vscroll->IsVisible(i + 1) || this->list[i + 1].depth == 0;
+		const int edge = ScaleGUITrad(1);
+		const Rect frame = r.Shrink(edge, first ? edge : 0, edge, last ? edge : 0);
+		const Rect inside = frame.Shrink(edge, first ? edge : 0, edge, last ? edge : 0);
+		const PixelColour light = GetColourGradient(Colours::Grey, Shade::Lightest);
+		const PixelColour dark = GetColourGradient(Colours::Grey, Shade::Dark);
+		GfxFillRect(frame.WithWidth(edge, false), light);
+		GfxFillRect(frame.WithWidth(edge, true), dark);
+		if (first) GfxFillRect(frame.WithHeight(edge), light);
+		if (last) GfxFillRect(frame.WithHeight(edge, true), dark);
+
+		GfxFillRect(inside, group ? GREY_SCALE(7) : GREY_SCALE(9));
+		if (group) {
+			GfxFillRect(inside.WithWidth(ScaleGUITrad(3), rtl), GetColourGradient(_company_colours[row.company], Shade::Normal));
+		} else if (!last) {
+			const Rect line = inside.Shrink(ScaleGUITrad(6), 0);
+			GfxFillRect(line.WithHeight(1, true), dark);
+		}
+		return inside.Indent(ScaleGUITrad(2), rtl);
 	}
 
 	void DrawWidget(const Rect &r, WidgetID widget) const override
@@ -8533,22 +8587,47 @@ struct DecoupleSchedulePickerWindow : Window {
 		switch (widget) {
 			case WID_DSP_LIST: {
 				Rect ir = r.Shrink(WidgetDimensions::scaled.framerect);
-				uint y = ir.top;
-				if (this->vscroll->GetCount() == 0) {
+				if (this->list.empty()) {
 					DrawString(ir, STR_STATION_LIST_NONE);
 					return;
 				}
-				for (int32_t i = this->vscroll->GetPosition(); this->vscroll->IsVisible(i) && i < this->vscroll->GetCount(); i++) {
-					const OrderList *ol = OrderList::GetIfValid(this->list[i]);
-					if (ol != nullptr) {
-						std::string name = ol->GetName().empty() ? GetString(STR_ORDER_LIST_DEFAULT_NAME, ol->index.base() + 1) : ol->GetName();
-						if (ol->IsScheduleGroup()) name = (this->collapsed.contains(ol->index) && this->string_filter.IsEmpty() ? "+ " : "- ") + name;
-						int indent = std::min<uint>(this->depths[i] * ScaleGUITrad(12), (ir.right - ir.left) / 2);
-						Dimension icon = GetSpriteSize(SPR_COMPANY_ICON);
-						DrawCompanyIcon(ol->GetCompany(), ir.left + indent, y + (this->resize.step_height - icon.height) / 2);
-						DrawString(ir.left + indent + icon.width + WidgetDimensions::scaled.hsep_normal, ir.right, y + (this->resize.step_height - GetCharacterHeight(FontSize::Normal)) / 2, name, TextColour::White);
+				const bool rtl = _current_text_dir == TD_RTL;
+				const int height = this->resize.step_height;
+				const Dimension icon = GetSpriteSize(SPR_COMPANY_ICON);
+				int y = ir.top;
+				for (int i = this->vscroll->GetPosition(); this->vscroll->IsVisible(i) && i < this->vscroll->GetCount(); ++i, y += height) {
+					const auto &row = this->list[i];
+					if (!Company::IsValidID(row.company)) continue;
+					Rect text = ir.WithY(y, y + height - 1);
+					const int text_y = CentreBounds(text.top, text.bottom, GetCharacterHeight(FontSize::Normal));
+					TextColour colour = TextColour::Black;
+					std::string name;
+					if (row.IsHeading()) {
+						DrawCompanyIcon(row.company, text.WithWidth(icon.width, rtl).left, CentreBounds(text.top, text.bottom, icon.height));
+						name = GetString(STR_COMPANY_NAME_COMPANY_NUM, row.company, row.company);
+					} else {
+						const OrderList *ol = OrderList::GetIfValid(row.id);
+						if (ol == nullptr) continue;
+						const bool group = ol->IsScheduleGroup();
+						if (group || row.depth > 0) {
+							text = this->DrawGroupRow(text, i, group, rtl);
+						} else if (i > this->vscroll->GetPosition()) {
+							/* Ungrouped and recently used plans keep their flat list layout. */
+							DropDownListDividerItem(-1).Draw(text.WithY(y - 1, y), {}, false, -1, Colours::Grey);
+						}
+						/* A plan shares its parent group's text column. Only nested groups add an indent. */
+						const uint depth = !group && row.depth > 0 ? row.depth - 1 : row.depth;
+						text = text.Indent(std::min<uint>(depth * WidgetDimensions::scaled.hsep_indent, ir.Width() / 2), rtl);
+						if (group) {
+							colour = TextColour::White;
+							const Rect arrow = text.WithWidth(icon.width, rtl);
+							const bool collapsed = this->collapsed.contains(row.id) && this->string_filter.IsEmpty();
+							DrawString(arrow.left, arrow.right, text_y, GetScheduleGroupArrow(collapsed), colour, AlignmentH::Centre);
+						}
+						name = GetOrderListDisplayName(ol);
 					}
-					y += this->resize.step_height;
+					text = text.Indent(icon.width + WidgetDimensions::scaled.hsep_normal, rtl);
+					DrawString(text.left, text.right, text_y, name, colour);
 				}
 				break;
 			}
@@ -8563,16 +8642,25 @@ struct DecoupleSchedulePickerWindow : Window {
 	void OnClick(Point pt, WidgetID widget, int) override
 	{
 		switch (widget) {
+			case WID_DSP_COLLAPSE_ALL:
+			case WID_DSP_EXPAND_ALL:
+				this->collapsed.clear();
+				if (widget == WID_DSP_COLLAPSE_ALL) this->collapsed = GetVisibleScheduleGroups(this->owner);
+				this->RebuildList();
+				break;
 			case WID_DSP_LIST: {
 				int row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_DSP_LIST, WidgetDimensions::scaled.framerect.top);
-				if (row < 0 || (size_t)row >= this->list.size()) break;
-				OrderListID id = this->list[row];
-				if (!OrderList::IsValidID(id)) break;
-				if (OrderList::Get(id)->IsScheduleGroup()) {
+				if (row < 0 || (size_t)row >= this->list.size() || this->list[row].IsHeading()) break;
+				OrderListID id = this->list[row].id;
+				const OrderList *ol = OrderList::GetIfValid(id);
+				if (ol == nullptr || ol->GetCompany() != this->list[row].company) break;
+				if (ol->IsScheduleGroup()) {
+					if (!this->string_filter.IsEmpty()) break;
 					if (!this->collapsed.erase(id)) this->collapsed.insert(id);
 					this->RebuildList();
 					break;
 				}
+				if (!ol->IsVisibleToCompany(this->owner)) break;
 				if (this->orders_window != nullptr) this->orders_window->DecoupleSchedulePicked(this->first, this->orders_type, id);
 				this->Close();
 				break;
@@ -8587,9 +8675,9 @@ struct DecoupleSchedulePickerWindow : Window {
 		this->RebuildList();
 	}
 
-	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
+	void OnInvalidateData(int, bool gui_scope) override
 	{
-		this->RebuildList();
+		if (gui_scope) this->RebuildList();
 	}
 };
 
@@ -8598,31 +8686,39 @@ struct DecoupleSchedulePickerWindow : Window {
  * @param w the orders window the picker belongs to
  * @param first true for the first part of the train, false for the second
  * @param type the decouple orders type the picked schedule applies to
+ * @param mode The company or history scope captured when selecting the action.
  */
-void ShowDecoupleSchedulePicker(OrdersWindow &w, bool first, OrderDecoupleOrdersFlags type)
+void ShowDecoupleSchedulePicker(OrdersWindow &w, bool first, OrderDecoupleOrdersFlags type, SchedulePickerMode mode)
 {
-	/* Count visible schedules first; without any, warn instead of opening an empty picker. */
-	bool any = false;
-	for (const OrderList *ol : OrderList::Iterate()) {
-		if (ol->IsPlayerCreated() && ol->IsVisibleToCompany(w.TargetOwner())) {
+	/* An empty history is valid. Do not search all orders or fall back to a different scope. */
+	if (mode != SchedulePickerMode::Recent) {
+		bool any = false;
+		for (const OrderList *ol : OrderList::Iterate()) {
+			if ((ol->GetCompany() == w.TargetOwner()) != (mode == SchedulePickerMode::Own)) continue;
+			if (!ol->IsVisibleToCompany(w.TargetOwner())) continue;
 			any = true;
 			break;
 		}
-	}
-	if (!any) {
-		ShowErrorMessage(GetEncodedString(STR_ERROR_NO_SCHEDULE_AVAILABLE), {}, WarningLevel::Warning);
-		return;
+		if (!any) {
+			ShowErrorMessage(GetEncodedString(STR_ERROR_NO_SCHEDULE_AVAILABLE), {}, WarningLevel::Warning);
+			return;
+		}
 	}
 
 	CloseWindowById(WindowClass::DecoupleSchedulePicker, w.window_number, false);
-	new DecoupleSchedulePickerWindow(&w, first, type, w.TargetOwner());
+	new DecoupleSchedulePickerWindow(&w, first, type, w.TargetOwner(), mode);
 }
 
-/** Refresh open order windows whose vehicles still name this list as their home. */
+/** Refresh the schedule manager and the order windows of vehicles sharing this home list. */
 void InvalidatePrimaryOrderSharingWindows(OrderListID home)
 {
 	if (home == OrderListID::Invalid()) return;
 	for (Window *w : Window::Iterate()) {
+		/* A nested call or return changes the active train lists even when the home list stays the same. */
+		if (w->window_class == WindowClass::OrderList) {
+			w->SetDirty();
+			continue;
+		}
 		if (w->window_class != WindowClass::VehicleOrders) continue;
 		const Vehicle *v = Vehicle::GetIfValid(VehicleID(w->window_number));
 		if (v == nullptr) continue;

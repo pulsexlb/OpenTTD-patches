@@ -16,6 +16,9 @@
 #include <set>
 #include <vector>
 
+/** Localised fallback for unnamed schedules. Search the same text that is drawn. */
+std::string GetOrderListDisplayName(const OrderList *ol);
+
 struct ScheduleTreeEntry {
 	const OrderList *order_list; ///< Schedule or group to display.
 	uint depth; ///< Indentation depth in the schedule hierarchy.
@@ -92,6 +95,61 @@ inline std::vector<ScheduleTreeEntry> GetVisibleScheduleTree(Owner owner, const 
 		if (item.order_list->IsScheduleGroup() && (collapsed == nullptr || !collapsed->contains(item.order_list->index))) append(item.order_list->index, item.depth + 1);
 	}
 	return result;
+}
+
+/** Shift takes priority over Ctrl, as it does in the slot picker. */
+enum class SchedulePickerMode : uint8_t { Own, OtherCompanies, Recent };
+
+constexpr SchedulePickerMode GetSchedulePickerMode(bool shift, bool ctrl, SchedulePickerMode fallback = SchedulePickerMode::Own)
+{
+	if (shift) return SchedulePickerMode::OtherCompanies;
+	if (ctrl) return SchedulePickerMode::Recent;
+	return fallback;
+}
+
+/* Shared by the two order editors. Cleared alongside the local slot history. */
+void RecordRecentSchedule(OrderListID id);
+void EraseRecentSchedule(OrderListID id);
+std::vector<OrderListID> GetRecentSchedules();
+
+/** A company heading is never a schedule, even when their numeric IDs coincide. */
+struct SchedulePickerRow {
+	OrderListID id;
+	Owner company;
+	uint depth;
+
+	bool IsHeading() const { return this->id == OrderListID::Invalid(); }
+};
+
+/** Use the same company sections and visible folder hierarchy in both schedule pickers. */
+inline std::vector<SchedulePickerRow> GetSchedulePickerRows(Owner owner, SchedulePickerMode mode,
+		const std::set<OrderListID> *matches = nullptr, const std::set<OrderListID> *collapsed = nullptr)
+{
+	std::vector<SchedulePickerRow> rows;
+	if (mode == SchedulePickerMode::Recent) {
+		/* Keep most recently used order. Never walk the whole pool or include a private parent. */
+		for (OrderListID id : GetRecentSchedules()) {
+			const OrderList *ol = OrderList::GetIfValid(id);
+			if (ol == nullptr || ol->GetCompany() != owner || !ol->IsVisibleToCompany(owner)) continue;
+			if (matches != nullptr && !matches->contains(id)) continue;
+			if (rows.empty()) rows.push_back({OrderListID::Invalid(), owner, 0});
+			rows.push_back({id, owner, 0});
+		}
+		return rows;
+	}
+
+	std::map<Owner, std::vector<SchedulePickerRow>> companies;
+	for (const ScheduleTreeEntry &entry : GetVisibleScheduleTree(owner, matches, collapsed)) {
+		const Owner company = entry.order_list->GetCompany();
+		if ((company == owner) != (mode == SchedulePickerMode::Own)) continue;
+		companies[company].push_back({entry.order_list->index, company, entry.depth});
+	}
+
+	for (const auto &[company, items] : companies) {
+		rows.push_back({OrderListID::Invalid(), company, 0});
+		rows.insert(rows.end(), items.begin(), items.end());
+	}
+	return rows;
 }
 
 #endif /* SCHEDULE_GROUP_GUI_H */

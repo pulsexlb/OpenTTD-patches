@@ -119,6 +119,8 @@ enum DecoupleSchedulePickerWidgets : WidgetID {
 	WID_DSP_FILTER,   ///< Filter of name.
 	WID_DSP_LIST,     ///< List of order lists.
 	WID_DSP_SCROLL,   ///< Scrollbar of the list.
+	WID_DSP_COLLAPSE_ALL, ///< Collapse schedule groups.
+	WID_DSP_EXPAND_ALL,   ///< Expand schedule groups.
 };
 
 #endif /* WIDGETS_ORDER_WIDGET_H */

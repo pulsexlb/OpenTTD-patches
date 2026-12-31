@@ -1817,7 +1817,7 @@ STR_ORDER_TRY_ACQUIRE_SLOT_BUTTON                               :尝试领取路
 STR_ORDER_EXECUTE_SCHEDULE_BUTTON                               :执行调度计划
 STR_ORDER_EXECUTE_SCHEDULE                                      :执行调度计划：{STRING}
 STR_ORDER_EXECUTE_SCHEDULE_UNDEFINED                             :执行调度计划：{STRING}
-STR_ORDER_EXECUTE_SCHEDULE_TOOLTIP                              :{BLACK}到达该指令后要执行的调度计划。按住 Shift 键可同时显示其他公司公开的调度计划
+STR_ORDER_EXECUTE_SCHEDULE_TOOLTIP                              :{BLACK}点击选择本公司的调度计划。按住 Shift 点击只显示其他公司公开的调度计划。按住 Ctrl 点击显示本公司最近使用的 8 个调度计划。
 STR_ORDERS_END_OF_EXECUTE_SCHEDULE                              :- - {STRING} 执行结束 - -
 STR_ORDERS_EXIT_EXECUTE_BUTTON                                  :{BLACK}退出当前执行
 STR_ORDERS_EXIT_EXECUTE_TOOLTIP                                 :{BLACK}退出当前正在执行的调度计划，返回本载具自己的调度计划
@@ -2060,11 +2060,11 @@ STR_ORDER_COUPLE_SERVICE_NUMBER_SUFFIX                         :；车次 {STRIN
 STR_COUPLE_DIAGNOSTIC_SERVICE_NUMBER                           :车次不匹配
 STR_ORDER_LIST_EDIT                                             :{BLACK}编辑
 STR_ORDER_LIST_DELETE                                           :{BLACK}删除
-STR_ORDER_LIST_DELETE_TOOLTIP                                   :{BLACK}删除选中的调度表
+STR_ORDER_LIST_DELETE_TOOLTIP                                   :{BLACK}删除选中的调度表或分组
 STR_ORDER_LIST_PUBLIC                                           :{BLACK}公开
-STR_ORDER_LIST_PUBLIC_TOOLTIP                                   :{BLACK}切换调度表的可见性。公开的调度表会对其他公司显示。
-STR_ORDER_LIST_MAKE_PUBLIC                                      :{BLACK}设为公开
-STR_ORDER_LIST_MAKE_PRIVATE                                     :{BLACK}设为私有
+STR_ORDER_LIST_PUBLIC_TOOLTIP                                   :{BLACK}请选择一张调度表来切换公开或私有
+STR_ORDER_LIST_MAKE_PUBLIC                                      :{BLACK}当前为私有。点击设为公开，允许其他公司使用这张调度表。
+STR_ORDER_LIST_MAKE_PRIVATE                                     :{BLACK}当前为公开。点击设为私有，其他公司调度表中对此表的引用将被清除。
 STR_ORDER_LIST_LIST_TOOLTIP                                     :{BLACK}点击编辑按钮在订单窗口打开该调度表。把调度表或分组拖到分组上，可将其移入该分组。
 STR_ORDER_LIST_QUERY_RENAME                                     :{WHITE}重命名调度表
 STR_ORDER_LIST_DEFAULT_NAME                                     :调度表 {NUM}
@@ -3230,3 +3230,10 @@ STR_UNDERGROUND_ROUTE_INCOMPLETE :两个洞口之间需要连续、无分岔且�
 ##override on
 STR_CONFIG_SETTING_DISTRIBUTION_PAX_HELPTEXT                    :假设有交通路线连接甲、乙两站。“对称”指甲站往乙站的旅客数量与乙站往甲站的旅客数量大致相同。“不对称”指任何一站往另一站的旅客数量皆由系统随意决定。“手动”指系统不会自动分配旅客的目的地。选择“按最终目的站分配”后，每组旅客出发时确定最终目的站，分批上车或换乘后继续前往同一站。
 ##override off
+
+STR_ORDER_LIST_MANAGE                                           :管理调度表
+STR_ORDER_LIST_TRAIN_COUNT                                      :{WHITE}执行调度的列车（显示 {COMMA} / 共 {COMMA}）
+STR_ORDER_LIST_RENAME_TOOLTIP                                   :{BLACK}重命名选中的调度表或分组
+STR_ORDER_LIST_PUBLIC_IN_USE_TOOLTIP                            :{BLACK}当前为公开。其他公司的车辆正在使用这张调度表，暂时不能设为私有。
+
+STR_VEHICLE_STATUS_WAITING_TO_DEPART_FOR_COUPLING               :{LTBLUE}等待前往连接
