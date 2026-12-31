@@ -18,6 +18,7 @@
 #include "buried_rail_depot.h"
 #include "command_func.h"
 #include "company_func.h"
+#include "core/backup_type.hpp"
 #include "core/math_func.hpp"
 #include "direction_func.h"
 #include "landscape_cmd.h"
@@ -2425,6 +2426,9 @@ static bool BlueprintDoPart(BlueprintCommandState &state, DoCommandFlags flags, 
 {
 	if (state.out_of_money) return false;
 
+	/* Each part is an order of its own. An object that the test of another part has only pretended to clear is still there: a track would
+	 * be laid into it, and disappear uncounted when yet another part clears the object. */
+	if (flags.Test(DoCommandFlag::Execute)) _cleared_object_areas.clear();
 	auto test_result = build(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute));
 	const CommandCost &test_cost = BlueprintCmdCost(test_result);
 	if (test_cost.Failed()) return false;
@@ -2440,6 +2444,7 @@ static bool BlueprintDoPart(BlueprintCommandState &state, DoCommandFlags flags, 
 		return false;
 	}
 
+	_cleared_object_areas.clear();
 	auto result = build(flags);
 	const CommandCost &cost = BlueprintCmdCost(result);
 	if (cost.Failed()) return false;
@@ -2755,6 +2760,9 @@ std::optional<uint8_t> ResolveBlueprintSignalStyle(const BlueprintSpecRef &spec)
  */
 CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const BlueprintPasteData &data)
 {
+	extern bool _clearing_for_blueprint;
+	AutoRestoreBackup clearing(_clearing_for_blueprint, true);
+
 	const Blueprint &bp = data.blueprint;
 
 	if (origin >= Map::Size()) return CMD_ERROR;

@@ -132,13 +132,13 @@ void MoveBuoysToWaypoints()
 void AfterLoadStations()
 {
 	for (auto *st : BaseStation::Iterate()) st->buried_levels.clear();
-	std::set<uint16_t> rail_buried_stations;
+	std::map<uint16_t, int16_t> lowest_rail_levels; // The tracks are sorted by their level.
 	for (const auto &[key, rail] : _buried_tracks) {
 		if (rail.facility == UINT16_MAX) continue;
 		auto *st = BaseStation::GetIfValid(StationID{rail.facility});
 		if (st == nullptr || !st->train_station.Contains(rail.tile)) SlErrorCorrupt("invalid underground platform owner");
 		st->buried_levels.insert(rail.level);
-		rail_buried_stations.insert(st->index.base());
+		lowest_rail_levels.try_emplace(st->index.base(), rail.level);
 	}
 	/* Buried road stops also live in buried_levels and determine whether the
 	 * station enters the layered catchment, so rebuild their levels here before
@@ -219,6 +219,13 @@ void AfterLoadStations()
 			}
 			for (const RoadStop *rs = sta->bus_stops; rs != nullptr; rs = rs->next) sta->bus_station.Add(rs->xy);
 			for (const RoadStop *rs = sta->truck_stops; rs != nullptr; rs = rs->next) sta->truck_station.Add(rs->xy);
+			/* Stops below the ground and on bridges have no station tile on the map that would bring them into the bounds. */
+			for (const RoadStop *first : {sta->bus_stops, sta->truck_stops}) {
+				for (const RoadStop *rs = first; rs != nullptr; rs = rs->next) {
+					if (rs->IsBuried()) sta->rect.BeforeAddTile(rs->xy, StationRect::ADD_FORCE);
+				}
+			}
+			for (TileIndex tile : sta->bridge_road_stop_tiles) sta->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
 		}
 
 		/* buried_level is the legacy field for underground railway facilities.
@@ -226,8 +233,8 @@ void AfterLoadStations()
 		 * platform and must not enter the railway validation below. Recover the
 		 * rail level from _buried_tracks, and clear the field when the station
 		 * only owns buried road stops. */
-		if (rail_buried_stations.contains(st->index.base())) {
-			st->buried_level = *st->buried_levels.begin();
+		if (const auto lowest = lowest_rail_levels.find(st->index.base()); lowest != lowest_rail_levels.end()) {
+			st->buried_level = lowest->second;
 		} else if (st->buried_level != INT16_MIN) {
 			bool has_buried_road = false;
 			for (const auto &[key, road] : _buried_roads) {

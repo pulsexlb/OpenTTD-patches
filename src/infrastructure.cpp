@@ -231,7 +231,11 @@ static void RemoveAndSellVehicle(Vehicle *v, bool give_money)
 void ConsoleRemoveVehicle(VehicleID id)
 {
 	Vehicle *v = Vehicle::GetIfValid(id);
-	if (v->Previous() == nullptr) RemoveAndSellVehicle(v, false);
+	if (v->Previous() != nullptr) return;
+	/* It is no command, but it changes the world as one does. */
+	BasePersistentStorageArray::SwitchMode(PSM_ENTER_COMMAND);
+	RemoveAndSellVehicle(v, false);
+	BasePersistentStorageArray::SwitchMode(PSM_LEAVE_COMMAND);
 }
 
 /**

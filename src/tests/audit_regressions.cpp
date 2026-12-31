@@ -55,6 +55,8 @@
 #include "../underground_road_cmd.h"
 #include "../viewport_kdtree.h"
 #include "../water_map.h"
+#include "../pbs.h"
+#include "../rail_platform_geometry.h"
 
 #include "../safeguards.h"
 
@@ -629,4 +631,28 @@ TEST_CASE("Sync history selection keeps newest frames within packet budget")
 	CHECK(SyncHistoryFramesThatFit(counts, frame_3 + frame_5) == 2);
 	CHECK(SyncHistoryFramesThatFit(counts, frame_3) == 1);
 	CHECK(SyncHistoryFramesThatFit(counts, frame_3 - 1) == 0);
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "A station that loses a stop on a bridge is the same as after loading", "[audit][station]")
+{
+	BuildFlatRoadBridge(TileXY(20, 20), TileXY(26, 20));
+	const TileIndex first = TileXY(22, 20);
+	REQUIRE(CmdBridgeRoadStop(DoCommandFlag::Execute, first, 3, false, RoadStopType::Bus,
+			NEW_STATION, false, ROADSTOP_CLASS_DFLT, 0).Succeeded());
+	Station *st = Station::Get(GetBridgeRoadStop(first).st->index);
+	REQUIRE(CmdBridgeRoadStop(DoCommandFlag::Execute, first, 1, true, RoadStopType::Bus,
+			StationID::Invalid(), false, ROADSTOP_CLASS_DFLT, 0).Succeeded());
+
+	/* Without bounds the stops that are left would have no catchment. */
+	CHECK(st->rect.left == 23);
+	CHECK(st->rect.right == 24);
+	CHECK(st->rect.top == 20);
+	CHECK(st->rect.bottom == 20);
+
+	/* A player who joins a network game loads it, and is refused when anything here differs. */
+	const DerivedStateDigest running = ComputeDerivedStateDigest();
+	st->rect.MakeEmpty();
+	AfterLoadStations();
+	Station::RecomputeCatchmentForAll();
+	CHECK(running.DifferenceSummary(ComputeDerivedStateDigest()) == "none");
 }

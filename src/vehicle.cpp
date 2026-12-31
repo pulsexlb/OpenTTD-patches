@@ -1296,14 +1296,17 @@ void Vehicle::PreDestructor()
 		}
 	}
 
-	if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) && this->IsPrimaryVehicle()) {
+	/* A trial builds a vehicle and sells it again on this computer alone, as the window for buying does to learn what a refitted one costs.
+	 * Tickets and forecasts belong to the world that all computers share: they never knew of such a vehicle, and nothing of theirs may go with it. */
+	const bool in_service = this->IsPrimaryVehicle() && BasePersistentStorageArray::AreChangesPersistent();
+	if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) && in_service) {
 		for (CargoPacket *packet : CargoPacket::Iterate()) {
 			if (packet->ticket.train == this->index) packet->SetPassengerTicket({});
 		}
 	}
 	/* The tick's forecast snapshot names vehicles by pool id. Drop it so a later
 	 * sale cannot reuse a schedule built around a departure that no longer exists. */
-	if (this->IsPrimaryVehicle()) PassengerServices::ClearTickTimetable();
+	if (in_service) PassengerServices::ClearTickTimetable();
 
 	SCOPE_INFO_FMT([this], "Vehicle::PreDestructor: {}", VehicleInfoDumper(this));
 

@@ -301,6 +301,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 	{ XSLFI_UNDERGROUND_ROAD, XSCF_NULL, 2, 4, "underground_road", nullptr, nullptr, "BRSR,BRPT" },
 	{ XSLFI_BRIDGE_ROAD_STOP, XSCF_NULL, 2, 2, "bridge_road_stop", nullptr, nullptr, nullptr },
 	{ XSLFI_BURIED_DEPOT_SHELTER, XSCF_NULL, 1, 1, "pxp_buried_depot_shelter", nullptr, nullptr, nullptr },
+	{ XSLFI_ROAD_VEH_PATH_LEVELS, XSCF_IGNORABLE_ALL, 1, 1, "pxp_road_veh_path_levels", nullptr, nullptr, nullptr },
 };
 
 /**
@@ -429,13 +430,12 @@ void SlXvSetCurrentState()
 	if (std::ranges::any_of(_buried_tracks, [](const auto &item) { return item.second.depot != UINT16_MAX; })) {
 		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 23;
 	}
-	/* Older readers drop the pending replan of a discarded suffix. */
-	if (_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] == 24 &&
-			std::ranges::none_of(_underground_reservations.Claims(), [](const auto &item) { return item.second.suffix_discarded; })) {
-		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 23;
+	/* Older readers drop the pending replan of a discarded suffix. A player who joins must know of it, too, or the train goes another way there. */
+	if (std::ranges::any_of(_underground_reservations.Claims(), [](const auto &item) { return item.second.suffix_discarded; })) {
+		_sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 24;
 	}
 	/* Pending coupling contacts are in-flight authorisations that older
-	 * readers would silently drop. Keep this after the v24 downgrade above. */
+	 * readers would silently drop. Keep this after v24 above. */
 	if (_underground_reservations.HasPendingCoupleContacts()) _sl_xv_feature_versions[XSLFI_UNDERGROUND_RAIL] = 25;
 	if (std::ranges::any_of(_buried_roads, [](const auto &item) { return item.second.one_way.Any(); })) {
 		_sl_xv_feature_versions[XSLFI_UNDERGROUND_ROAD] = 3;

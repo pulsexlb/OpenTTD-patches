@@ -46,6 +46,7 @@ protected:
 	 */
 	virtual void ClearChanges() = 0;
 
+public:
 	/**
 	 * Check whether currently changes to the storage shall be persistent or
 	 * temporary till the next call to ClearChanges().

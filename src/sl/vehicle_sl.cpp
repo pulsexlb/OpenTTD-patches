@@ -1241,6 +1241,7 @@ CargoPacketList _cpp_packets;
 std::map<VehicleID, CargoPacketList> _veh_cpp_packets;
 static std::vector<Trackdir> _path_td;
 static std::vector<TileIndex> _path_tile;
+static std::vector<int16_t> _path_level;
 static uint32_t _path_layout_ctr;
 
 static uint32_t _old_ahead_separation;
@@ -1998,6 +1999,7 @@ NamedSaveLoadTable GetVehicleDescription(VehicleType vt)
 		NSL("reverse_ctr",                    SLE_VAR(RoadVehicle, reverse_ctr,              SLE_UINT8)),
 		NSL("path.td",                SLEG_CONDVARVEC(_path_td,                              SLE_UINT8,              SLV_ROADVEH_PATH_CACHE, SL_MAX_VERSION)),
 		NSL("path.tile",              SLEG_CONDVARVEC(_path_tile,                            SLE_UINT32,             SLV_ROADVEH_PATH_CACHE, SL_MAX_VERSION)),
+		NSL("path.level",             SLEG_CONDVARVEC_X(_path_level,                         SLE_INT16,              SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_ROAD_VEH_PATH_LEVELS))),
 		NSL("path.layout_ctr",         SLEG_CONDVAR_X(_path_layout_ctr,                      SLE_UINT32,             SL_MIN_VERSION, SL_MAX_VERSION, SlXvFeatureTest(XSLFTO_AND, XSLFI_ROAD_LAYOUT_CHANGE_CTR))),
 
 		NSL("",                          SLE_CONDNULL(2,                                                             SLV_6,  SLV_69)),
@@ -2204,6 +2206,7 @@ static void Save_VEHS()
 		if (v->type == VehicleType::Road) {
 			_path_td.clear();
 			_path_tile.clear();
+			_path_level.clear();
 			_path_layout_ctr = 0;
 
 			RoadVehicle *rv = RoadVehicle::From(v);
@@ -2212,6 +2215,7 @@ static void Save_VEHS()
 				for (uint i = 0; i < rv->cached_path->size(); i++) {
 					_path_td.push_back(rv->cached_path->td[idx]);
 					_path_tile.push_back(rv->cached_path->tile[idx]);
+					_path_level.push_back(rv->cached_path->level[idx]);
 					idx = (idx + 1) & RV_PATH_CACHE_SEGMENT_MASK;
 				}
 				_path_layout_ctr = rv->cached_path->layout_ctr;
@@ -2235,6 +2239,7 @@ void Load_VEHS()
 
 	_path_td.clear();
 	_path_tile.clear();
+	_path_level.clear();
 	_path_layout_ctr = 0;
 
 	_old_timetable_start_subticks = 0;
@@ -2324,6 +2329,8 @@ void Load_VEHS()
 			for (size_t i = 0; i < _path_td.size(); i++) {
 				rv->cached_path->td[i] = _path_td[i];
 				rv->cached_path->tile[i] = _path_tile[i];
+				/* Without its levels a way through a tunnel is another one for a player who joins than for the others. Older games do not tell them. */
+				rv->cached_path->level[i] = i < _path_level.size() ? _path_level[i] : INT16_MIN;
 			}
 			rv->cached_path->layout_ctr = _path_layout_ctr;
 		}

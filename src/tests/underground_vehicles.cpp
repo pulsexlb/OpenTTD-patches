@@ -229,3 +229,51 @@ TEST_CASE_METHOD(VehiclesBelowFixture, "A train that is put together in the wind
 	for (const Train *u : v) CHECK(u->tile == TileIndex{});
 }
 
+TEST_CASE_METHOD(VehiclesBelowFixture, "A vehicle that is bought only to learn its price leaves the tickets of everybody alone", "[vehicles-below]")
+{
+	const bool below = GENERATE(true, false);
+	CAPTURE(below);
+	const TileIndex tile = TileXY(20, 20);
+	const Depot *depot;
+	if (below) {
+		depot = RoadDepotBelow(tile);
+	} else {
+		depot = Depot::Create(tile);
+		MakeRoadDepot(tile, company->index, depot->index, DiagDirection::SW, ROADTYPE_ROAD);
+	}
+	/* It carries passengers and can be made to carry mail. */
+	const CargoType passengers = GetCargoTypeByLabel(CT_PASSENGERS), mail = GetCargoTypeByLabel(CT_MAIL);
+	REQUIRE(IsValidCargoType(passengers));
+	REQUIRE(IsValidCargoType(mail));
+	bus->info.cargo_type = passengers;
+	bus->info.refit_mask.Set(passengers);
+	bus->info.refit_mask.Set(mail);
+	bus->VehInfo<RoadVehicleInfo>().capacity = 30;
+
+	Station *from = Station::Create(TileXY(30, 30)), *to = Station::Create(TileXY(40, 40));
+	const auto note = [&]() { from->passenger_misses[{to->index, 0}] = PassengerSaleMiss{}; };
+	const auto build = [&](DoCommandFlags flags) {
+		return below ? Command<Commands::BuildBuriedRoadVehicle>::Do(flags, tile, LEVEL, depot->index, bus->index, true, mail, ClientID::Invalid) :
+				Command<Commands::BuildVehicle>::Do(flags, tile, bus->index, true, mail, ClientID::Invalid);
+	};
+	note();
+	const uint vehicles = Vehicle::GetNumItems();
+	const CommandCost price = build(DoCommandFlag::QueryCost);
+	REQUIRE(price.Succeeded());
+	CHECK(Vehicle::GetNumItems() == vehicles);
+	CHECK(from->passenger_misses.size() == 1);
+
+	/* The trial that every order begins with. */
+	BasePersistentStorageArray::SwitchMode(PSM_ENTER_TESTMODE);
+	REQUIRE(build({}).Succeeded());
+	BasePersistentStorageArray::SwitchMode(PSM_LEAVE_TESTMODE);
+	CHECK(from->passenger_misses.size() == 1);
+
+	/* A vehicle that is sold in earnest may have been meant by one of them. */
+	RoadVehicle *v = MakeBus(tile, below ? LEVEL : INT16_MIN, true);
+	BasePersistentStorageArray::SwitchMode(PSM_ENTER_COMMAND);
+	delete v;
+	BasePersistentStorageArray::SwitchMode(PSM_LEAVE_COMMAND);
+	CHECK(from->passenger_misses.empty());
+}
+

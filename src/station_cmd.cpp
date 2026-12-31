@@ -1791,9 +1791,9 @@ void RemoveBridgeRoadStop(Station *st, TileIndex tile)
 	for (const RoadStop *left = *primary; left != nullptr; left = left->next) area->Add(left->xy);
 	st->facilities.Reset(truck ? StationFacility::TruckStop : StationFacility::BusStop);
 	if (*primary != nullptr) st->facilities.Set(truck ? StationFacility::TruckStop : StationFacility::BusStop);
-	st->rect.AfterRemoveTile(st, tile);
 	if (Company *owner = Company::GetIfValid(st->owner)) owner->infrastructure.station--;
 	st->IndexBridgeRoadStop(true);
+	st->rect.AfterRemoveTile(st, tile); // It looks for the stops that are left, and finds them only now.
 	MarkTileDirtyByTile(tile, {}, height);
 	st->AfterStationTileSetChange(false, truck ? StationType::Truck : StationType::Bus);
 }
@@ -1955,6 +1955,13 @@ static bool HasBuriedRailPlatformOnLevel(const BaseStation *st, int16_t level)
 		if (it != _buried_tracks.end() && it->second.facility == st->index.base()) return true;
 	}
 	return false;
+}
+
+/** Remember that a platform of this station lies on this level below the ground. Stops for road vehicles do not count, also after loading. */
+static void AddBuriedRailLevel(BaseStation *st, int16_t level)
+{
+	st->buried_levels.insert(level);
+	if (st->buried_level == INT16_MIN || level < st->buried_level) st->buried_level = level;
 }
 
 static bool HasBuriedRoadStopOnLevel(const Station *st, int16_t level)
@@ -2656,8 +2663,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 			wp->delete_ctr = 0;
 			facility = wp;
 		}
-		facility->buried_levels.insert(level);
-		facility->buried_level = *facility->buried_levels.begin();
+		AddBuriedRailLevel(facility, level);
 		if (waypoint) facility->facilities.Set(StationFacility::Train);
 		facility->train_station.Add(area.tile);
 		facility->train_station.Add(TileAddXY(area.tile, area.w - 1, area.h - 1));
@@ -2844,8 +2850,7 @@ static CommandCost BuildBuriedDiagonalFacility(DoCommandFlags flags, TileIndex s
 		st->AddFacility(StationFacility::Train, start);
 		Company::Get(st->owner)->infrastructure.station += added_tiles;
 		st->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_TRY);
-		st->buried_levels.insert(level);
-		st->buried_level = *st->buried_levels.begin();
+		AddBuriedRailLevel(st, level);
 		st->MarkTilesDirty(false);
 		st->AfterStationTileSetChange(true, StationType::Rail);
 		ZoningMarkDirtyStationCoverageArea(st);

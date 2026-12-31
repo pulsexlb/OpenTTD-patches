@@ -1851,6 +1851,11 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 			}
 		}
 
+		/* The road here can be of another kind than where it was taken on board. Somebody who joins the game works this out anew. */
+		RoadVehicle *front = RoadVehicle::From(v->First());
+		RoadVehUpdateCache(front);
+		front->CargoChanged();
+
 		RVTransportPayTransportFee(carrier, v, transported_from, st);
 
 		carrier->MarkDirty();

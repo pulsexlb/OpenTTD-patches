@@ -627,6 +627,34 @@ int RoadVehicle::GetEffectiveMaxSpeed() const
 }
 
 /**
+ * Get the kind of road that a vehicle drives on. Below the ground it is the road there, and what lies on the surface has nothing to do with it.
+ * @param tile The tile.
+ * @param level The level below the ground, or INT16_MIN on the surface.
+ * @param rtt Road or tram.
+ * @return The kind of road, or \c INVALID_ROADTYPE.
+ */
+static RoadType GetRoadTypeAtLevel(TileIndex tile, int16_t level, RoadTramType rtt)
+{
+	if (level == INT16_MIN) {
+		/* The mouth of a tunnel is no tile of road. */
+		if (const auto mouth = _unfinished_road_portals.find(tile); mouth != _unfinished_road_portals.end()) return static_cast<RoadType>(mouth->second);
+		return MayHaveRoad(tile) ? GetRoadType(tile, rtt) : INVALID_ROADTYPE;
+	}
+	const auto road = FindBuriedRoadTile(level, tile);
+	return road != _buried_roads.end() ? static_cast<RoadType>(road->second.roadtype) : INVALID_ROADTYPE;
+}
+
+/**
+ * Get the kind of road that this vehicle drives on, below the ground too.
+ * @return The kind of road.
+ */
+RoadType RoadVehicle::GetRunningRoadType() const
+{
+	const RoadType rt = GetRoadTypeAtLevel(this->tile, this->buried_level, GetRoadTramType(this->roadtype));
+	return rt < ROADTYPE_END ? rt : this->roadtype;
+}
+
+/**
  * Calculates the maximum speed of the vehicle under its current conditions.
  * @return Maximum speed of the vehicle.
  */
@@ -2251,7 +2279,8 @@ again:
 
 		if (!vets.Test(VehicleEnterTileState::EnteredWormhole)) {
 			v->InvalidateImageCache();
-			TileIndex old_tile = v->tile;
+			RoadTramType rtt = GetRoadTramType(v->roadtype);
+			const RoadType old_type = GetRoadTypeAtLevel(v->tile, v->buried_level, rtt);
 
 			v->tile = tile;
 			v->state = (uint8_t)dir;
@@ -2259,8 +2288,7 @@ again:
 			if (entered_buried_stop) v->state = state_after_enter;
 			v->frame = start_frame;
 			v->buried_level = tile_level;
-			RoadTramType rtt = GetRoadTramType(v->roadtype);
-			if (tile_level == INT16_MIN && GetRoadType(old_tile, rtt) != GetRoadType(tile, rtt)) {
+			if (old_type != GetRoadTypeAtLevel(tile, tile_level, rtt)) {
 				if (v->IsFrontEngine()) {
 					RoadVehUpdateCache(v);
 				}

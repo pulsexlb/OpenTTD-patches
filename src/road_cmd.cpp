@@ -1890,6 +1890,12 @@ static CommandCost RemoveRoadDepot(TileIndex tile, DoCommandFlags flags)
 }
 
 /** @copydoc ClearTileProc */
+/**
+ * Set while a blueprint is pasted. Its parts are built without DoCommandFlag::Auto, so they clear what is in their way
+ * and then build on the tile without looking at it again.
+ */
+bool _clearing_for_blueprint = false;
+
 static CommandCost ClearTile_Road(TileIndex tile, DoCommandFlags flags)
 {
 	switch (GetRoadTileType(tile)) {
@@ -1915,6 +1921,13 @@ static CommandCost ClearTile_Road(TileIndex tile, DoCommandFlags flags)
 			CommandCost ret(ExpensesType::Construction);
 
 			if (flags.Test(DoCommandFlag::Auto)) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_FIRST);
+
+			if (_clearing_for_blueprint) {
+				/* The rail is cleared after the road, and stays when it belongs to another company or a train has reserved it.
+				 * It would then be built over: the rail would be gone, but still be counted as infrastructure of its owner. */
+				CommandCost rail = Command<Commands::RemoveRail>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), tile, GetCrossingRailTrack(tile));
+				if (rail.Failed()) return rail;
+			}
 
 			/* Must iterate over the roadtypes in a reverse manner because
 			 * tram tracks must be removed before the road bits. */

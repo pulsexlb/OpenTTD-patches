@@ -320,3 +320,92 @@ TEST_CASE_METHOD(BuriedStopFixture, "No stop is built below the ground under a r
 	CHECK(GetBuriedRoadStop(tile, LEVEL) != nullptr);
 }
 
+TEST_CASE_METHOD(RoadTunnelFixture, "Half a road at a mouth is completed when a saved game is opened, but not for a player who joins", "[underground][road-tunnel]")
+{
+	const TileIndex mouth = TileXY(10, 10);
+	BuildTunnel(mouth, Axis::X);
+	const RoadBits half = DiagDirToRoadBits(GetRoadPortalDirection(mouth));
+	_buried_roads.at({0, mouth}).bits = half.base();
+	/* Far below the mouth another road ends. The slope of the land above has nothing to do with it. */
+	_buried_roads.emplace(std::pair<int, TileIndex>{-3, mouth}, BuriedRoad{mouth, -3, half.base(), static_cast<uint8_t>(ours.base()), to_underlying(ROADTYPE_ROAD), DiagDirection::Invalid});
+
+	/* On a ramp half a road is completed too, but a slope that has no road at all gets none. */
+	const TileIndex ramp = TileXY(20, 20), slope = TileXY(22, 20);
+	for (const auto &[tile, bits] : {std::pair{ramp, DiagDirToRoadBits(DiagDirection::NE)}, std::pair{slope, RoadBits{}}}) {
+		_buried_roads.emplace(std::pair<int, TileIndex>{-3, tile}, BuriedRoad{tile, -3, bits.base(), static_cast<uint8_t>(ours.base()), to_underlying(ROADTYPE_ROAD), DiagDirection::NE});
+	}
+
+	const bool joins = GENERATE(true, false);
+	AutoRestoreBackup networking{_networking, joins};
+	AutoRestoreBackup server{_network_server, false};
+	RebuildBuriedRoadFacilities();
+	CHECK(_buried_roads.at({0, mouth}).bits == (joins ? half : ROAD_X).base());
+	CHECK(_buried_roads.at({-3, mouth}).bits == half.base());
+	CHECK(_buried_roads.at({-3, ramp}).bits == (joins ? DiagDirToRoadBits(DiagDirection::NE) : ROAD_X).base());
+	CHECK(_buried_roads.at({-3, slope}).bits == 0);
+}
+
+TEST_CASE_METHOD(RoadTunnelFixture, "A vehicle below the ground drives on the road there, not on what lies above", "[underground][road-tunnel]")
+{
+	const TileIndex first = TileXY(10, 10);
+	BuildTunnel(first, Axis::X);
+	const TileIndex inside = At(first, Axis::X, 2);
+	/* A road of another kind on the surface. */
+	MakeRoadNormal(inside, ROAD_X, ROADTYPE_TRAM, INVALID_ROADTYPE, TownID::Invalid(), ours, ours);
+	RoadVehicle *v = RoadVehicle::Create();
+	auto cleanup = scope_guard([] { _vehicle_pool.CleanPool(); });
+	v->roadtype = ROADTYPE_ROAD;
+	v->tile = inside;
+	v->buried_level = 0;
+	CHECK(v->GetRunningRoadType() == ROADTYPE_ROAD);
+	v->buried_level = INT16_MIN;
+	CHECK(v->GetRunningRoadType() == ROADTYPE_TRAM);
+
+	/* The mouth has a kind of road of its own, though its tile is none of road. */
+	REQUIRE(_unfinished_road_portals.at(first) == to_underlying(ROADTYPE_ROAD));
+	_unfinished_road_portals.at(first) = to_underlying(ROADTYPE_TRAM);
+	v->tile = first;
+	CHECK(v->GetRunningRoadType() == ROADTYPE_TRAM);
+	_unfinished_road_portals.at(first) = to_underlying(ROADTYPE_ROAD);
+}
+
+TEST_CASE_METHOD(RoadTunnelFixture, "A station that loses a stop below the ground is the same as after loading", "[underground][road-tunnel]")
+{
+	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, true);
+	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{12});
+	const TileIndex first = TileXY(10, 10);
+	BuildTunnel(first, Axis::X);
+	const auto Along = [first](int n) { return At(first, Axis::X, n); };
+	const auto stop = [](TileIndex tile, StationID station, bool remove) {
+		return Command<Commands::BuriedRoadStation>::Do(DoCommandFlag::Execute, tile, tile, 0, 1, to_underlying(ROADTYPE_ROAD), to_underlying(RoadStopType::Bus),
+				to_underlying(DiagDirection::SW), remove, ROADSTOP_CLASS_DFLT, 0, station).Succeeded();
+	};
+	REQUIRE(stop(Along(2), NEW_STATION, false));
+	Station *st = Station::Get(StationID{_buried_roads.at({0, Along(2)}).facility});
+	SECTION("Another stop is left") {
+		REQUIRE(stop(Along(3), st->index, false));
+		REQUIRE(stop(Along(2), StationID::Invalid(), true));
+		CHECK(st->buried_level == INT16_MIN); // Only a platform sets it.
+		CHECK(st->buried_road_levels.size() == 1);
+	}
+	SECTION("A platform on the same level is left") {
+		const TileIndex platform = TileAddXY(Along(2), 0, 1);
+		REQUIRE(Command<Commands::BuriedFacility>::Do(DoCommandFlag::Execute, platform, platform, 0, Axis::X, STAT_CLASS_DFLT, 0, RAILTYPE_RAIL,
+				st->index, false, INVALID_TRACK).Succeeded());
+		REQUIRE(stop(Along(2), StationID::Invalid(), true));
+		CHECK(st->buried_level == 0);
+		CHECK(st->buried_road_levels.empty());
+	}
+	CHECK(st->buried_levels.size() == 1);
+
+	/* A player who joins a network game loads it, and is refused when anything here differs. */
+	const DerivedStateDigest running = ComputeDerivedStateDigest();
+	st->rect.MakeEmpty();
+	st->bus_station.Clear();
+	st->buried_road_levels.clear();
+	AfterLoadStations();
+	RebuildBuriedRoadFacilities();
+	Station::RecomputeCatchmentForAll();
+	CHECK(running.DifferenceSummary(ComputeDerivedStateDigest()) == "none");
+}
+
