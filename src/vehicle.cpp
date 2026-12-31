@@ -1940,11 +1940,12 @@ void CallVehicleTicks()
 			}
 
 			if (front->Train::Tick()) {
+				Train *leader = front->Primary(); // It has the speed of the train, and need not stand at the head.
 				for (Train *u = front; u != nullptr; u = u->Next()) {
 					if (record_parts) _tick_train_prefetch.push_back(u);
 					u->tick_counter++;
 					VehicleTickCargoAging(u);
-					if (u->IsEngine() && !(front->vehstatus.Test(VehState::Stopped) && front->cur_speed == 0)) VehicleTickMotion(u, front);
+					if (u->IsEngine() && !(leader->vehstatus.Test(VehState::Stopped) && leader->cur_speed == 0)) VehicleTickMotion(u, leader);
 				}
 			}
 			if (record_parts) _tick_train_prefetch.push_back(nullptr);

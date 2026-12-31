@@ -3142,7 +3142,7 @@ STR_FARE_PLAN_CAPTION                                            :{STRING} · �
 STR_FARE_OWN_PLAN                                                :本计划定价
 STR_FARE_FROM_PLAN                                               :采用计划设置
 STR_FARE_RESET_PLAN                                              :跟随计划票价
-STR_FARE_RATE_PRECISION                                          :每格票价最多保留一位小数
+STR_FARE_RATE_PRECISION                                          :每格票价最多保留两位小数
 STR_FARE_ERROR                                                   :无法修改旅客票价
 STR_PASSENGER_LOCKED_FARE                                        : · 已锁定全程票价：每人 {CURRENCY_LONG}
 STR_PASSENGER_PENDING_FARE                                       : · 待定票价（预估）：每人 {CURRENCY_LONG}

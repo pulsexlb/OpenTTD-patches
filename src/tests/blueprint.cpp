@@ -2306,3 +2306,23 @@ TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - a track is not pasted into
 	CHECK(own == company->infrastructure);
 	for (TileIndex t : {tile, next}) DoClearSquare(t);
 }
+
+TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - what does not belong on water is not pasted into the sea")
+{
+	AutoRestoreBackup water(_settings_game.construction.enable_remove_water, true);
+	const TileIndex tile = TileXY(20, 20);
+	for (TileIndex t : TileArea(TileXY(18, 18), 6, 6)) MakeSea(t);
+
+	/* By hand the game refuses all of them there. The water would take them away within seconds, and they are paid for. */
+	BlueprintPasteData paste;
+	paste.blueprint.width = paste.blueprint.height = 1;
+	paste.blueprint.corner_heights.assign(4, 0);
+	SECTION("a road") { paste.blueprint.roads.push_back({{0, 0}, ROAD_X, ROADTYPE_ROAD}); }
+	SECTION("a depot for road vehicles") { paste.blueprint.road_depots.push_back({{0, 0}, DiagDirection::SW, ROADTYPE_ROAD}); }
+	SECTION("a depot for trains") { paste.blueprint.rail_depots.push_back({{0, 0}, DiagDirection::SW, RAILTYPE_RAIL}); }
+	const Money before = company->money;
+	Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, tile, paste);
+	CHECK(IsTileType(tile, TileType::Water));
+	CHECK(company->money == before);
+	_depot_pool.CleanPool();
+}

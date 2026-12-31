@@ -30,9 +30,47 @@
  */
 
 /**
+ * Make room for the tiles a NewGRF airport has around the original airport it substitutes.
+ * The original layout keeps its place in the northern corner and remains the working part of
+ * the airport, the tiles around it are infrastructure without catchment.
+ * @param layout Layout of the substituted airport, extended when the NewGRF describes a larger one.
+ * @param num_layouts Number of rotations the NewGRF describes.
+ * @param buf Reader at the first rotation; a copy, so that the caller still reads the tiles itself.
+ */
+static void ExtendAirportLayout(AirportTileLayout &layout, uint8_t num_layouts, ByteReader buf)
+{
+	uint size_x = layout.size_x;
+	uint size_y = layout.size_y;
+	for (uint8_t j = 0; j != num_layouts; ++j) {
+		const bool swapped = (buf.ReadByte() / 2) % 2 != 0;
+		for (;;) {
+			uint x = buf.ReadByte();
+			uint y = buf.ReadByte();
+			if (x == 0 && y == 0x80) break;
+			const uint8_t gfx = buf.ReadByte();
+			if (gfx == 0xFE) buf.ReadWord();
+			if (gfx == 0xFF) continue; // Only a check for a clear tile, not a tile of the airport.
+			if (swapped) std::swap(x, y);
+			size_x = std::max(size_x, x + 1);
+			size_y = std::max(size_y, y + 1);
+		}
+	}
+	if (size_x == layout.size_x && size_y == layout.size_y) return;
+	if (size_x > 64 || size_y > 64) return; // Larger than any station can be.
+
+	std::vector<AirportTileTable> tiles(size_x * size_y, AirportTileTable(ATT_INFRASTRUCTURE_NO_CATCH, ATTG_NO_CATCH_EMPTY, DiagDirection::NE));
+	for (uint y = 0; y < layout.size_y; y++) {
+		for (uint x = 0; x < layout.size_x; x++) tiles[y * size_x + x] = layout.tiles[y * layout.size_x + x];
+	}
+	layout.tiles = std::move(tiles);
+	layout.size_x = size_x;
+	layout.size_y = size_y;
+}
+
+/**
  * Get the airtype a NewGRF airport belongs to.
  * @param airport Local airport id.
- * @return the airtype.
+ * @return the airtype, or INVALID_AIRTYPE when the NewGRF is not one of the known ones.
  */
 static AirType GetConversionAirtype(uint airport)
 {
@@ -72,8 +110,8 @@ static AirType GetConversionAirtype(uint airport)
 			return opengfx_plus_airports[airport].air_type;
 	}
 
-	Debug(misc, 0, "Trying to load airports of unknown airtype from grffile with id {}", grfid);
-	return AIRTYPE_GRAVEL;
+	Debug(misc, 1, "Airports of unknown airtype from grffile with id {}: using the airtypes of the airports they substitute", grfid);
+	return INVALID_AIRTYPE;
 }
 
 /**
@@ -132,7 +170,8 @@ static ChangeInfoResult AirportChangeInfo(uint first, uint last, int prop, const
 					as->grf_prop.local_id = id;
 					as->grf_prop.subst_id = subs_id;
 					as->grf_prop.SetGRFFile(_cur_gps.grffile);
-					as->airtype = conversion_airtype;
+					/* An airport of an unknown NewGRF keeps the surface of the original airport it is a copy of. */
+					if (conversion_airtype != INVALID_AIRTYPE) as->airtype = conversion_airtype;
 					/* override the default airport */
 					_airport_mngr.Add(id, _cur_gps.grffile->grfid, subs_id);
 				}
@@ -143,14 +182,15 @@ static ChangeInfoResult AirportChangeInfo(uint first, uint last, int prop, const
 				if (_cur_gps.grffile->grf_version <= 8) {
 					/* Deal with the only NewGRF that modified airport layouts. */
 					const uint max_airport_tiles = 4096; // 64 * 64, max station spread.
-					[[maybe_unused]] uint num_tiles = as->layouts[0].size_x * as->layouts[0].size_y;
-					assert(num_tiles <= max_airport_tiles);
 					uint8_t num_layouts = buf.ReadByte();
 					std::bitset<max_airport_tiles> defined_tiles;
 					buf.ReadDWord();  // Total size of the definition, unneeded.
 
 					as->layouts.resize(1);
 					auto &layout = as->layouts[0];
+					ExtendAirportLayout(layout, num_layouts, buf);
+					[[maybe_unused]] uint num_tiles = layout.size_x * layout.size_y;
+					assert(num_tiles <= max_airport_tiles);
 					assert(layout.tiles.size() == num_tiles);
 
 					for (uint8_t j = 0; j != num_layouts; ++j) {
