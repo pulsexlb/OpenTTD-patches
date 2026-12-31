@@ -1496,6 +1496,7 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Train - speed inspection preserves claim
 	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, TBM_ORIGINAL);
 	Train *moving = MakeTrain();
 	Train *waiting = MakeTrain();
+	moving->direction = Direction::SW;
 	moving->current_order.MakeGoToCouple();
 	moving->couple_target = waiting->index;
 	waiting->couple_claimant = moving->index;

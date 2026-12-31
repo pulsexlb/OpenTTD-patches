@@ -791,10 +791,12 @@ TEST_CASE("External aircraft resumes its schedule after return hangar service")
 	REQUIRE(Engine::GetNumItems() == 0);
 	AutoRestoreBackup headless(_network_dedicated, true);
 	AllocateMap(64, 64);
+	ResetVehicleHash();
 	ClearAircraftReservationIndexes();
 	auto cleanup = scope_guard([] {
 		ClearAircraftReservationIndexes();
 		_vehicle_pool.CleanPool();
+		ResetVehicleHash();
 		_orderlist_pool.CleanPool();
 		_engine_pool.CleanPool();
 		_station_pool.CleanPool();
