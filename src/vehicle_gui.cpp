@@ -4809,6 +4809,8 @@ public:
 			}
 		} else if (v->IsInDepot() && v->IsWaitingForUnbunching()) {
 			append(STR_VEHICLE_STATUS_WAITING_UNBUNCHING);
+		} else if (v->type == VehicleType::Train && IsWaitingAtCoupleCheckpoint(Train::From(v))) {
+			append(STR_VEHICLE_STATUS_WAITING_TO_DEPART_FOR_COUPLING);
 		} else if (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::Stuck) && !v->current_order.IsType(OT_LOADING) && !mouse_over_start_stop) {
 			append(Train::From(v)->flags.Test(VehicleRailFlag::WaitingRestriction) ? STR_VEHICLE_STATUS_TRAIN_STUCK_WAIT_RESTRICTION : STR_VEHICLE_STATUS_TRAIN_STUCK);
 		} else if (v->type == VehicleType::Train && Train::From(v)->reverse_distance >= 1) {
@@ -4896,17 +4898,9 @@ public:
 					append(STR_VEHICLE_STATUS_DECOUPLING);
 					break;
 
-				case OT_WAITING: {
-					/* A reversing checkpoint keeps the waypoint wait order while looking for a partner. */
-					if (v->type == VehicleType::Train && v->cur_speed == 0 &&
-							Train::From(v)->flags.Test(VehicleRailFlag::CoupleCheckReversePending) &&
-							Train::From(v)->couple_target == VehicleID::Invalid()) {
-						append(STR_VEHICLE_STATUS_WAITING_TO_DEPART_FOR_COUPLING);
-					} else {
-						append(STR_VEHICLE_STATUS_TRAIN_WAITING_TIMETABLE);
-					}
+				case OT_WAITING:
+					append(STR_VEHICLE_STATUS_TRAIN_WAITING_TIMETABLE);
 					break;
-				}
 
 				case OT_LEAVESTATION:
 					if (v->type != VehicleType::Aircraft) {

@@ -3236,4 +3236,4 @@ STR_ORDER_LIST_TRAIN_COUNT                                      :{WHITE}执行�
 STR_ORDER_LIST_RENAME_TOOLTIP                                   :{BLACK}重命名选中的调度表或分组
 STR_ORDER_LIST_PUBLIC_IN_USE_TOOLTIP                            :{BLACK}当前为公开。其他公司的车辆正在使用这张调度表，暂时不能设为私有。
 
-STR_VEHICLE_STATUS_WAITING_TO_DEPART_FOR_COUPLING               :{LTBLUE}等待前往连接
+STR_VEHICLE_STATUS_WAITING_TO_DEPART_FOR_COUPLING               :{LTBLUE}等待前往连接中

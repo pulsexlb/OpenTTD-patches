@@ -5994,9 +5994,13 @@ static void RecheckSignalsAndTryReserve(Train *consist)
 	 * clearing Reversing and reserves from the new moving front. */
 	if (consist->flags.Any({VehicleRailFlag::Reversing, VehicleRailFlag::SameDirDecouplePending}) || IsHoldingForCouple(consist)) return;
 
+	/* A reverse waypoint may already have advanced to the next order. Until
+	 * the checkpoint claims a partner, update the signals for the reversed
+	 * consist without booking that order's departure path. */
+	const bool waiting_at_checkpoint = IsWaitingAtCoupleCheckpoint(consist);
 	Train *moving_front = consist->GetMovingFront();
 	if (IsTrainOnBuriedRail(moving_front)) {
-		TryPathReserve(consist, false, true);
+		if (!waiting_at_checkpoint) TryPathReserve(consist, false, true);
 		return;
 	}
 
@@ -6006,6 +6010,7 @@ static void RecheckSignalsAndTryReserve(Train *consist)
 	if (IsRailDepotTile(moving_front->tile) || (IsTileType(moving_front->tile, TileType::TunnelBridge) && (moving_front->track & TRACK_BIT_WORMHOLE || dir == GetTunnelBridgeDirection(moving_front->tile)))) dir = DiagDirection::Invalid;
 
 	if (UpdateSignalsOnSegment(moving_front->tile, dir, consist->owner) == SigSegState::Path || _settings_game.pf.reserve_paths) {
+		if (waiting_at_checkpoint) return;
 		/* If we are currently on a tile with conventional signals, we can't treat the
 		 * current tile as a safe tile or we would enter a PBS block without a reservation. */
 		bool first_tile_okay = !HasBlockSignalOnTrackdir(moving_front->tile, moving_front->GetVehicleTrackdir());
@@ -11411,6 +11416,17 @@ void CancelTrainCoupleCheckpoint(Train *train)
 		ReleaseCoupleClaim(target->Primary(), train->index);
 	}
 	LeaveCoupleCheckpoint(train);
+}
+
+/** A checkpoint can hold a stopped train even after its current order changes. */
+bool IsWaitingAtCoupleCheckpoint(const Train *consist)
+{
+	if (!consist->flags.Any({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased}) ||
+			consist->cur_speed != 0 || consist->reverse_distance != 0 || consist->flags.Test(VehicleRailFlag::Reversing) ||
+			consist->current_order.IsType(OT_WAIT_COUPLE)) return false;
+
+	const Order *couple = GetClaimCoupleOrder(consist);
+	return couple != nullptr && couple->HasCoupleCheckPoint() && GetClaimedCoupleTarget(consist) == nullptr;
 }
 
 /**

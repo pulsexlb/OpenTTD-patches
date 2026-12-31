@@ -68,5 +68,6 @@ void CancelTrainCoupleCheckpoint(Train *train);
 void UpdateWaitCoupleSlot(Train *train);
 bool TrainShouldWaitForCoupleAtCheckpoint(Train *train, bool *at_checkpoint = nullptr, StationID arrived = StationID::Invalid());
 bool IsCoupleCheckpointEngaged(const Train *moving, const Order *order);
+bool IsWaitingAtCoupleCheckpoint(const Train *consist);
 
 #endif /* TRAIN_CMD_H */

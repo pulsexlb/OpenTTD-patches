@@ -3093,6 +3093,7 @@ TEST_CASE_METHOD(CouplePowerFixture, "Couple power - checkpoint contenders must 
 	strong->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased, ready);
 	const auto before_flags = strong->flags;
 	GameRandomSeedChecker random_checker;
+	CHECK(IsWaitingAtCoupleCheckpoint(strong) == ready);
 	low->couple_target = waiting->index;
 	ClaimCoupleTarget(low, waiting, 0);
 	CHECK(GetCoupleClaimant(waiting) == (ready ? strong : low));
@@ -3148,9 +3149,11 @@ TEST_CASE_METHOD(CouplePowerFixture, "Couple power - a completed reverse checkpo
 	strong->current_order = point;
 	strong->flags.Set({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased});
 	strong->reverse_distance = GENERATE(0, 16);
+	CHECK(IsWaitingAtCoupleCheckpoint(strong) == (strong->reverse_distance == 0));
 	low->couple_target = waiting->index;
 	ClaimCoupleTarget(low, waiting, 0);
 	CHECK(GetCoupleClaimant(waiting) == (strong->reverse_distance == 0 ? strong : low));
+	CHECK_FALSE(IsWaitingAtCoupleCheckpoint(strong));
 	CHECK(strong->cur_real_order_index == 1);
 	CHECK(strong->cur_implicit_order_index == 1);
 	CHECK(strong->current_order.IsType(OT_GOTO_STATION));
@@ -9755,6 +9758,56 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - an unreachable eligible
 	CHECK(_couple_search_last_fail.count(moving->index) == 1);
 	CHECK(GetCoupleClaimant(waiting) == nullptr);
 	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a reverse checkpoint waits before reserving the next waypoint", "[checkpoint-slot]")
+{
+	AutoRestoreBackup reserve(_settings_game.pf.reserve_paths, true);
+	for (uint x = 3; x < 9; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	const TileIndex signal = TileXY(5, 10);
+	SB(_m[signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(signal, SignalAlongTrackdir(TRACKDIR_X_NE));
+	SetSignalType(signal, TRACK_X, SignalType::Path);
+
+	auto waypoint = [&](uint x) {
+		auto *wp = Waypoint::Create(TileXY(x, 10));
+		wp->owner = _current_company;
+		wp->facilities.Set(StationFacility::Train);
+		wp->train_station = TileArea(wp->xy, 1, 1);
+		MakeRailWaypoint(wp->xy, _current_company, wp->index, Axis::X, 0, RAILTYPE_RAIL);
+		return wp;
+	};
+	auto *checkpoint = waypoint(9);
+	auto *next = waypoint(4);
+	Order reverse, via, couple(moving->current_order);
+	reverse.MakeGoToWaypoint(checkpoint->index);
+	reverse.SetWaypointFlags({OrderWaypointFlag::Reverse});
+	via.MakeGoToWaypoint(next->index);
+	couple.SetCoupleCheckPoint(checkpoint->index);
+	moving->orders = OrderList::Create(std::move(reverse), moving);
+	moving->orders->InsertOrderAt(Order(via), 1);
+	moving->orders->InsertOrderAt(std::move(couple), 2);
+	moving->primary_order = moving->orders->index;
+	moving->cur_real_order_index = moving->cur_implicit_order_index = 1;
+	moving->current_order = via;
+	moving->dest_tile = next->xy;
+	moving->gcache.cached_power = 1000;
+	moving->reverse_distance = 1;
+
+	const bool pending = GENERATE(false, true);
+	if (pending) moving->flags.Set(VehicleRailFlag::CoupleCheckReversePending);
+	REQUIRE_FALSE(TrainController(moving, nullptr, true));
+	REQUIRE(moving->GetMovingFront()->GetVehicleTrackdir() == TRACKDIR_X_NE);
+	CHECK(moving->reverse_distance == 0);
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(TileXY(8, 10), TRACK_BIT_X) == !pending);
+	CHECK_FALSE(moving->flags.Test(VehicleRailFlag::Stuck));
+	CHECK(IsWaitingAtCoupleCheckpoint(moving) == pending);
+	moving->current_order.MakeWaiting();
+	CHECK(IsWaitingAtCoupleCheckpoint(moving) == pending);
+	CancelTrainCoupleCheckpoint(moving);
+	CHECK_FALSE(IsWaitingAtCoupleCheckpoint(moving));
 }
 
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a blocked checkpoint caller can claim before its PBS retry", "[checkpoint-slot]")
