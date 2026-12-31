@@ -1286,6 +1286,7 @@ void Vehicle::PreDestructor()
 	if (CleaningPool()) return;
 	if (this->type == VehicleType::Train) {
 		Train::From(this)->ClearSplitPartner();
+		LeaveCoupleSlotQueue(this->index);
 		_underground_detector_approaches.erase(this->index);
 		/* The vehicle ID is immediately reusable after deletion. Release only
 		 * this train's layered claim before another vehicle obtains the ID. */

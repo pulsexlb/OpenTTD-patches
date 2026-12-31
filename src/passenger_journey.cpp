@@ -3454,9 +3454,44 @@ bool CanBoardPassengerBus(const Vehicle &vehicle, const PassengerTicket &plan, C
 bool CanContinuePassengerLeg(const Vehicle &v, StationID alight, CargoType cargo)
 {
 	if (v.cur_real_order_index >= v.GetNumOrders()) return false;
-	for (uint i = 1, end = v.GetNumOrders(); i < end; ++i) {
-		const VehicleOrderID index = (v.cur_real_order_index + i) % v.GetNumOrders();
-		const Order *order = v.GetOrder(index);
+	/* A detached coach can be loading on a temporary list whose next order
+	 * executes the plan containing the passenger's stop. Follow the orders
+	 * without changing the vehicle or predicting a conditional branch. */
+	const OrderList *list = v.orders;
+	const OrderList *home = v.GetPrimaryOrderList();
+	if (home->GetNumOrders() == 0) home = list;
+	uint index = v.cur_real_order_index + 1;
+	uint resume = v.primary_order_index;
+	uint remaining = home->GetNumOrders() - (list == home ? 1 : 0);
+	uint jumps = 0;
+	bool returning = list != home;
+	for (;;) {
+		/* Even a nested plan returns directly to the primary list. Walk at
+		 * most one lap of that list, and do not wrap an executed plan. */
+		if (list != home && index == list->GetNumOrders()) {
+			list = home;
+			index = resume;
+			returning = false;
+			jumps = 0;
+		}
+		if (list == home) {
+			if (remaining == 0) break;
+			--remaining;
+			if (index >= home->GetNumOrders()) index = 0;
+		}
+		const Order *order = list->GetOrderAt(static_cast<VehicleOrderID>(index++));
+		if (order != nullptr && order->IsExecuteScheduleOrder()) {
+			const OrderList *target = OrderList::GetIfValid(order->GetDestination().ToOrderListID());
+			if (target == nullptr || target == list || target == home || target->GetNumOrders() == 0 ||
+					!target->IsPlayerCreated() || !target->IsVisibleToCompany(v.owner)) continue;
+			if (returning && (v.execute_schedule_stack.size() >= 64 || std::ranges::any_of(v.execute_schedule_stack,
+					[&](uint32_t frame) { return OrderListID{uint16_t(frame)} == target->index; }))) continue;
+			if (++jumps > 64) return false; // Cyclic chain of executed schedules.
+			if (list == home) resume = index;
+			list = target;
+			index = 0;
+			continue;
+		}
 		/* Split and couple orders are transparent: seats follow the plan. */
 		if (order && (IsPassengerThroughDepot(*order, PassengerDepotStopsVehicle(v)) || IsPassengerAdministrativeOrder(*order) ||
 				order->IsType(OT_DECOUPLE) || order->IsType(OT_WAIT_COUPLE) ||

@@ -46,6 +46,7 @@
 #include "../underground_detector.h"
 #include "../underground_road.h"
 #include "../train.h"
+#include "../train_cmd.h"
 #include "../tracerestrict.h"
 #include "../rev.h"
 #include "../strings_func.h"
@@ -270,7 +271,7 @@ const std::initializer_list<SlxiSubChunkInfo> _sl_xv_sub_chunk_infos = {
 
 	{ XSLFI_ROAD_VEH_TRANSPORT,               XSCF_NULL,                4,   4, "road_veh_transport",               nullptr, nullptr, nullptr          },
 	{ XSLFI_CARGO_TYPES_128,                  XSCF_NULL,                1,   1, "cargo_types_128",                  nullptr, nullptr, nullptr          },
-	{ XSLFI_COUPLE_CLAIM_STATE,               XSCF_NULL,                4,   4, "couple_claim_state",               nullptr, nullptr, "CPLM"           },
+	{ XSLFI_COUPLE_CLAIM_STATE,               XSCF_NULL,                5,   5, "couple_claim_state",               nullptr, nullptr, "CPLM"           },
 	{ XSLFI_WEATHER,                          XSCF_NULL,                1,   1, "weather",                          nullptr, nullptr, "WTHR"           },
 	{ XSLFI_COUPLE_SEARCH_FAIL_CACHE,         XSCF_NULL,                1,   1, "couple_search_fail_cache",         nullptr, nullptr, "CSFC"           },
 	{ XSLFI_ORDER_LIST_GROUPS,               XSCF_NULL,                1,   1, "order_list_groups",               nullptr, nullptr, nullptr          },
@@ -447,6 +448,16 @@ void SlXvSetCurrentState()
 		if (slot->automatic_yield_level == INT16_MIN) continue;
 		_sl_xv_feature_versions[XSLFI_AUTOMATIC_YIELD] = 12;
 		break;
+	}
+	/* Preserve the old layout when there is no queue to save. An empty
+	 * snapshot with a held checkpoint must not seed legacy waits on join. */
+	if (!HasCoupleSlotWaits()) {
+		_sl_xv_feature_versions[XSLFI_COUPLE_CLAIM_STATE] = 4;
+		for (const Train *train : Train::Iterate()) {
+			if (!train->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased)) continue;
+			_sl_xv_feature_versions[XSLFI_COUPLE_CLAIM_STATE] = 5;
+			break;
+		}
 	}
 	/* The 32-bit vehicle flags already carry the marker. Advertise it only
 	 * for saves that need a reader able to distinguish the depot layers. */

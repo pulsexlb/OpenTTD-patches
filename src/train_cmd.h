@@ -48,6 +48,19 @@ DEF_CMD_TUPLE_LT (Commands::SetTrainSpeedRestriction, CmdSetTrainSpeedRestrictio
  *  vehicle ticks hold date ticks; those are simply treated as long expired. */
 extern btree::btree_map<VehicleID, uint64_t> _couple_search_last_fail;
 
+/** Order identity and first ready simulation tick. A queue entry never owns a slot or track. */
+struct CoupleSlotWait {
+	TraceRestrictSlotID slot = TraceRestrictSlotID::Invalid();
+	StationID checkpoint = StationID::Invalid();
+	uint64_t since = 0;
+};
+
+const CoupleSlotWait *GetCoupleSlotWait(VehicleID id);
+void SetCoupleSlotWait(VehicleID id, CoupleSlotWait wait);
+void LeaveCoupleSlotQueue(VehicleID id);
+void RestoreLegacyCoupleSlotWaits();
+bool HasCoupleSlotWaits();
+
 void ClearCoupleSearchLastFail();
 std::span<Train *const> GetCoupleSearchTrains();
 bool TransferExternalTrainToEntrance(Train *train, DepotID exit, TileIndex expected_tile);

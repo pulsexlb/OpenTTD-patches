@@ -130,6 +130,7 @@ public:
 		ADI_TRACERESTRICT_SLOT_MGMT,
 		ADI_TRACERESTRICT_COUNTER_MGMT,
 		ADI_EXPORT_ORDERS,
+		ADI_ORDER_LIST_MGMT,
 	};
 
 	static const VehicleTypeIndexArray<const StringID> vehicle_depot_name;
@@ -154,6 +155,7 @@ public:
 	void SortVehicleList();
 	void CountOwnVehicles();
 	void BuildVehicleList();
+	void BuildVehicleGroups();
 	void SetCargoFilter(CargoType cargo_type);
 	void SetCargoFilterArray();
 	void FilterVehicleList();

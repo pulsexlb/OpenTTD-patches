@@ -1026,7 +1026,8 @@ void AdvanceOrderIndex(const Vehicle *v, VehicleOrderID &index)
 	if (index >= v->GetNumOrders()) index = 0;
 }
 
-int PredictStationStoppingLocation(const Train *v, const Order *order, int station_length, DestinationID dest)
+/** Platform position selected by the order before adjusting for the leading part. */
+static int GetOrderedPlatformStop(const Train *v, const Order *order, int station_length, DestinationID dest)
 {
 	/* Lookahead may already be evaluating a later order. */
 	OrderStopLocation osl = GetTrainOrderStopLocation(*order, dest);
@@ -1108,6 +1109,13 @@ int PredictStationStoppingLocation(const Train *v, const Order *order, int stati
 			break;
 	}
 
+	return stop + adjust;
+}
+
+int PredictStationStoppingLocation(const Train *v, const Order *order, int station_length, DestinationID dest)
+{
+	int stop = GetOrderedPlatformStop(v, order, station_length, dest);
+
 	/* Preserve the existing advisory target for ordinary, unit-first stock.
 	 * Part-first/rear-first or extended-length fronts need the upstream centre
 	 * correction to avoid overshooting the actual platform stop. Applying it
@@ -1120,8 +1128,8 @@ int PredictStationStoppingLocation(const Train *v, const Order *order, int stati
 		stop -= (moving_front->gcache.cached_veh_length + rounding) / 2;
 	}
 
-	if (v->IsDrivingBackwards()) adjust--;
-	return stop + adjust;
+	/* Only the advisory target needs the extra pixel when reversing. */
+	return stop - (v->IsDrivingBackwards() ? 1 : 0);
 }
 
 TrainDecelerationStats::TrainDecelerationStats(const Train *t, int z_pos)
@@ -2394,18 +2402,23 @@ bool Train::NeedsCabFlip() const
  * Calculates the maximum speed information of the vehicle under its current conditions.
  * @return Maximum speed information of the vehicle.
  */
+/** Physical stop on a buried or bridge platform, measured from its start. */
+static int GetPlatformStopOffset(const Train *front, const BaseStation *st, int platform_length, const Order *order)
+{
+	/* Match GetTrainStopLocation: apply the centre correction once. Including
+	 * the lookahead margin would leave the tail of an exact-fit train outside. */
+	const int stop = GetOrderedPlatformStop(front->Primary(), order, platform_length, st->index);
+	return stop - (front->gcache.cached_veh_length + (front->IsDrivingBackwards() ? 2 : 1)) / 2;
+}
+
 /** Distance from a position on the platform axis to the ordered stopping point. */
 static int PlatformStopDistanceAt(const Train *front, const BaseStation *st, const TileArea &a, DiagDirection dir, int position)
 {
-	const Train *train = front->Primary();
 	const bool axis_x = DiagDirToAxis(dir) == Axis::X;
 	const bool increasing = dir == DiagDirection::SW || dir == DiagDirection::SE;
 	const int begin = (axis_x ? TileX(a.tile) : TileY(a.tile)) * TILE_SIZE;
 	const int length = (axis_x ? a.w : a.h) * TILE_SIZE;
-	int stop = PredictStationStoppingLocation(train, &train->current_order, length, st->index);
-	if (!front->IsArticulatedPart() && !front->IsRearDualheaded() && front->gcache.cached_veh_length <= VEHICLE_LENGTH) {
-		stop -= (front->gcache.cached_veh_length + (front->IsDrivingBackwards() ? 2 : 1)) / 2;
-	}
+	const int stop = GetPlatformStopOffset(front, st, length, &front->Primary()->current_order);
 	const int offset = std::clamp(stop, 0, length - 1);
 	return increasing ? begin + offset - position : position - (begin + length - 1 - offset);
 }
@@ -2419,18 +2432,6 @@ static int GetBuriedPieceProgress(const Train *front, Trackdir td)
 		return (dir == DiagDirection::SE || dir == DiagDirection::SW) ? offset : int(TILE_SIZE) - 1 - offset;
 	}
 	return GetTrainStraightTrackOffset(TrackdirToDirection(td), front->x_pos, front->y_pos);
-}
-
-/** Offset of the ordered stopping point from the platform start, in pixels. */
-static int GetPlatformStopOffset(const Train *front, const BaseStation *st, int platform_length)
-{
-	int stop = PredictStationStoppingLocation(front->Primary(), &front->Primary()->current_order, platform_length, st->index);
-	/* The recorded position of a vehicle is its nose, the stop point is the
-	 * centre of the leading vehicle. */
-	if (!front->IsArticulatedPart() && !front->IsRearDualheaded() && front->gcache.cached_veh_length <= VEHICLE_LENGTH) {
-		stop -= (front->gcache.cached_veh_length + (front->IsDrivingBackwards() ? 2 : 1)) / 2;
-	}
-	return stop;
 }
 
 /** Distance from the nose to the ordered stopping point, in pixels. */
@@ -2454,7 +2455,7 @@ static std::optional<int> LayeredStationStopDistance(const Train *front)
 		const int ahead = GetBuriedPlatformLengthAhead(level, *pos, facility);
 		const int length = GetBuriedPlatformLength(level, *pos, facility);
 		const int progress = GetBuriedPieceProgress(front, pos->td);
-		return ahead - progress - (length - GetPlatformStopOffset(front, st, length));
+		return ahead - progress - (length - GetPlatformStopOffset(front, st, length, &train->current_order));
 	}
 
 	/* Bridge decks are straight runs of full tiles, so the deck rectangle is exact. */
@@ -2864,6 +2865,25 @@ static void ExtendBuriedEntryLookAhead(Train *train)
 	}
 }
 
+/** Follow only via points actually booked in this direction. Start the
+ * platform search after the last such point, not on an earlier visit. */
+static const Order *GetBuriedApproachOrder(const Train *train, auto &first, const auto end)
+{
+	const Order *order = &train->current_order;
+	VehicleOrderID index = train->cur_real_order_index;
+	uint remaining = train->GetNumOrders();
+	while (order->IsType(OT_GOTO_WAYPOINT)) {
+		const auto id = order->GetDestination().ToStationID();
+		if (order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse) || order->ShouldStopAtStation(train, id, true)) break;
+		first = std::find_if(first, end, [&](const auto &step) { return GetBuriedPlatformPosition(step, id.base()).has_value(); });
+		if (first == end) return nullptr;
+		++first;
+		order = NextBuriedViaOrder(train, *order, index, remaining);
+		if (order == nullptr || !order->IsBaseStationOrder()) return nullptr;
+	}
+	return order;
+}
+
 static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_surface = false, bool stop_at_exit = true, int *strict_limit = nullptr)
 {
 	const Train *front = train->GetMovingFront();
@@ -2912,10 +2932,13 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 		return true;
 	}
 	int lowest_z = front->z_pos;
-	const BaseStation *station = train->current_order.IsType(OT_GOTO_COUPLE) ? nullptr :
-			(HasBuriedRailStationOrder(train) ? BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID()) : nullptr);
-	if (station != nullptr && ((train->current_order.IsType(OT_GOTO_WAYPOINT) && train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) ||
-			!train->current_order.ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
+	/* At most two half-tile steps per tile of the braking horizon below. */
+	auto first_stop = here;
+	const auto *order = GetBuriedApproachOrder(train, first_stop, here + std::min<size_t>(end - here, 1 + 2 * 64));
+	const BaseStation *station = order == nullptr || order->IsType(OT_GOTO_COUPLE) ? nullptr :
+			(HasBuriedRailStationOrder(*order, train) ? BaseStation::GetIfValid(order->GetDestination().ToStationID()) : nullptr);
+	if (station != nullptr && ((order->IsType(OT_GOTO_WAYPOINT) && order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) ||
+			!order->ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
 			LayeredStationStopDistance(front).has_value())) station = nullptr;
 	int stop_distance = INT_MAX;
 	const TrainDecelerationStats stats(train, front->z_pos);
@@ -2956,7 +2979,7 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 			prog->Execute(train, input, out);
 			if ((out.flags & TRPRF_SPEED_RESTRICTION_SET) && out.speed_restriction != 0) LimitSpeedFromLookAhead(limit, stats, 0, distance, out.speed_restriction, lowest_z - front->z_pos);
 		}
-		if (station != nullptr) {
+		if (station != nullptr && it >= first_stop) {
 			/* Same platform walk as the arrival test: braking aims at the point
 			 * where the nose will have to stop, not at a tile rectangle. */
 			const uint16_t facility = station->index.base();
@@ -2964,7 +2987,7 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 			if (IsBuriedPlatformPosition(level, entry, facility)) {
 				const int ahead = GetBuriedPlatformLengthAhead(level, entry, facility);
 				const int length = GetBuriedPlatformLength(level, entry, facility);
-				const int stop = GetPlatformStopOffset(front, station, length);
+				const int stop = GetPlatformStopOffset(front, station, length, order);
 				/* The nose enters this piece at progress 0. */
 				stop_distance = distance + ahead - (length - stop);
 				station = nullptr;
@@ -2993,6 +3016,30 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 		LimitSpeedFromLookAhead(limit, stats, 0, end_is_boundary ? std::min(distance, stop_distance) : stop_distance, 0, lowest_z - front->z_pos);
 	}
 	return true;
+}
+
+/** Losing the claim also removes the normal last-tile coupling speed limit.
+ * During the abort, brake to a stand one step short of physical contact. The
+ * old endpoint may already have been reassigned, removed or turned around. */
+static int CancelledCoupleSpeedLimit(const Train *train)
+{
+	const Train *front = train->GetMovingFront();
+	if (IsTrainOnBuriedRail(front)) return INT_MAX; // Shared steps have their own contact stop.
+	const TileIndexDiffC step = TileIndexDiffCByDir(front->GetMovingDirection());
+	int gap = TILE_SIZE + 1;
+	for (const Train *part : VehiclesNearTileXY<VehicleType::Train>(front->x_pos, front->y_pos, TILE_SIZE + VEHICLE_LENGTH)) {
+		if (part->Primary() == train || part->track == TRACK_BIT_DEPOT || part->IsVirtual() ||
+				IsTrainOnBuriedRail(part) || abs(front->z_pos - part->z_pos) > 5) continue;
+		const int dx = part->x_pos - front->x_pos, dy = part->y_pos - front->y_pos;
+		if (dx * step.x + dy * step.y <= 0) continue;
+		const int reach = CoupleJointOffset(front->gcache.cached_veh_length, part->gcache.cached_veh_length, front->IsDrivingBackwards());
+		const int across = dx * step.y - dy * step.x;
+		if (across * across > reach * reach * (step.x * step.x + step.y * step.y)) continue;
+		gap = std::min(gap, std::max(abs(dx), abs(dy)) - reach);
+	}
+	if (gap > static_cast<int>(TILE_SIZE)) return INT_MAX;
+	if (gap <= 1) return 0;
+	return train->UsingRealisticBraking() ? (gap - 1) * 4 : _breakdown_speeds[TILE_SIZE - (gap - 1)];
 }
 
 Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) const
@@ -3032,15 +3079,15 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 	 * the contact point of the waiting train at crawl speed; the actual stop
 	 * to zero happens on physical contact. */
 	if (this->current_order.IsType(OT_GOTO_COUPLE)) {
-		/* Use the claim-validated target: the claim is re-checked against the
-		 * order's own conditions every tick, so a partner that stopped
-		 * qualifying (lost its 路签, filled up, left, ...) is dropped here
-		 * instead of being braked towards for a couple that cannot happen. */
+		/* The booked route can lead right up to an occupied vehicle. Losing
+		 * contact permission must not turn that route into an open line. */
 		const Train *tgt = GetClaimedCoupleTarget(this);
 		bool target_ok = tgt != nullptr && !tgt->Primary()->vehstatus.Test(VehState::Stopped)
 				&& IsTrainCouplingAllowed(this->owner, tgt->owner);
 		if (!target_ok) {
-			if (update_state) const_cast<Train *>(this)->couple_target = VehicleID::Invalid();
+			if (update_state && this->couple_target != VehicleID::Invalid()) {
+				CancelTrainCoupleCheckpoint(const_cast<Train *>(this));
+			}
 		} else {
 			const Train *mf = this->GetMovingFront();
 			int centre_dist = std::max(abs(mf->x_pos - tgt->x_pos), abs(mf->y_pos - tgt->y_pos));
@@ -3098,6 +3145,17 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 				advisory_max_speed = std::min(advisory_max_speed, allowed);
 
 			}
+		}
+	}
+
+	if (this->flags.Test(VehicleRailFlag::CoupleApproachBraking)) {
+		const int limit = CancelledCoupleSpeedLimit(this);
+		max_speed = std::min(max_speed, limit);
+		advisory_max_speed = std::min(advisory_max_speed, limit);
+		if (update_state && limit < this->cur_speed) {
+			Train *train = const_cast<Train *>(this);
+			train->vehstatus.Set(VehState::TrainSlowing);
+			train->cur_speed = limit;
 		}
 	}
 
@@ -7265,7 +7323,7 @@ static bool ReservationEndsAtBuriedSignal(const Train *train, TileIndex tile, Tr
  * completes the order's reservation. An empty ramp is never a safe end. */
 static bool ReservationReachesExtraplanarStop(const Train *train, TileIndex tile, Trackdir td)
 {
-	if (!train->current_order.IsType(OT_GOTO_STATION) || !IsValidTrackdir(td)) return false;
+	if (!train->current_order.IsBaseStationOrder() || !IsValidTrackdir(td)) return false;
 	const auto &claims = GetExtraplanarReservations().Claims();
 	const auto it = claims.find(train->index);
 	if (it == claims.end()) return false;
@@ -7273,11 +7331,15 @@ static bool ReservationReachesExtraplanarStop(const Train *train, TileIndex tile
 	if (path.first >= path.end || path.end != path.route.size()) return false;
 	const TileIndex mouth = FindExtraplanarPortalApproach(tile, td);
 	if (mouth == INVALID_TILE) return false;
-	const auto station = train->current_order.GetDestination().ToStationID();
-	if (!GetBuriedPlatformPosition(path.route.back(), station.base()) || !train->current_order.ShouldStopAtStation(train, station, false)) return false;
 	for (size_t i = path.end; i > path.first; --i) {
 		const auto &step = path.route[i - 1];
-		if (IsExtraplanarPortal(step)) return !IsExtraplanarPortalExit(step) && MatchesBuriedEntrance(step, mouth, td);
+		if (!IsExtraplanarPortal(step)) continue;
+		if (IsExtraplanarPortalExit(step) || !MatchesBuriedEntrance(step, mouth, td)) return false;
+		auto first = path.route.begin() + i;
+		const auto *order = GetBuriedApproachOrder(train, first, path.route.end());
+		if (order == nullptr || !order->IsType(OT_GOTO_STATION) || first == path.route.end()) return false;
+		const auto station = order->GetDestination().ToStationID();
+		return GetBuriedPlatformPosition(path.route.back(), station.base()).has_value() && order->ShouldStopAtStation(train, station, false);
 	}
 	return false;
 }
@@ -7297,6 +7359,22 @@ static size_t CancellableBuriedApproachLength(const Train *consist, TileIndex ti
 	return path.route.size();
 }
 
+/** Only a transit marker can leave this incomplete approach. Stops,
+ * reversals and signal-protected intermediate blocks have separate rules. */
+static bool EndsAtUnenteredVia(const Train *train, const auto &path)
+{
+	if (path.first != 0 || path.end == 0 || path.end != path.route.size() || !path.announced_entries.empty()) return false;
+	const auto &order = train->current_order;
+	if (!order.IsType(OT_GOTO_WAYPOINT) || order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse) ||
+			order.ShouldStopAtStation(train, order.GetDestination().ToStationID(), true) ||
+			!GetBuriedPlatformPosition(path.route.back(), order.GetDestination().base()).has_value()) return false;
+	for (size_t i = 1; i < path.end; ++i) {
+		const auto &step = path.route[i];
+		if (!step.Continues(path.route[i - 1]) || IsBuriedPortal(step) || BuriedSignalStyle(step)) return false;
+	}
+	return true;
+}
+
 /** Older saves can contain the first signal block after the surface
  * extension was rolled back. A missing reservation on an empty plain
  * approach proves the gap. Rebook normally, including all signal checks. */
@@ -7306,16 +7384,21 @@ static void ReleaseDetachedBuriedApproach(Train *train)
 	const auto it = claims.find(train->index);
 	if (it == claims.end() || train->lookahead || train->cur_speed != 0) return;
 	const auto &path = it->second;
-	if (path.first != 0 || path.end == 0 || path.end >= path.route.size() || !path.announced_entries.empty() ||
-			!BuriedSignalStyle(path.route[path.end])) return;
+	if (path.first != 0 || path.end == 0 || path.end > path.route.size() || !path.announced_entries.empty()) return;
+	/* Old via-to-couple searches could leave only the prefix to a non-stop
+	 * marker when the surface transaction failed. Require the same gap and
+	 * unentered, single-block ownership checks as for a signal approach. */
+	if (path.end == path.route.size()) {
+		if (!EndsAtUnenteredVia(train, path)) return;
+	} else {
+		if (!BuriedSignalStyle(path.route[path.end])) return;
+		for (size_t i = 1; i <= path.end; ++i) {
+			const auto &step = path.route[i];
+			if (!step.Continues(path.route[i - 1]) || IsBuriedPortal(step) || (i < path.end && BuriedSignalStyle(step))) return;
+		}
+	}
 	const auto &entry = path.route.front();
 	if (!IsBuriedPortal(entry) || IsBuriedPortalExit(entry)) return;
-	/* Do not infer a broken approach across an earlier signal or a
-	 * handover. The gap must precede one continuous first block. */
-	for (size_t i = 1; i <= path.end; ++i) {
-		const auto &step = path.route[i];
-		if (!step.Continues(path.route[i - 1]) || IsBuriedPortal(step) || (i < path.end && BuriedSignalStyle(step))) return;
-	}
 	const auto behind = ReverseDiagDir(TrackdirToExitdir(entry.direction));
 	const TileIndex tile = AddTileIndexDiffCWrap(entry.tile, TileIndexDiffCByDiagDir(behind));
 	if (!IsValidTile(tile) || !IsPlainRailTile(tile) || GetReservedTrackbits(tile) != TRACK_BIT_NONE ||
@@ -7440,9 +7523,17 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 		if (IsBridgeTile(approach)) {
 			if (!use_moving_front || !IsTunnelBridgeSignalSimulationExit(approach) ||
 					direction != GetTunnelBridgeExitTrackdir(approach) || HasAcrossTunnelBridgeReservation(approach)) return;
-		} else if (HasReservedTracks(approach, TrackToTrackBits(TrackdirToTrack(direction))) ||
-				!ReservationEndsAtBuriedSignal(consist, approach, direction)) {
-			return;
+		} else {
+			if (HasReservedTracks(approach, TrackToTrackBits(TrackdirToTrack(direction)))) return;
+			/* A via order may have booked the whole crossing before the
+			 * next search failed on the far side. Undo this unentered claim
+			 * with its approach, even without an interior signal. */
+			const auto &claims = GetExtraplanarReservations().Claims();
+			const auto it = claims.find(consist->index);
+			if (it == claims.end()) return;
+			const auto &path = it->second;
+			if (!(path.end != 0 && path.end == path.route.size() && IsBuriedPortalExit(path.route.back())) &&
+					!ReservationEndsAtBuriedSignal(consist, approach, direction) && !EndsAtUnenteredVia(consist, path)) return;
 		}
 		const size_t length = CancellableBuriedApproachLength(consist, approach, direction);
 		if (length != 0) GetExtraplanarReservations().ReleaseThrough(consist->index, length);
@@ -7617,9 +7708,45 @@ static Track DoTrainPathfind(const Train *v, TileIndex tile, DiagDirection enter
 /** Tick of the last failed couple target search, per train (see #DoTrainCouplePathfind). */
 btree::btree_map<VehicleID, uint64_t> _couple_search_last_fail;
 
+/* Only waiting primaries are indexed. Keep IDs, never pointers, across a
+ * split, a sale or a load. The slot index is derived from the saved entries. */
+static std::map<VehicleID, CoupleSlotWait> _couple_slot_waits;
+static std::map<TraceRestrictSlotID, std::set<VehicleID>> _couple_slot_queues;
+
+bool HasCoupleSlotWaits()
+{
+	return !_couple_slot_waits.empty();
+}
+
+const CoupleSlotWait *GetCoupleSlotWait(VehicleID id)
+{
+	auto it = _couple_slot_waits.find(id);
+	return it == _couple_slot_waits.end() ? nullptr : &it->second;
+}
+
+void LeaveCoupleSlotQueue(VehicleID id)
+{
+	auto it = _couple_slot_waits.find(id);
+	if (it == _couple_slot_waits.end()) return;
+	auto queue = _couple_slot_queues.find(it->second.slot);
+	queue->second.erase(id);
+	if (queue->second.empty()) _couple_slot_queues.erase(queue);
+	_couple_slot_waits.erase(it);
+}
+
+void SetCoupleSlotWait(VehicleID id, CoupleSlotWait wait)
+{
+	assert(wait.slot != TraceRestrictSlotID::Invalid());
+	LeaveCoupleSlotQueue(id);
+	_couple_slot_waits.emplace(id, wait);
+	_couple_slot_queues[wait.slot].insert(id);
+}
+
 void ClearCoupleSearchLastFail()
 {
 	_couple_search_last_fail.clear();
+	_couple_slot_waits.clear();
+	_couple_slot_queues.clear();
 }
 
 /** A failed couple target search is retried only after this many vehicle ticks.
@@ -7762,13 +7889,15 @@ static Track DoTrainCouplePathfind(const Train *v, Train **couple_target, uint32
 		}
 	}
 
-	Track ret = INVALID_TRACK;
-	if (HasPotentialCoupleTarget(v)) {
-		ret = YapfTrainCoupleTrack(v, true, couple_target, couple_cost);
-	} else {
+	/* A slot or claim can change before the next reservation attempt.
+	 * Only throttle a failed path search, never an empty candidate set. */
+	if (!HasPotentialCoupleTarget(v)) {
 		if (couple_target != nullptr) *couple_target = nullptr;
 		if (couple_cost != nullptr) *couple_cost = 0;
+		if (it != _couple_search_last_fail.end()) _couple_search_last_fail.erase(it);
+		return INVALID_TRACK;
 	}
+	const Track ret = YapfTrainCoupleTrack(v, true, couple_target, couple_cost);
 	if (ret == INVALID_TRACK) {
 		_couple_search_last_fail[id] = now;
 	} else {
@@ -8167,6 +8296,14 @@ public:
 					break;
 				}
 				default:
+					if (!skipped_couple_order && order->IsType(OT_GOTO_COUPLE) && this->v->current_order.IsType(OT_GOTO_WAYPOINT) &&
+							!this->v->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse) &&
+							!this->v->current_order.ShouldStopAtStation(this->v, this->v->current_order.GetDestination().ToStationID(), true) &&
+							ClaimedSurfaceCoupleStation(this->v, *order) != StationID::Invalid()) {
+						this->v->current_order = *order;
+						this->v->SetDestTile(Train::Get(this->v->couple_target)->tile);
+						return true;
+					}
 					/* Couple/decouple markers are skipped, but remember that the
 					 * stop they belong to has not been reached in this advance. */
 					if (order->IsType(OT_GOTO_COUPLE) || order->IsType(OT_WAIT_COUPLE) || order->IsType(OT_DECOUPLE)) {
@@ -11244,22 +11381,36 @@ static const Order *GetClaimCoupleOrder(const Train *moving)
 	return nullptr;
 }
 
-/** Leave an early couple checkpoint when a depot trip overrides the schedule. */
+/** A claim belongs to the two original primaries, even after joining their chains. */
+static void ReleaseCoupleClaim(Train *carrier, VehicleID claimant)
+{
+	if (carrier->couple_claimant != claimant) return;
+	carrier->couple_claimant = VehicleID::Invalid();
+	carrier->couple_claim_cost = 0;
+}
+
+static void LeaveCoupleCheckpoint(Train *train)
+{
+	LeaveCoupleSlotQueue(train->index);
+	train->couple_target = VehicleID::Invalid();
+	GetExtraplanarReservations().CancelCoupleContact(train->index);
+	/* Cancel only the reversal belonging to this checkpoint. */
+	if (train->flags.Test(VehicleRailFlag::CoupleCheckReversePending)) train->reverse_distance = 0;
+	train->flags.Reset({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased, VehicleRailFlag::CoupleDirectionChecked});
+}
+
+/** Abandon a contact claim or an early checkpoint. A booked approach can
+ * still lead into occupied stock after a schedule edit or depot diversion. */
 void CancelTrainCoupleCheckpoint(Train *train)
 {
 	train = train->Primary();
-	if (Train *target = Train::GetIfValid(train->couple_target); target != nullptr) {
-		Train *carrier = target->Primary();
-		if (carrier->couple_claimant == train->index) {
-			carrier->couple_claimant = VehicleID::Invalid();
-			carrier->couple_claim_cost = 0;
-		}
+	if (train->couple_target != VehicleID::Invalid() && train->current_order.IsType(OT_GOTO_COUPLE)) {
+		train->flags.Set(VehicleRailFlag::CoupleApproachBraking);
 	}
-	train->couple_target = VehicleID::Invalid();
-	GetExtraplanarReservations().CancelCoupleContact(train->index);
-	/* Cancel only the reversal belonging to the overridden checkpoint. */
-	if (train->flags.Test(VehicleRailFlag::CoupleCheckReversePending)) train->reverse_distance = 0;
-	train->flags.Reset({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased, VehicleRailFlag::CoupleDirectionChecked});
+	if (Train *target = Train::GetIfValid(train->couple_target); target != nullptr) {
+		ReleaseCoupleClaim(target->Primary(), train->index);
+	}
+	LeaveCoupleCheckpoint(train);
 }
 
 /**
@@ -11336,6 +11487,16 @@ static Train *GetClaimedCoupleTarget(const Train *moving)
 	return tgt;
 }
 
+/** A checkpoint is only the release condition. Beyond a via point the
+ * destination is the platform of the actual, mutually claimed consist. */
+StationID ClaimedSurfaceCoupleStation(const Train *train, const Order &order)
+{
+	if (!order.IsType(OT_GOTO_COUPLE) || GetClaimCoupleOrder(train) != &order) return StationID::Invalid();
+	const Train *target = GetClaimedCoupleTarget(train);
+	if (target == nullptr || IsTrainOnBuriedRail(target)) return StationID::Invalid();
+	return GetTrainCouplingStation(target->Primary());
+}
+
 const Train *GetCoupleClaimant(const Train *carrier)
 {
 	return GetValidCoupleClaimant(carrier->Primary());
@@ -11357,7 +11518,7 @@ static bool CoupleClaimBlocks(const Train *carrier, const Train *moving, [[maybe
 	return true;
 }
 
-static Train *SelectPowerCoupleClaimant(Train *moving, Train *carrier, Train *&contact, uint32_t &claim_cost);
+static Train *SelectCoupleClaimant(Train *moving, Train *carrier, Train *&contact, uint32_t &claim_cost);
 
 void ClaimCoupleTarget(Train *moving, Train *carrier, uint32_t claim_cost)
 {
@@ -11373,11 +11534,12 @@ void ClaimCoupleTarget(Train *moving, Train *carrier, uint32_t claim_cost)
 
 	/* Only the first claim is arbitrated; never take a live claim from a train. */
 	Train *contact = Train::GetIfValid(prim->couple_target);
-	Train *selected = SelectPowerCoupleClaimant(prim, carrier, contact, claim_cost);
+	Train *selected = SelectCoupleClaimant(prim, carrier, contact, claim_cost);
 	if (selected != prim) {
 		selected->couple_target = contact->index;
 		prim = selected;
 	}
+	LeaveCoupleSlotQueue(prim->index);
 	carrier->couple_claimant = prim->index;
 	carrier->couple_claim_cost = claim_cost;
 	prim->flags.Reset(VehicleRailFlag::CoupleDirectionChecked);
@@ -11503,6 +11665,11 @@ bool HasPotentialCoupleTarget(const Train *moving)
 {
 	moving = moving->Primary();
 	if (!moving->current_order.IsType(OT_GOTO_COUPLE)) return false;
+	/* Avoid a fleet scan on every retry while the required slot is empty. */
+	if (moving->current_order.HasCoupleSlot()) {
+		const TraceRestrictSlot *slot = TraceRestrictSlot::GetIfValid(moving->current_order.GetCoupleSlot());
+		if (slot == nullptr || slot->occupants.empty()) return false;
+	}
 	/* Do not cache a negative result: a target can start waiting, change cargo,
 	 * regain a slot, or lose another claimant during this same game tick. This
 	 * only rejects impossible destinations; YAPF still verifies reachability,
@@ -11552,7 +11719,7 @@ CoupleCandidateResult GetCoupleCandidateResult(const Train *moving, const Order 
 }
 
 /** Only compete before departure, after loading/reversal is complete. */
-static const Order *GetReadyPowerCoupleOrder(const Train *train, bool arriving_at_checkpoint = false)
+static const Order *GetReadyCoupleOrder(const Train *train, bool arriving_at_checkpoint = false)
 {
 	if (!train->IsPrimaryVehicle() || train->IsVirtualOrCarried() || !IsValidTile(train->tile) ||
 			!IsValidTile(train->GetMovingFront()->tile) || !train->railtypes.Any() ||
@@ -11600,6 +11767,36 @@ static bool ShouldCheckCoupleCheckpointDirection(const Train *train)
 	return GetClaimedCoupleTarget(train) != nullptr;
 }
 
+/** Update membership only from simulation events, never from a GUI or path query. */
+static void UpdateCoupleSlotWait(const Train *train, bool legacy = false)
+{
+	const CoupleSlotWait *previous = GetCoupleSlotWait(train->index);
+	const Order *order = train->couple_target == VehicleID::Invalid() ? GetReadyCoupleOrder(train) : nullptr;
+	if (order == nullptr || !order->HasCoupleSlot()) {
+		if (previous != nullptr) LeaveCoupleSlotQueue(train->index);
+		return;
+	}
+
+	const auto slot = order->GetCoupleSlot();
+	const auto checkpoint = order->GetCoupleCheckPoint();
+	if (previous != nullptr && previous->slot == slot && previous->checkpoint == checkpoint) return;
+
+	uint64_t since = _scaled_tick_counter;
+	/* Old saves have no ready tick. Only an already held waypoint wait has
+	 * a usable arrival clock. Never credit the travel time of a GO_TO order. */
+	if (legacy && train->current_order.IsType(OT_WAITING) && train->flags.Test(VehicleRailFlag::CoupleCheckReversePending)) {
+		since -= std::min<uint64_t>(since, train->current_order_time);
+	}
+	SetCoupleSlotWait(train->index, {slot, checkpoint, since});
+}
+
+void RestoreLegacyCoupleSlotWaits()
+{
+	for (const Train *train : Train::Iterate()) {
+		if (train->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased)) UpdateCoupleSlotWait(train, true);
+	}
+}
+
 /** Power arbitration is opt-in through either speed bound of this coupling order. */
 static bool HasCoupleSpeedCheck(const Order &order)
 {
@@ -11629,28 +11826,47 @@ static int64_t GetCoupleClaimRouteScore(const Train *train, uint32_t cost, uint 
 }
 
 /** Resolve ready competitors without changing their orders, claims or reservations. */
-static Train *SelectPowerCoupleClaimant(Train *moving, Train *carrier, Train *&contact, uint32_t &claim_cost)
+static Train *SelectCoupleClaimant(Train *moving, Train *carrier, Train *&contact, uint32_t &claim_cost)
 {
-	const Order *order = GetReadyPowerCoupleOrder(moving, true);
-	/* Disabled orders keep ordinary coupling and avoid a fleet scan entirely. */
-	if (order == nullptr || !HasCoupleSpeedCheck(*order) || contact == nullptr || contact->Primary() != carrier) return moving;
+	const Order *order = GetReadyCoupleOrder(moving, true);
+	if (order == nullptr || contact == nullptr || contact->Primary() != carrier) return moving;
+	const bool speed_check = HasCoupleSpeedCheck(*order);
+	const auto slot = order->GetCoupleSlot();
+	const auto queue = _couple_slot_queues.find(slot);
+	if (!speed_check && queue == _couple_slot_queues.end()) return moving;
+
+	/* Compare only once a real unclaimed partner exists. Timetables, motion
+	 * and route probes never advance the queue clock. */
 	const uint waiting_speed = carrier->GetDisplayMaxSpeed();
-	const auto original_priority = GetCoupleClaimPriority(moving, waiting_speed);
+	auto priority_of = [&](const Train *train, const Order &criteria) {
+		const auto fit = speed_check ? GetCoupleClaimPriority(train, waiting_speed) : std::make_tuple(0u, false, 0u);
+		const auto *wait = GetCoupleSlotWait(train->index);
+		const bool queued = wait != nullptr && wait->slot == criteria.GetCoupleSlot() && wait->checkpoint == criteria.GetCoupleCheckPoint();
+		return std::tuple_cat(fit, std::make_tuple(queued ? wait->since : _scaled_tick_counter));
+	};
+	const auto original_priority = priority_of(moving, *order);
 	struct Candidate {
 		Train *train;
 		const Order *criteria;
-		std::tuple<uint, bool, uint32_t> priority;
+		decltype(priority_of(moving, *order)) priority;
 		uint distance;
 	};
 	std::vector<Candidate> candidates;
-	for (Train *other : GetCoupleSearchTrains()) {
-		if (other == moving) continue;
-		const auto priority = GetCoupleClaimPriority(other, waiting_speed);
-		if (priority > original_priority) continue;
-		const Order *criteria = GetReadyPowerCoupleOrder(other);
-		if (criteria == nullptr || !HasCoupleSpeedCheck(*criteria) || GetClaimedCoupleTarget(other) != nullptr) continue;
-		if (GetCoupleVolatileConditionResult(other, *criteria, carrier->First(), contact->tile) != CoupleCandidateResult::Valid) continue;
+	auto consider = [&](Train *other) {
+		if (other == nullptr || other == moving) return;
+		const Order *criteria = GetReadyCoupleOrder(other);
+		if (criteria == nullptr || HasCoupleSpeedCheck(*criteria) != speed_check) return;
+		if (!speed_check && criteria->GetCoupleSlot() != slot) return;
+		const auto priority = priority_of(other, *criteria);
+		if (priority > original_priority || GetClaimedCoupleTarget(other) != nullptr) return;
+		if (GetCoupleVolatileConditionResult(other, *criteria, carrier->First(), contact->tile) != CoupleCandidateResult::Valid) return;
 		candidates.push_back({other, criteria, priority, DistanceManhattan(other->tile, carrier->tile)});
+	};
+	if (speed_check) {
+		/* Speed-filtered orders also compete across overlapping slot groups. */
+		for (Train *other : GetCoupleSearchTrains()) consider(other);
+	} else {
+		for (VehicleID id : queue->second) consider(Train::GetIfValid(id));
 	}
 	if (candidates.empty()) return moving;
 	/* Only the first bounded set will be searched. Partial sorting preserves the
@@ -11680,9 +11896,13 @@ static Train *SelectPowerCoupleClaimant(Train *moving, Train *carrier, Train *&c
 		uint32_t cost = 0;
 		/* Explicit criteria avoid temporarily changing a checkpoint's active order. */
 		if (YapfTrainCoupleTrack(other, true, &end, &cost, candidate.criteria, carrier, MAX_QUERY_NODES) == INVALID_TRACK || end == nullptr) continue;
-		if (candidate.priority == best_priority &&
-				std::make_tuple(GetCoupleClaimRouteScore(other, cost, waiting_speed), cost, other->index) >=
-				std::make_tuple(GetCoupleClaimRouteScore(best, claim_cost, waiting_speed), claim_cost, best->index)) continue;
+		if (candidate.priority == best_priority) {
+			auto route_key = [&](const Train *train, uint32_t distance) {
+				const int64_t score = speed_check ? GetCoupleClaimRouteScore(train, distance, waiting_speed) : distance;
+				return std::make_tuple(score, distance, train->index);
+			};
+			if (route_key(other, cost) >= route_key(best, claim_cost)) continue;
+		}
 		best = other;
 		best_priority = candidate.priority;
 		contact = end;
@@ -11711,9 +11931,9 @@ Train *FindBestCoupleCheckpointTarget(Train *moving, const Order &couple)
 {
 	Train *best = nullptr;
 	std::tuple<uint64_t, uint, uint32_t, uint32_t> best_key{};
-	for (Train *candidate : GetCoupleSearchTrains()) {
-		if (!candidate->current_order.IsType(OT_WAIT_COUPLE) ||
-				candidate->Primary() == moving->Primary() || candidate->vehstatus.Test(VehState::Crashed)) continue;
+	auto consider = [&](Train *candidate) {
+		if (candidate == nullptr || !candidate->IsPrimaryVehicle() || !candidate->current_order.IsType(OT_WAIT_COUPLE) ||
+				candidate == moving->Primary() || candidate->vehstatus.Test(VehState::Crashed)) return;
 		const uint penalty = GetCoupleSpeedPreferencePenalty(moving, candidate, &couple);
 		for (Train *end : {candidate->First(), candidate->First()->Last()}) {
 			const uint distance = DistanceManhattan(end->tile, moving->tile);
@@ -11723,8 +11943,88 @@ Train *FindBestCoupleCheckpointTarget(Train *moving, const Order &couple)
 			best = end;
 			best_key = key;
 		}
+	};
+	/* CoupleSlotOk requires the waiting primary itself to be an occupant.
+	 * An empty slot therefore costs one lookup, even for a large fleet. */
+	if (couple.HasCoupleSlot()) {
+		const auto *slot = TraceRestrictSlot::GetIfValid(couple.GetCoupleSlot());
+		if (slot != nullptr) {
+			for (VehicleID id : slot->occupants) consider(Train::GetIfValid(id));
+		}
+	} else {
+		for (Train *candidate : GetCoupleSearchTrains()) consider(candidate);
 	}
 	return best;
+}
+
+/** A stopped engine can already be on the approach to the waiting stock.
+ * In that case the PBS origin is at the far end of the platform. Searching
+ * from both cabs first can choose a detour, then choose the reverse of it
+ * on the next tick. Honour only a real, uncontested, zero-length route. */
+static bool ResumeReservedCoupleApproach(Train *train)
+{
+	const Train *front = train->GetMovingFront();
+	if (!train->current_order.IsType(OT_GOTO_COUPLE) || train->cur_speed != 0 || IsTrainOnBuriedRail(front) ||
+			(front->track & TRACK_BIT_ALL) == TRACK_BIT_NONE || train->flags.Test(VehicleRailFlag::JustDecoupled)) return false;
+	Train *carrier = FindForeignTrainOnReservation(train);
+	if (carrier == nullptr || !IsHoldingForCouple(carrier)) return false;
+	const Train *target = GetClaimedCoupleTarget(train);
+	uint32_t cost = 0;
+	if (target == nullptr) {
+		Train *contact = nullptr;
+		if (train->couple_target != VehicleID::Invalid() ||
+				YapfTrainCoupleTrack(train, true, &contact, &cost, nullptr, carrier, 1) == INVALID_TRACK ||
+				contact == nullptr || cost != 0) return false;
+		target = contact;
+	}
+	bool reached = false;
+	const Train *blocker = FindForeignTrainOnReservation(train, [&](const Train *part) {
+		if (part == target) reached = true;
+		return part->Primary() == target->Primary();
+	});
+	if (!reached || blocker != nullptr) return false;
+	if (front->tile == target->tile) {
+		const auto delta = CoupleMotionDelta(front);
+		if ((target->x_pos - front->x_pos) * delta.x + (target->y_pos - front->y_pos) * delta.y <= 0) return false;
+	}
+	if (train->couple_target != target->index) {
+		train->couple_target = target->index;
+		ClaimCoupleTarget(train, carrier, cost);
+		if (GetClaimedCoupleTarget(train) != target) {
+			train->couple_target = VehicleID::Invalid();
+			return false;
+		}
+	}
+	train->flags.Set(VehicleRailFlag::CoupleDirectionChecked);
+	return true;
+}
+
+/** A locomotive can still be at the designated checkpoint after the order
+ * advanced. Do not make it wait for the throat to clear before competing
+ * with checkpoint callers for a newly available consist. Probe only, without
+ * booking track or advancing the regular reservation retry. */
+static void TryClaimAtBlockedCoupleCheckpoint(Train *train)
+{
+	const Order &order = train->current_order;
+	if (!order.IsType(OT_GOTO_COUPLE) || !order.HasCoupleCheckPoint() || !order.HasCoupleSlot() ||
+			train->cur_speed != 0 || train->couple_target != VehicleID::Invalid()) return;
+	const Train *front = train->GetMovingFront();
+	if (!RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() ||
+			GetStationIndex(front->tile) != order.GetCoupleCheckPoint()) return;
+	const auto *slot = TraceRestrictSlot::GetIfValid(order.GetCoupleSlot());
+	if (slot == nullptr || slot->vehicle_type != VehicleType::Train) return;
+	for (VehicleID id : slot->occupants) {
+		const Train *carrier = Train::GetIfValid(id);
+		if (carrier == nullptr || carrier == train || !IsHoldingForCouple(carrier) || GetValidCoupleClaimant(carrier) != nullptr) continue;
+		Train *contact = nullptr;
+		uint32_t cost = 0;
+		if (DoTrainCouplePathfind(train, &contact, &cost) != INVALID_TRACK && contact != nullptr) {
+			train->couple_target = contact->index;
+			ClaimCoupleTarget(train, contact->Primary(), cost);
+			if (GetClaimedCoupleTarget(train) == nullptr) train->couple_target = VehicleID::Invalid();
+		}
+		return;
+	}
 }
 
 /** Select and exclusively claim a matching waiting consist, or report that no partner is ready. */
@@ -11752,7 +12052,10 @@ static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple)
 	 * newly freed route could otherwise clear that train's reservation. */
 	if (!moving->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased)) {
 		moving->lookahead.reset();
-		if (TryReleaseTrainReservationForHold(moving)) moving->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased);
+		if (TryReleaseTrainReservationForHold(moving)) {
+			moving->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased);
+			UpdateCoupleSlotWait(moving);
+		}
 	}
 	return true;
 }
@@ -12198,6 +12501,7 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 	v = v->Primary();
 	u = u->Primary();
 	if (!IsTrainCouplingAllowed(v->owner, u->owner)) return;
+	Train *const approaching = v;
 	const bool buried = IsTrainOnBuriedRail(v->GetMovingFront()) || IsTrainOnBuriedRail(u->GetMovingFront());
 	/* The couple order's destination is only a check point (or zero when no
 	 * check point is set); the actual join happens at the waiting consist's
@@ -12360,6 +12664,14 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		RestoreRandomSeeds(pre_couple_seeds);
 		InvalidateVehicleTickCaches();
 		return;
+	}
+
+	/* Release only the completed pair after the trial succeeds, while u
+	 * still identifies the waiting train and before a successor order can
+	 * claim another target. The contact may be any part of u. */
+	ReleaseCoupleClaim(u, approaching->index);
+	if (Train *target = Train::GetIfValid(approaching->couple_target); target != nullptr && target->First() == u->First()) {
+		LeaveCoupleCheckpoint(approaching);
 	}
 
 	/* The merge succeeded: now perform the state changes that used to happen
@@ -12531,7 +12843,13 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		HoldWaitingTrainBody(consist);
 		return;
 	}
-	if (CheckReverseTrain(consist)) {
+	/* The surface check deliberately skips buried track. Compare the two
+	 * actual ends only once the merged consist fits one underground platform,
+	 * before committing a forward route in the old approach direction. */
+	const bool reverse_on_platform = buried &&
+			_settings_game.difficulty.train_flip_reverse_allowed != TrainFlipReversingAllowed::EndOfLineOnly &&
+			TrainFitBuriedStation(consist->First()) && ShouldReverseForBuriedStation(consist);
+	if (reverse_on_platform || CheckReverseTrain(consist)) {
 		consist->flags.Set(VehicleRailFlag::Reversing);
 	} else {
 		/* No turnaround pending: re-check the signals and rebuild the merged
@@ -13147,19 +13465,27 @@ int Train::UpdateSpeed(MaxSpeedInfo max_speed_info)
 	if (this->lookahead != nullptr && this->lookahead->flags.Test(TrainReservationLookAheadFlag::ApplyAdvisory) && this->cur_speed <= max_speed_info.strict_max_speed) {
 		this->lookahead->flags.Reset(TrainReservationLookAheadFlag::ApplyAdvisory);
 	}
+	GroundVehicleAcceleration acceleration;
+	int min_speed = 0;
 	switch (_settings_game.vehicle.train_acceleration_model) {
 		default: NOT_REACHED();
 		case AccelerationModel::Original:
-			return this->DoUpdateSpeed({ this->acceleration * (accel_status == AS_BRAKE ? -4 : 2), this->acceleration * -4 }, 0,
-					max_speed_info.strict_max_speed, max_speed_info.advisory_max_speed, this->UsingRealisticBraking());
-
-		case AccelerationModel::Realistic: {
-			int min_speed = accel_status == AS_BRAKE ? 0 : 2;
-			if (this->IsFrontWagon()) min_speed = 0;
-			return this->DoUpdateSpeed(this->GetAcceleration(), min_speed,
-					max_speed_info.strict_max_speed, max_speed_info.advisory_max_speed, this->UsingRealisticBraking());
-		}
+			acceleration = { this->acceleration * (accel_status == AS_BRAKE ? -4 : 2), this->acceleration * -4 };
+			break;
+		case AccelerationModel::Realistic:
+			if (accel_status != AS_BRAKE && !this->IsFrontWagon()) min_speed = 2;
+			acceleration = this->GetAcceleration();
+			break;
 	}
+
+	/* At shunting speed an interrupted approach may clear an occupied
+	 * turnout. Do not accelerate or override any strict or advisory brake. */
+	if (this->flags.Test(VehicleRailFlag::CoupleApproachBraking) && this->cur_speed <= _breakdown_speeds[15] &&
+			this->cur_speed < max_speed_info.strict_max_speed && this->cur_speed < max_speed_info.advisory_max_speed &&
+			this->CanCoastOffCoupleTurnout()) {
+		acceleration.acceleration = 0;
+	}
+	return this->DoUpdateSpeed(acceleration, min_speed, max_speed_info.strict_max_speed, max_speed_info.advisory_max_speed, this->UsingRealisticBraking());
 }
 /**
  * Handle all breakdown related stuff for a train consist.
@@ -17005,6 +17331,16 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	/* train is broken down? */
 	if (consist->flags.Test(VehicleRailFlag::ConsistBreakdown) && HandlePossibleBreakdowns(consist)) return true;
 
+	/* Keep the approach protected while braking. At rest, withdraw only a
+	 * proven free suffix and let the usual PBS retry select a partner again. */
+	if (consist->flags.Test(VehicleRailFlag::CoupleApproachBraking) && consist->cur_speed == 0) {
+		consist->lookahead.reset();
+		if (!IsTrainOnBuriedRail(consist->GetMovingFront())) TryReleaseTrainReservationForHold(consist);
+		consist->flags.Reset(VehicleRailFlag::CoupleApproachBraking);
+		MarkTrainAsStuck(consist);
+		return true;
+	}
+
 	const bool leaving_buried_workshop = consist->GetMovingFront()->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
 	if (leaving_buried_workshop && StayInBuriedWorkshop(*consist, mode)) return true;
 
@@ -17078,12 +17414,18 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 	}
 	if (ArriveAtStoppedLayeredWaypoint(consist)) return true;
 	bool valid_order = !consist->current_order.IsType(OT_NOTHING) && consist->current_order.GetType() != OT_CONDITIONAL && !consist->current_order.IsSlotCounterOrder() && !consist->current_order.IsType(OT_LABEL) && !consist->current_order.IsExecuteScheduleOrder();
+	const bool approaching_partner = consist->current_order.IsType(OT_GOTO_COUPLE) && consist->couple_target != VehicleID::Invalid();
 	const bool check_direction = ProcessOrders(consist);
+	if (approaching_partner && !consist->current_order.IsType(OT_GOTO_COUPLE)) {
+		CancelTrainCoupleCheckpoint(consist);
+		consist->flags.Set(VehicleRailFlag::CoupleApproachBraking);
+	}
 	if (StopForCoupleHold(consist)) return true;
 	UpdateWaitCoupleSlot(consist);
 	const bool split_pending = consist->flags.Test(VehicleRailFlag::SameDirDecouplePending);
 	const bool checkpoint_direction = !split_pending && ShouldCheckCoupleCheckpointDirection(consist);
-	const bool reverse_for_order = !split_pending && (check_direction || checkpoint_direction) && CheckReverseTrain(consist);
+	const bool reverse_for_order = !split_pending && (check_direction || checkpoint_direction) &&
+			!ResumeReservedCoupleApproach(consist) && CheckReverseTrain(consist);
 	if (checkpoint_direction) consist->flags.Set(VehicleRailFlag::CoupleDirectionChecked);
 	if (check_direction && consist->cur_speed != 0 && consist->current_order.IsType(OT_GOTO_COUPLE) && GetClaimedCoupleTarget(consist) != nullptr) {
 		/* Persist the completed check with the claim. Repeated moving searches
@@ -17092,7 +17434,8 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 		consist->flags.Set(VehicleRailFlag::CoupleDirectionChecked);
 	}
 	if (reverse_for_order) {
-		if ((consist->current_order.IsType(OT_GOTO_COUPLE) || checkpoint_direction) && consist->cur_speed != 0) {
+		if ((consist->current_order.IsType(OT_GOTO_COUPLE) || checkpoint_direction ||
+				consist->flags.Test(VehicleRailFlag::CoupleApproachBraking)) && consist->cur_speed != 0) {
 			/* A newly available partner can be behind an already moving train.
 			 * Use native reverse braking, retaining its reservation until the normal
 			 * stopped turnaround; do not teleport a moving train to speed zero. */
@@ -17274,6 +17617,7 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			consist->wait_counter = 0;
 			SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
 		} else {
+			TryClaimAtBlockedCoupleCheckpoint(consist);
 			++consist->wait_counter;
 
 			/* Should we try reversing this tick if still stuck? */
@@ -17599,6 +17943,14 @@ bool Train::Tick()
 			}
 		}
 		return true;
+	}
+
+	/* Do not sort or search for partners during registration. Both handler
+	 * passes use the same simulation tick, including the first tick after load. */
+	if (prim->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased) || prim->current_order.IsType(OT_GOTO_COUPLE)) {
+		UpdateCoupleSlotWait(prim);
+	} else if (HasCoupleSlotWaits() && GetCoupleSlotWait(prim->index) != nullptr) {
+		LeaveCoupleSlotQueue(prim->index);
 	}
 
 	if (prim->IsInExternalTrip() || !(prim->vehstatus.Test(VehState::Stopped) || prim->IsWaitingInDepot()) || prim->cur_speed > 0) prim->running_ticks++;
