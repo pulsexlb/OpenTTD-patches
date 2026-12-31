@@ -297,19 +297,10 @@ private:
 	 */
 	bool ReserveSingleTrack(TileIndex tile, Trackdir td)
 	{
-		const Train *v = Yapf().GetVehicle();
+		/* Check platforms as a whole. Other tracks use the same occupancy check as straight extensions. */
 		if (IsRailStationTile(tile) && RailPlatformPosition{tile, td}.IsPlatform()) {
 			if (!ReserveRailStationPlatform(tile, td)) return false;
 		} else {
-			/* A goto-couple train may only travel towards its partner while no
-			 * foreign consist stands on the track tile it passes. Plain-track
-			 * reservations alone miss a foreign train on a crossing/parallel
-			 * track bit, which then gets driven into. */
-			if (v->current_order.IsType(OT_GOTO_COUPLE) && HasForeignConsistOnTile(v, tile, IsDiagonalRailStationTile(tile) ? TrackdirToTrack(td) : INVALID_TRACK)) {
-				this->res_fail_tile = tile;
-				this->res_fail_td = td;
-				return false;
-			}
 			if (!TryReserveRailTrackdir(Yapf().GetVehicle(), tile, td)) {
 				/* Tile couldn't be reserved, undo. */
 				this->res_fail_tile = tile;

@@ -147,7 +147,11 @@ PortalExitReservationAttempt::~PortalExitReservationAttempt()
 bool TryReserveRailTrackdir(const Train *v, TileIndex tile, Trackdir td, bool trigger_stations)
 {
 	if (IsApproachToReservedUndergroundExit(tile, td)) return false;
-	if (v != nullptr && (IsPlainRailTile(tile) || HasStationTileRail(tile)) && GetExtraplanarReservations().Claims().contains(v->Primary()->index) &&
+	/* Both a straight extension and a YAPF route must stop for an unrelated
+	 * consist, even without a reservation. Only the requested track matters
+	 * on plain rail with two disjoint tracks. */
+	if (v != nullptr && (v->current_order.IsType(OT_GOTO_COUPLE) ||
+			((IsPlainRailTile(tile) || HasStationTileRail(tile)) && GetExtraplanarReservations().Claims().contains(v->Primary()->index))) &&
 			HasForeignConsistOnTile(v, tile, TrackdirToTrack(td))) return false;
 	bool success = TryReserveRailTrack(tile, TrackdirToTrack(td), trigger_stations);
 	if (success) PortalExitReservationAttempt::Record(v, tile, td);
@@ -2597,9 +2601,15 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 			if (IsTrainInUndergroundLayer(u)) continue;
 			const Train *up = u->Primary();
 			if (up == partner || up == mover) continue;
-			/* Only a foreign consist occupying the track bit we travel blocks;
-			 * one on a different track sharing the same tile does not. */
-			if ((u->track & mover_track) != TRACK_BIT_NONE) return true;
+			/* Crossing tracks have distinct bits but conflict at reservation
+			 * time. Use the same geometry here when choosing a partner. */
+			if (IsPlainRailTile(t)) {
+				for (Track track : SetTrackBitIterator(mover_track & TRACK_BIT_MASK)) {
+					if (OccupiesRequestedTrack(u, t, track)) return true;
+				}
+			} else if ((u->track & mover_track) != TRACK_BIT_NONE) {
+				return true;
+			}
 		}
 		return false;
 	};
@@ -2670,7 +2680,9 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 		 * are not travelled: a station lying under a bridge or above a tunnel keeps its own
 		 * vehicles there, so only the far end of the crossing may be scanned. */
 		TileIndexDiff step = TileOffsByDiagDir(ft.exitdir);
-		TrackBits mover_track = TrackToTrackBits(TrackdirToTrack(n.td));
+		/* After a turn the incoming tile and the tile being entered can use
+		 * opposite halves of a parallel pair. Check the tracks we can enter. */
+		TrackBits mover_track = TrackdirBitsToTrackBits(ft.new_td_bits);
 
 		/* Travel direction of this step, used to order vehicles along the track
 		 * when several consists share a tile. */
@@ -2682,6 +2694,7 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 
 		bool saw_foreign = false;
 		bool reached = false;
+		const bool check_branches = IsPlainRailTile(ft.new_tile) && !HasExactlyOneBit(ft.new_td_bits);
 		const bool diagonal_platform = IsDiagonalRailStationTile(ft.new_tile);
 		RailPlatformPosition pos{ft.new_tile, FindFirstTrackdir(ft.new_td_bits)};
 		if (diagonal_platform) {
@@ -2737,6 +2750,8 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 				reached = true;
 				break;
 			}
+			/* At a turnout, defer the last tile to the individual exits below. */
+			if (check_branches && t == ft.new_tile) continue;
 			if (foreign_on(t, mover_track)) saw_foreign = true;
 		}
 		if (reached) {
@@ -2748,7 +2763,8 @@ static CoupleApproachOutcome CoupleApproachSearch(const Train *v, const Train *t
 
 		TrackdirBits tdb = ft.new_td_bits;
 		for (Trackdir ntd : SetTrackdirBitIterator(tdb)) {
-			relax(ft.new_tile, ntd, n.cost + 1, met_foreign);
+			const bool blocked = met_foreign || (check_branches && foreign_on(ft.new_tile, TrackToTrackBits(TrackdirToTrack(ntd))));
+			relax(ft.new_tile, ntd, n.cost + 1, blocked);
 		}
 	}
 

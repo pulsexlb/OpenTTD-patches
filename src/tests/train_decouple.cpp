@@ -9272,6 +9272,84 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - goto couple claims a wa
 	for (Train *train : {moving, waiting}) CHECK(ValidateVehicleTileHash(train));
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserve the approach past an occupied parallel track", "[couple-parallel]")
+{
+	/* Force a choice at a turnout, then turn back onto the station axis
+	 * through one half of a tile shared with an unrelated train. */
+	const bool vertical = GENERATE(true, false);
+	const uint y = vertical ? 9 : 11;
+	const Track turn = vertical ? TRACK_RIGHT : TRACK_UPPER;
+	const Track approach = vertical ? TRACK_LEFT : TRACK_LOWER;
+	const TileIndex junction = TileXY(10, y);
+	const TileIndex shared = TileXY(10, 10);
+	const TileIndex origin = TileXY(9, y);
+	UnreserveRailTrack(moving->tile, TRACK_X);
+	MakeRailNormal(origin, _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	MakeRailNormal(junction, _current_company, TRACK_BIT_X | TrackToTrackBits(turn), RAILTYPE_RAIL);
+	TrackBits tracks = vertical ? TRACK_BIT_VERT : TRACK_BIT_HORZ;
+	/* A second exit can conflict with the neighbour even when our exit is clear. */
+	if (GENERATE(false, true)) tracks |= TRACK_BIT_Y;
+	MakeRailNormal(shared, _current_company, tracks, RAILTYPE_RAIL);
+	YapfNotifyTrackLayoutChange(shared, TRACK_Y);
+	moving->tile = origin;
+	moving->x_pos = 9 * TILE_SIZE + 8;
+	moving->y_pos = y * TILE_SIZE + 8;
+	UpdateVehicleTileHash(moving, false);
+	REQUIRE(TryReserveRailTrack(origin, TRACK_X));
+	moving->couple_target = waiting->index;
+	ClaimCoupleTarget(moving, waiting, 0);
+	REQUIRE(GetCoupleClaimant(waiting) == moving);
+
+	Train *other = MakeTrain();
+	other->SetFrontEngine();
+	other->owner = _current_company;
+	other->direction = vertical ? Direction::S : Direction::W;
+	Place(other, 10);
+	GameRandomSeedChecker random_checker;
+	SECTION("the other track and its reservation remain intact") {
+		other->track = TrackToTrackBits(turn);
+		const bool reserved = GENERATE(false, true);
+		if (reserved) REQUIRE(TryReserveRailTrack(shared, turn));
+		CHECK(IsCoupleApproachPathClearTo(moving, waiting));
+		CHECK(TryPathReserve(moving, true));
+		CHECK(HasReservedTracks(junction, TrackToTrackBits(turn)));
+		CHECK(GetRailReservationTrackBits(shared) == (TrackToTrackBits(approach) | (reserved ? other->track : TRACK_BIT_NONE)));
+		CHECK(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+	}
+	SECTION("an unreserved train on the requested track still blocks the approach") {
+		other->track = TrackToTrackBits(approach);
+		CHECK_FALSE(IsCoupleApproachPathClearTo(moving, waiting));
+		CHECK_FALSE(TryPathReserve(moving, true));
+		CHECK(GetRailReservationTrackBits(shared) == TRACK_BIT_NONE);
+		CHECK(GetRailReservationTrackBits(junction) == TRACK_BIT_NONE);
+		CHECK_FALSE(HasReservedTracks(TileXY(11, 10), TRACK_BIT_X));
+	}
+	CHECK(GetCoupleClaimant(waiting) == moving);
+	CHECK(HasReservedTracks(origin, TRACK_BIT_X));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+	CHECK(random_checker.Check());
+}
+
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - an unreserved crossing train still blocks the approach", "[couple-parallel]")
+{
+	const TileIndex crossing = TileXY(11, 10);
+	MakeRailNormal(crossing, _current_company, TRACK_BIT_CROSS, RAILTYPE_RAIL);
+	moving->couple_target = waiting->index;
+	ClaimCoupleTarget(moving, waiting, 0);
+	Train *other = MakeTrain();
+	other->SetFrontEngine();
+	other->owner = _current_company;
+	other->direction = Direction::SE;
+	other->track = TRACK_BIT_Y;
+	Place(other, 11);
+	CHECK_FALSE(IsCoupleApproachPathClearTo(moving, waiting));
+	CHECK_FALSE(TryPathReserve(moving, true));
+	CHECK(GetRailReservationTrackBits(crossing) == TRACK_BIT_NONE);
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+	CHECK(GetCoupleClaimant(waiting) == moving);
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - revoking contact brakes on the protected approach", "[couple-abort]")
 {
 	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
@@ -10751,15 +10829,16 @@ protected:
 	/* Unloaded settings are zero; the stuck timeout divides by this. */
 	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
 
-	TileIndex PlaceBuried(Train *train, uint x, int offset, StationID platform = StationID::Invalid())
+	TileIndex PlaceBuried(Train *train, uint x, int offset, StationID platform = StationID::Invalid(), uint y = 10)
 	{
 		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
-		const TileIndex tile = TileXY(x, 10);
+		const TileIndex tile = TileXY(x, y);
 		const auto label = FlattenNewGRFLabel(GetRailTypeInfo(RAILTYPE_RAIL)->label);
 		auto &rail = _buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()}).first->second;
 		rail.facility = platform.base();
 		/* Leave the logical tile (and hash entry) at a remote mouth. */
 		train->x_pos = x * TILE_SIZE + offset;
+		train->y_pos = y * TILE_SIZE + TILE_SIZE / 2;
 		train->z_pos = level * int(TILE_HEIGHT);
 		train->vehstatus.Set(VehState::Hidden);
 		train->flags.Set(VehicleRailFlag::OnBuriedTrack);
@@ -10768,6 +10847,99 @@ protected:
 		return tile;
 	}
 };
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried couple - follow the physical track and level through a parallel turn", "[couple-parallel][underground-movement]")
+{
+	const bool vertical = GENERATE(true, false);
+	const uint y = vertical ? 9 : 11;
+	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, GENERATE(TBM_ORIGINAL, TBM_REALISTIC));
+	GameRandomSeedChecker random_checker;
+	ClearCoupleSearchLastFail();
+	waiting->vcache.cached_max_speed = 160;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->acceleration = 8;
+	moving->tcache.cached_deceleration = 4;
+	moving->tcache.cached_uncapped_decel = 4;
+	if (_settings_game.vehicle.train_braking_model == TBM_REALISTIC) moving->tcache.cached_tflags |= TCF_RL_BRAKING;
+	AutoRestoreBackup search_nodes(_settings_game.pf.yapf.max_search_nodes, uint32_t{2048});
+	const TileIndex start = PlaceBuried(moving, 23, TILE_SIZE / 2, StationID::Invalid(), y);
+	const TileIndex goal = PlaceBuried(waiting, 26, TILE_SIZE / 2, station->index);
+	station->buried_level = level;
+	station->buried_levels.insert(level);
+	station->train_station.Add(goal);
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->primary_order = moving->orders->index;
+	moving->couple_target = waiting->index;
+	ClaimCoupleTarget(moving, waiting, 0);
+	REQUIRE(GetCoupleClaimant(waiting) == moving);
+
+	const auto label = _buried_tracks.at({level, start}).label;
+	const TileIndex shared = TileXY(24, 10);
+	const Trackdir turn = vertical ? TRACKDIR_RIGHT_S : TRACKDIR_UPPER_W;
+	const Trackdir approach = vertical ? TRACKDIR_LEFT_S : TRACKDIR_LOWER_W;
+	auto lay = [&](TileIndex tile, int16_t z, TrackBits bits) {
+		_buried_tracks.emplace(std::pair{int(z), tile}, BuriedTrack{tile, z, label, static_cast<uint8_t>(bits), _current_company.base()});
+	};
+	lay(TileXY(24, y), level, TRACK_BIT_X | TrackToTrackBits(TrackdirToTrack(turn)));
+	const bool turnout = GENERATE(false, true);
+	const TrackBits parallel = vertical ? TRACK_BIT_VERT : TRACK_BIT_HORZ;
+	lay(shared, level, turnout ? (parallel | TRACK_BIT_Y) : parallel);
+	lay(TileXY(25, 10), level, TRACK_BIT_CROSS);
+
+	UndergroundRouteStep occupied{shared, turn, level, level};
+	bool blocked = false;
+	SECTION("other half of the same tile") {}
+	SECTION("same track at a different height") {
+		occupied = {shared, approach, level - 2, level - 2};
+		lay(shared, level - 2, TrackToTrackBits(TrackdirToTrack(approach)));
+	}
+	SECTION("same track at the same height") {
+		occupied.direction = approach;
+		blocked = true;
+	}
+	SECTION("crossing at the same height") {
+		occupied = {TileXY(25, 10), TRACKDIR_Y_SE, level, level};
+		blocked = true;
+	}
+
+	Train *other = MakeTrain();
+	other->SetFrontEngine();
+	other->owner = _current_company;
+	Place(other, TileX(occupied.tile));
+	other->track = TrackToTrackBits(TrackdirToTrack(occupied.direction));
+	other->direction = TrackdirToDirection(occupied.direction);
+	other->z_pos = occupied.entry_level * int(TILE_HEIGHT);
+	other->vehstatus.Set(VehState::Hidden);
+	other->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	REQUIRE(_underground_reservations.Restore(other->index, {occupied}, 0));
+	REQUIRE(GetTrainBuriedPosition(other).has_value());
+	REQUIRE(GetTrainBuriedPosition(moving).has_value());
+	REQUIRE(GetTrainBuriedPosition(waiting).has_value());
+	REQUIRE(GetBuriedPlatformPosition(*GetTrainBuriedPosition(waiting), station->index.base()).has_value());
+	REQUIRE(GetBuriedCoupleContactEnds(moving).size() == 1);
+	CAPTURE(vertical, turnout, blocked, _settings_game.vehicle.train_braking_model);
+	const auto &claims = _underground_reservations.Claims();
+	if (blocked) {
+		CHECK_FALSE(ExtendUndergroundStationJourney(moving));
+		CHECK(claims.at(moving->index).end == 1);
+		CHECK(GetCoupleClaimant(waiting) == moving);
+	} else {
+		REQUIRE(ExtendUndergroundStationJourney(moving));
+		const auto &route = claims.at(moving->index);
+		REQUIRE(route.end >= 3);
+		CHECK(route.route[2].tile == shared);
+		CHECK(route.route[2].direction == approach);
+		for (int i = 0; i < 1024 && waiting->Primary() != moving; ++i) REQUIRE(moving->Tick());
+		CAPTURE(moving->x_pos, moving->y_pos, moving->cur_speed);
+		CHECK(waiting->Primary() == moving);
+		CHECK_FALSE(claims.contains(waiting->index));
+	}
+	REQUIRE(claims.contains(other->index));
+	CHECK(_underground_reservations.IsDirectionReserved(occupied.tile, occupied.entry_level, occupied.direction));
+}
 
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train couples at the actual buffer despite the distant portal hash", "[underground-movement]")
 {
