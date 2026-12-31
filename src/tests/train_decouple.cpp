@@ -11382,6 +11382,72 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Underground via orders do not end 
 	CHECK(moving->dest_tile == marker);
 }
 
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried waypoint departure keeps a successful PBS retry on any tick", "[underground-movement][buried-waypoint][buried-retry]")
+{
+	AutoRestoreBackup reverse_at_signals(_settings_game.pf.reverse_at_signals, false);
+	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
+	const TileIndex here = PlaceBuried(moving, 24, TILE_SIZE - 1);
+	const TileIndex signal = TileXY(25, 10);
+	const TileIndex target = TileXY(36, 10);
+	const auto label = _buried_tracks.at({level, here}).label;
+	for (TileIndex tile : {signal, target}) {
+		_buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()});
+	}
+	/* The next via point is in another tunnel, beyond the current underground search. */
+	for (TileIndex tile : {here, target}) {
+		Waypoint *wp = Waypoint::Create(tile);
+		wp->owner = _current_company;
+		wp->facilities.Set(StationFacility::Train);
+		wp->train_station = TileArea(tile, 1, 1);
+		wp->buried_level = level;
+		wp->buried_levels.insert(level);
+		_buried_tracks.at({level, tile}).facility = wp->index.base();
+	}
+	moving->last_station_visited = StationID{_buried_tracks.at({level, here}).facility};
+	const StationID destination{_buried_tracks.at({level, target}).facility};
+	moving->current_order.MakeGoToWaypoint(destination);
+	moving->current_order.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->primary_order = moving->orders->index;
+	moving->dest_tile = target;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->tcache.cached_max_curve_speed = 120;
+	moving->acceleration = 8;
+
+	const int start = moving->x_pos;
+	const bool occupied = GENERATE(false, true);
+	if (occupied) PlaceBuried(waiting, 25, TILE_SIZE / 2);
+	_buried_tracks.at({level, signal}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	REQUIRE(_underground_reservations.Restore(moving->index,
+			{{here, TRACKDIR_X_SW, level, level}, {signal, TRACKDIR_X_SW, level, level}}, 0, occupied ? 1 : 2));
+	moving->flags.Set(VehicleRailFlag::Stuck);
+	moving->wait_counter = _settings_game.pf.path_backoff_interval - 1;
+	moving->tick_counter = GENERATE(0, 3, 7, 11, 15);
+	CAPTURE(occupied, moving->tick_counter);
+	REQUIRE(moving->Tick());
+	CHECK(moving->current_order.GetDestination() == destination);
+	CHECK(moving->flags.Test(VehicleRailFlag::Stuck) == occupied);
+	const auto &claims = _underground_reservations.Claims();
+	if (occupied) {
+		CHECK(moving->cur_speed == 0);
+		CHECK(claims.at(moving->index).end == 1);
+		CHECK(claims.at(waiting->index).route.front().tile == signal);
+	} else {
+		CHECK(moving->wait_counter == 0);
+		/* A 1/256 speed increment need not show as a whole speed unit yet. */
+		for (int i = 0; i < 100 && moving->x_pos == start; ++i) {
+			++moving->tick_counter;
+			REQUIRE(moving->Tick());
+		}
+		CAPTURE(moving->subspeed, moving->GetCurrentMaxSpeed());
+		CHECK(moving->cur_speed > 0);
+		CHECK(moving->x_pos > start);
+	}
+}
+
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried reverse waypoint runs and continues the timetable", "[underground-movement]")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
