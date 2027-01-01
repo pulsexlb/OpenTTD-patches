@@ -43,6 +43,7 @@ enum OrderWidgets : WidgetID {
 	WID_O_COND_VALUE,                ///< Choose condition value.
 	WID_O_COND_CARGO,                ///< Choose condition cargo.
 	WID_O_COND_AUX_CARGO,            ///< Choose condition cargo.
+	WID_O_COND_COUPLE_TARGET_KIND,   ///< Choose whether the waiting train slot condition tests a slot or a slot group.
 	WID_O_COND_SLOT,                 ///< Choose condition slot.
 	WID_O_COND_SLOT_GROUP,           ///< Choose condition slot group.
 	WID_O_COND_COUNTER,              ///< Choose condition counter.

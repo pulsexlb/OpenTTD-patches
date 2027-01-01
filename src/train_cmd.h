@@ -66,7 +66,8 @@ std::span<Train *const> GetCoupleSearchTrains();
 bool TransferExternalTrainToEntrance(Train *train, DepotID exit, TileIndex expected_tile);
 void CancelTrainCoupleCheckpoint(Train *train);
 void UpdateWaitCoupleSlot(Train *train);
-bool TrainShouldWaitForCoupleAtCheckpoint(Train *train, bool *at_checkpoint = nullptr, StationID arrived = StationID::Invalid());
+bool TrainShouldStopAtCoupleCheckpoint(const Train *train, StationID station);
+bool TrainShouldWaitForCoupleAtCheckpoint(Train *train, bool *at_checkpoint = nullptr, StationID arrived = StationID::Invalid(), bool allow_stop = true);
 bool IsCoupleCheckpointEngaged(const Train *moving, const Order *order);
 
 #endif /* TRAIN_CMD_H */

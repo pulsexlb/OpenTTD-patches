@@ -2362,6 +2362,29 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 					if (new_order.GetConditionValue() > 2) return CMD_ERROR;
 					break;
 
+				case OrderConditionVariable::CoupleTargetSlot: {
+					if (v->type != VehicleType::Train) return CMD_ERROR;
+					if (occ != OrderConditionComparator::IsTrue && occ != OrderConditionComparator::IsFalse) return CMD_ERROR;
+					const uint16_t mode = new_order.GetConditionValue();
+					if (mode > to_underlying(CoupleTargetSlotMode::SlotGroup)) return CMD_ERROR;
+					if (mode == to_underlying(CoupleTargetSlotMode::Slot)) {
+						TraceRestrictSlotID slot{new_order.GetXDataLow()};
+						if (slot != INVALID_TRACE_RESTRICT_SLOT_ID) {
+							const TraceRestrictSlot *trslot = TraceRestrictSlot::GetIfValid(slot);
+							if (trslot == nullptr || trslot->vehicle_type != v->type) return CMD_ERROR;
+							if (!trslot->IsUsableByOwner(v->owner)) return CMD_ERROR;
+						}
+					} else {
+						TraceRestrictSlotGroupID slot_group{new_order.GetXDataLow()};
+						if (slot_group != INVALID_TRACE_RESTRICT_SLOT_GROUP) {
+							const TraceRestrictSlotGroup *sg = TraceRestrictSlotGroup::GetIfValid(slot_group);
+							if (sg == nullptr || sg->vehicle_type != v->type) return CMD_ERROR;
+							if (!sg->CompanyCanReferenceSlotGroup(v->owner)) return CMD_ERROR;
+						}
+					}
+					break;
+				}
+
 				case OrderConditionVariable::DispatchSlot: {
 					if (occ != OrderConditionComparator::IsTrue && occ != OrderConditionComparator::IsFalse) return CMD_ERROR;
 					uint submode = GB(new_order.GetConditionValue(), ODCB_SRC_START, ODCB_SRC_COUNT);
@@ -3483,7 +3506,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 		case MOF_COND_VARIABLE: {
 			OrderConditionVariable cond_variable = static_cast<OrderConditionVariable>(data);
 			if (cond_variable >= OrderConditionVariable::End) return CMD_ERROR;
-			if ((cond_variable == OrderConditionVariable::FreePlatforms || cond_variable == OrderConditionVariable::DrivingBackwards || cond_variable == OrderConditionVariable::DecouplePart) && !is_list && v->type != VehicleType::Train) return CMD_ERROR;
+			if ((cond_variable == OrderConditionVariable::FreePlatforms || cond_variable == OrderConditionVariable::DrivingBackwards || cond_variable == OrderConditionVariable::DecouplePart || cond_variable == OrderConditionVariable::CoupleTargetSlot) && !is_list && v->type != VehicleType::Train) return CMD_ERROR;
 			break;
 		}
 
@@ -3505,6 +3528,10 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 
 				case OrderConditionVariable::DecouplePart:
 					if (occ != OrderConditionComparator::Equal && occ != OrderConditionComparator::NotEqual) return CMD_ERROR;
+					break;
+
+				case OrderConditionVariable::CoupleTargetSlot:
+					if (occ != OrderConditionComparator::IsTrue && occ != OrderConditionComparator::IsFalse) return CMD_ERROR;
 					break;
 
 				case OrderConditionVariable::SlotOccupancy:
@@ -3581,6 +3608,27 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 					}
 					break;
 
+				case OrderConditionVariable::CoupleTargetSlot: {
+					const uint16_t mode = order->GetConditionValue();
+					if (mode > to_underlying(CoupleTargetSlotMode::SlotGroup)) return CMD_ERROR;
+					if (mode == to_underlying(CoupleTargetSlotMode::Slot)) {
+						TraceRestrictSlotID slot{data};
+						if (slot != INVALID_TRACE_RESTRICT_SLOT_ID) {
+							const TraceRestrictSlot *trslot = TraceRestrictSlot::GetIfValid(slot);
+							if (trslot == nullptr || (!is_list && trslot->vehicle_type != v->type)) return CMD_ERROR;
+							if (!trslot->IsUsableByOwner(target_owner)) return CMD_ERROR;
+						}
+					} else {
+						TraceRestrictSlotGroupID slot_group{data};
+						if (slot_group != INVALID_TRACE_RESTRICT_SLOT_GROUP) {
+							const TraceRestrictSlotGroup *sg = TraceRestrictSlotGroup::GetIfValid(slot_group);
+							if (sg == nullptr || (!is_list && sg->vehicle_type != v->type)) return CMD_ERROR;
+							if (!sg->CompanyCanReferenceSlotGroup(target_owner)) return CMD_ERROR;
+						}
+					}
+					break;
+				}
+
 				case OrderConditionVariable::CargoAcceptance:
 				case OrderConditionVariable::CargoWaiting:
 					if (!(data < NUM_CARGO && CargoSpec::Get(data)->IsValid())) return CMD_ERROR;
@@ -3633,6 +3681,10 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 					if (data != UINT16_MAX && data >= ol->GetScheduledDispatchScheduleCount()) {
 						return CMD_ERROR;
 					}
+					break;
+
+				case OrderConditionVariable::CoupleTargetSlot:
+					if (data > to_underlying(CoupleTargetSlotMode::SlotGroup)) return CMD_ERROR;
 					break;
 
 				default:
@@ -4141,6 +4193,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 				bool old_var_was_counter = (order->GetConditionVariable() == OrderConditionVariable::CounterValue);
 				bool old_var_was_time = (order->GetConditionVariable() == OrderConditionVariable::TimeDate);
 				bool old_var_was_tt = (order->GetConditionVariable() == OrderConditionVariable::Timetable);
+				bool old_var_was_couple_target_slot = (order->GetConditionVariable() == OrderConditionVariable::CoupleTargetSlot);
 
 				order->SetConditionVariable(new_condition);
 
@@ -4223,6 +4276,13 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 						if (occ != OrderConditionComparator::Equal && occ != OrderConditionComparator::NotEqual) order->SetConditionComparator(OrderConditionComparator::Equal);
 						order->SetConditionValue(0);
 						break;
+					case OrderConditionVariable::CoupleTargetSlot:
+						if (!old_var_was_couple_target_slot) {
+							order->SetConditionValue(0);
+							order->GetXDataRef() = INVALID_TRACE_RESTRICT_SLOT_ID.base();
+						}
+						if (occ != OrderConditionComparator::IsTrue && occ != OrderConditionComparator::IsFalse) order->SetConditionComparator(OrderConditionComparator::IsTrue);
+						break;
 					case OrderConditionVariable::DispatchSlot:
 						if (occ != OrderConditionComparator::IsTrue && occ != OrderConditionComparator::IsFalse) order->SetConditionComparator(OrderConditionComparator::IsTrue);
 						order->SetConditionValue(ODCS_VEH << ODCB_SRC_START);
@@ -4239,7 +4299,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 						[[fallthrough]];
 
 					default:
-						if (old_var_was_cargo || old_var_was_slot || old_var_was_counter || old_var_was_time || old_var_was_tt) order->SetConditionValue(0);
+						if (old_var_was_cargo || old_var_was_slot || old_var_was_counter || old_var_was_time || old_var_was_tt || old_var_was_couple_target_slot) order->SetConditionValue(0);
 						if (occ == OrderConditionComparator::IsTrue || occ == OrderConditionComparator::IsFalse) order->SetConditionComparator(OrderConditionComparator::Equal);
 						break;
 				}
@@ -4269,6 +4329,10 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 
 					case OrderConditionVariable::VehicleInSlotGroup:
 						order->GetXDataRef() = data;
+						break;
+
+					case OrderConditionVariable::CoupleTargetSlot:
+						order->SetXDataLow(data);
 						break;
 
 					case OrderConditionVariable::CargoWaitingAmount:
@@ -6428,6 +6492,26 @@ VehicleOrderID ProcessConditionalOrder(const Order *order, const Vehicle *v, Pro
 			skip_order = OrderConditionCompare(occ, part, value);
 			break;
 		}
+		case OrderConditionVariable::CoupleTargetSlot: {
+			if (v->type != VehicleType::Train) break;
+			const Train *train = Train::From(v)->Primary();
+			const Train *target = Train::GetIfValid(train->couple_target);
+			/* No validly claimed waiting train is a definite no, regardless of the comparator. */
+			if (target == nullptr || GetCoupleClaimant(target) != train) break;
+			const Train *waiting = target->Primary();
+			bool has_slot = false;
+			if (value == to_underlying(CoupleTargetSlotMode::Slot)) {
+				const TraceRestrictSlot *slot = TraceRestrictSlot::GetIfValid(TraceRestrictSlotID{order->GetXDataLow()});
+				has_slot = slot != nullptr && slot->IsOccupant(waiting->index);
+			} else if (value == to_underlying(CoupleTargetSlotMode::SlotGroup)) {
+				const TraceRestrictSlotGroup *sg = TraceRestrictSlotGroup::GetIfValid(TraceRestrictSlotGroupID{order->GetXDataLow()});
+				has_slot = sg != nullptr && TraceRestrictIsVehicleInSlotGroup(sg, waiting->owner, waiting);
+			} else {
+				break;
+			}
+			skip_order = OrderConditionCompare(occ, has_slot ? 1 : 0, 0);
+			break;
+		}
 		case OrderConditionVariable::Unconditionally:     skip_order = true; break;
 		case OrderConditionVariable::CargoWaiting: {
 			StationID next_station = order->GetConditionStationID();
@@ -7214,13 +7298,25 @@ bool ProcessOrders(Vehicle *v)
 	Vehicle *moving_front = v->GetMovingFront();
 	if (ArmBuriedWaypointAtCurrentPosition(v)) return false;
 	/* A selected early couple checkpoint must hold before a via order advances.
-	 * ProcessOrders also runs from path reservation, outside TrainLocoHandler. */
+	 * ProcessOrders also runs from path reservation, outside TrainLocoHandler.
+	 * While the train is still braking towards a pass-through checkpoint, keep
+	 * the order pending without changing its speed. */
 	if (v->type == VehicleType::Train && (v->current_order.IsType(OT_GOTO_WAYPOINT) ||
-			(v->current_order.IsType(OT_GOTO_STATION) && (v->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION))) &&
-			TrainShouldWaitForCoupleAtCheckpoint(Train::From(v))) {
-		v->cur_speed = 0;
-		v->subspeed = 0;
-		return false;
+			(v->current_order.IsType(OT_GOTO_STATION) && (v->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)))) {
+		Train *train = Train::From(v);
+		const StationID station = v->current_order.GetDestination().ToStationID();
+		const bool at_platform = RailPlatformPosition{moving_front->tile, moving_front->GetVehicleTrackdir()}.IsPlatform() &&
+				GetStationIndex(moving_front->tile) == station;
+		if (at_platform && TrainShouldStopAtCoupleCheckpoint(train, station)) {
+			const bool stopped = train->cur_speed == 0;
+			if (TrainShouldWaitForCoupleAtCheckpoint(train, nullptr, station, stopped)) {
+				if (stopped) {
+					train->cur_speed = 0;
+					train->subspeed = 0;
+				}
+				if (TrainShouldStopAtCoupleCheckpoint(train, station)) return false;
+			}
+		}
 	}
 
 	v->vehicle_flags.Reset(VehicleFlag::ConditionalOrderWait);

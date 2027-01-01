@@ -23,6 +23,7 @@
 #include "town.h"
 #include "news_func.h"
 #include "train.h"
+#include "train_cmd.h"
 #include "ship.h"
 #include "roadveh.h"
 #include "industry.h"
@@ -6263,7 +6264,8 @@ static VehicleEnterTileStates VehicleEnterTile_Station(Vehicle *v, TileIndex til
 			if (!(prev == nullptr || prev->flags.Test(VehicleRailFlag::BeyondPlatformEnd))) return {};
 		}
 		if (!HasStationTileRail(tile)) return {};
-		if (!consist->current_order.ShouldStopAtStation(consist, station_id, IsRailWaypoint(tile))) return {};
+		if (!consist->current_order.ShouldStopAtStation(consist, station_id, IsRailWaypoint(tile)) &&
+				!TrainShouldStopAtCoupleCheckpoint(consist, station_id)) return {};
 		Trackdir td;
 		if (tile == t->tile) {
 			td = t->GetVehicleTrackdir();

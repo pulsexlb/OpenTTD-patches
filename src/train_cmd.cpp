@@ -1256,7 +1256,7 @@ static void ApplyLookAheadItem(const Train *v, const TrainReservationLookAheadIt
 	switch (item.type) {
 		case TRLIT_STATION: {
 			const StationID st = static_cast<StationID>(item.data_id);
-			if (order->ShouldStopAtStation(last_station_visited, st, Waypoint::GetIfValid(st) != nullptr)) {
+			if (order->ShouldStopAtStation(last_station_visited, st, Waypoint::GetIfValid(st) != nullptr) || TrainShouldStopAtCoupleCheckpoint(v, st)) {
 				limit_advisory_speed(item.start + PredictStationStoppingLocation(v, order, item.end - item.start, st), 0, item.z_pos);
 				last_station_visited = st;
 			} else if (order->IsType(OT_GOTO_WAYPOINT) && order->GetDestination() == st && order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) {
@@ -3166,7 +3166,7 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 		TileIndex platform_tile = v_platform->tile;
 		if (RailPlatformPosition{platform_tile, v_platform->GetVehicleTrackdir()}.IsPlatform()) {
 			StationID sid = GetStationIndex(platform_tile);
-			if (this->current_order.ShouldStopAtStation(this, sid, IsRailWaypoint(platform_tile))) {
+			if (this->current_order.ShouldStopAtStation(this, sid, IsRailWaypoint(platform_tile)) || TrainShouldStopAtCoupleCheckpoint(this, sid)) {
 				int station_ahead;
 				int station_length;
 				int stop_at = GetTrainStopLocation(sid, platform_tile, v_platform, update_state, &station_ahead, &station_length);
@@ -11505,6 +11505,31 @@ static Train *GetClaimedCoupleTarget(const Train *moving)
 	return tgt;
 }
 
+/**
+ * Whether a pass-through station or waypoint order needs to be stopped at the
+ * early couple checkpoint because no waiting partner is claimed yet. Such
+ * orders do not normally stop, so they rely on this to get a braking target
+ * before the checkpoint is evaluated.
+ */
+bool TrainShouldStopAtCoupleCheckpoint(const Train *train, StationID station)
+{
+	if (train->type != VehicleType::Train) return false;
+	const Train *prim = Train::From(train)->Primary();
+	const Order &order = prim->current_order;
+	if (order.IsType(OT_GOTO_STATION)) {
+		if (!(order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)) return false;
+	} else if (!order.IsType(OT_GOTO_WAYPOINT)) {
+		return false;
+	}
+	if (order.GetDestination().ToStationID() != station) return false;
+	const bool waypoint = order.IsType(OT_GOTO_WAYPOINT);
+	if (waypoint && order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return false;
+	if (order.ShouldStopAtStation(prim, station, waypoint)) return false;
+	const Order *couple = GetClaimCoupleOrder(prim);
+	if (couple == nullptr || !couple->HasCoupleCheckPoint() || couple->GetCoupleCheckPoint() != station) return false;
+	return GetClaimedCoupleTarget(prim) == nullptr;
+}
+
 /** A checkpoint is only the release condition. Beyond a via point the
  * destination is the platform of the actual, mutually claimed consist. */
 StationID ClaimedSurfaceCoupleStation(const Train *train, const Order &order)
@@ -12046,21 +12071,34 @@ static void TryClaimAtBlockedCoupleCheckpoint(Train *train)
 }
 
 /** Select and exclusively claim a matching waiting consist, or report that no partner is ready. */
-static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple)
+static void ClearCoupleCheckpointHold(Train *moving)
+{
+	const bool was_stuck = moving->flags.Test(VehicleRailFlag::Stuck);
+	moving->flags.Reset({VehicleRailFlag::CoupleCheckReservationReleased, VehicleRailFlag::Stuck, VehicleRailFlag::WaitingRestriction});
+	if (was_stuck) {
+		moving->wait_counter = 0;
+		SetWindowWidgetDirty(WindowClass::VehicleView, moving->index, WID_VV_START_STOP);
+	}
+}
+
+static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple, bool allow_stop = true)
 {
 	if (GetClaimedCoupleTarget(moving) != nullptr) {
-		moving->flags.Reset(VehicleRailFlag::CoupleCheckReservationReleased);
+		ClearCoupleCheckpointHold(moving);
 		return false;
 	}
 	if (Train *target = FindBestCoupleCheckpointTarget(moving, couple); target != nullptr) {
 		moving->couple_target = target->index;
 		ClaimCoupleTarget(moving, target->Primary(), 0);
 		if (GetClaimedCoupleTarget(moving) != nullptr) {
-			moving->flags.Reset(VehicleRailFlag::CoupleCheckReservationReleased);
+			ClearCoupleCheckpointHold(moving);
 			return false;
 		}
 		moving->couple_target = VehicleID::Invalid();
 	}
+	/* Without an available partner, a moving train only reports the pending
+	 * wait; the checkpoint stop itself is handled by the normal stopping path. */
+	if (!allow_stop) return true;
 	/* The checkpoint can be several orders before the actual couple order.
 	 * Stop and release its existing forward reservation just as an unmatched
 	 * OT_GOTO_COUPLE does, so other trains may use the route while we wait. */
@@ -12075,10 +12113,11 @@ static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple)
 			UpdateCoupleSlotWait(moving);
 		}
 	}
+	MarkTrainAsStuck(moving);
 	return true;
 }
 
-bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, StationID arrived)
+bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, StationID arrived, bool allow_stop)
 {
 	if (at_checkpoint != nullptr) *at_checkpoint = false;
 	if (moving->current_order.IsType(OT_GOTO_DEPOT)) return false;
@@ -12086,7 +12125,8 @@ bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, St
 	const Order *current = moving->GetOrder(moving->cur_real_order_index);
 	if (current == nullptr || (!current->IsType(OT_GOTO_STATION) && !current->IsType(OT_GOTO_WAYPOINT))) return false;
 	const Train *front = moving->GetMovingFront();
-	if (current->IsType(OT_GOTO_WAYPOINT) && current->GetWaypointFlags().Test(OrderWaypointFlag::Stop) && moving->cur_speed != 0) return false;
+	/* A stop waypoint brakes normally; only hold there once it has stopped or arrived. */
+	if (current->IsType(OT_GOTO_WAYPOINT) && current->GetWaypointFlags().Test(OrderWaypointFlag::Stop) && moving->cur_speed != 0 && !allow_stop) return false;
 	const StationID point = current->GetDestination().ToStationID();
 	if (arrived != StationID::Invalid()) {
 		if (arrived != point) return false;
@@ -12107,7 +12147,7 @@ bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, St
 		moving->flags.Set(VehicleRailFlag::CoupleCheckReversePending);
 		return false;
 	}
-	return ClaimOrWaitForCoupleOrder(moving, *couple);
+	return ClaimOrWaitForCoupleOrder(moving, *couple, allow_stop);
 }
 
 Train *ValidateCoupleCandidate(const Train *moving, Train *rep, TileIndex contact_tile,
@@ -13560,9 +13600,16 @@ static void TrainEnterStation(Train *consist, StationID station)
 		SetWindowDirty(WindowClass::VehicleView, consist->index);
 		return;
 	}
-	if (consist->current_order.IsType(OT_GOTO_WAYPOINT) && TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, station)) {
+	const bool checkpoint_stop_order = consist->current_order.IsType(OT_GOTO_WAYPOINT) ||
+			(consist->current_order.IsType(OT_GOTO_STATION) && (consist->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION));
+	if (checkpoint_stop_order && TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, station, true)) {
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
+		return;
+	}
+	if (checkpoint_stop_order && !consist->current_order.ShouldStopAtStation(consist, station, consist->current_order.IsType(OT_GOTO_WAYPOINT))) {
+		/* The stop was synthesized only for a pass-through checkpoint check;
+		 * keep the original via order so it can advance normally. */
 		return;
 	}
 	consist->last_station_visited = station;
@@ -15906,13 +15953,17 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					TileIndex crossing = TrainApproachingCrossingTile(v); // We know we are the moving front, so we can check v.
 					if (crossing != INVALID_TILE && HasCrossingReservation(crossing) && _settings_client.sound.ambient) SndPlayTileFx(SND_0E_LEVEL_CROSSING, crossing);
 
-					/* A via waypoint can advance its order while the reservation is
-					 * extended on entry. Hold the moving train on the checkpoint tile
-					 * before that happens, so the selected earlier stop is not skipped. */
-					if ((GetRailStationPlatformBits(gp.new_tile) & chosen_track) != TRACK_BIT_NONE &&
-							TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, GetStationIndex(gp.new_tile))) {
-						consist->cur_speed = 0;
-						consist->subspeed = 0;
+					/* A pass-through checkpoint may need to stop here. Try to claim
+					 * a partner on entry, but leave stopping to the regular braking
+					 * and stop-detection path instead of zeroing the speed here. */
+					if ((GetRailStationPlatformBits(gp.new_tile) & chosen_track) != TRACK_BIT_NONE) {
+						const StationID checkpoint_station = GetStationIndex(gp.new_tile);
+						bool pending = TrainShouldStopAtCoupleCheckpoint(consist, checkpoint_station);
+						if (pending) {
+							TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, checkpoint_station, false);
+							pending = TrainShouldStopAtCoupleCheckpoint(consist, checkpoint_station);
+						}
+						if (!pending) CheckNextTrainTile(v);
 					} else {
 						CheckNextTrainTile(v);
 					}
@@ -17435,12 +17486,14 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			GetStationIndex(consist->GetMovingFront()->tile) == consist->current_order.GetDestination().ToStationID()) {
 		bool at_checkpoint = false;
 		bool waiting = TrainShouldWaitForCoupleAtCheckpoint(consist, &at_checkpoint);
-		if (at_checkpoint && !waiting) TrainEnterStation(consist, consist->current_order.GetDestination().ToStationID());
+		if (at_checkpoint && !waiting && consist->current_order.ShouldStopAtStation(consist, consist->current_order.GetDestination().ToStationID(), true)) {
+			TrainEnterStation(consist, consist->current_order.GetDestination().ToStationID());
+		}
 	}
 
 	/* A via order can advance as soon as the train enters its tile. Perform the
 	 * optional early couple check first, leaving later route orders untouched. */
-	if ((consist->current_order.IsType(OT_GOTO_WAYPOINT) ||
+	if (consist->cur_speed == 0 && (consist->current_order.IsType(OT_GOTO_WAYPOINT) ||
 			(consist->current_order.IsType(OT_GOTO_STATION) && (consist->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION))) &&
 			TrainShouldWaitForCoupleAtCheckpoint(consist)) {
 		consist->cur_speed = 0;

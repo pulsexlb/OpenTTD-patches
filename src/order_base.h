@@ -79,6 +79,7 @@ void ClearOrderDestinationRefcountMap();
  * OT_COUNTER: Counter operation value (not counter ID)
  * OrderConditionVariable::SlotOccupancy, OrderConditionVariable::VehicleInSlot: Trace restrict slot ID
  * OrderConditionVariable::VehicleInSlotGroup: Trace restrict slot group ID
+ * OrderConditionVariable::CoupleTargetSlot: Bits 0-15: Trace restrict slot ID or slot group ID to test
  * OrderConditionVariable::CounterValue: Bits 0-15: Counter comparison value, Bits 16-31: Counter ID
  * OrderConditionVariable::Timetable: Timetable lateness/earliness
  * OrderConditionVariable::TimeDate: Time/date
