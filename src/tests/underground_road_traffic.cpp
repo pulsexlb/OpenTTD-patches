@@ -172,7 +172,7 @@ protected:
 	static void Stop(TileIndex tile, DiagDirection dir)
 	{
 		REQUIRE(Command<Commands::BuriedRoadStation>::Do(DoCommandFlag::Execute, tile, tile, LEVEL, 1, to_underlying(ROADTYPE_ROAD),
-				to_underlying(RoadStopType::Bus), to_underlying(dir), false, ROADSTOP_CLASS_DFLT, 0, NEW_STATION).Succeeded());
+				to_underlying(RoadStopType::Bus), to_underlying(dir), false, ROADSTOP_CLASS_DFLT, 0, NEW_STATION, false).Succeeded());
 	}
 
 	void PutBus(TileIndex tile, DiagDirection heading)
@@ -292,7 +292,7 @@ TEST_CASE_METHOD(BuriedStopFixture, "No stop is built below the ground under a r
 	Road(next, ROAD_X);
 	const auto build = [&]() {
 		return Command<Commands::BuriedRoadStation>::Do(DoCommandFlag::Execute, tile, tile, LEVEL, kind, to_underlying(ROADTYPE_ROAD),
-				to_underlying(RoadStopType::Bus), to_underlying(DiagDirection::SW), false, ROADSTOP_CLASS_DFLT, 0, NEW_STATION);
+				to_underlying(RoadStopType::Bus), to_underlying(DiagDirection::SW), false, ROADSTOP_CLASS_DFLT, 0, NEW_STATION, false);
 	};
 	PutBus(tile, DiagDirection::SW);
 	/* Its rear part counts as well. */
@@ -378,7 +378,7 @@ TEST_CASE_METHOD(RoadTunnelFixture, "A station that loses a stop below the groun
 	const auto Along = [first](int n) { return At(first, Axis::X, n); };
 	const auto stop = [](TileIndex tile, StationID station, bool remove) {
 		return Command<Commands::BuriedRoadStation>::Do(DoCommandFlag::Execute, tile, tile, 0, 1, to_underlying(ROADTYPE_ROAD), to_underlying(RoadStopType::Bus),
-				to_underlying(DiagDirection::SW), remove, ROADSTOP_CLASS_DFLT, 0, station).Succeeded();
+				to_underlying(DiagDirection::SW), remove, ROADSTOP_CLASS_DFLT, 0, station, false).Succeeded();
 	};
 	REQUIRE(stop(Along(2), NEW_STATION, false));
 	Station *st = Station::Get(StationID{_buried_roads.at({0, Along(2)}).facility});

@@ -286,7 +286,7 @@ TEST_CASE_METHOD(AuditRegressionFixture, "CmdLevelUnderground blocks reserved ra
 
 	/* Attach a signal and TraceRestrictProgram, then lower the buried track by 1 level. */
 	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, t, t, level, TRACK_X, to_underlying(SignalType::Path),
-			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}).Succeeded());
+			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}, to_underlying(INVALID_TRACKDIR), BuildSignalFlags::None, RemoveSignalFlags::None).Succeeded());
 	TraceRestrictProgram *prog = TraceRestrictProgram::Create();
 	auto &rail = _buried_tracks.at({level, t});
 	rail.signal_programs[TRACK_X] = prog->index.base() + 1;

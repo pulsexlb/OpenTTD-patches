@@ -778,12 +778,17 @@ static void HandleAutoSignalPlacement()
 			ShowErrorMessage(GetEncodedString(STR_ERROR_BURIED_PATH_SIGNAL), {}, WarningLevel::Error);
 			return;
 		}
+		RemoveSignalFlags remove_flags{};
+		if (_remove_button_clicked && _ctrl_pressed && _settings_client.gui.drag_signals_stop_restricted_signal) remove_flags |= RemoveSignalFlags::NoRemoveRestricted;
+		BuildSignalFlags build_flags{};
+		if (!_remove_button_clicked && _ctrl_pressed) build_flags |= BuildSignalFlags::CtrlPressed;
 		Command<Commands::BuriedSignal>::Post(_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_SIGNALS_FROM : STR_ERROR_CAN_T_BUILD_SIGNALS_HERE,
 				CommandCallback::PlaySound_CONSTRUCTION_RAIL, end, start, level, track, to_underlying(picker && !_remove_button_clicked ? _cur_signal_type : SignalType::Path),
 				to_underlying(picker ? _cur_signal_variant : SignalVariant::Electric), _settings_client.gui.drag_signals_density, _remove_button_clicked, picker ? _cur_signal_style : 0, picker && _convert_signal_button,
 				(autofill ? SignalDragFlags::Autofill : SignalDragFlags{}) |
 				(_settings_client.gui.drag_signals_skip_stations ? SignalDragFlags::SkipOverStations : SignalDragFlags{}) |
-				(!_settings_client.gui.drag_signals_fixed_distance ? SignalDragFlags::MinimiseGaps : SignalDragFlags{}));
+				(!_settings_client.gui.drag_signals_fixed_distance ? SignalDragFlags::MinimiseGaps : SignalDragFlags{}),
+				to_underlying(INVALID_TRACKDIR), build_flags, remove_flags);
 		return;
 	}
 	if (!surface || (_underground_rail_view && !autofill && ClassifyUndergroundRailDrag(selection, end, track, _rail_slice_level) != 1)) {

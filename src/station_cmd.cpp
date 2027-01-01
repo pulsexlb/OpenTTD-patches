@@ -2712,18 +2712,31 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_t level, RailType type, DiagDirection dir)
 {
 	if (!IsValidTile(tile) || !IsValidDiagDirection(dir) || level == INT16_MIN || level >= GetTileMaxZ(tile) ||
-			!ValParamRailType(type) || !Depot::CanAllocateItem()) return CMD_ERROR;
+			!ValParamRailType(type)) return CMD_ERROR;
 	const Track piece = DiagDirToDiagTrack(dir);
 	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(type)->label);
 	auto it = _buried_tracks.find({level, tile});
-	if (it != _buried_tracks.end()) {
-		const auto &rail = it->second;
-		if (rail.portal_mouth || rail.uphill != DiagDirection::Invalid || rail.label != label ||
-				rail.bits != TrackToTrackBits(piece) || rail.signals != 0 || rail.facility != UINT16_MAX ||
-				rail.depot != UINT16_MAX) return CMD_ERROR;
-		if (auto ret = CheckOwnership(static_cast<Owner>(rail.owner)); ret.Failed()) return ret;
-	}
 	CommandCost cost(ExpensesType::Construction);
+	bool rotate_existing_depot = false;
+	if (it != _buried_tracks.end()) {
+		auto &rail = it->second;
+		if (rail.portal_mouth || rail.uphill != DiagDirection::Invalid || rail.label != label ||
+				rail.signals != 0 || rail.facility != UINT16_MAX) return CMD_ERROR;
+		if (auto ret = CheckOwnership(static_cast<Owner>(rail.owner)); ret.Failed()) return ret;
+		if (rail.depot != UINT16_MAX) {
+			/* Same rotation semantics as a surface depot. */
+			if (rail.depot_facing == dir) return CommandCost();
+			for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+				if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && part->z_pos == level * int(TILE_HEIGHT)) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+			}
+			rotate_existing_depot = true;
+			cost.AddCost(_price[Price::ClearDepotTrain]);
+		} else if (rail.bits != TrackToTrackBits(piece)) {
+			return CMD_ERROR;
+		}
+	}
+	if (!rotate_existing_depot && !Depot::CanAllocateItem()) return CMD_ERROR;
+
 	const BuriedTrack new_track{tile, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid};
 	if (it == _buried_tracks.end()) {
 		const auto [slope, height] = GetUndergroundGround(level, tile);
@@ -2747,9 +2760,22 @@ CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_
 		if (!Object::CanAllocateItem(2)) return CMD_ERROR;
 	}
 	cost.AddCost(_price[Price::BuildDepotTrain]);
+	if (rotate_existing_depot) cost.AddCost(RailBuildCost(type));
 	if (!flags.Test(DoCommandFlag::Execute)) return cost;
 
 	if (portal != INVALID_TILE) OpenLaidTunnelForSignals(flags, portal);
+	if (rotate_existing_depot) {
+		auto &rail = it->second;
+		rail.depot_facing = dir;
+		rail.bits = static_cast<uint8_t>(TrackToTrackBits(piece));
+		Depot::Get(DepotID{rail.depot})->build_date = CalTime::CurDate();
+		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, level);
+		YapfNotifyTrackLayoutChange(tile, piece);
+		NotifyBuriedTrackLayoutChange();
+		MarkAllViewportMapLandscapesDirty();
+		if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
+		return cost;
+	}
 	Depot *d = Depot::Create(tile);
 	d->buried_level = level;
 	auto &rail = _buried_tracks.try_emplace({level, tile}, new_track).first->second;

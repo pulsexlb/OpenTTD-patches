@@ -1615,7 +1615,7 @@ static StationID PasteBlueprintBuriedStationPart(BlueprintCommandState &state, D
 		const auto stop_type = stop->type == StationType::Truck ? RoadStopType::Truck : RoadStopType::Bus;
 		if (!BlueprintDoCommand<Commands::BuriedRoadStation>(state, flags, start, start, level, stop->drive_through ? 1 : 2,
 				static_cast<uint8_t>(stop->roadtype), to_underlying(stop_type), to_underlying(dir), false,
-				spec == nullptr ? ROADSTOP_CLASS_DFLT : spec->class_index, spec == nullptr ? uint16_t{0} : spec->index, join) || !execute) return NEW_STATION;
+				spec == nullptr ? ROADSTOP_CLASS_DFLT : spec->class_index, spec == nullptr ? uint16_t{0} : spec->index, join, false) || !execute) return NEW_STATION;
 		const auto road = FindBlueprintBuriedRoad(level, start);
 		return road == _buried_roads.end() ? NEW_STATION : StationID{road->second.facility};
 	}
@@ -2043,8 +2043,10 @@ CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const Blue
 
 		TileIndex signal_tile = target_tile(sig.offset);
 		if (buried_target(signal_tile)) {
+			const Trackdir facing = sig.along ? td : ReverseTrackdir(td);
 			BlueprintDoCommand<Commands::BuriedSignal>(state, flags, signal_tile, signal_tile, data.underground_level, sig.track,
-					to_underlying(sig.type), to_underlying(sig.variant), 1, false, *ResolveBlueprintSignalStyle(sig.spec), false, SignalDragFlags{});
+					to_underlying(sig.type), to_underlying(sig.variant), 1, false, *ResolveBlueprintSignalStyle(sig.spec), false, SignalDragFlags{},
+					to_underlying(facing), BuildSignalFlags::None, RemoveSignalFlags::None);
 			continue;
 		}
 		/* No Convert flag: the paste lays the track first, so there is never an

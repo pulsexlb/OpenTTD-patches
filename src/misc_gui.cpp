@@ -38,6 +38,7 @@
 #include "viewport_func.h"
 #include "tile_cmd.h"
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "rail.h"
 #include "newgrf_station.h"
 #include "rev.h"
@@ -161,15 +162,38 @@ public:
 			this->cargo_acceptance.clear();
 			const auto [slope, z] = GetUndergroundGround(this->inspected_level, this->tile);
 			const auto [rail, pieces] = GetBuriedTrackForView(z, this->tile);
+			const auto [road, road_pieces] = GetBuriedRoadForView(z, this->tile);
 			const BaseStation *station = rail == nullptr ? nullptr : BaseStation::GetIfValid(StationID{rail->facility});
+			const bool has_rail = rail != nullptr && pieces != TRACK_BIT_NONE;
+			const bool has_road = road != nullptr && road_pieces != ROAD_NONE;
 			StringID description = STR_LAI_CLEAR_DESCRIPTION_BARE_LAND;
-			if (rail != nullptr && pieces != TRACK_BIT_NONE) {
+			if (has_rail) {
 				description = station != nullptr ? (Waypoint::IsExpected(station) ? STR_LAI_STATION_DESCRIPTION_WAYPOINT : STR_LAI_STATION_DESCRIPTION_RAILROAD_STATION) :
 						rail->signals != 0 ? STR_LAI_RAIL_DESCRIPTION_TRACK_WITH_PBSSIGNALS : STR_LAI_RAIL_DESCRIPTION_TRACK;
+			} else if (has_road) {
+				if (road->IsDepot()) {
+					description = STR_LAI_ROAD_DESCRIPTION_ROAD_VEHICLE_DEPOT;
+				} else if (road->facility != UINT16_MAX && road->stop != UINT16_MAX) {
+					description = road->stop_type == static_cast<uint8_t>(RoadStopType::Truck) ?
+							STR_LAI_STATION_DESCRIPTION_TRUCK_LOADING_AREA : STR_LAI_STATION_DESCRIPTION_BUS_STATION;
+				} else {
+					const RoadType road_rt = static_cast<RoadType>(road->roadtype);
+					description = road_rt != INVALID_ROADTYPE && RoadTypeIsTram(road_rt) ? STR_LAI_ROAD_DESCRIPTION_TRAMWAY : STR_LAI_ROAD_DESCRIPTION_ROAD;
+				}
 			}
 			this->landinfo_data.push_back(GetString(description));
-			if (station != nullptr) this->landinfo_data.push_back(GetString(Waypoint::IsExpected(station) ? STR_WAYPOINT_NAME : STR_STATION_NAME, station->index));
-			if (rail != nullptr && pieces != TRACK_BIT_NONE) {
+			if (has_rail && station != nullptr) this->landinfo_data.push_back(GetString(Waypoint::IsExpected(station) ? STR_WAYPOINT_NAME : STR_STATION_NAME, station->index));
+			if (!has_rail && has_road) {
+				const BaseStation *road_station = road->facility != UINT16_MAX ? BaseStation::GetIfValid(StationID{road->facility}) : nullptr;
+				if (road_station != nullptr) this->landinfo_data.push_back(GetString(STR_STATION_NAME, road_station->index));
+				auto owner_params = GetParamsForOwnedBy(static_cast<Owner>(road->owner), this->tile);
+				this->landinfo_data.push_back(GetStringWithArgs(STR_LAND_AREA_INFORMATION_OWNER, owner_params));
+				const RoadType road_rt = static_cast<RoadType>(road->roadtype);
+				if (road_rt != INVALID_ROADTYPE) {
+					this->landinfo_data.push_back(GetString(STR_LANG_AREA_INFORMATION_ROAD_TYPE, GetRoadTypeInfo(road_rt)->strings.name));
+				}
+			}
+			if (has_rail) {
 				auto owner_params = GetParamsForOwnedBy(static_cast<Owner>(rail->owner), this->tile);
 				this->landinfo_data.push_back(GetStringWithArgs(STR_LAND_AREA_INFORMATION_OWNER, owner_params));
 				const auto rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));

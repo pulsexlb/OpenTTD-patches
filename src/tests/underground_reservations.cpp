@@ -348,7 +348,7 @@ TEST_CASE_METHOD(PortalSignalFixture, "Ctrl signal autofill crosses a graded rai
 	}
 	SECTION("Buried start down the grade") {
 		REQUIRE(Command<Commands::BuriedSignal>::Do(DoCommandFlag::Execute, TileXY(18, 10), TileXY(19, 10), 1, TRACK_X,
-				to_underlying(SignalType::PathOneWay), to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags::Autofill).Succeeded());
+				to_underlying(SignalType::PathOneWay), to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags::Autofill, to_underlying(INVALID_TRACKDIR), BuildSignalFlags::None, RemoveSignalFlags::None).Succeeded());
 		CHECK(HasBit(_buried_tracks.at({0, TileXY(15, 10)}).signals, TRACKDIR_X_NE));
 		CHECK(HasSignalOnTrackdir(TileXY(11, 10), TRACKDIR_X_NE));
 	}
@@ -363,7 +363,7 @@ TEST_CASE_METHOD(PortalSignalFixture, "Clicking a buried signal to change direct
 	const Trackdir facing = TrackToTrackdir(TRACK_X);
 	const auto edit = [&](DoCommandFlags flags, bool remove = false) {
 		return Command<Commands::BuriedSignal>::Do(flags, tile, tile, 0, TRACK_X, to_underlying(SignalType::Path),
-				to_underlying(SignalVariant::Electric), 1, remove, 0, false, {});
+				to_underlying(SignalVariant::Electric), 1, remove, 0, false, {}, to_underlying(INVALID_TRACKDIR), BuildSignalFlags::None, RemoveSignalFlags::None);
 	};
 	Company::Get(_current_company)->money = 1000;
 	const auto check_click = [&](Trackdir expected, Money expected_cost) {
@@ -400,7 +400,7 @@ TEST_CASE_METHOD(PortalSignalFixture, "Buried signal edits ignore planned rail b
 
 	const auto edit = [&](DoCommandFlags flags, SignalType type, bool convert = false) {
 		return Command<Commands::BuriedSignal>::Do(flags, tile, tile, 0, TRACK_X, to_underlying(type),
-				to_underlying(SignalVariant::Electric), 1, false, 0, convert, {});
+				to_underlying(SignalVariant::Electric), 1, false, 0, convert, {}, to_underlying(INVALID_TRACKDIR), BuildSignalFlags::None, RemoveSignalFlags::None);
 	};
 	REQUIRE(edit({}, SignalType::PathOneWay).Succeeded());
 	REQUIRE(edit(DoCommandFlag::Execute, SignalType::PathOneWay).Succeeded());
@@ -425,7 +425,7 @@ TEST_CASE_METHOD(PortalSignalFixture, "Buried signal edits use the selected trac
 	REQUIRE(_underground_reservations.Restore(VehicleID{43}, {StraightPiece(18, 0)}, 0));
 	const auto edit = [&](TileIndex tile, int16_t level, Track track, bool remove = false) {
 		return Command<Commands::BuriedSignal>::Do(DoCommandFlag::Execute, tile, tile, level, track, to_underlying(SignalType::Path),
-				to_underlying(SignalVariant::Electric), 1, remove, 0, false, {});
+				to_underlying(SignalVariant::Electric), 1, remove, 0, false, {}, to_underlying(INVALID_TRACKDIR), BuildSignalFlags::None, RemoveSignalFlags::None);
 	};
 	REQUIRE(edit(parallels, 0, TRACK_UPPER).Succeeded());
 	CHECK(edit(parallels, 0, TRACK_UPPER, true).Succeeded());
@@ -554,7 +554,7 @@ TEST_CASE_METHOD(PortalSignalFixture, "Whoever has planned to go over track belo
 	const auto step = [facing](uint x) { return UndergroundRouteStep{TileXY(x, 10), facing, 0, 0}; };
 	/* The signal at 14 is the end of what is booked. */
 	REQUIRE(Command<Commands::BuriedSignal>::Do(DoCommandFlag::Execute, TileXY(14, 10), TileXY(14, 10), 0, TRACK_X, to_underlying(SignalType::Path),
-			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}).Succeeded());
+			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}, to_underlying(INVALID_TRACKDIR), BuildSignalFlags::None, RemoveSignalFlags::None).Succeeded());
 	const VehicleID train{42};
 	REQUIRE(_underground_reservations.Restore(train, {step(13), step(14), step(15), step(16)}, 0, 1));
 	const auto &claim = _underground_reservations.Claims().at(train);

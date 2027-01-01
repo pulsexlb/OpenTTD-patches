@@ -550,17 +550,27 @@ static CommandCost EnsureNoVehicleOnBuriedRoad(const BuriedRoad &road)
 CommandCost CmdBuildBuriedRoadDepot(DoCommandFlags flags, TileIndex tile, int16_t level, RoadType type, DiagDirection dir)
 {
 	if (!IsValidTile(tile) || !ValParamRoadType(type) || RoadTypeIsTram(type) || !IsValidDiagDirection(dir) ||
-			level < -16 || level > _settings_game.construction.map_height_limit || !Depot::CanAllocateItem()) return CMD_ERROR;
+			level < -16 || level > _settings_game.construction.map_height_limit) return CMD_ERROR;
 	const RoadBits required = AxisToRoadBits(DiagDirToAxis(dir));
 	auto it = _buried_roads.find({level, tile});
 	CommandCost cost(ExpensesType::Construction);
+	bool rotate_existing_depot = false;
 	if (it != _buried_roads.end()) {
-		const BuriedRoad &road = it->second;
+		auto &road = it->second;
 		if (auto ret = CheckOwnership(static_cast<Owner>(road.owner)); ret.Failed()) return ret;
 		if (road.portal_mouth || road.uphill != DiagDirection::Invalid || road.facility != UINT16_MAX ||
-				road.stop != UINT16_MAX || road.stop_kind != 0 || road.depot != UINT16_MAX || road.one_way.Any() ||
-				road.roadtype != static_cast<uint8_t>(type) || static_cast<RoadBits>(road.bits) != required) return CMD_ERROR;
-		if (auto ret = EnsureNoVehicleOnBuriedRoad(road); ret.Failed()) return ret;
+				road.stop != UINT16_MAX || road.stop_kind != 0 || road.one_way.Any() ||
+				road.roadtype != static_cast<uint8_t>(type)) return CMD_ERROR;
+		if (road.depot != UINT16_MAX) {
+			/* Same rotation semantics as a surface road depot. */
+			if (road.depot_facing == dir) return CommandCost();
+			if (auto ret = EnsureNoVehicleOnBuriedRoad(road); ret.Failed()) return ret;
+			rotate_existing_depot = true;
+			cost.AddCost(_price[Price::ClearDepotRoad]);
+		} else {
+			if (static_cast<RoadBits>(road.bits) != required) return CMD_ERROR;
+			if (auto ret = EnsureNoVehicleOnBuriedRoad(road); ret.Failed()) return ret;
+		}
 	} else {
 		const auto [slope, height] = GetUndergroundGround(level, tile);
 		if (slope != SLOPE_FLAT || height != level) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
@@ -568,9 +578,20 @@ CommandCost CmdBuildBuriedRoadDepot(DoCommandFlags flags, TileIndex tile, int16_
 		if (check.Failed()) return check;
 		cost.AddCost(check.GetCost());
 	}
+	if (!rotate_existing_depot && !Depot::CanAllocateItem()) return CMD_ERROR;
 	cost.AddCost(_price[Price::BuildDepotRoad]);
 	if (!flags.Test(DoCommandFlag::Execute)) return cost;
 
+	if (rotate_existing_depot) {
+		auto &road = it->second;
+		road.depot_facing = dir;
+		road.bits = static_cast<uint8_t>(required.base());
+		Depot::Get(DepotID{road.depot})->build_date = CalTime::CurDate();
+		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, level);
+		NotifyBuriedRoadLayoutChange();
+		MarkAllViewportMapLandscapesDirty();
+		return cost;
+	}
 	Depot *d = Depot::Create(tile);
 	d->buried_level = level;
 	if (it == _buried_roads.end()) {
@@ -1039,24 +1060,16 @@ static void ForgetBuriedRoadLevel(BaseStation *st, int16_t level)
 	st->buried_levels.erase(level);
 }
 
-/** The tiles of the stop being dragged: a drive-through stop follows its road axis, a bay stop is one tile. */
+/** The tiles of the stop being dragged, using the selected surface-style TileArea. */
 static std::vector<TileIndex> BuriedRoadStopTiles(TileIndex start, TileIndex end, uint8_t kind, DiagDirection dir)
 {
-	std::vector<TileIndex> tiles{start};
-	if (kind != 1 || start == end) return tiles;
-	const TileIndexDiffC step = TileIndexDiffCByDiagDir(dir);
-	/* Walk both ways along the stop's axis; the drag may run against the travel direction. */
-	const int dx = static_cast<int>(TileX(end)) - static_cast<int>(TileX(start));
-	const int dy = static_cast<int>(TileY(end)) - static_cast<int>(TileY(start));
-	const bool along = (step.x != 0) ? (dy == 0) : (dx == 0);
-	if (!along) return tiles;
-	const int sign = (step.x * dx + step.y * dy) >= 0 ? 1 : -1;
-	TileIndex tile = start;
-	while (tile != end) {
-		tile = TileAddWrap(tile, sign * step.x, sign * step.y);
-		if (!IsValidTile(tile)) break;
-		tiles.push_back(tile);
+	std::vector<TileIndex> tiles;
+	if (start == end) {
+		tiles.push_back(start);
+		return tiles;
 	}
+	/* Both stop kinds use the selected TileArea, matching surface road stops. */
+	for (TileIndex tile : TileArea(start, end)) tiles.push_back(tile);
 	return tiles;
 }
 
@@ -1149,7 +1162,8 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 	int specindex = AllocateRoadStopSpecToStation(statspec, join, flags.Test(DoCommandFlag::Execute));
 	if (specindex < 0) return CommandCost(STR_ERROR_TOO_MANY_STATION_SPECS);
 
-	cost.AddCost(_price[truck ? Price::BuildStationTruck : Price::BuildStationBus]);
+	cost.AddCost(statspec != nullptr ? statspec->GetBuildCost(truck ? Price::BuildStationTruck : Price::BuildStationBus) :
+			_price[truck ? Price::BuildStationTruck : Price::BuildStationBus]);
 	if (flags.Test(DoCommandFlag::Execute)) {
 		Station *st = join;
 		RoadStop *rs = RoadStop::Create(tile);
@@ -1217,7 +1231,7 @@ static bool IsAdjacentBuriedRoadStation(TileArea area, int level, const Station 
  */
 CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level,
 		uint8_t kind, uint8_t type, uint8_t stop_type_byte, uint8_t direction_byte, bool remove,
-		RoadStopClassID spec_class, uint16_t spec_index, StationID station_to_join)
+		RoadStopClassID spec_class, uint16_t spec_index, StationID station_to_join, bool adjacent)
 {
 	const RoadType rt = static_cast<RoadType>(type);
 	const RoadStopType stop_type = static_cast<RoadStopType>(stop_type_byte);
@@ -1227,12 +1241,19 @@ CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex 
 			!IsValidTile(start) || !IsValidTile(end) || !Company::IsValidID(_current_company)) return CMD_ERROR;
 	if (spec_class.base() >= RoadStopClass::GetClassCount()) return CMD_ERROR;
 	const RoadStopClass *cls = RoadStopClass::Get(spec_class);
+	if (IsWaypointClass(*cls)) return CMD_ERROR;
 	if (spec_index >= cls->GetSpecCount()) return CMD_ERROR;
 	const RoadStopSpec *statspec = cls->GetSpec(spec_index);
 	if (statspec != nullptr) {
 		if (stop_type == RoadStopType::Truck && statspec->stop_type != ROADSTOPTYPE_FREIGHT && statspec->stop_type != ROADSTOPTYPE_ALL) return CMD_ERROR;
 		if (stop_type == RoadStopType::Bus && statspec->stop_type != ROADSTOPTYPE_PASSENGER && statspec->stop_type != ROADSTOPTYPE_ALL) return CMD_ERROR;
 		if (kind != 1 && statspec->flags.Test(RoadStopSpecFlag::DriveThroughOnly)) return CMD_ERROR;
+	}
+
+	if (!remove && statspec != nullptr && statspec->callback_mask.Test(RoadStopCallbackMask::Avail)) {
+		const uint16_t cb_res = GetRoadStopCallback(CBID_STATION_AVAILABILITY, 0, 0, statspec, nullptr, INVALID_TILE, rt,
+				stop_type == RoadStopType::Truck ? StationType::Truck : StationType::Bus, 0);
+		if (cb_res != CALLBACK_FAILED && !Convert8bitBooleanCallback(statspec->grf_prop.grffile, CBID_STATION_AVAILABILITY, cb_res)) return CMD_ERROR;
 	}
 
 	const std::vector<TileIndex> tiles = BuriedRoadStopTiles(start, end, kind, dir);
@@ -1242,8 +1263,10 @@ CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex 
 		if (std::max(area.w, area.h) > _settings_game.station.station_spread) return CommandCost(STR_ERROR_STATION_TOO_SPREAD_OUT);
 		if (!RoadStop::CanAllocateItem(tiles.size())) return CommandCost(stop_type == RoadStopType::Truck ? STR_ERROR_TOO_MANY_TRUCK_STOPS : STR_ERROR_TOO_MANY_BUS_STOPS);
 		if (station_to_join == StationID::Invalid()) {
-			auto ret = FindAdjacentUndergroundStation(area, level, _current_company, join);
-			if (ret.Failed()) return ret;
+			if (!adjacent) {
+				auto ret = FindAdjacentUndergroundStation(area, level, _current_company, join);
+				if (ret.Failed()) return ret;
+			}
 		} else if (station_to_join != NEW_STATION) {
 			join = Station::GetIfValid(station_to_join);
 			if (join == nullptr || join->owner != _current_company ||
