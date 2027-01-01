@@ -209,7 +209,9 @@ void EnsureExternalCityMarkets()
 {
  for (auto *city : ExternalCity::Iterate()) {
   if (Station *station = Station::GetIfValid(city->market_station); station != nullptr && station->external_city == city->index.base()) {
-   station->name = city->name; station->owner = city->owner; UpdateExternalMarketAcceptance(station); continue;
+   station->name = city->name; station->owner = city->owner;
+   if (station->town == nullptr) station->town = ClosestTownFromTile(station->xy, UINT_MAX);
+   UpdateExternalMarketAcceptance(station); continue;
   }
   TileIndex anchor = INVALID_TILE;
   for (const auto *region : ExternalBoundary::Iterate()) if (region->city == city->index) {
@@ -1044,10 +1046,12 @@ void MigrateExternalCityBoundaries()
 
 CommandCost CmdManageExternalCityRegion(DoCommandFlags flags, DepotID, ExternalCityID city_id, ExternalCityOperation operation, uint16_t minutes, const std::string &name, ExternalBoundaryID region_id, DiagDirection edge, uint16_t first, uint16_t last)
 {
- if (!Company::IsValidID(_current_company) || operation > ExternalCityOperation::SetStopTime || operation == ExternalCityOperation::Link) return CMD_ERROR;
+ const bool editor = _game_mode == GameMode::Editor;
+ if ((!editor && !Company::IsValidID(_current_company)) || operation > ExternalCityOperation::SetStopTime || operation == ExternalCityOperation::Link) return CMD_ERROR;
+ const Owner command_owner = editor ? OWNER_NONE : _current_company;
  ExternalCity *city = ExternalCity::GetIfValid(city_id);
  ExternalBoundary *region = ExternalBoundary::GetIfValid(region_id);
- auto foreign = [](Owner owner) { return Company::IsValidID(owner) && owner != _current_company; };
+ auto foreign = [](Owner owner) { return _game_mode != GameMode::Editor && Company::IsValidID(owner) && owner != _current_company; };
  if ((operation == ExternalCityOperation::Create || operation == ExternalCityOperation::SetBoundary || operation == ExternalCityOperation::RemoveBoundary) &&
      _game_mode != GameMode::Editor && !_settings_game.vehicle.external_boundary_editing) return CommandCost(STR_EXTERNAL_BOUNDARY_LOCKED);
  if (operation == ExternalCityOperation::SetBoundary || operation == ExternalCityOperation::RemoveBoundary) {
@@ -1077,7 +1081,7 @@ CommandCost CmdManageExternalCityRegion(DoCommandFlags flags, DepotID, ExternalC
  if (flags.Test(DoCommandFlag::Execute)) {
   switch (operation) {
    case ExternalCityOperation::Create:
-    city = ExternalCity::Create(); city->name = name; city->owner = _current_company; city->trip_minutes = minutes;
+    city = ExternalCity::Create(); city->name = name; city->owner = command_owner; city->trip_minutes = minutes;
     city->distance_tiles = std::max<uint>(1, _settings_game.vehicle.external_trip_distance);
     city->stop_minutes = _settings_game.vehicle.external_stop_minutes;
     /* Derive a private seed from synchronized state without consuming the
@@ -1086,13 +1090,13 @@ CommandCost CmdManageExternalCityRegion(DoCommandFlags flags, DepotID, ExternalC
     ConfigureExternalCityEconomy(city);
     InitializeExternalCityMarket(city);
     break;
-   case ExternalCityOperation::Rename: city->name = name; city->owner = _current_company; break;
-   case ExternalCityOperation::SetTime: city->trip_minutes = minutes; city->owner = _current_company; break;
-   case ExternalCityOperation::SetDistance: city->distance_tiles = minutes; city->owner = _current_company; break;
-   case ExternalCityOperation::SetStopTime: city->stop_minutes = minutes; city->owner = _current_company; break;
+   case ExternalCityOperation::Rename: city->name = name; city->owner = command_owner; break;
+   case ExternalCityOperation::SetTime: city->trip_minutes = minutes; city->owner = command_owner; break;
+   case ExternalCityOperation::SetDistance: city->distance_tiles = minutes; city->owner = command_owner; break;
+   case ExternalCityOperation::SetStopTime: city->stop_minutes = minutes; city->owner = command_owner; break;
    case ExternalCityOperation::SetBoundary:
     if (region == nullptr) region = ExternalBoundary::Create();
-    region->city = city_id; region->owner = _current_company; region->edge = edge; region->first = first; region->last = last; InvalidateExternalBoundaries(); break;
+    region->city = city_id; region->owner = command_owner; region->edge = edge; region->first = first; region->last = last; InvalidateExternalBoundaries(); break;
    case ExternalCityOperation::RemoveBoundary: delete region; InvalidateExternalBoundaries(); break;
    default: break;
   }

@@ -732,6 +732,35 @@ TEST_CASE("External cities - independent cities, boundary regions, ownership and
  CHECK(GetExternalCityAtBoundary(DiagDirection::NE, 31) == ExternalCityID::Invalid());
 }
 
+TEST_CASE("External cities - scenario editor manages unowned cities and boundaries without a company")
+{
+ REQUIRE(Company::GetNumItems() == 0);
+ REQUIRE(ExternalCity::GetNumItems() == 0);
+ REQUIRE(ExternalBoundary::GetNumItems() == 0);
+ AllocateMap(64, 64);
+ AutoRestoreBackup mode(_game_mode, GameMode::Editor);
+ AutoRestoreBackup current(_current_company, OWNER_NONE);
+ AutoRestoreBackup local(_local_company, OWNER_NONE);
+ AutoRestoreBackup editing(_settings_game.vehicle.external_boundary_editing, false);
+ auto cleanup = scope_guard([] {
+  _external_boundary_pool.CleanPool(); _external_city_pool.CleanPool(); _depot_pool.CleanPool(); DeallocateMap();
+ });
+ const DepotID none = DepotID::Invalid();
+ REQUIRE(CmdManageExternalCity(DoCommandFlag::Execute, none, ExternalCityID::Invalid(), ExternalCityOperation::Create, 8, "Scenario City").Succeeded());
+ const ExternalCityID city{0};
+ CHECK(ExternalCity::Get(city)->owner == OWNER_NONE);
+ REQUIRE(CmdManageExternalCity(DoCommandFlag::Execute, none, city, ExternalCityOperation::Rename, 0, "Scenario City Renamed").Succeeded());
+ CHECK(ExternalCity::Get(city)->name == "Scenario City Renamed");
+ CHECK(ExternalCity::Get(city)->owner == OWNER_NONE);
+ REQUIRE(CmdManageExternalCity(DoCommandFlag::Execute, none, city, ExternalCityOperation::SetTime, 15, {}).Succeeded());
+ CHECK(ExternalCity::Get(city)->trip_minutes == 15);
+ CHECK(ExternalCity::Get(city)->owner == OWNER_NONE);
+ REQUIRE(CmdManageExternalCityRegion(DoCommandFlag::Execute, none, city, ExternalCityOperation::SetBoundary, 0, {}, ExternalBoundaryID::Invalid(), DiagDirection::NE, 1, 20).Succeeded());
+ REQUIRE(ExternalBoundary::GetNumItems() == 1);
+ CHECK(ExternalBoundary::Get(ExternalBoundaryID{0})->owner == OWNER_NONE);
+ CHECK(GetExternalCityAtBoundary(DiagDirection::NE, 10) == city);
+}
+
 TEST_CASE("External return entrance - order copies and waiting preserve the chosen return")
 {
  Order order;order.MakeGoToDepot(DepotID{1},{OrderDepotTypeFlag::PartOfOrders});
