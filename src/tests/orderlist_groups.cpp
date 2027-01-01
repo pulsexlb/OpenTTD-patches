@@ -991,6 +991,89 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule groups - public schedules keep 
 	CHECK(GetVisibleScheduleTree(other).empty());
 }
 
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule orders - inserting a vehicle's orders copies them into the list", "[schedule-picker]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		DeallocateMap();
+	});
+	const StationID a = Station::Create(TileXY(10, 10))->index;
+	const StationID b = Station::Create(TileXY(15, 10))->index;
+	const StationID c = Station::Create(TileXY(20, 10))->index;
+
+	OrderList *schedule = Create("Import target", OrderListID::Invalid(), false);
+	Order existing;
+	existing.MakeGoToStation(a);
+	schedule->GetOrderVector().push_back(existing);
+	schedule->RecalculateDerivedCounters();
+
+	Order stop_b, stop_c, jump;
+	stop_b.MakeGoToStation(b);
+	stop_c.MakeGoToStation(c);
+	jump.MakeConditional(1);
+	Train *src = Train::Create();
+	src->SetEngine();
+	src->SetFrontEngine();
+	src->owner = owner;
+	OrderList *home = OrderList::Create(std::vector<Order>{stop_b, stop_c, jump}, src);
+	src->orders = home;
+	src->primary_order = home->index;
+
+	CHECK(CmdInsertOrdersFromVehicle({}, OrderTargetType::OrderList, schedule->index.base(), src->index, 0).Succeeded());
+	CHECK(schedule->GetNumOrders() == 1);
+
+	SECTION("inserting before the existing order") {
+		REQUIRE(CmdInsertOrdersFromVehicle(DoCommandFlag::Execute, OrderTargetType::OrderList, schedule->index.base(), src->index, 0).Succeeded());
+		REQUIRE(schedule->GetNumOrders() == 4);
+		CHECK(schedule->GetOrderAt(0)->GetDestination().ToStationID() == b);
+		CHECK(schedule->GetOrderAt(1)->GetDestination().ToStationID() == c);
+		CHECK(schedule->GetOrderAt(2)->IsType(OT_CONDITIONAL));
+		CHECK(schedule->GetOrderAt(2)->GetConditionSkipToOrder() == 1);
+		CHECK(schedule->GetOrderAt(3)->GetDestination().ToStationID() == a);
+	}
+
+	SECTION("appending after the existing order") {
+		REQUIRE(CmdInsertOrdersFromVehicle(DoCommandFlag::Execute, OrderTargetType::OrderList, schedule->index.base(), src->index, 1).Succeeded());
+		REQUIRE(schedule->GetNumOrders() == 4);
+		CHECK(schedule->GetOrderAt(0)->GetDestination().ToStationID() == a);
+		CHECK(schedule->GetOrderAt(1)->GetDestination().ToStationID() == b);
+		CHECK(schedule->GetOrderAt(2)->GetDestination().ToStationID() == c);
+		CHECK(schedule->GetOrderAt(3)->IsType(OT_CONDITIONAL));
+		CHECK(schedule->GetOrderAt(3)->GetConditionSkipToOrder() == 2);
+	}
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule orders - a player-created schedule cannot be shared with a vehicle")
+{
+	OrderList *schedule = Create("Unshareable", OrderListID::Invalid(), false);
+	Train *src = AttachTrain(schedule);
+	Train *dst = Train::Create();
+	dst->SetEngine();
+	dst->SetFrontEngine();
+	dst->owner = owner;
+
+	CHECK(CmdCloneOrder(DoCommandFlag::Execute, CO_SHARE_PRIMARY, dst->index, src->index).Failed());
+	CHECK(dst->orders == nullptr);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule orders - deleting past the last order clears the schedule", "[schedule-picker]")
+{
+	OrderList *schedule = Create("Clearable", OrderListID::Invalid(), false);
+	Order first, second;
+	first.MakeGoToStation(StationID{123});
+	second.MakeGoToStation(StationID{124});
+	schedule->GetOrderVector() = {first, second};
+	schedule->RecalculateDerivedCounters();
+
+	CHECK(CmdDeleteOrder({}, OrderTargetType::OrderList, schedule->index.base(), 2).Succeeded());
+	CHECK(schedule->GetNumOrders() == 2);
+	REQUIRE(CmdDeleteOrder(DoCommandFlag::Execute, OrderTargetType::OrderList, schedule->index.base(), 2).Succeeded());
+	CHECK(schedule->GetNumOrders() == 0);
+	CHECK(OrderList::IsValidID(schedule->index));
+}
+
 TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule picker - identical company sections respect public folders, collapse and filters", "[schedule-picker]")
 {
 	OrderList *shared_root = Create("B");

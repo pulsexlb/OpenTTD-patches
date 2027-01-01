@@ -6721,7 +6721,7 @@ public:
 					if (this->RefType() == VehicleType::Aircraft && _settings_game.vehicle.external_connections) list.push_back(MakeDropDownListStringItem(STR_EXTERNAL_FLIGHT_MENU, ODDI_EXTERNAL_FLIGHT));
 					list.push_back(MakeDropDownListStringItem((this->RefType() == VehicleType::Aircraft) ? STR_ORDER_GO_TO_NEAREST_HANGAR : STR_ORDER_GO_TO_NEAREST_DEPOT, ODDI_GO_TO_NEAREST_DEPOT, false));
 					list.push_back(MakeDropDownListStringItem(STR_ORDER_CONDITIONAL, ODDI_CONDITIONAL, false));
-					list.push_back(MakeDropDownListStringItem(STR_ORDER_SHARE, ODDI_SHARE, false));
+					if (this->HasVehicle()) list.push_back(MakeDropDownListStringItem(STR_ORDER_SHARE, ODDI_SHARE, false));
 					list.push_back(MakeDropDownListStringItem(STR_ORDER_INSERT_FROM_VEHICLE, ODDI_INSERT_FROM_VEHICLE, false));
 					list.push_back(MakeDropDownListStringItem(STR_ORDER_TRY_ACQUIRE_SLOT_BUTTON, ODDI_TRY_ACQUIRE_SLOT, false));
 					list.push_back(MakeDropDownListStringItem(STR_ORDER_EXECUTE_SCHEDULE_BUTTON, ODDI_EXECUTE_SCHEDULE, false));
@@ -8258,11 +8258,17 @@ public:
 	bool OnVehicleSelect(const Vehicle *v) override
 	{
 		if (!this->HasVehicle()) {
-			/* Standalone lists do not clone orders from vehicles implicitly. */
-			return false;
+			/* A standalone schedule has no vehicle to share with; importing a vehicle's
+			 * orders inserts a copy at the selected position instead. */
+			if (this->goto_type != OPOS_GOTO && this->goto_type != OPOS_INSERT_FROM_VEHICLE) return false;
+			if (Command<Commands::InsertOrdersFromVeh>::Post(STR_ERROR_CAN_T_COPY_ORDER_LIST, CommandCallback::InsertOrdersFromVehicle, this->CmdTile(), OrderTargetType::OrderList, this->list_id.base(), v->index, this->OrderGetSel())) {
+				this->selected_order = -1;
+				ResetObjectToPlace();
+			}
+			return true;
 		}
 		if (this->goto_type == OPOS_INSERT_FROM_VEHICLE) {
-			if (Command<Commands::InsertOrdersFromVeh>::Post(STR_ERROR_CAN_T_COPY_ORDER_LIST, CommandCallback::InsertOrdersFromVehicle, this->vehicle->tile, this->vehicle->index, v->index, this->OrderGetSel())) {
+			if (Command<Commands::InsertOrdersFromVeh>::Post(STR_ERROR_CAN_T_COPY_ORDER_LIST, CommandCallback::InsertOrdersFromVehicle, this->vehicle->tile, OrderTargetType::Vehicle, this->vehicle->index.base(), v->index, this->OrderGetSel())) {
 				this->selected_order = -1;
 				ResetObjectToPlace();
 			}
@@ -8295,13 +8301,18 @@ public:
 	 */
 	bool OnVehicleSelect(VehicleList::const_iterator begin, VehicleList::const_iterator end) override
 	{
-		bool share_order = _ctrl_pressed || this->goto_type == OPOS_SHARE;
-		if (NumOrders() != 0 && !share_order) return false;
+		const bool standalone = !this->HasVehicle();
+		if (standalone && this->goto_type != OPOS_GOTO && this->goto_type != OPOS_INSERT_FROM_VEHICLE) return false;
+
+		const bool insert = this->goto_type == OPOS_INSERT_FROM_VEHICLE;
+		const bool share_order = !standalone && (_ctrl_pressed || this->goto_type == OPOS_SHARE);
+		if (!standalone && NumOrders() != 0 && !share_order && !insert) return false;
 
 		if (!share_order) {
 			/* If CTRL is not pressed: If all the vehicles in this list have the same orders, then copy orders */
-			if (AllEqual(begin, end, [this](const Vehicle *v1, const Vehicle *v2) {
-				return VehiclesHaveSameOrderList(v1, v2, this->goto_type != OPOS_INSERT_FROM_VEHICLE);
+			const bool compare_primary = !standalone && !insert;
+			if (AllEqual(begin, end, [compare_primary](const Vehicle *v1, const Vehicle *v2) {
+				return VehiclesHaveSameOrderList(v1, v2, compare_primary);
 			})) {
 				OnVehicleSelect(*begin);
 			} else {
@@ -9219,11 +9230,16 @@ void CcInsertOrder(const CommandCost &result, const InsertOrderCmdData &data)
 	w->ScrollTowardsOrder(*pos);
 }
 
-void CcInsertOrdersFromVehicle(const CommandCost &result, VehicleID veh_dst, VehicleID veh_src, VehicleOrderID insert_pos)
+void CcInsertOrdersFromVehicle(const CommandCost &result, OrderTargetType target_type, uint32_t target_id, VehicleID veh_src, VehicleOrderID insert_pos)
 {
 	if (!result.Succeeded()) return;
 
-	OrdersWindow *w = dynamic_cast<OrdersWindow *>(FindWindowById(WindowClass::VehicleOrders, veh_dst));
+	OrdersWindow *w = nullptr;
+	if (target_type == OrderTargetType::OrderList) {
+		w = dynamic_cast<OrdersWindow *>(FindWindowById(WindowClass::OrderListEditor, target_id));
+	} else {
+		w = dynamic_cast<OrdersWindow *>(FindWindowById(WindowClass::VehicleOrders, VehicleID(target_id)));
+	}
 	if (w == nullptr) return;
 
 	w->ScrollTowardsOrder(insert_pos);
