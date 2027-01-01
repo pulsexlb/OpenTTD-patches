@@ -4100,9 +4100,11 @@ void DrawSingleSignal(TileIndex tile, const RailTypeInfo *rti, Track track, Sign
 		aspect = 1;
 		if (_extra_aspects > 0) {
 			switch (context.ctx_mode) {
-				case CSSC_TRACK:
-					aspect = GetSignalAspect(tile, track);
+				case CSSC_TRACK: {
+					const Trackdir td = TrackToTrackdir(track);
+					aspect = GetSignalDisplayAspect(tile, (pos & 1) ? ReverseTrackdir(td) : td);
 					break;
+				}
 
 				case CSSC_TUNNEL_BRIDGE_ENTRANCE:
 					aspect = GetTunnelBridgeEntranceSignalAspect(tile);
@@ -4247,6 +4249,7 @@ void MarkSingleSignalDirtyIntl(TileIndex tile, Trackdir td, bool opposite, F get
 
 void MarkSingleSignalDirty(TileIndex tile, Trackdir td)
 {
+	MarkPreviousSignalDisplaysDirty(tile, td);
 	if (_signal_sprite_oversized || td >= TRACKDIR_END) {
 		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 		return;
@@ -5809,7 +5812,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 		for (Trackdir td : SetTrackdirBitIterator(static_cast<TrackdirBits>(track.signals))) {
 			const Track tr = TrackdirToTrack(td);
 			if (!HasTrack(pieces, tr)) continue;
-			const uint8_t aspect = _underground_reservations.GetSignalAspect(track.tile, track.level, td);
+			const uint8_t aspect = GetSignalDisplayAspect(track.tile, td, track.level);
 			const bool green = aspect != 0;
 			const auto type = HasBit(track.one_way,tr) ? SignalType::PathOneWay : SignalType::Path;
 			const SignalVariant variant = HasBit(track.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric;

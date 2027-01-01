@@ -449,3 +449,120 @@ TEST_CASE_METHOD(PortalSignalFixture, "Rail portal signals use real cross-layer 
 	UpdateSignalsInBuffer();
 	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 0);
 }
+
+TEST_CASE_METHOD(PortalSignalFixture, "Cross-layer signal display follows clear heads without changing their authority", "[buried-visuals][buried-signals]")
+{
+	const auto facing = GENERATE(TRACKDIR_X_SW, TRACKDIR_X_NE);
+	const bool reverse = facing == TRACKDIR_X_NE;
+	const uint entry = reverse ? 21 : 11, exit = reverse ? 11 : 21;
+	const int16_t high = 1;
+	AutoRestoreBackup<uint8_t> aspects(_extra_aspects, 2);
+	AutoRestoreBackup masks(_signal_style_masks, SignalStyleMasks{});
+	auto signal = [&](uint x, uint y) {
+		REQUIRE(Command<Commands::BuildSignal>::Do(DoCommandFlag::Execute, TileXY(x, y), TRACK_X, SignalType::PathOneWay,
+				SignalVariant::Electric, 0, 1, BuildSignalFlags{}, SCG_CURRENT_GROUP, 0, SignalAlongTrackdir(facing)).Succeeded());
+	};
+	for (uint x = 10; x <= 22; x++) MakeRailNormal(TileXY(x, 24), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	for (uint x : {10u, 11u, 14u, 18u, 21u, 22u}) {
+		signal(x, 24);
+		if (x < 12 || x > 20) {
+			signal(x, 10);
+		} else {
+			auto &rail = _buried_tracks.at({x == 14 ? 0 : high, TileXY(x, 10)});
+			SetBit(rail.signals, facing);
+			SetBit(rail.one_way, TRACK_X);
+		}
+	}
+	InvalidateBuriedSignalBlocks();
+	UpdateSignalsInBuffer();
+	UpdateAllSignalAspects();
+	auto view = [&](uint x) { return GetSignalDisplayAspect(TileXY(x, 10), facing, x == 14 ? 0 : x == 18 ? high : INT16_MIN); };
+	const uint first = reverse ? 18 : 14, last = reverse ? 14 : 18;
+	const auto stored = GetSignalAspect(TileXY(entry, 10), TRACK_X);
+	CAPTURE(facing, stored);
+	REQUIRE(stored == 1);
+	REQUIRE(GetSignalAspectGeneric(TileXY(entry, 24), facing, false) == 3);
+	for (uint x : {10u, 11u, 14u, 18u, 21u, 22u}) {
+		CAPTURE(x);
+		CHECK(view(x) == GetSignalAspectGeneric(TileXY(x, 24), facing, false));
+	}
+	CHECK(GetSignalAspect(TileXY(entry, 10), TRACK_X) == stored);
+	CHECK(GetSignalStateByTrackdir(TileXY(entry, 10), facing) == SignalState::Green);
+	CHECK(GetSignalDisplayAspect(TileXY(18, 10), facing, 0) == 0);
+	CHECK(GetSignalDisplayAspect(TileXY(first, 10), ReverseTrackdir(facing), reverse ? high : 0) == 0);
+	SECTION("The first occupied block is red and its predecessor is yellow") {
+		const VehicleID train{42};
+		REQUIRE(_underground_reservations.Restore(train, {StraightPiece(16, 0)}, 0));
+		UpdateSignalsInBuffer();
+		CHECK(view(first) == 0);
+		CHECK(view(entry) == 1);
+		CHECK(_underground_reservations.GetReservedTracks(TileXY(16, 10), 0) == TRACK_BIT_X);
+		REQUIRE(_underground_reservations.ReleaseThrough(train, 1));
+		UpdateSignalsInBuffer();
+		CHECK(view(first) == 3);
+		CHECK(view(entry) == 3);
+	}
+	SECTION("A red surface head remains restrictive across the outlet") {
+		SetSignalStateByTrackdir(TileXY(exit, 10), facing, SignalState::Red);
+		CHECK(view(exit) == 0);
+		CHECK(view(last) == 1);
+		CHECK(view(first) == 2);
+	}
+	SECTION("No invented aspect at a broken connection or unresolved turnout") {
+		auto &rail = _buried_tracks.at({0, TileXY(16, 10)});
+		rail.bits = TRACK_BIT_X | TRACK_BIT_Y;
+		CHECK(view(first) == 1);
+		const VehicleID train{44};
+		REQUIRE(_underground_reservations.Restore(train, {{rail.tile, facing, 0, 0}}, 0));
+		CHECK(view(first) == 3);
+		REQUIRE(_underground_reservations.ReleaseThrough(train, 1));
+		REQUIRE(_underground_reservations.Restore(train, {{rail.tile, ReverseTrackdir(facing), 0, 0}}, 0));
+		CHECK(view(first) == 1);
+		REQUIRE(_underground_reservations.ReleaseThrough(train, 1));
+		rail.bits = TRACK_BIT_Y;
+		CHECK(view(first) == 1);
+	}
+	SECTION("Claimed heads show the following clear surface blocks without extending the claim") {
+		const int16_t level = reverse ? 0 : high;
+		const auto tile = TileXY(last, 10);
+		const VehicleID train{45};
+		REQUIRE(_underground_reservations.Restore(train, {{tile, facing, level, level}}, 0));
+		UpdateSignalsInBuffer();
+		REQUIRE(_underground_reservations.GetSignalAspect(tile, level, facing) == 1);
+		CHECK(view(last) == 3);
+		CHECK(_underground_reservations.IsDirectionReserved(tile, level, facing));
+		CHECK(_underground_reservations.GetReservedTracks(TileXY(reverse ? 13 : 19, 10), level) == TRACK_BIT_NONE);
+		auto &rail = _buried_tracks.at({level, tile});
+		rail.signal_styles[TRACK_X] = 1;
+		SetBit(_signal_style_masks.combined_normal_shunt, 1);
+		CHECK(view(last) == 1);
+	}
+	SECTION("An occupied entry stays red") {
+		const uint x = reverse ? 19 : 13;
+		REQUIRE(_underground_reservations.Restore(VehicleID{46}, {{TileXY(x, 10), facing, int16_t(reverse), int16_t(reverse)}}, 0));
+		UpdateSignalsInBuffer();
+		REQUIRE(GetSignalStateByTrackdir(TileXY(entry, 10), facing) == SignalState::Red);
+		CHECK(view(entry) == 0);
+	}
+	SECTION("A controlled mouth and a wrong-way signal limit the displayed aspect") {
+		auto &mouth = AddBuriedRail(reverse ? 20 : 12, reverse ? high : 0);
+		SetBit(mouth.signals, facing);
+		SetBit(mouth.one_way, TRACK_X);
+		CHECK(view(entry) == 1);
+		SetBit(mouth.auto_green, facing);
+		CHECK(view(entry) == 3);
+		mouth.signals = TrackdirToTrackdirBits(ReverseTrackdir(facing));
+		CHECK(view(entry) == 1);
+	}
+	SECTION("A non-incrementing style contributes no spare block") {
+		SetSignalStateByTrackdir(TileXY(exit, 10), facing, SignalState::Red);
+		_buried_tracks.at({reverse ? 0 : high, TileXY(last, 10)}).signal_styles[TRACK_X] = 1;
+		SetBit(_signal_style_masks.non_aspect_inc, 1);
+		CHECK(view(first) == 1);
+	}
+	SECTION("Two-aspect signals are unchanged") {
+		_extra_aspects = 0;
+		CHECK(view(entry) == 1);
+		CHECK(view(first) == 1);
+	}
+}

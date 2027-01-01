@@ -28,8 +28,12 @@ UndergroundReservations _underground_reservations;
 void MarkUndergroundReservationDirty(const UndergroundRouteStep &piece)
 {
 	const bool show_reservation = _settings_client.gui.show_track_reservation;
-	if (!_underground_rail_view && !(show_reservation && _unfinished_portals.contains(piece.tile))) return;
 	const int level = std::min(piece.entry_level, piece.exit_level);
+	if (_extra_aspects > 0) {
+		const auto *rail = GetExtraplanarRailPieceExact(level, piece.tile);
+		if (rail != nullptr && HasBit(rail->signals, piece.direction)) MarkPreviousSignalDisplaysDirty(piece.tile, piece.direction, level);
+	}
+	if (!_underground_rail_view && !(show_reservation && _unfinished_portals.contains(piece.tile))) return;
 	if (!show_reservation) {
 		const auto rail = FindBuriedTile(level, piece.tile);
 		if (rail == _buried_tracks.end() || rail->second.signals == 0) return;
