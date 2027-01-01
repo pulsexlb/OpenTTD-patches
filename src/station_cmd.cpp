@@ -23,6 +23,7 @@
 #include "town.h"
 #include "news_func.h"
 #include "train.h"
+#include "train_cmd.h"
 #include "ship.h"
 #include "roadveh.h"
 #include "industry.h"
@@ -6229,6 +6230,9 @@ bool HandleRailWaypointEntry(Train *consist, StationID station_id, uint clearanc
 			 * is already measured to the leading buffer, not the vehicle centre. */
 			const uint overhang = (front->gcache.cached_veh_length + !front->IsDrivingBackwards()) / 2;
 			consist->reverse_distance -= std::min(length, overhang);
+			/* Unlike a surface tile, entry below ground has no subsequent station
+			 * callback. Arm the checkpoint before MakeWaiting replaces the order. */
+			TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, station_id);
 			const Train *primary = consist->Primary();
 			Debug(buried, 1, "unit={} company={} veh={} buried-reverse: waypoint={} armed at ({},{},{}) order_index={} clearance={} distance={}",
 					primary->unitnumber, primary->owner, primary->index, station_id, front->x_pos, front->y_pos, front->z_pos,

@@ -11012,16 +11012,81 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train couples at the actual
 	CHECK(waiting->x_pos - moving->x_pos == VEHICLE_LENGTH);
 }
 
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried waypoint - hold a coupling checkpoint on the occupied layer", "[checkpoint-slot][buried-waypoint]")
+{
+	enum class Arrival { Via, Stop, Reverse };
+	const auto arrival = GENERATE(Arrival::Via, Arrival::Stop, Arrival::Reverse);
+	CAPTURE(static_cast<int>(arrival));
+	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
+	const TileIndex approach = PlaceBuried(moving, 24, TILE_SIZE - 1);
+	const TileIndex marker = TileXY(25, 10);
+	const TileIndex runout = TileXY(26, 10);
+	const TileIndex occupied = PlaceBuried(waiting, 27, TILE_SIZE / 2);
+	waiting->current_order.Free();
+	const auto label = _buried_tracks.at({level, approach}).label;
+	for (TileIndex tile : {marker, runout}) {
+		_buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()});
+	}
+	auto *wp = Waypoint::Create(marker);
+	wp->owner = _current_company;
+	wp->facilities.Set(StationFacility::Train);
+	wp->train_station = TileArea(marker, 1, 1);
+	wp->buried_level = level;
+	wp->buried_levels.insert(level);
+	_buried_tracks.at({level, marker}).facility = wp->index.base();
+
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	REQUIRE(_underground_reservations.Restore(moving->index, {
+			{approach, TRACKDIR_X_SW, level, level}, {marker, TRACKDIR_X_SW, level, level},
+			{runout, TRACKDIR_X_SW, level, level}}, 0));
+	Order probe, couple(moving->current_order);
+	probe.MakeGoToWaypoint(wp->index);
+	probe.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+	if (arrival == Arrival::Reverse) probe.SetWaypointFlags({OrderWaypointFlag::Reverse});
+	if (arrival == Arrival::Stop) probe.SetWaypointFlags({OrderWaypointFlag::Stop});
+	couple.SetCoupleCheckPoint(wp->index);
+	moving->orders = OrderList::Create(Order(probe), moving);
+	moving->orders->InsertOrderAt(std::move(couple), 1);
+	moving->primary_order = moving->orders->index;
+	moving->current_order = probe;
+	moving->dest_tile = marker;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->cur_speed = 18;
+	moving->acceleration = 8;
+	moving->tcache.cached_deceleration = 100;
+	moving->tcache.cached_uncapped_decel = 100;
+	moving->tcache.cached_max_curve_speed = 120;
+
+	for (int i = 0; i < 250 && !IsWaitingAtCoupleCheckpoint(moving); ++i) REQUIRE(moving->Tick());
+	CAPTURE(moving->x_pos, moving->cur_speed, moving->reverse_distance, int(moving->current_order.GetType()));
+	REQUIRE(IsWaitingAtCoupleCheckpoint(moving));
+	const auto held = moving->x_pos;
+	for (int i = 0; i < 64; ++i) REQUIRE(moving->Tick());
+	CHECK(moving->x_pos == held);
+	CHECK(IsWaitingAtCoupleCheckpoint(moving));
+	CHECK((moving->GetMovingFront()->GetMovingDirection() == Direction::NE) == (arrival == Arrival::Reverse));
+	const auto &claim = _underground_reservations.Claims().at(moving->index);
+	/* A via probe may stop astride the tile edge. Never trim the approach
+	 * beneath its rear, or keep the unused forward route beyond the nose. */
+	REQUIRE(claim.end > claim.first);
+	CHECK(claim.route[claim.end - 1].tile == TileVirtXY(held, moving->y_pos));
+	if (arrival == Arrival::Via) CHECK(claim.route[claim.first].tile == approach);
+	CHECK(_underground_reservations.Claims().at(waiting->index).route.front().tile == occupied);
+}
+
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried station - select the departure end after coupling before reserving", "[buried-couple-exit]")
 {
 	const bool behind = GENERATE(false, true);
-	CAPTURE(behind);
+	const bool overhang = GENERATE(false, true);
+	CAPTURE(behind, overhang);
 	AutoRestoreBackup allowed(_settings_game.difficulty.train_flip_reverse_allowed, TrainFlipReversingAllowed::All);
 
-	const TileIndex first = PlaceBuried(moving, 24, TILE_SIZE - 1, station->index);
+	const TileIndex first = PlaceBuried(moving, 24, TILE_SIZE - 1, overhang ? StationID::Invalid() : station->index);
 	const TileIndex second = PlaceBuried(waiting, 25, VEHICLE_LENGTH - 1, station->index);
 	const auto label = _buried_tracks.at({level, first}).label;
-	station->train_station.Add(first);
+	if (!overhang) station->train_station.Add(first);
 	station->train_station.Add(second);
 	station->buried_level = level;
 	station->buried_levels.insert(level);
@@ -11056,7 +11121,7 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried station - select the depart
 	CHECK_FALSE(_underground_reservations.Claims().contains(waiting->index));
 	REQUIRE(moving->current_order.IsType(OT_GOTO_STATION));
 	CHECK(moving->current_order.GetDestination() == destination->index);
-	CHECK(TrainFitStation(moving->First()));
+	CHECK(TrainFitStation(moving->First()) == !overhang);
 	/* Compare physical positions. The join can change the primary and may
 	 * finish its reversal before the end of the tick. */
 	const auto start = moving->x_pos + waiting->x_pos;
