@@ -3341,22 +3341,22 @@ static constexpr DiagDirectionIndexArray<SpriteBounds> _tunnel_roof_bounds{{{
 			{{1, 0, BB_Z_SEPARATOR}, {TILE_SIZE - 1, TILE_SIZE, 1}, {TILE_SIZE - 2, TILE_SIZE - 1, -BB_Z_SEPARATOR}}, // NW
 		}}};
 
-static void DrawRailPortalMouth(TileInfo *ti, RailType rt, DiagDirection dir)
+static void DrawRailPortalMouth(TileInfo *ti, RailType rt, DiagDirection dir, TileContext context)
 {
 	const auto *rti = GetRailTypeInfo(rt == INVALID_RAILTYPE ? RAILTYPE_RAIL : rt);
 	if (dir == DiagDirection::Invalid) return;
-	const SpriteID overlay = rti->UsesOverlay() ? GetCustomRailSprite(rti, ti->tile, RailSpriteType::TunnelPortal) : 0;
+	const SpriteID overlay = rti->UsesOverlay() ? GetCustomRailSprite(rti, ti->tile, RailSpriteType::TunnelPortal, context) : 0;
 	const SpriteID image = (overlay != 0 ? SPR_RAILTYPE_TUNNEL_BASE : rti->base_sprites.tunnel) + 2 * to_underlying(dir);
 	DrawGroundSprite(image, PAL_NONE);
 	if (rti->UsesOverlay()) {
-		SpriteID surface = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Tunnel);
+		SpriteID surface = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Tunnel, context);
 		if (surface != 0) DrawGroundSprite(surface + to_underlying(dir), PAL_NONE);
 	}
 	if (_game_mode != GameMode::Menu && _settings_client.gui.show_track_reservation &&
 			HasBit(_underground_reservations.GetReservedTracks(ti->tile, GetTileZ(ti->tile)), DiagDirToDiagTrack(dir))) {
 		const Axis axis = DiagDirToAxis(dir);
 		const SpriteID track = rti->UsesOverlay() ?
-				GetCustomRailSprite(rti, ti->tile, RailSpriteType::Overlay) + RTO_X + to_underlying(axis) :
+				GetCustomRailSprite(rti, ti->tile, RailSpriteType::Overlay, context) + RTO_X + to_underlying(axis) :
 				(axis == Axis::X ? rti->base_sprites.single_x : rti->base_sprites.single_y);
 		DrawGroundSprite(track, PALETTE_CRASH);
 	}
@@ -3365,9 +3365,10 @@ static void DrawRailPortalMouth(TileInfo *ti, RailType rt, DiagDirection dir)
 	if (overlay) { AddSortableSpriteToDraw(overlay + to_underlying(dir), PAL_NONE, *ti, _tunnel_roof_bounds[dir]); EndSpriteCombine(); }
 }
 
-void DrawUnfinishedPortal(TileInfo *ti, uint32_t label)
+void DrawUnfinishedPortal(TileInfo *ti, uint32_t label, bool buried)
 {
-	DrawRailPortalMouth(ti, GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(label)), GetInclinedSlopeDirection(ti->tileh));
+	DrawRailPortalMouth(ti, GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(label)), GetInclinedSlopeDirection(ti->tileh),
+			buried ? TileContext::Underground : TileContext::Normal);
 }
 
 static void DrawTile_TunnelBridge(TileInfo *ti, DrawTileProcParams params)

@@ -151,7 +151,7 @@ void ChangeOwnerOfBuriedRail(Owner old_owner, Owner new_owner);
 void MigrateLegacyRailTunnels(bool during_load = true);
 void RemoveUnfinishedPortal(TileIndex tile);
 struct TileInfo;
-void DrawUnfinishedPortal(TileInfo *ti, uint32_t label);
+void DrawUnfinishedPortal(TileInfo *ti, uint32_t label, bool buried);
 std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile);
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);
 

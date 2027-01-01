@@ -8,6 +8,7 @@
 #include "../core/backup_type.hpp"
 #include "../economy_func.h"
 #include "../map_func.h"
+#include "../newgrf_commons.h"
 #include "../newgrf_newsignals.h"
 #include "../rail_cmd.h"
 #include "../rail_map.h"
@@ -448,6 +449,21 @@ TEST_CASE_METHOD(PortalSignalFixture, "Rail portal signals use real cross-layer 
 	InvalidateBuriedSignalBlocks();
 	UpdateSignalsInBuffer();
 	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 0);
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "Buried sprites do not inherit surface snow", "[buried-visuals]")
+{
+	AutoRestoreBackup climate(_settings_game.game_creation.landscape, LandscapeType::Arctic);
+	const TileIndex tile = TileXY(11, 10);
+	SetRailGroundType(tile, RailGroundType::SnowOrDesert);
+	CHECK(GetTerrainType(tile) == 4);
+	CHECK(GetTerrainType(tile, TileContext::Underground) == 0);
+	CHECK(GetTerrainType(tile) == 4);
+	SetRailGroundType(tile, RailGroundType::HalfTileSnow);
+	CHECK(GetTerrainType(tile, TileContext::UpperHalftile) == 4);
+	CHECK(GetTerrainType(tile, TileContext::Underground) == 0);
+	SetRailGroundType(tile, RailGroundType::Barren);
+	CHECK(GetTerrainType(tile) == GetTerrainType(tile, TileContext::Underground));
 }
 
 TEST_CASE_METHOD(PortalSignalFixture, "Cross-layer signal display follows clear heads without changing their authority", "[buried-visuals][buried-signals]")

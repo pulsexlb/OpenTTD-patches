@@ -427,7 +427,10 @@ uint32_t StationScopeResolver::GetNearbyStationInfo(uint32_t parameter, StationS
 				return GetPlatformInfo(*this->deck_layout, 1 + row + extent(across), 1 + pos + extent(along),
 						row, pos, variable == 0x46 || variable == 0x47);
 			}
-			case 0x42: return GetTerrainType(this->tile) | (GetReverseRailTypeTranslation(this->rt, this->statspec->grf_prop.grffile) << 8);
+			case 0x42: {
+				const auto context = this->platform_level != INT16_MIN ? TileContext::Underground : TileContext::Normal;
+				return GetTerrainType(this->tile, context) | (GetReverseRailTypeTranslation(this->rt, this->statspec->grf_prop.grffile) << 8);
+			}
 			case 0x44:
 				if (this->platform_level != INT16_MIN) {
 					const auto td = TrackToTrackdir(AxisToTrack(this->axis));
@@ -492,7 +495,8 @@ uint32_t StationScopeResolver::GetNearbyStationInfo(uint32_t parameter, StationS
 					type = GetBridgePlatform(tile) != nullptr || GetBridgeWaypoint(tile) != nullptr ? TileType::Station : TileType::TunnelBridge;
 				}
 				if (this->axis == Axis::Y && HasBit(slope, to_underlying(Corner::W)) != HasBit(slope, to_underlying(Corner::E))) slope = static_cast<Slope>(slope ^ SLOPE_EW);
-				return (uint32_t(to_underlying(type)) << 24) | (uint32_t(ClampTo<uint8_t>(height * (this->ro.grffile->grf_version >= 8 ? 1 : int(TILE_HEIGHT)))) << 16) | (GetTerrainType(tile) << 10) | slope;
+				const auto context = level != INT16_MIN ? TileContext::Underground : TileContext::Normal;
+				return (uint32_t(to_underlying(type)) << 24) | (uint32_t(ClampTo<uint8_t>(height * (this->ro.grffile->grf_version >= 8 ? 1 : int(TILE_HEIGHT)))) << 16) | (GetTerrainType(tile, context) << 10) | slope;
 			}
 		}
 	}

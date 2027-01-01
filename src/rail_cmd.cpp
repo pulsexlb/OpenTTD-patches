@@ -4494,8 +4494,9 @@ static void DrawTrackBitsOverlay(TileInfo *ti, TrackBits track, const RailTypeIn
 	}
 
 	bool no_combine = ti->tileh == SLOPE_FLAT && rti->flags.Test(RailTypeFlag::NoSpriteCombine);
-	SpriteID overlay = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Overlay);
-	SpriteID ground = GetCustomRailSprite(rti, ti->tile, no_combine ? RailSpriteType::GroundComplete : RailSpriteType::Ground);
+	const auto terrain = buried ? TileContext::Underground : TileContext::Normal;
+	SpriteID overlay = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Overlay, terrain);
+	SpriteID ground = GetCustomRailSprite(rti, ti->tile, no_combine ? RailSpriteType::GroundComplete : RailSpriteType::Ground, terrain);
 	TrackBits pbs = TRACK_BIT_NONE;
 	if (_settings_client.gui.show_track_reservation) {
 		pbs = (buried ? _underground_reservations.GetReservedTracks(ti->tile, ti->z / int(TILE_HEIGHT)) : GetReservedTrackbits(ti->tile)) & track;
@@ -5774,7 +5775,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 {
 	if (pieces == TRACK_BIT_NONE) return;
 	if (track.portal_mouth) {
-		DrawUnfinishedPortal(ti, track.label);
+		DrawUnfinishedPortal(ti, track.label, true);
 		return;
 	}
 	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track.label));
@@ -5816,7 +5817,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 			const bool green = aspect != 0;
 			const auto type = HasBit(track.one_way,tr) ? SignalType::PathOneWay : SignalType::Path;
 			const SignalVariant variant = HasBit(track.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric;
-			const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z).sprite;
+			const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z, TileContext::Underground).sprite;
 			const SpriteID sprite = custom.sprite != 0 ? custom.sprite + images[td] : SPR_SIGNALS_BASE - 16 + to_underlying(type) * 16 + HasBit(track.semaphore,tr) * 64 + images[td] * 2 + green + 64;
 			uint x,y;
 			GetSignalXYByTrackdir(track.tile, td, false, x, y);
