@@ -416,41 +416,6 @@ TEST_CASE_METHOD(PortalSignalFixture, "Buried signal edits use the selected trac
 	CHECK(edit(stacked, 0, TRACK_X).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
 }
 
-TEST_CASE_METHOD(PortalSignalFixture, "Rail portal signals use real cross-layer block occupancy", "[buried-signals]")
-{
-	const Trackdir facing = TRACKDIR_X_SW;
-	const auto approach = TileXY(11, 10);
-	const auto below = TileXY(16, 10);
-	REQUIRE(Command<Commands::BuildSignal>::Do(DoCommandFlag::Execute, approach, TRACK_X, SignalType::PathOneWay, SignalVariant::Electric,
-			0, 1, BuildSignalFlags{}, SCG_CURRENT_GROUP, 0, SignalAlongTrackdir(facing)).Succeeded());
-	auto &rail = _buried_tracks.at({0, below});
-	SetBit(rail.signals, facing);
-	SetBit(rail.one_way, TRACK_X);
-	InvalidateBuriedSignalBlocks();
-	UpdateSignalsInBuffer();
-	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Green);
-	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 1);
-
-	const VehicleID first{42}, second{43};
-	REQUIRE(_underground_reservations.Restore(first, {StraightPiece(14, 0)}, 0));
-	REQUIRE(_underground_reservations.Restore(second, {{TileXY(20, 10), facing, 1, 1}}, 0));
-	UpdateSignalsInBuffer();
-	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Red);
-	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 0);
-
-	REQUIRE(_underground_reservations.ReleaseThrough(first, 1));
-	REQUIRE(_underground_reservations.ReleaseThrough(second, 1));
-	REQUIRE(_underground_reservations.Restore(second, {StraightPiece(18, 0)}, 0));
-	UpdateSignalsInBuffer();
-	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Green);
-	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 1);
-
-	ClrBit(rail.one_way, TRACK_X);
-	InvalidateBuriedSignalBlocks();
-	UpdateSignalsInBuffer();
-	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 0);
-}
-
 TEST_CASE_METHOD(PortalSignalFixture, "Buried sprites do not inherit surface snow", "[buried-visuals]")
 {
 	AutoRestoreBackup climate(_settings_game.game_creation.landscape, LandscapeType::Arctic);
@@ -581,4 +546,39 @@ TEST_CASE_METHOD(PortalSignalFixture, "Cross-layer signal display follows clear 
 		CHECK(view(entry) == 1);
 		CHECK(view(first) == 1);
 	}
+}
+
+TEST_CASE_METHOD(PortalSignalFixture, "Rail portal signals use real cross-layer block occupancy", "[buried-signals]")
+{
+	const Trackdir facing = TRACKDIR_X_SW;
+	const auto approach = TileXY(11, 10);
+	const auto below = TileXY(16, 10);
+	REQUIRE(Command<Commands::BuildSignal>::Do(DoCommandFlag::Execute, approach, TRACK_X, SignalType::PathOneWay, SignalVariant::Electric,
+			0, 1, BuildSignalFlags{}, SCG_CURRENT_GROUP, 0, SignalAlongTrackdir(facing)).Succeeded());
+	auto &rail = _buried_tracks.at({0, below});
+	SetBit(rail.signals, facing);
+	SetBit(rail.one_way, TRACK_X);
+	InvalidateBuriedSignalBlocks();
+	UpdateSignalsInBuffer();
+	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Green);
+	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 1);
+
+	const VehicleID first{42}, second{43};
+	REQUIRE(_underground_reservations.Restore(first, {StraightPiece(14, 0)}, 0));
+	REQUIRE(_underground_reservations.Restore(second, {{TileXY(20, 10), facing, 1, 1}}, 0));
+	UpdateSignalsInBuffer();
+	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Red);
+	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 0);
+
+	REQUIRE(_underground_reservations.ReleaseThrough(first, 1));
+	REQUIRE(_underground_reservations.ReleaseThrough(second, 1));
+	REQUIRE(_underground_reservations.Restore(second, {StraightPiece(18, 0)}, 0));
+	UpdateSignalsInBuffer();
+	CHECK(GetSignalStateByTrackdir(approach, facing) == SignalState::Green);
+	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 1);
+
+	ClrBit(rail.one_way, TRACK_X);
+	InvalidateBuriedSignalBlocks();
+	UpdateSignalsInBuffer();
+	CHECK(_underground_reservations.GetSignalAspect(below, 0, facing) == 0);
 }
