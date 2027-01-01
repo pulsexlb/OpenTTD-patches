@@ -2414,14 +2414,20 @@ void ViewportAddVehicles(DrawPixelInfo *dpi, bool update_vehicles)
 	}
 }
 
-/** Draw train markers on the same slice as the detailed vehicle sprites. */
+/** Surface maps show trains along visible tunnels. Cutaways keep the selected depth. */
 static bool IsVehicleVisibleOnMap(const Vehicle *v)
 {
-	if (_underground_rail_view && v->type == VehicleType::Train) {
-		return !Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) &&
-				(IsVehicleAtViewDepth(v) || IsTrainVisibleInCut(v));
-	}
-	return !v->vehstatus.Test(VehState::Hidden) || GetSurfaceTrainPortalClip(v) != nullptr;
+	if (v->type != VehicleType::Train) return !v->vehstatus.Test(VehState::Hidden);
+
+	const Train *part = Train::From(v);
+	if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return false;
+	if (_underground_rail_view) return IsVehicleAtViewDepth(v) || IsTrainVisibleInCut(v);
+	if (!v->vehstatus.Test(VehState::Hidden)) return true;
+
+	/* Hidden suppresses full-size sprites. At map zoom, use each part's
+	 * actual tunnel membership, never the head's reservation ahead. */
+	return (_settings_client.gui.show_tunnels_on_map && IsTrainInsideRailTunnel(part)) ||
+			GetSurfaceTrainPortalClip(v) != nullptr;
 }
 
 void ViewportMapDrawVehicles(DrawPixelInfo *dpi, Viewport *vp)
