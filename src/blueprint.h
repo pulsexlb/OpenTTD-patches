@@ -10,7 +10,6 @@
 #ifndef BLUEPRINT_H
 #define BLUEPRINT_H
 
-#include <chrono>
 #include <optional>
 
 #include "string_type.h"
@@ -174,10 +173,9 @@ struct BlueprintTunnelBridge {
 /** Road or tram bits on one tile (also the road part of a level crossing). */
 struct BlueprintRoad {
 	TileIndexDiffC offset; ///< Tile offset relative to the blueprint origin.
-	RoadBits bits;         ///< Road pieces on the tile (only newly added bits in undo records).
+	RoadBits bits;         ///< Road pieces on the tile.
 	RoadType roadtype;     ///< Road or tram type of the pieces.
-	DisallowedRoadDirections one_way{}; ///< Buried road directions to disallow, or the result of a change recorded for undo.
-	std::optional<DisallowedRoadDirections> previous_one_way{}; ///< Undo only: the state before a direction change.
+	DisallowedRoadDirections one_way{}; ///< Buried road directions to disallow.
 };
 
 /** A road depot. */
@@ -234,7 +232,7 @@ struct BlueprintBridgeStation {
 	TileIndexDiffC ramp;      ///< Northern ramp of the supporting bridge.
 	TileIndexDiffC other_end; ///< Southern ramp of the supporting bridge.
 	StationType type;         ///< Rail, bus or truck.
-	StationID station;        ///< Original station group, or the built station in an undo record.
+	StationID station;        ///< Original station group.
 	BlueprintSpecRef spec{};  ///< Stable NewGRF platform or stop style.
 };
 
@@ -339,130 +337,10 @@ struct BlueprintStationRect {
 	Track diagonal_track = INVALID_TRACK; ///< Built-in platform on this individual track, with rails recorded separately.
 };
 
-/** One underground portal created by an action, for undo only. */
-struct BlueprintPortalUndo {
-	TileIndexDiffC offset; ///< Tile offset relative to the undo record origin.
-	int16_t level;         ///< Portal slice, or INT16_MIN for an unfinished surface portal.
-};
-
-/**
- * Everything an undo command needs: the parts a paste built, and whether the
- * landscape should be put back as well.
- *
- * The payload travels from the client that pasted, so it must be assumed
- * forgeable. That is safe as long as every removal it drives goes through a
- * stock command as the issuing company, where it is ownership-checked and
- * priced normally.
- */
-struct BlueprintUndoData {
-	Blueprint built;              ///< What the paste built; #Blueprint::corner_heights holds the heights to restore.
-	bool restore_terrain = false; ///< Whether to restore those heights, rather than only removing the infrastructure.
-	int16_t underground_level = INT16_MIN; ///< Underground slice the paste built on; INT16_MIN means the surface.
-	std::vector<BlueprintPortalUndo> portals; ///< Underground portals created by the action.
-
-	static constexpr bool command_payload_as_ref = true; ///< Passed to the command handler by reference.
-	void Serialise(struct BufferSerialisationRef buffer) const;
-	bool Deserialise(struct DeserialisationBuffer &buffer, StringValidationSettings default_string_validation);
-	void fmt_format_value(struct format_target &buf) const;
-};
-
-/** Which kinds of infrastructure an undo is allowed to remove. */
-struct BlueprintUndoFilters {
-	bool rail = true;  ///< Rail track, signals, rail depots, rail stations and waypoints, rail bridges and tunnels.
-	bool road = true;  ///< Road and tram bits, road depots, road stops and waypoints, road bridges and tunnels.
-	bool water = true; ///< Canals, locks, ship depots, docks, buoys, aqueducts.
-	bool air = true;   ///< Airports.
-	bool objects = true; ///< NewGRF objects.
-
-	/** Is every kind allowed, so that an undo consumes its whole record? */
-	bool All() const { return this->rail && this->road && this->water && this->air && this->objects; }
-
-	/** Is nothing allowed, so that an undo would do nothing at all? */
-	bool None() const { return !this->rail && !this->road && !this->water && !this->air && !this->objects; }
-};
-
-/** Number of pastes that can be undone per company; older ones are dropped. */
-static const uint MAX_BLUEPRINT_UNDO_DEPTH = 8;
-
-/** How long an undoable paste stays undoable, in real time. */
-static const std::chrono::minutes BLUEPRINT_UNDO_LIFETIME{60};
-
-/**
- * One undoable paste: the parts that actually went in, and the landscape they
- * were built on.
- *
- * This is client-side scratch state, not game state. It is filled while the
- * paste command executes, is never saved, never synchronised and never
- * survives a restart, and it must never influence the result of a command —
- * doing so would make it a desync source. Its only purpose is to supply the
- * payload of the undo command.
- */
-struct BlueprintUndoRecord {
-	TileIndex origin = INVALID_TILE; ///< Northern tile of the pasted area; the offsets in #built are relative to it.
-
-	/**
-	 * The parts that were actually built. #Blueprint::width and
-	 * #Blueprint::height are those of the pasted blueprint rather than of the
-	 * built subset, so that the corner grid keeps its geometry;
-	 * #Blueprint::corner_heights holds the corner heights as they were
-	 * *before* terraforming, and is empty when the paste did not terraform.
-	 */
-	Blueprint built;
-
-	int16_t underground_level = INT16_MIN; ///< Underground slice this paste built on; INT16_MIN means the surface.
-	std::vector<BlueprintPortalUndo> portals; ///< Underground portals created by the action.
-
-	std::chrono::steady_clock::time_point when; ///< Real time of the paste, for the expiry. Client-side only, never serialised.
-
-	/** Is there anything here to undo? */
-	bool IsEmpty() const { return this->built.IsEmpty() && this->built.corner_heights.empty() && this->portals.empty(); }
-};
-
 Blueprint &GetBlueprint(uint slot);
 bool BlueprintBridgeStationOffsetsValid(const Blueprint &blueprint);
 uint CopyAreaToBlueprint(TileArea area, Blueprint &blueprint);
-void ClearBlueprintUndoStack();
-const BlueprintUndoRecord *GetBlueprintUndoRecord();
-const std::vector<BlueprintUndoRecord> &GetBlueprintUndoStack();
-void CollectBlueprintUndoTiles(const BlueprintUndoRecord &record, const BlueprintUndoFilters &filters, std::vector<TileIndex> &tiles);
-void ConsumeBlueprintUndoRecord(TileIndex origin, const BlueprintUndoFilters &filters);
-void FilterBlueprintUndoData(Blueprint &built, const BlueprintUndoFilters &filters);
 
-/**
- * Recording hand-built work so that it can be undone.
- *
- * The command layer brackets every top-level command with
- * #BeginBlueprintUndoGroup and #EndBlueprintUndoGroup, and the leaf
- * construction commands report what they built in between. One user action is
- * therefore one undo step, however many sub-commands it runs: a rail drag lays
- * a track piece per tile and still undoes in one go.
- */
-void BeginBlueprintUndoGroup();
-void EndBlueprintUndoGroup(bool success);
-void AbandonBlueprintUndoGroup();
-void SetBlueprintUndoGroupLevel(int16_t level);
-
-void RecordBlueprintUndoRailTrack(TileIndex tile, Track track, RailType railtype);
-void RecordBlueprintUndoPortal(TileIndex tile, int16_t level);
-void RecordBlueprintUndoSignal(TileIndex tile, Track track);
-void RecordBlueprintUndoObject(TileIndex tile);
-void RecordBlueprintUndoRailDepot(TileIndex tile, DiagDirection dir, RailType railtype);
-void RecordBlueprintUndoRoad(TileIndex tile, RoadBits bits, RoadType roadtype);
-void RecordBlueprintUndoRoadDepot(TileIndex tile, DiagDirection dir, RoadType roadtype);
-void RecordBlueprintUndoTunnelBridge(TileIndex tile, TileIndex other_end, bool is_bridge, TransportType transport);
-void RecordBlueprintUndoCanal(TileIndex tile);
-void RecordBlueprintUndoLock(TileIndex tile, DiagDirection dir);
-void RecordBlueprintUndoShipDepot(TileIndex tile, Axis axis);
-void RecordBlueprintUndoBuoy(TileIndex tile);
-void RecordBlueprintUndoDock(TileIndex tile, DiagDirection dir);
-void RecordBlueprintUndoAirport(TileIndex tile, uint8_t type, uint8_t layout, uint8_t rotation, uint8_t air_type, uint16_t w, uint16_t h);
-void RecordBlueprintUndoCustomAirportTile(TileIndex tile, AirType air_type);
-void RecordBlueprintUndoStationTile(TileIndex tile, bool is_waypoint, Axis axis, RailType railtype, Track diagonal_track = INVALID_TRACK);
-void RecordBlueprintUndoRoadStop(TileIndex tile, StationType type, bool drive_through, DiagDirection dir, Axis axis);
-void RecordBlueprintUndoBuriedRailStation(TileIndex tile, int16_t level, bool is_waypoint, Axis axis, RailType railtype, StationID station, Track diagonal_track, bool built_track);
-void RecordBlueprintUndoBuriedRoad(TileIndex tile, int16_t level, RoadType roadtype, RoadBits added, DisallowedRoadDirections old_one_way, DisallowedRoadDirections one_way);
-void RecordBlueprintUndoBuriedRoadStop(TileIndex tile, int16_t level, RoadStopType type, bool drive_through, DiagDirection dir, RoadType roadtype, StationID station);
-void RecordBlueprintUndoTerraform(TileIndex corner, uint8_t height_before);
 std::vector<BlueprintStationRect> GroupStationTiles(const Blueprint &blueprint);
 std::optional<uint8_t> ResolveBlueprintSignalStyle(const BlueprintSpecRef &spec);
 const struct ObjectSpec *ResolveBlueprintObject(const BlueprintSpecRef &spec);

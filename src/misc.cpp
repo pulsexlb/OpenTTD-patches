@@ -9,7 +9,6 @@
 
 #include "stdafx.h"
 #include "pbs_air.h"
-#include "blueprint.h"
 #include "passenger_journey.h"
 #include "landscape.h"
 #include "news_func.h"
@@ -231,7 +230,6 @@ void InitializeGame(uint size_x, uint size_y, bool reset_date, bool reset_settin
 
 	InitNewsItemStructs();
 	InitializeLandscape();
-	ClearBlueprintUndoStack();
 	InitializeRailGui();
 	InitializeRoadGui();
 	InitializeAirportGui();

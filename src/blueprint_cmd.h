@@ -45,10 +45,8 @@ constexpr Commands CMD_BUILD_CANAL = Commands::BuildCanal;
 constexpr Commands CMD_BUILD_LOCK = Commands::BuildLock;
 
 CommandCost CmdPasteBlueprint(DoCommandFlags flags, TileIndex origin, const BlueprintPasteData &data);
-CommandCost CmdUndoBlueprintPaste(DoCommandFlags flags, TileIndex origin, const BlueprintUndoData &data);
 
 DEF_CMD_TUPLE(Commands::PasteBlueprint, CmdPasteBlueprint, CMD_NO_TEST, CommandType::LandscapeConstruction, CmdDataT<BlueprintPasteData>) // the landscape may change between test and execution
-DEF_CMD_TUPLE(Commands::UndoBlueprintPaste, CmdUndoBlueprintPaste, CMD_NO_TEST, CommandType::LandscapeConstruction, CmdDataT<BlueprintUndoData>) // likewise; parts that are no longer what the paste left are skipped
 
 /* Serialization of a blueprint for the paste command. */
 
@@ -78,18 +76,6 @@ inline void DeserialiseBlueprintItem(DeserialisationBuffer &buffer, BlueprintRai
 {
 	DeserialiseBlueprintOffset(buffer, data.offset, settings);
 	buffer.Recv_generic_seq(settings, data.track, data.railtype);
-}
-
-inline void SerialiseBlueprintItem(BufferSerialisationRef buffer, const BlueprintPortalUndo &data)
-{
-	SerialiseBlueprintOffset(buffer, data.offset);
-	buffer.Send_generic(data.level);
-}
-
-inline void DeserialiseBlueprintItem(DeserialisationBuffer &buffer, BlueprintPortalUndo &data, StringValidationSettings settings)
-{
-	DeserialiseBlueprintOffset(buffer, data.offset, settings);
-	buffer.Recv_generic(data.level);
 }
 
 inline void SerialiseBlueprintItem(BufferSerialisationRef buffer, const BlueprintSignal &data)
@@ -371,7 +357,7 @@ inline void SerialiseBlueprint(BufferSerialisationRef buffer, const Blueprint &d
 	/* Keep the previous formats for blueprints that do not need the new fields. */
 	const bool with_bridge_stations = !data.bridge_stations.empty();
 	const bool with_road_directions = with_bridge_stations || std::ranges::any_of(data.roads, [](const BlueprintRoad &road) {
-		return road.one_way.Any() || road.previous_one_way.has_value();
+		return road.one_way.Any();
 	});
 	/* An impossible width distinguishes styled blueprints from legacy data,
 	 * including when several blueprints are nested in a slot set. */
@@ -384,7 +370,9 @@ inline void SerialiseBlueprint(BufferSerialisationRef buffer, const Blueprint &d
 	WriteBlueprintVector(buffer, data.roads);
 	if (with_road_directions) {
 		for (const BlueprintRoad &road : data.roads) {
-			buffer.Send_generic_seq(road.one_way, road.previous_one_way ? road.previous_one_way->base() : uint8_t{UINT8_MAX});
+			/* The second byte held the direction before an undo record changed it.
+			 * Keep writing the sentinel so version 10 payloads keep their shape. */
+			buffer.Send_generic_seq(road.one_way, uint8_t{UINT8_MAX});
 		}
 	}
 	WriteBlueprintVector(buffer, data.road_depots);
@@ -433,13 +421,9 @@ inline bool DeserialiseBlueprint(DeserialisationBuffer &buffer, Blueprint &data,
 	ok &= ReadBlueprintVector(buffer, data.roads, settings);
 	if (with_road_directions && ok) {
 		for (BlueprintRoad &road : data.roads) {
-			uint8_t previous;
-			buffer.Recv_generic_seq(settings, road.one_way, previous);
+			uint8_t legacy_previous;
+			buffer.Recv_generic_seq(settings, road.one_way, legacy_previous);
 			if (buffer.error || road.one_way.base() > DRD_BOTH.base()) return false;
-			if (previous != UINT8_MAX) {
-				if (previous > DRD_BOTH.base()) return false;
-				road.previous_one_way = static_cast<DisallowedRoadDirections>(previous);
-			}
 		}
 	}
 	ok &= ReadBlueprintVector(buffer, data.road_depots, settings);
@@ -509,40 +493,6 @@ inline bool BlueprintPasteData::Deserialise(DeserialisationBuffer &buffer, Strin
 inline void BlueprintPasteData::fmt_format_value(struct format_target &buf) const
 {
 	buf.format("paste: {}x{}, terraform {}, height {}", this->blueprint.width, this->blueprint.height, to_underlying(this->terraform_mode), this->height_offset);
-}
-
-/* The undo payload reuses the blueprint serialization above: the parts a paste
- * built are shaped exactly like a blueprint, so no second format is needed. */
-
-inline void BlueprintUndoData::Serialise(BufferSerialisationRef buffer) const
-{
-	SerialiseBlueprint(buffer, this->built);
-	buffer.Send_generic_seq(this->restore_terrain, this->underground_level);
-	buffer.Send_generic_integer(uint32_t(this->portals.size()));
-	for (const BlueprintPortalUndo &portal : this->portals) SerialiseBlueprintItem(buffer, portal);
-}
-
-inline bool BlueprintUndoData::Deserialise(DeserialisationBuffer &buffer, StringValidationSettings default_string_validation)
-{
-	if (!DeserialiseBlueprint(buffer, this->built, default_string_validation)) return false;
-	buffer.Recv_generic_seq(default_string_validation, this->restore_terrain, this->underground_level);
-	uint32_t portal_count = 0;
-	buffer.Recv_generic_integer(portal_count);
-	if (portal_count > MAX_BLUEPRINT_VECTOR_LENGTH) { buffer.RaiseDeserialisationError(); return false; }
-	this->portals.clear();
-	this->portals.reserve(portal_count);
-	for (uint32_t i = 0; i < portal_count; ++i) {
-		BlueprintPortalUndo portal{};
-		DeserialiseBlueprintItem(buffer, portal, default_string_validation);
-		if (buffer.error) return false;
-		this->portals.push_back(portal);
-	}
-	return !buffer.error;
-}
-
-inline void BlueprintUndoData::fmt_format_value(struct format_target &buf) const
-{
-	buf.format("undo: {}x{}, restore_terrain {}", this->built.width, this->built.height, this->restore_terrain);
 }
 
 /* Measure the serialized size of a payload, to reject pastes that would not fit a network packet. */

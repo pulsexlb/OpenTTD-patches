@@ -37,21 +37,6 @@ enum BlueprintToolbarWidgets : WidgetID {
 	WID_BT_INFO,             ///< Show the Blueprint patch version.
 };
 
-/** Widgets of the #BlueprintUndoToolbarWindow class. */
-enum BlueprintUndoToolbarWidgets : WidgetID {
-	WID_BUT_UNDO,         ///< Undo the last recorded action.
-	WID_BUT_LIST,         ///< Show the undo history.
-	WID_BUT_OPTIONS,      ///< Opens a menu holding the undo filters and the restore-land toggle.
-	WID_BUT_INFO,         ///< Version and description menu.
-};
-
-/** Widgets of the #BlueprintUndoListWindow class (undo history). */
-enum BlueprintUndoListWidgets : WidgetID {
-	WID_BUL_LIST,          ///< List of undoable actions, newest first.
-	WID_BUL_SCROLLBAR,     ///< Scrollbar of #WID_BUL_LIST.
-	WID_BUL_UNDO_SELECTED, ///< Undo the selected actions.
-};
-
 /** Widgets of the #BlueprintInfoWindow class (what a toolbar is and how it works). */
 enum BlueprintInfoWidgets : WidgetID {
 	WID_BIN_CAPTION, ///< Window caption, naming the toolbar described.

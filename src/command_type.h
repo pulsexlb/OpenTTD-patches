@@ -787,7 +787,6 @@ enum class Commands : uint16_t {
 	DesyncCheck,                            ///< Force desync checks to be run
 
 	PasteBlueprint,                         ///< paste a blueprint onto the map
-	UndoBlueprintPaste,                     ///< remove again what a blueprint paste built
 
 	SetVehicleServiceNumber,                 ///< Select fixed or scheduled-dispatch service numbering.
 	SetOrderServiceNumber,                   ///< Service number on departure from a scheduled stop.
@@ -940,7 +939,6 @@ enum class CommandCallback : uint8_t {
 	CreateTraceRestrictCounter,
 
 	PasteBlueprint, ///< paste a blueprint onto the map
-	UndoBlueprintPaste, ///< remove again what a blueprint paste built
 	ExternalRailSingle,
 	ExternalRailLong,
 	ExternalRoadLong,

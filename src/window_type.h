@@ -127,18 +127,6 @@ enum class WindowClass : uint16_t {
 	BlueprintToolbar,
 
 	/**
-	 * Blueprint undo toolbar; %Window numbers:
-	 *   - 0 = #BlueprintUndoToolbarWidgets
-	 */
-	BlueprintUndoToolbar,
-
-	/**
-	 * Blueprint undo history; %Window numbers:
-	 *   - 0 = #BlueprintUndoListWidgets
-	 */
-	BlueprintUndoList,
-
-	/**
 	 * Blueprint toolbar description; %Window numbers:
 	 *   - 0 = #BlueprintInfoWidgets
 	 */

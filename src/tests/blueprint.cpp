@@ -110,7 +110,7 @@ TEST_CASE("Blueprint - complete multitile objects copy once and incomplete selec
 	AutoRestoreBackup specs(_object_specs, std::vector<ObjectSpec>(6));
 	AutoRestoreBackup local(_local_company, OWNER_BEGIN);
 	AutoRestoreBackup current(_current_company, OWNER_BEGIN);
-	auto cleanup = scope_guard([] { ClearBlueprintUndoStack(); _object_pool.CleanPool(); DeallocateMap(); });
+	auto cleanup = scope_guard([] { _object_pool.CleanPool(); DeallocateMap(); });
 	ObjectSpec &spec = _object_specs[5];
 	spec.grf_prop.grfid = TEST_GRFID;
 	spec.grf_prop.local_id = 333;
@@ -129,21 +129,6 @@ TEST_CASE("Blueprint - complete multitile objects copy once and incomplete selec
 	CHECK(bp.objects[0].view == 2);
 	CHECK(CopyAreaToBlueprint(TileArea(TileXY(10, 10), 1, 3), bp) == 0);
 	CHECK(CopyAreaToBlueprint(TileArea(TileXY(11, 10), 1, 3), bp) == 0);
-	BeginBlueprintUndoGroup();
-	RecordBlueprintUndoObject(object->location.tile);
-	EndBlueprintUndoGroup(true);
-	const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
-	REQUIRE(record != nullptr);
-	CHECK(record->built.width == 2);
-	CHECK(record->built.height == 3);
-	std::vector<TileIndex> tiles;
-	CollectBlueprintUndoTiles(*record, {}, tiles);
-	CHECK(tiles.size() == 6);
-	BlueprintUndoFilters filter;
-	filter.objects = false;
-	Blueprint filtered = record->built;
-	FilterBlueprintUndoData(filtered, filter);
-	CHECK(filtered.IsEmpty());
 }
 
 TEST_CASE("Blueprint - objects and signal identities survive all eight transformations")
@@ -286,7 +271,7 @@ TEST_CASE("Blueprint - object footprints and view indices are validated before b
 	CHECK(transformed.objects.size() == 1); // Malformed imported views must not index a direction table.
 }
 
-TEST_CASE("Blueprint - a version nine road defaults to two-way with no undo state", "[blueprint]")
+TEST_CASE("Blueprint - a version nine road defaults to two-way", "[blueprint]")
 {
 	std::vector<uint8_t> bytes;
 	BufferSerialisationRef writer(bytes);
@@ -303,7 +288,6 @@ TEST_CASE("Blueprint - a version nine road defaults to two-way with no undo stat
 	REQUIRE(restored.roads.size() == 1);
 	CHECK(restored.roads[0].bits == ROAD_X);
 	CHECK(restored.roads[0].one_way == DRD_NONE);
-	CHECK_FALSE(restored.roads[0].previous_one_way.has_value());
 }
 
 TEST_CASE("Blueprint - only deck records require the version eleven format", "[blueprint][bridge]")
@@ -368,7 +352,6 @@ protected:
 	{
 		SaveRandomSeeds(&saved_seeds);
 		AllocateMap(64, 64);
-		ClearBlueprintUndoStack();
 		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
 		if (GetRoadTypeInfo(ROADTYPE_ROAD)->label.Empty()) ResetRoadTypes();
 		if (StationClass::GetClassCount() == 0) StationClass::Reset();
@@ -392,7 +375,6 @@ protected:
 	~BridgeBlueprintFixture()
 	{
 		UpdateSignalsInBuffer();
-		ClearBlueprintUndoStack();
 		_station_pool.CleanPool();
 		_roadstop_pool.CleanPool();
 		_town_pool.CleanPool();
@@ -460,37 +442,15 @@ protected:
 		return GetStationIndex(tile);
 	}
 
-	static void Undo(const BlueprintUndoRecord &record)
-	{
-		BlueprintUndoData undo;
-		undo.built = record.built;
-		undo.underground_level = record.underground_level;
-		std::vector<uint8_t> bytes;
-		undo.Serialise(BufferSerialisationRef(bytes));
-		DeserialisationBuffer reader(bytes.data(), bytes.size());
-		BlueprintUndoData decoded;
-		REQUIRE(decoded.Deserialise(reader, {}));
-		const auto result = Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, record.origin, decoded);
-		CAPTURE(result.GetErrorMessage().base());
-		REQUIRE(result.Succeeded());
-	}
 };
 
-TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - undo and demolition clear a plain bridge from a ramp", "[blueprint][bridge][bridge-undo]")
+TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - demolition clears a plain bridge from a ramp", "[blueprint][bridge]")
 {
 	const auto transport = GENERATE(TransportType::Rail, TransportType::Road);
 	const TileIndex north = TileXY(10, 10), south = TileXY(17, 10);
 	BuildBridge(north, south, transport);
 	CheckBridgeSpan(north, south, true);
 
-	SECTION("undo the actual build command") {
-		const auto *record = GetBlueprintUndoRecord();
-		REQUIRE(record != nullptr);
-		CHECK(record->origin == north);
-		REQUIRE(record->built.tunnel_bridges.size() == 1);
-		CHECK(record->built.tunnel_bridges.front().transport == transport);
-		Undo(*record);
-	}
 	SECTION("clear the northern ramp") {
 		REQUIRE(Command<Commands::LandscapeClear>::Do(DoCommandFlag::Execute, north).Succeeded());
 	}
@@ -501,7 +461,7 @@ TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - undo and demolition clear 
 	CheckBridgeSpan(north, south, false);
 }
 
-TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - bridge demolition refuses attached facilities except in bankruptcy", "[blueprint][bridge][bridge-undo]")
+TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - bridge demolition refuses attached facilities except in bankruptcy", "[blueprint][bridge]")
 {
 	const auto type = GENERATE(StationType::Rail, StationType::Bus, StationType::Truck);
 	const bool clear_from_south = GENERATE(false, true);
@@ -542,7 +502,7 @@ TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - bridge demolition refuses 
 	CHECK(remaining.rs->deck_ramp == upper_north);
 }
 
-TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - transformed bridge stations paste and undo separately from the ground", "[blueprint][bridge][bridge-undo]")
+TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - transformed bridge stations paste separately from the ground", "[blueprint][bridge]")
 {
 	const auto transport = GENERATE(TransportType::Rail, TransportType::Road);
 	const bool existing = GENERATE(false, true);
@@ -611,14 +571,13 @@ TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - transformed bridge station
 	const TileIndex target_first = TileXY(20, 25), target_second = TileXY(20, 23);
 	RaiseRamps(target, target_end);
 	/* The pre-existing ground station is under a newly pasted deck tile, not
-	 * the ground tile copied from the source, and must survive either undo. */
+	 * the ground tile copied from the source, and must survive the paste. */
 	const StationID existing_ground = BuildGroundStation(target_second, Axis::X);
 	StationID existing_deck = StationID::Invalid();
 	if (existing) {
 		BuildBridge(target, target_end, transport);
 		existing_deck = BuildDeckStation(target_first, first_type);
 	}
-	ClearBlueprintUndoStack();
 	const auto result = Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, decoded);
 	CAPTURE(result.GetErrorMessage().base());
 	REQUIRE(result.Succeeded());
@@ -636,24 +595,6 @@ TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - transformed bridge station
 	REQUIRE(IsRailStationTile(target_first));
 	CHECK(GetStationIndex(target_first) != pasted_first->index);
 	CHECK(GetRailStationAxis(target_first) == Axis::X);
-	REQUIRE(IsRailStationTile(target_second));
-	CHECK(GetStationIndex(target_second) == existing_ground);
-
-	const auto *record = GetBlueprintUndoRecord();
-	REQUIRE(record != nullptr);
-	CHECK(record->built.tunnel_bridges.size() == (existing ? 0 : 1));
-	CHECK(record->built.bridge_stations.size() == (existing ? 1 : 2));
-	Undo(*record);
-	CheckBridgeSpan(target, target_end, existing);
-	CHECK(GetDeckStation(target_second, second_type) == nullptr);
-	const Station *remaining = GetDeckStation(target_first, first_type);
-	if (existing) {
-		REQUIRE(remaining != nullptr);
-		CHECK(remaining->index == existing_deck);
-	} else {
-		CHECK(remaining == nullptr);
-	}
-	CHECK_FALSE(IsRailStationTile(target_first));
 	REQUIRE(IsRailStationTile(target_second));
 	CHECK(GetStationIndex(target_second) == existing_ground);
 }
@@ -674,7 +615,6 @@ TEST_CASE_METHOD(BridgeBlueprintFixture, "Blueprint - a locally joined station s
 	const TileIndex target = TileXY(25, 25), target_end = TileXY(32, 25);
 	const TileIndex target_platform = TileXY(27, 25);
 	RaiseRamps(target, target_end);
-	ClearBlueprintUndoStack();
 	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, PrepareBlueprintPaste(bp, {}, INVALID_RAILTYPE)).Succeeded());
 	const Station *deck = GetBridgePlatform(target_platform);
 	REQUIRE(deck != nullptr);
@@ -699,7 +639,6 @@ protected:
 	{
 		AllocateMap(64, 64);
 		if (GetRailTypeInfo(RAILTYPE_RAIL)->label.Empty()) ResetRailTypes();
-		ClearBlueprintUndoStack();
 		Company *company = Company::Create();
 		_current_company = _local_company = company->index;
 		company->money = 1000000;
@@ -713,7 +652,6 @@ protected:
 
 	~BuriedBlueprintFixture()
 	{
-		ClearBlueprintUndoStack();
 		_buried_tracks.clear();
 		_buried_roads.clear();
 		_station_pool.CleanPool();
@@ -726,24 +664,9 @@ protected:
 		DeallocateMap();
 	}
 
-	void Undo(TileIndex origin)
-	{
-		const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
-		REQUIRE(record != nullptr);
-		REQUIRE(record->origin == origin);
-		BlueprintUndoData undo;
-		undo.built = record->built;
-		undo.underground_level = record->underground_level;
-		std::vector<uint8_t> bytes;
-		undo.Serialise(BufferSerialisationRef(bytes));
-		DeserialisationBuffer reader(bytes.data(), bytes.size());
-		BlueprintUndoData decoded;
-		REQUIRE(decoded.Deserialise(reader, {}));
-		REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, origin, decoded).Succeeded());
-	}
 };
 
-TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried one-way roads survive transforms and undo on existing road", "[blueprint][underground]")
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried one-way roads survive transforms and paste on existing road", "[blueprint][underground]")
 {
 	const TileIndex source = TileXY(10, 10);
 	const TileIndex target = TileXY(20, 20);
@@ -771,17 +694,9 @@ TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried one-way roads survi
 	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, decoded).Succeeded());
 	REQUIRE(_buried_roads.contains({level, target}));
 	CHECK(_buried_roads.at({level, target}).one_way == DRD_NORTHBOUND);
-	Undo(target);
-	if (existing) {
-		REQUIRE(_buried_roads.contains({level, target}));
-		CHECK(_buried_roads.at({level, target}).bits == ROAD_Y.base());
-		CHECK(_buried_roads.at({level, target}).one_way == DRD_SOUTHBOUND);
-	} else {
-		CHECK_FALSE(_buried_roads.contains({level, target}));
-	}
 }
 
-TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried road stops keep source station groups and retain existing road on undo", "[blueprint][underground]")
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried road stops keep source station groups", "[blueprint][underground]")
 {
 	const TileIndex source = TileXY(10, 10);
 	const TileIndex truck = TileAddXY(source, 1, 0);
@@ -834,12 +749,6 @@ TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried road stops keep sou
 		CHECK(_buried_roads.at({level, target_truck}).facility == pasted);
 		CHECK(_buried_roads.at({level, target_other}).facility != pasted);
 		CHECK(_buried_roads.at({level, target_other}).facility != UINT16_MAX);
-		Undo(target);
-		REQUIRE(_buried_roads.contains({level, target}));
-		CHECK(_buried_roads.at({level, target}).bits == ROAD_NE.base());
-		CHECK(_buried_roads.at({level, target}).facility == UINT16_MAX);
-		CHECK_FALSE(_buried_roads.contains({level, target_truck}));
-		CHECK_FALSE(_buried_roads.contains({level, target_other}));
 	}
 }
 
@@ -891,7 +800,7 @@ TEST_CASE_METHOD(BuriedBlueprintFixture, "Buried road stop removal refreshes cat
 	CHECK_FALSE(covers(tile));
 }
 
-TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - adjacent buried diagonal platforms join and undo beside an existing platform", "[blueprint][underground]")
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - adjacent buried diagonal platforms join beside an existing platform", "[blueprint][underground]")
 {
 	const RailPlatformPosition first{TileXY(10, 10), TRACKDIR_UPPER_E};
 	const std::array path = {first, first.Next(), first.Next().Next()};
@@ -920,19 +829,9 @@ TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - adjacent buried diagonal p
 		CHECK(_buried_tracks.at({level, tile}).facility == existing);
 		CHECK(HasBit(_buried_tracks.at({level, tile}).platform_bits, piece.diagonal_track));
 	}
-	Undo(target);
-	for (const auto &piece : bp.station_tiles) {
-		const TileIndex tile = TileAddXY(target, piece.offset.x, piece.offset.y);
-		if (tile != existing_tile) CHECK_FALSE(_buried_tracks.contains({level, tile}));
-	}
-	REQUIRE(_buried_tracks.contains({level, existing_tile}));
-	const auto &track = _buried_tracks.at({level, existing_tile});
-	CHECK(track.bits == TrackToTrackBits(parallel));
-	CHECK(track.platform_bits == TrackToTrackBits(parallel));
-	CHECK(track.facility == existing);
 }
 
-TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried rail depots copy, paste underground and undo", "[blueprint][underground]")
+TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried rail depots copy and paste underground", "[blueprint][underground]")
 {
 	const TileIndex source = TileXY(10, 10);
 	const TileIndex target = TileXY(20, 20);
@@ -963,34 +862,6 @@ TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried rail depots copy, p
 	CHECK(built->buried_level == level);
 	CHECK(_buried_tracks.at({level, target}).depot_facing == paste.blueprint.rail_depots[0].dir);
 	CHECK_FALSE(IsRailDepotTile(target));
-
-	Undo(target);
-	CHECK_FALSE(_buried_tracks.contains({level, target}));
-	CHECK(GetBuriedRailDepot(target, level) == nullptr);
-	CHECK_FALSE(IsRailDepotTile(target));
-}
-
-TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried rail depot paste keeps an existing underground track on undo", "[blueprint][underground]")
-{
-	const TileIndex source = TileXY(10, 10);
-	const TileIndex target = TileXY(20, 20);
-	const DiagDirection dir = DiagDirection::SW;
-	REQUIRE(CmdBuildBuriedRailDepot(DoCommandFlag::Execute, source, level, RAILTYPE_RAIL, dir).Succeeded());
-	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, target, target, RAILTYPE_RAIL, DiagDirToDiagTrack(dir), level, false).Succeeded());
-
-	Blueprint bp;
-	REQUIRE(CopyAreaToBlueprint(TileArea(source, 1, 1), bp) == 1);
-	auto paste = PrepareBlueprintPaste(bp, {}, INVALID_RAILTYPE);
-	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, paste).Succeeded());
-	REQUIRE(GetBuriedRailDepot(target, level) != nullptr);
-
-	Undo(target);
-	CHECK(GetBuriedRailDepot(target, level) == nullptr);
-	const auto it = _buried_tracks.find({level, target});
-	REQUIRE(it != _buried_tracks.end());
-	CHECK(it->second.depot == UINT16_MAX);
-	CHECK(it->second.facility == UINT16_MAX);
-	CHECK(it->second.bits == TrackToTrackBits(DiagDirToDiagTrack(dir)));
 }
 
 TEST_CASE_METHOD(BuriedBlueprintFixture, "Blueprint - buried rail depots at different levels copy from their own slice", "[blueprint][underground]")
@@ -1495,217 +1366,10 @@ TEST_CASE("Blueprint - missing NewGRF styles fail before changing the landscape"
 	DeallocateMap();
 }
 
-TEST_CASE("Blueprint - undo data serialization round-trip")
+TEST_CASE("Blueprint - station tiles group into one rectangle")
 {
-	/* The undo payload reuses Blueprint but means something different by it: the
-	 * parts a paste actually built, and the corner heights as they stood before
-	 * it terraformed. */
-	BlueprintUndoData data;
-	data.restore_terrain = true;
-
-	Blueprint &built = data.built;
-	built.width = 2;
-	built.height = 2;
-	built.rail_tracks.push_back({{0, 0}, TRACK_X, RAILTYPE_RAIL});
-	built.roads.push_back({{1, 0}, ROAD_NW | ROAD_NE, ROADTYPE_ROAD});
-	built.station_tiles.push_back({{1, 1}, true, Axis::X, RAILTYPE_ELECTRIC, StationID{7}});
-	built.airports.push_back({{0, 1}, 3, 1, 0, 0, 4, 6, StationID{9}});
-	built.corner_heights = {2, 3, 4, 5, 6, 7, 8, 9, 10};
-
-	std::vector<uint8_t> buffer;
-	{
-		BufferSerialisationRef writer(buffer);
-		data.Serialise(writer);
-	}
-	BlueprintUndoData result;
-	{
-		DeserialisationBuffer reader(buffer.data(), buffer.size());
-		REQUIRE(result.Deserialise(reader, StringValidationSettings{}));
-	}
-
-	CHECK(result.restore_terrain);
-	CHECK(result.built.width == 2);
-	CHECK(result.built.height == 2);
-
-	REQUIRE(result.built.rail_tracks.size() == 1);
-	CHECK(result.built.rail_tracks[0].track == TRACK_X);
-	CHECK(result.built.rail_tracks[0].railtype == RAILTYPE_RAIL);
-
-	/* Only the bits a paste really added are recorded, so a partial set has to
-	 * survive the trip intact. */
-	REQUIRE(result.built.roads.size() == 1);
-	CHECK(result.built.roads[0].offset.x == 1);
-	CHECK(result.built.roads[0].bits == (ROAD_NW | ROAD_NE));
-	CHECK(result.built.roads[0].roadtype == ROADTYPE_ROAD);
-
-	REQUIRE(result.built.station_tiles.size() == 1);
-	CHECK(result.built.station_tiles[0].is_waypoint);
-	CHECK(result.built.station_tiles[0].station == StationID{7});
-
-	REQUIRE(result.built.airports.size() == 1);
-	CHECK(result.built.airports[0].type == 3);
-	CHECK(result.built.airports[0].layout == 1);
-	CHECK(result.built.airports[0].w == 4);
-	CHECK(result.built.airports[0].h == 6);
-
-	/* The corner grid stays (width + 1) x (height + 1), so an undo can index it
-	 * exactly the way the paste indexed the blueprint it came from. */
-	REQUIRE(result.built.corner_heights.size() == 9);
-	CHECK(result.built.corner_heights[8] == 10);
-
-	CHECK(result.built.signals.empty());
-	CHECK(result.built.canals.empty());
-}
-
-TEST_CASE("Blueprint - an undo record counts heights as content")
-{
-	BlueprintUndoRecord record;
-	CHECK(record.IsEmpty());
-
-	/* A paste that only terraformed built nothing, but still has something to
-	 * undo, so the corner heights alone must keep the record alive. */
-	record.built.corner_heights = {1, 2, 3, 4};
-	CHECK(!record.IsEmpty());
-
-	record.built.corner_heights.clear();
-	record.built.canals.push_back({{0, 0}});
-	CHECK(!record.IsEmpty());
-}
-
-TEST_CASE("Blueprint - an undo group re-bases onto its bounding box")
-{
-	/* Leaf commands report absolute tiles as they build; closing the group turns
-	 * them into a record with an origin and offsets, which is the shape the undo
-	 * command takes. One user action is one group, so a drag becomes one step. */
-	AllocateMap(64, 64);
-	ClearBlueprintUndoStack();
-	_current_company = OWNER_BEGIN;
-	_local_company = OWNER_BEGIN;
-
-	BeginBlueprintUndoGroup();
-	RecordBlueprintUndoRailTrack(TileXY(10, 12), TRACK_X, RAILTYPE_RAIL);
-	RecordBlueprintUndoRailTrack(TileXY(13, 12), TRACK_X, RAILTYPE_MONO);
-	RecordBlueprintUndoRailDepot(TileXY(10, 14), DiagDirection::NE, RAILTYPE_RAIL);
-	RecordBlueprintUndoRoad(TileXY(11, 13), ROAD_NW | ROAD_NE, ROADTYPE_ROAD);
-	/* A bridge is the only kind with a second coordinate, and it is the far end
-	 * that decides the bounding box here. */
-	RecordBlueprintUndoTunnelBridge(TileXY(12, 12), TileXY(15, 12), true, TransportType::Rail);
-	EndBlueprintUndoGroup(true);
-
-	const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
-	REQUIRE(record != nullptr);
-
-	/* Bounding box is x 10..15, y 12..14. */
-	CHECK(record->origin == TileXY(10, 12));
-	CHECK(record->built.width == 6);
-	CHECK(record->built.height == 3);
-
-	REQUIRE(record->built.roads.size() == 1);
-	CHECK(record->built.roads[0].offset.x == 1);
-	CHECK(record->built.roads[0].offset.y == 1);
-	CHECK(record->built.roads[0].bits == (ROAD_NW | ROAD_NE));
-
-	REQUIRE(record->built.tunnel_bridges.size() == 1);
-	CHECK(record->built.tunnel_bridges[0].offset.x == 2);
-	CHECK(record->built.tunnel_bridges[0].other_end.x == 5);
-	CHECK(record->built.tunnel_bridges[0].is_bridge);
-
-	REQUIRE(record->built.rail_tracks.size() == 2);
-	CHECK(record->built.rail_tracks[0].offset.x == 0);
-	CHECK(record->built.rail_tracks[0].offset.y == 0);
-	CHECK(record->built.rail_tracks[1].offset.x == 3);
-	CHECK(record->built.rail_tracks[1].railtype == RAILTYPE_MONO);
-
-	REQUIRE(record->built.rail_depots.size() == 1);
-	CHECK(record->built.rail_depots[0].offset.x == 0);
-	CHECK(record->built.rail_depots[0].offset.y == 2);
-	CHECK(record->built.rail_depots[0].dir == DiagDirection::NE);
-
-	/* The filters decide what an undo is allowed to remove. A bridge follows
-	 * whatever it carries, which is why the transport type is recorded. */
-	Blueprint filtered = record->built;
-	BlueprintUndoFilters road_only;
-	road_only.rail = false;
-	road_only.water = false;
-	road_only.air = false;
-	FilterBlueprintUndoData(filtered, road_only);
-
-	CHECK(filtered.rail_tracks.empty());
-	CHECK(filtered.rail_depots.empty());
-	CHECK(filtered.tunnel_bridges.empty()); // it carries rail
-	REQUIRE(filtered.roads.size() == 1);
-
-	ClearBlueprintUndoStack();
-}
-
-TEST_CASE("Blueprint - a failed or abandoned undo group records nothing")
-{
-	AllocateMap(64, 64);
-	ClearBlueprintUndoStack();
-	_current_company = OWNER_BEGIN;
-	_local_company = OWNER_BEGIN;
-
-	/* A command that failed built nothing worth taking back. */
-	BeginBlueprintUndoGroup();
-	RecordBlueprintUndoRailTrack(TileXY(5, 5), TRACK_X, RAILTYPE_RAIL);
-	EndBlueprintUndoGroup(false);
-	CHECK(GetBlueprintUndoRecord() == nullptr);
-
-	/* Abandoning stands the collection down: a paste assembles its own record,
-	 * and anything reported after that must not turn into a second one. */
-	BeginBlueprintUndoGroup();
-	AbandonBlueprintUndoGroup();
-	RecordBlueprintUndoRailTrack(TileXY(5, 5), TRACK_X, RAILTYPE_RAIL);
-	EndBlueprintUndoGroup(true);
-	CHECK(GetBlueprintUndoRecord() == nullptr);
-
-	ClearBlueprintUndoStack();
-}
-
-TEST_CASE("Blueprint - undo rejects a payload that does not describe itself")
-{
-	/* The undo payload arrives from a client and has to be assumed forgeable.
-	 * These checks are what stands between a bad one and an out-of-bounds index:
-	 * the corner grid is addressed by the recorded width and height, and station
-	 * offsets address a grid of that size in GroupStationTiles. All of them run
-	 * before any game state is touched, which is what lets them be tested here. */
-	AllocateMap(64, 64);
-
-	BlueprintUndoData data;
-	data.built.width = 2;
-	data.built.height = 2;
-	data.built.rail_tracks.push_back({{0, 0}, TRACK_X, RAILTYPE_RAIL});
-
-	/* An origin off the map. */
-	CHECK(CmdUndoBlueprintPaste({}, TileIndex{64 * 64}, data).Failed());
-
-	/* A corner grid that is not (width + 1) x (height + 1). */
-	BlueprintUndoData bad_grid = data;
-	bad_grid.built.corner_heights.assign(4, 0);
-	CHECK(CmdUndoBlueprintPaste({}, TileXY(10, 10), bad_grid).Failed());
-
-	/* An element sitting outside the area it claims to belong to. */
-	BlueprintUndoData bad_offset = data;
-	bad_offset.built.rail_tracks[0].offset = {5, 5};
-	CHECK(CmdUndoBlueprintPaste({}, TileXY(10, 10), bad_offset).Failed());
-
-	/* A station tile outside the area, which would otherwise index the grouping
-	 * grid out of bounds. */
-	BlueprintUndoData bad_station = data;
-	bad_station.built.station_tiles.push_back({{9, 9}, false, Axis::X, RAILTYPE_RAIL, StationID{1}});
-	CHECK(CmdUndoBlueprintPaste({}, TileXY(10, 10), bad_station).Failed());
-
-	/* A width outside the permitted range. */
-	BlueprintUndoData bad_size = data;
-	bad_size.built.width = 0;
-	CHECK(CmdUndoBlueprintPaste({}, TileXY(10, 10), bad_size).Failed());
-}
-
-TEST_CASE("Blueprint - undo regroups recorded station tiles into one rectangle")
-{
-	/* An undo records station tiles one at a time and leans on GroupStationTiles
-	 * to turn them back into the rectangles the removal commands take. A block
-	 * that came apart here would make an undo remove the wrong tiles. */
+	/* GroupStationTiles turns individual station tiles back into the rectangles
+	 * that the build commands take. */
 	Blueprint bp;
 	bp.width = 4;
 	bp.height = 3;
@@ -1728,11 +1392,10 @@ TEST_CASE("Blueprint - undo regroups recorded station tiles into one rectangle")
 	CHECK(rects[0].station == StationID{1});
 }
 
-TEST_CASE("Blueprint - undo keeps unlike station tiles in separate rectangles")
+TEST_CASE("Blueprint - station tiles group into rectangles by station and waypoint")
 {
 	/* Adjacent tiles of two different stations, and a waypoint next to a station,
-	 * must not be merged: a removal command takes one rectangle of one station,
-	 * so a merged rectangle would reach beyond what it is meant to remove. */
+	 * must not be merged into one rectangle. */
 	Blueprint bp;
 	bp.width = 3;
 	bp.height = 1;

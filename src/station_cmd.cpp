@@ -2668,18 +2668,13 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		for (TileIndex portal : portals) OpenLaidTunnelForSignals(flags, portal);
 		const int index = AllocateSpecToStation(spec, facility, true);
 		for (TileIndex part : area) {
-			auto [it, inserted] = _buried_tracks.try_emplace({level, part}, BuriedTrack{part, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid});
-			auto &rail = it->second;
-			const bool new_facility = rail.facility == UINT16_MAX;
+			_buried_tracks.try_emplace({level, part}, BuriedTrack{part, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid});
+			auto &rail = _buried_tracks.at({level, part});
 			const uint dx = TileX(part) - TileX(area.tile), dy = TileY(part) - TileY(area.tile);
 			const uint offset = axis == Axis::X ? dy * length + dx : dx * length + dy;
 			rail.style = (index << 8) | (layouts[offset] & ~1u);
 			rail.facility = facility->index.base();
 			if (!waypoint) rail.label = label;
-			if (new_facility) {
-				const RailType rt = waypoint ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) : requested_type;
-				RecordBlueprintUndoBuriedRailStation(part, level, waypoint, axis, rt, facility->index, INVALID_TRACK, inserted);
-			}
 			MarkTileDirtyByTile(part);
 			YapfNotifyTrackLayoutChange(part, AxisToTrack(axis));
 		}
@@ -2730,7 +2725,6 @@ CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_
 	}
 	CommandCost cost(ExpensesType::Construction);
 	const BuriedTrack new_track{tile, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid};
-	const bool existing_tile = it != _buried_tracks.end();
 	if (it == _buried_tracks.end()) {
 		const auto [slope, height] = GetUndergroundGround(level, tile);
 		if (slope != SLOPE_FLAT || height != level) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
@@ -2764,9 +2758,6 @@ CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_
 	rail.facility = UINT16_MAX;
 	rail.style = 0;
 	MakeDefaultName(d);
-	SetBlueprintUndoGroupLevel(level);
-	RecordBlueprintUndoRailDepot(tile, dir, type);
-	if (!existing_tile) RecordBlueprintUndoRailTrack(tile, piece, type);
 	MarkTileDirtyByTile(tile);
 	YapfNotifyTrackLayoutChange(tile, piece);
 	NotifyBuriedTrackLayoutChange();
@@ -2839,8 +2830,6 @@ static CommandCost BuildBuriedDiagonalFacility(DoCommandFlags flags, TileIndex s
 			auto &rail = _buried_tracks.at({level, p.tile});
 			rail.facility = st->index.base();
 			rail.platform_bits |= TrackToTrackBits(p.GetTrack());
-			const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
-			RecordBlueprintUndoBuriedRailStation(p.tile, level, false, Axis::X, rt, st->index, p.GetTrack(), false);
 			st->train_station.Add(p.tile);
 			DirtyBuriedPlatformPiece(p.tile, p.GetTrack());
 		}
@@ -3335,14 +3324,7 @@ CommandCost CmdBuildRailStation(DoCommandFlags flags, TileIndex tile_org, RailTy
 				DeleteAnimatedTile(tile);
 				uint8_t old_specindex = HasStationTileRail(tile) ? GetCustomStationSpecIndex(tile) : 0;
 
-				/* An undo puts the platform's track back rather than clearing the
-				 * tile outright, so note whether this tile had none of its own:
-				 * only then may that track be removed along with the station. */
-				bool undo_had_track = IsPlainRailTile(tile) && HasTrack(tile, track);
-
 				MakeRailStation(tile, st->owner, st->index, axis, layout & ~1, rt);
-				RecordBlueprintUndoStationTile(tile, false, axis, rt);
-				if (!undo_had_track) RecordBlueprintUndoRailTrack(tile, track, rt);
 				/* Free the spec if we overbuild something */
 				if (old_specindex != specindex) DeallocateSpecFromStation(st, old_specindex);
 				if (statspec == nullptr) DeleteNewGRFInspectWindow(GrfSpecFeature::Stations, tile.base());
@@ -3624,7 +3606,6 @@ CommandCost CmdBuildDiagonalRailStation(DoCommandFlags flags, TileIndex start, T
 				signal.Restore(p.tile);
 				++company->infrastructure.station;
 			}
-			RecordBlueprintUndoStationTile(p.tile, false, Axis::X, GetRailTypeByTrack(p.tile, p.GetTrack()), p.GetTrack());
 			RefreshDiagonalRailPlatform(p, st->owner);
 		}
 		for (Train *v : affected) RestoreTrainReservation(v);
@@ -4274,11 +4255,6 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 
 			st->rect.BeforeAddTile(cur_tile, StationRect::ADD_TRY);
 
-			/* What road was here before the stop went in; a stop lays its own on a
-			 * tile that had none, and an undo removes the stop without touching the
-			 * road, so only that has to come out with it. */
-			RoadBits undo_road_before = GetAnyRoadBits(cur_tile, RoadTramType::Road);
-			RoadBits undo_tram_before = GetAnyRoadBits(cur_tile, RoadTramType::Tram);
 			if (is_drive_through) {
 				/* Update company infrastructure counts. If the current tile is a normal road tile, remove the old
 				 * bits first. */
@@ -4299,9 +4275,6 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 				MakeRoadStop(cur_tile, st->owner, st->index, stop_type, road_rt, tram_rt, ddir);
 			}
 
-			RecordBlueprintUndoRoadStop(cur_tile, is_truck_stop ? StationType::Truck : StationType::Bus, is_drive_through, ddir, axis);
-			if (road_rt != INVALID_ROADTYPE) RecordBlueprintUndoRoad(cur_tile, GetAnyRoadBits(cur_tile, RoadTramType::Road) & ~undo_road_before, road_rt);
-			if (tram_rt != INVALID_ROADTYPE) RecordBlueprintUndoRoad(cur_tile, GetAnyRoadBits(cur_tile, RoadTramType::Tram) & ~undo_tram_before, tram_rt);
 			UpdateCompanyRoadInfrastructure(road_rt, road_owner, ROAD_STOP_TRACKBIT_FACTOR);
 			UpdateCompanyRoadInfrastructure(tram_rt, tram_owner, ROAD_STOP_TRACKBIT_FACTOR);
 			Company::Get(st->owner)->infrastructure.station++;
@@ -4861,7 +4834,6 @@ CommandCost CmdBuildDock(DoCommandFlags flags, TileIndex tile, StationID station
 		Company::Get(st->owner)->infrastructure.station += 2;
 
 		MakeDock(tile, st->owner, st->index, direction, wc);
-		RecordBlueprintUndoDock(tile, direction);
 		UpdateStationDockingTiles(st);
 
 		st->AfterStationTileSetChange(true, StationType::Dock);

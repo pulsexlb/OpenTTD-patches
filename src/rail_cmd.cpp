@@ -1026,7 +1026,6 @@ CommandCost CmdBuildSingleRail(DoCommandFlags flags, TileIndex tile, RailType ra
 		MarkTileDirtyByTile(tile);
 		AddTrackToSignalBuffer(tile, track, _current_company);
 		YapfNotifyTrackLayoutChange(tile, track);
-		RecordBlueprintUndoRailTrack(tile, track, railtype);
 	}
 
 	cost.AddCost(RailBuildCost(railtype));
@@ -1715,7 +1714,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	}
 	if (changes.empty()) return CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
 	if (flags.Test(DoCommandFlag::Execute)) {
-		for (auto [t, bits, added_track] : changes) {
+		for (auto [t, bits, _] : changes) {
 			const auto [slope, z] = GetUndergroundGround(level, t);
 			const auto uphill = GetInclinedSlopeDirection(slope);
 			auto it = FindBuriedTile(z, t);
@@ -1727,10 +1726,6 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 				it->second.bits = bits;
 				if (bits == 0) it->second.portal_mouth = false;
 				else it->second.label = label;
-			}
-			if (!remove && HasBit(bits, added_track)) {
-				SetBlueprintUndoGroupLevel(level);
-				RecordBlueprintUndoRailTrack(t, added_track, rt);
 			}
 		}
 		if (remove) _underground_reservations.DropPlansOverMissingRail();
@@ -1870,10 +1865,6 @@ CommandCost CmdBuildTrainDepot(DoCommandFlags flags, TileIndex tile, RailType ra
 
 			Company::Get(_current_company)->infrastructure.rail[railtype]++;
 			DirtyCompanyInfrastructureWindows(_current_company);
-
-			/* Only a depot that was actually built is undoable; rotating one that
-			 * was already there must not make it removable. */
-			RecordBlueprintUndoRailDepot(tile, dir, railtype);
 		}
 
 		MarkTileDirtyByTile(tile);
@@ -2368,8 +2359,6 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 		}
 	}
 
-	bool undoable_signal = !HasSignalOnTrack(tile, track);
-
 	Train *v = nullptr;
 	/* The new/changed signal could block our path. As this can lead to
 	 * stale reservations, we clear the path reservation here and try
@@ -2501,7 +2490,6 @@ CommandCost CmdBuildSingleSignal(DoCommandFlags flags, TileIndex tile, Track tra
 		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 		AddTrackToSignalBuffer(tile, track, _current_company);
 		YapfNotifyTrackLayoutChange(tile, track);
-		if (undoable_signal && HasSignalOnTrack(tile, track)) RecordBlueprintUndoSignal(tile, track);
 		AutoYieldSignalChanged(tile, track);
 		if (v != nullptr && v->track != TRACK_BIT_DEPOT) {
 			ReReserveTrainPath(v);

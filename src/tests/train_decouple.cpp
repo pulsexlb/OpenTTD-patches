@@ -10251,37 +10251,6 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - stop once alo
 	}
 }
 
-TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - paste and undo one platform beside an existing one", "[diagonal-station]")
-{
-	AutoRestoreBackup local(_local_company, _current_company);
-	AutoRestoreBackup headless(_network_dedicated, true);
-	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, false);
-	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
-	auto cleanup = scope_guard([] { ClearBlueprintUndoStack(); });
-	const TileIndex source = TileXY(20, 20), target = TileXY(24, 20);
-	for (TileIndex t : {source, target}) {
-		const TrackBits bit = t == source ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
-		MakeRailStation(t, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
-		SetDiagonalRailStationTracks(t, bit, bit);
-	}
-	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{32});
-	BlueprintPasteData data;
-	CopyAreaToBlueprint(TileArea(source, 1, 1), data.blueprint);
-	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, data).Succeeded());
-	CHECK(GetRailStationTrackBits(target) == TRACK_BIT_VERT);
-	CHECK(GetRailStationPlatformBits(target) == TRACK_BIT_VERT);
-	CHECK(GetStationIndex(target) == station->index);
-	const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
-	REQUIRE(record != nullptr);
-	REQUIRE(record->origin == target);
-	BlueprintUndoData undo;
-	undo.built = record->built;
-	REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, target, undo).Succeeded());
-	CHECK(GetRailStationTrackBits(target) == TRACK_BIT_LEFT);
-	CHECK(GetRailStationPlatformBits(target) == TRACK_BIT_LEFT);
-	CHECK(GetStationIndex(target) == station->index);
-}
-
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - a continuous mixed blueprint joins locally", "[diagonal-station]")
 {
 	AutoRestoreBackup local(_local_company, _current_company);
@@ -10293,7 +10262,6 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - a continuous 
 	company->avail_railtypes.Set(RAILTYPE_RAIL);
 	company->clear_limit = 64U << 16;
 	company->money = 100000;
-	auto cleanup = scope_guard([] { ClearBlueprintUndoStack(); });
 	Town *town = Town::Create(TileXY(35, 35));
 	RebuildTownKdtree();
 	auto clear_town = scope_guard([&] {
@@ -10334,12 +10302,6 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - a continuous 
 		REQUIRE(IsRailStationTile(tile));
 		CHECK(GetStationIndex(tile) == pasted);
 	}
-	const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
-	REQUIRE(record != nullptr);
-	BlueprintUndoData undo;
-	undo.built = record->built;
-	REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, target, undo).Succeeded());
-	CHECK_FALSE(IsRailStationTile(first_pasted));
 	CHECK(GetStationIndex(unrelated) == station->index);
 }
 
@@ -12816,7 +12778,6 @@ protected:
 	{
 		/* Don't leave bridge-centre updates pointing into the next fixture's map. */
 		UpdateSignalsInBuffer();
-		ClearBlueprintUndoStack();
 		_vehicle_pool.CleanPool();
 		ResetVehicleHash();
 		_station_pool.CleanPool();

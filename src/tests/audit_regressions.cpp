@@ -85,7 +85,6 @@ protected:
 		if (GetRoadTypeInfo(ROADTYPE_ROAD)->label.Empty()) ResetRoadTypes();
 		if (ObjectSpec::Count() == 0) ResetObjects();
 		ResetBridges();
-		ClearBlueprintUndoStack();
 		ClearTraceRestrictMapping();
 		_buried_tracks.clear();
 		_buried_roads.clear();
@@ -114,7 +113,6 @@ protected:
 
 	~AuditRegressionFixture()
 	{
-		ClearBlueprintUndoStack();
 		ClearTraceRestrictMapping();
 		_buried_tracks.clear();
 		_buried_roads.clear();
@@ -345,32 +343,6 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Company takeover and bankruptcy handle
 	CHECK(_buried_roads.empty());
 	CHECK(GetBridgeRoadStop(TileXY(21, 20)).rs == nullptr);
 	CHECK(GetBridgeRoadStop(TileXY(22, 20)).rs == nullptr);
-}
-
-TEST_CASE_METHOD(AuditRegressionFixture, "CmdUndoBlueprintPaste removes buried signals", "[audit][blueprint]")
-{
-	const TileIndex t = TileXY(12, 12);
-	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, t, t, RAILTYPE_RAIL, TRACK_X, level, false).Succeeded());
-	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, t, t, level, TRACK_X, to_underlying(SignalType::Path),
-			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}).Succeeded());
-	REQUIRE((_buried_tracks.at({level, t}).signals & TrackToTrackdirBits(TRACK_X)) != TRACKDIR_BIT_NONE);
-
-	Blueprint bp;
-	bp.width = 1;
-	bp.height = 1;
-	BlueprintSignal sig{};
-	sig.offset = {0, 0};
-	sig.track = TRACK_X;
-	sig.type = SignalType::Path;
-	sig.variant = SignalVariant::Electric;
-	sig.along = true;
-	bp.signals.push_back(std::move(sig));
-
-	BlueprintUndoData undo;
-	undo.built = bp;
-	undo.underground_level = level;
-	REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, t, undo).Succeeded());
-	CHECK((_buried_tracks.at({level, t}).signals & TrackToTrackdirBits(TRACK_X)) == TRACKDIR_BIT_NONE);
 }
 
 TEST_CASE("MCF incremental capacity model matches Path::AddFlow on small capacities", "[audit][linkgraph]")
