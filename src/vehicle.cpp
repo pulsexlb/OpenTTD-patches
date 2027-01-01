@@ -2414,6 +2414,16 @@ void ViewportAddVehicles(DrawPixelInfo *dpi, bool update_vehicles)
 	}
 }
 
+/** Draw train markers on the same slice as the detailed vehicle sprites. */
+static bool IsVehicleVisibleOnMap(const Vehicle *v)
+{
+	if (_underground_rail_view && v->type == VehicleType::Train) {
+		return !Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) &&
+				(IsVehicleAtViewDepth(v) || IsTrainVisibleInCut(v));
+	}
+	return !v->vehstatus.Test(VehState::Hidden) || GetSurfaceTrainPortalClip(v) != nullptr;
+}
+
 void ViewportMapDrawVehicles(DrawPixelInfo *dpi, Viewport *vp)
 {
 	/* The save rectangle */
@@ -2434,10 +2444,7 @@ void ViewportMapDrawVehicles(DrawPixelInfo *dpi, Viewport *vp)
 					const Vehicle *v = _vehicle_viewport_hash[x + y]; // already masked & 0xFFF
 
 					while (v != nullptr) {
-						/* Map zooms share the surface tunnel mask even with a depth
-						 * selected. Show only the exposed part at either mouth. */
-						if (v->type != VehicleType::Effect && !v->vehstatus.Test(VehState::Unclickable) &&
-								(!v->vehstatus.Test(VehState::Hidden) || GetSurfaceTrainPortalClip(v) != nullptr)) {
+						if (v->type != VehicleType::Effect && !v->vehstatus.Test(VehState::Unclickable) && IsVehicleVisibleOnMap(v)) {
 							Point pt = { v->coord.left, v->coord.top };
 							if (pt.x >= l && pt.x < r && pt.y >= t && pt.y < b) {
 								const int pixel_x = UnScaleByZoomLower(pt.x - l, dpi->zoom);
