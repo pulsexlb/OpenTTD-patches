@@ -3198,6 +3198,13 @@ CommandCost CmdReverseOrderList(DoCommandFlags flags, VehicleID veh, ReverseOrde
 	return CommandCost();
 }
 
+/** Does this modification change one of the road vehicle transport fields of an order? */
+static bool IsRVTransportOrderModify(ModifyOrderFlags mof)
+{
+	return mof == MOF_RV_TRANSPORT || mof == MOF_RV_LOAD_STATE || mof == MOF_RV_CARGO_MODE ||
+			mof == MOF_RV_MIN_WAIT || mof == MOF_RV_SLOT || mof == MOF_RV_SLOT_GROUP || mof == MOF_RV_GROUP || mof == MOF_RV_MAX;
+}
+
 /**
  * Modify an order in the orderlist of a vehicle.
  * @param flags operation to perform
@@ -3261,7 +3268,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			case OT_GOTO_STATION:
 				if (order->IsExternalFlightOrder() && (mof == MOF_EXTERNAL_RETURN_DEPOT || mof == MOF_EXTERNAL_FLIGHT_CITY)) break;
 				if (mof != MOF_NON_STOP && mof != MOF_STOP_LOCATION && mof != MOF_UNLOAD && mof != MOF_LOAD && mof != MOF_CARGO_TYPE_UNLOAD && mof != MOF_CARGO_TYPE_LOAD && mof != MOF_RV_TRAVEL_DIR && mof != MOF_DECOUPLE
-						&& mof != MOF_RV_TRANSPORT && mof != MOF_RV_LOAD_STATE && mof != MOF_RV_CARGO_MODE && mof != MOF_RV_MIN_WAIT && mof != MOF_RV_SLOT && mof != MOF_RV_SLOT_GROUP && mof != MOF_RV_GROUP && mof != MOF_RV_MAX) return CMD_ERROR;
+						&& !IsRVTransportOrderModify(mof)) return CMD_ERROR;
 				break;
 
 			case OT_GOTO_DEPOT:
@@ -4652,7 +4659,8 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			}
 
 			/* Keep the current order of the vehicle in sync with the modified order. */
-			if (sel_ord == u->cur_real_order_index && u->current_order.IsType(OT_GOTO_STATION)) {
+			if (sel_ord == u->cur_real_order_index &&
+					(u->current_order.IsType(OT_GOTO_STATION) || u->current_order.IsAnyLoadingType())) {
 				u->current_order.SetDecouple(order->GetDecouple());
 				u->current_order.SetNumDecouple(order->GetNumDecouple());
 				/* Road vehicle transport: the vehicle acts on the road vehicle transport state of
@@ -4667,6 +4675,11 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 				u->current_order.GetRVTransportSlotGroupRef() = order->GetRVTransportSlotGroup();
 				u->current_order.GetRVTransportGroupRef() = order->GetRVTransportGroup();
 				u->current_order.GetRVTransportMaxRef() = order->GetRVTransportMax();
+
+				if (IsRVTransportOrderModify(mof) && u->current_order.IsType(OT_LOADING)) {
+					u->vehicle_flags.Reset(VehicleFlag::LoadingFinished);
+					u->load_unload_ticks = 1;
+				}
 			}
 			if (sel_ord == u->cur_real_order_index && u->current_order.IsType(OT_GOTO_COUPLE)) {
 				u->current_order.SetCoupleRejectSlower(order->GetCoupleRejectSlower());
