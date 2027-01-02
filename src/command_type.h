@@ -843,6 +843,7 @@ enum class Commands : uint16_t {
 	SendTrainToBuriedDepot,                 ///< Send a train to one particular underground workshop.
 
 	SyncJoinCaches,                         ///< rebuild the non-saved caches on every peer before a joining client receives the map
+	CloneBuriedRailVehicleFromTemplate,     ///< Build a template in one specific underground train depot.
 
 	End,                                    ///< Must ALWAYS be on the end of this list!! (period)
 };

@@ -22,6 +22,7 @@
 #include "core/geometry_func.hpp"
 #include "tunnelbridge_cmd.h"
 #include "tunnelbridge_map.h"
+#include "underground_rail.h"
 #include "road_gui.h"
 #include "tilehighlight_func.h"
 #include "settings_type.h"
@@ -31,6 +32,14 @@
 #include "table/strings.h"
 
 #include "safeguards.h"
+
+/** The bridge tool always builds on the surface, including Ctrl-repeat and a pending picker. */
+static bool CheckBridgeEndpointsInView(TileIndex start, TileIndex end)
+{
+	if (!_underground_rail_view || (GetTileMaxZ(start) <= _rail_slice_level && GetTileMaxZ(end) <= _rail_slice_level)) return true;
+	ShowErrorMessage(GetEncodedString(STR_UNDERGROUND_BRIDGE_HEIGHT), {}, WarningLevel::Error);
+	return false;
+}
 
 /** The type of the last built rail bridge */
 static BridgeType _last_railbridge_type = 0;
@@ -117,6 +126,7 @@ private:
 
 	void BuildBridge(BridgeType type)
 	{
+		if (!CheckBridgeEndpointsInView(this->start_tile, this->end_tile)) return;
 		switch (this->transport_type) {
 			case TransportType::Rail: _last_railbridge_type = type; break;
 			case TransportType::Road: _last_roadbridge_type = type; break;
@@ -364,6 +374,7 @@ static WindowDesc _build_bridge_desc(__FILE__, __LINE__,
 void ShowBuildBridgeWindow(TileIndex start, TileIndex end, TransportType transport_type, uint8_t road_rail_type)
 {
 	CloseWindowByClass(WindowClass::BuildBridge);
+	if (!CheckBridgeEndpointsInView(start, end)) return;
 
 	/* The bridge length without ramps. */
 	const uint bridge_len = GetTunnelBridgeLength(start, end);

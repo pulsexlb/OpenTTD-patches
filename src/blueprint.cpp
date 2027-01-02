@@ -213,8 +213,7 @@ static void CopyBridgeStations(Blueprint &blueprint, TileIndex origin, TileIndex
 {
 	if (bridge.transport != TransportType::Rail && bridge.transport != TransportType::Road) return;
 	if (!IsTileOwner(end, _local_company)) return;
-	if (_underground_rail_view && GetBridgeHeight(ramp) > _rail_slice_level &&
-			(GetTileMaxZ(ramp) > _rail_slice_level || GetTileMaxZ(end) > _rail_slice_level)) return;
+	if (_underground_rail_view && !IsBridgeDeckVisibleAtLevel(ramp, end, _rail_slice_level)) return;
 
 	const auto step = TileOffsByDiagDir(GetTunnelBridgeDirection(ramp));
 	for (TileIndex tile = ramp + step; tile != end; tile += step) {

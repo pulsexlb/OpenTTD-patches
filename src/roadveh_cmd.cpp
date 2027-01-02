@@ -1330,6 +1330,12 @@ static Trackdir BuriedCachedTrackdir(TrackdirBits reachable, Trackdir cached)
 
 static Trackdir RoadFindPathToDestBuried(RoadVehicle *v, TileIndex tile, DiagDirection enterdir, int16_t level, TrackdirBits trackdirs)
 {
+	/* Use the same single-use reverse request as on a surface road. The
+	 * controller still checks whether this road permits the reverse move. */
+	if (v->reverse_ctr != 0 && !RoadTypeIsTram(v->roadtype)) {
+		v->reverse_ctr = 0;
+		if (tile != v->tile) trackdirs = TRACKDIR_BIT_NONE;
+	}
 	if (trackdirs == TRACKDIR_BIT_NONE) {
 		if (v->cached_path != nullptr) v->cached_path->clear();
 		return _road_reverse_table[enterdir];
@@ -1575,7 +1581,7 @@ static bool RoadVehLeaveDepot(RoadVehicle *v, bool first)
 	v->x_pos = x;
 	v->y_pos = y;
 	v->UpdatePosition();
-	v->UpdateInclination(true, true);
+	UpdateRoadVehicleInclination(v, true, true);
 
 	InvalidateWindowData(WindowClass::VehicleDepot, buried_depot != nullptr ? BuriedDepotWindowNumber(buried_depot->index) : v->tile.base());
 
@@ -1602,7 +1608,7 @@ static void RoadVehReleasePlacedPart(RoadVehicle *v)
 	v->x_pos = TileX(v->tile) * TILE_SIZE + rdp[RVC_DEFAULT_START_FRAME].x;
 	v->y_pos = TileY(v->tile) * TILE_SIZE + rdp[RVC_DEFAULT_START_FRAME].y;
 	v->UpdatePosition();
-	v->UpdateInclination(true, true);
+	UpdateRoadVehicleInclination(v, true, true);
 	v->UpdateIsDrawn();
 }
 
@@ -2331,7 +2337,7 @@ again:
 			if (u != nullptr) {
 				v->cur_speed = u->First()->cur_speed;
 				/* We might be blocked, prevent pathfinding rerun as we already know where we are heading to. */
-				v->GetOrCreatePathCache().push_front(v->tile, dir);
+				v->GetOrCreatePathCache().push_front(v->tile, dir, v->buried_level);
 				return false;
 			}
 		}

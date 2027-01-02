@@ -17,6 +17,8 @@
 #include "../core/random_func.hpp"
 #include "../debug_desync.h"
 #include "../derived_state_digest.h"
+#include "../buried_rail_depot.h"
+#include "../depot_base.h"
 #include "../economy_func.h"
 #include "../engine_base.h"
 #include "../landscape_cmd.h"
@@ -25,16 +27,22 @@
 #include "../misc_cmd.h"
 #include "../network/network.h"
 #include "../network/network_sync.h"
+#include "../newgrf.h"
+#include "../newgrf_extension.h"
 #include "../newgrf_roadstop.h"
+#include "../newgrf_roadtype.h"
 #include "../newgrf_station.h"
 #include "../newgrf_object.h"
 #include "../object_base.h"
 #include "../bridge.h"
 #include "../order_base.h"
+#include "../order_cmd.h"
 #include "../passenger_journey.h"
+#include "../pathfinder/yapf/yapf.h"
 #include "../rail.h"
 #include "../rail_cmd.h"
 #include "../road.h"
+#include "../road_map.h"
 #include "../roadstop_base.h"
 #include "../roadveh.h"
 #include "../roadveh_transport.h"
@@ -43,6 +51,8 @@
 #include "../ship.h"
 #include "../sl/saveload_internal.h"
 #include "../station_base.h"
+#include "../station_gui.h"
+#include "../waypoint_base.h"
 #include "../station_cmd.h"
 #include "../terraform_cmd.h"
 #include "../tile_map.h"
@@ -224,6 +234,94 @@ TEST_CASE_METHOD(AuditRegressionFixture, "CheckCaches handles buried bay and dri
 	CheckCaches(false, nullptr, CHECK_CACHE_GENERAL);
 }
 
+TEST_CASE_METHOD(AuditRegressionFixture, "Buried roads and stops resolve terrain and neighbours on their own level", "[audit][underground][road-visuals]")
+{
+	const auto kind = GENERATE(1, 2);
+	const TileIndex tile = TileXY(10, 10);
+	const TileIndex next = TileXY(11, 10);
+	REQUIRE(CmdBuriedRoadStation(DoCommandFlag::Execute, tile, tile, level, kind, ROADTYPE_ROAD,
+			to_underlying(RoadStopType::Bus), to_underlying(DiagDirection::NE), false,
+			ROADSTOP_CLASS_DFLT, 0, StationID::Invalid()).Succeeded());
+	auto &road = _buried_roads.at({level, tile});
+	auto *st = Station::Get(StationID{road.facility});
+	if (kind == 1) road.one_way = DRD_NORTHBOUND;
+
+	AutoRestoreBackup climate(_settings_game.game_creation.landscape, LandscapeType::Arctic);
+	MakeRoadNormal(tile, ROAD_X, INVALID_ROADTYPE, ROADTYPE_TRAM, TownID::Invalid(), OWNER_NONE, _current_company);
+	ToggleSnowOrDesert(tile);
+	REQUIRE(GetTerrainType(tile) == 4);
+	GetVariableExtra extra;
+	const RoadTypeInfo *rti = GetRoadTypeInfo(ROADTYPE_ROAD);
+	GRFFile grf;
+	grf.grf_version = 8;
+	ResolverObject resolver(&grf);
+	RoadTypeScopeResolver surface(resolver, rti, tile, TileContext::Normal);
+	RoadTypeScopeResolver cut(resolver, rti, tile, TileContext::Underground);
+	cut.buried = &road;
+	CHECK(surface.GetVariable(0x40, 0, extra) == 4);
+	CHECK(cut.GetVariable(0x40, 0, extra) == 0);
+	CHECK((surface.GetVariable(0x45, 0, extra) & 0xFFFF) == (uint32_t(ROADTYPE_TRAM) << 8 | 0xFFU));
+	CHECK(cut.GetVariable(0x45, 0, extra) == (0xFFFF00U | ROADTYPE_ROAD));
+
+	RoadStopSpec spec{};
+	spec.grf_prop.SetGRFFile(&grf);
+	st->roadstop_speclist.resize(2);
+	st->roadstop_speclist[1].grfid = spec.grf_prop.grfid;
+	st->roadstop_speclist[1].localidx = 0x1234;
+	road.stop_specindex = 1;
+	const uint8_t view = kind == 2 ? to_underlying(road.bay_dir) : GFX_TRUCK_BUS_DRIVETHROUGH_OFFSET + road.stop_axis;
+	RoadStopScopeResolver stop(resolver, st, &spec, tile, ROADTYPE_ROAD, StationType::Bus, view);
+	stop.buried = &road;
+	auto variable = [&](uint16_t id, uint32_t parameter = 0) { return stop.GetVariable(id, parameter, extra); };
+	CHECK(variable(0x42) == 0);
+	CHECK(variable(0x43) == ROADTYPE_ROAD);
+	CHECK(variable(0x44) == UINT_MAX);
+	CHECK(variable(0x50) == (kind == 1 ? 10U : 0U));
+	CHECK(variable(0x66) == 0);
+	CHECK(variable(0x67) == (uint32_t(to_underlying(TileType::Station)) << 24));
+	CHECK(variable(0x68) == (0x1005FFU | (uint32_t(view) << 12) | (uint32_t(road.one_way.base()) << 21)));
+	CHECK((variable(A2VRI_ROADSTOP_INFO_NEARBY_TILES_EXT) & 0xFF0000FFU) == 0x12000034U);
+	CHECK((variable(A2VRI_ROADSTOP_INFO_NEARBY_TILES_V2) & 0xFFFFU) == 0x1234);
+	CHECK(variable(0x6B) == 0x1234);
+
+	/* An adjacent stop one level deeper is not a neighbour of this sprite. */
+	auto other = road;
+	other.tile = next;
+	other.level = level - 1;
+	_buried_roads.emplace(std::pair{other.level, next}, other);
+	CHECK(variable(0x66, 1) == UINT_MAX);
+	CHECK(variable(0x68, 1) == UINT_MAX);
+	CHECK(variable(0x6A, 1) == UINT_MAX);
+	CHECK(variable(0x6B, 1) == UINT_MAX);
+	CHECK(variable(A2VRI_ROADSTOP_ROAD_INFO_NEARBY_TILES, 1) == UINT_MAX);
+	other.level = level;
+	other.stop_kind = 0;
+	other.stop = other.facility = UINT16_MAX;
+	other.bits = ROAD_X.base();
+	_buried_roads.emplace(std::pair{level, next}, other);
+	CHECK((variable(0x67, 1) >> 24) == to_underlying(TileType::Road));
+	CHECK((variable(A2VRI_ROADSTOP_ROAD_INFO_NEARBY_TILES, 1) & 0xFF00FFU) == (0xFF0000U | ROAD_X.base()));
+	CHECK(GetTerrainType(tile) == 4);
+
+	/* One station may have two stops at the same XY. Its surface-only animation
+	 * map and road type must not leak into an underground layout. */
+	MakeDriveThroughRoadStop(tile, _current_company, OWNER_NONE, _current_company, st->index, StationType::Truck, INVALID_ROADTYPE, ROADTYPE_TRAM, Axis::Y);
+	SetCustomRoadStopSpecIndex(tile, 1);
+	st->SetRoadStopAnimationFrame(tile, 7);
+	RoadStopScopeResolver above(resolver, st, &spec, tile, INVALID_ROADTYPE, StationType::Truck, GetStationGfx(tile));
+	CHECK(above.GetVariable(0x43, 0, extra) == UINT_MAX);
+	CHECK(above.GetVariable(0x44, 0, extra) == ROADTYPE_TRAM);
+	CHECK(above.GetVariable(0x49, 0, extra) == 7);
+	CHECK(above.GetVariable(0x66, 0, extra) == 7);
+	CHECK(above.GetVariable(0x6B, 0, extra) == 0x1234);
+	CHECK(HasBit(above.GetVariable(0x68, 0, extra), 16));
+	CHECK_FALSE(HasBit(variable(0x68), 16));
+	CHECK(variable(0x43) == ROADTYPE_ROAD);
+	CHECK(variable(0x49) == 0);
+	CHECK(variable(0x66) == 0);
+	CHECK(above.GetVariable(0x49, 0, extra) == 7);
+}
+
 TEST_CASE_METHOD(AuditRegressionFixture, "ReverseOccupied keeps exact nose step without pulling next portal", "[audit][underground]")
 {
 	const TileIndex t0 = TileXY(10, 10), t1 = TileXY(11, 10), t2 = TileXY(15, 10);
@@ -270,6 +368,592 @@ TEST_CASE_METHOD(AuditRegressionFixture, "ClearTile_Object refuses to demolish r
 	_underground_reservations.ReleaseThrough(owner, 1);
 	CHECK(Command<CMD_LANDSCAPE_CLEAR>::Do(DoCommandFlag::Execute, mouth).Succeeded());
 	CHECK(!_unfinished_portals.contains(mouth));
+}
+
+/** Dig one end of an upper cut down to the level below. */
+TEST_CASE_METHOD(AuditRegressionFixture, "Only an exposed slope accepts a rail or road mouth", "[underground][cut-mouth]")
+{
+	const auto exec = DoCommandFlag::Execute;
+	uint x = 10;
+	for (auto dir : {DiagDirection::NE, DiagDirection::SE, DiagDirection::SW, DiagDirection::NW}) {
+		for (bool road : {false, true}) {
+			const TileIndex t = TileXY(x, 20);
+			x += 4;
+			const Slope slope = InclinedSlope(dir);
+			SetTileHeight(t, (slope & SLOPE_N) != 0);
+			SetTileHeight(TileAddXY(t, 1, 0), (slope & SLOPE_W) != 0);
+			SetTileHeight(TileAddXY(t, 0, 1), (slope & SLOPE_E) != 0);
+			SetTileHeight(TileAddXY(t, 1, 1), (slope & SLOPE_S) != 0);
+			auto place = [&](DoCommandFlags flags, int16_t plane) {
+				return road ? CmdRoadUndergroundPortal(flags, t, ROADTYPE_ROAD, plane) : CmdUndergroundPortal(flags, t, RAILTYPE_RAIL, plane);
+			};
+			CAPTURE(dir, road);
+			for (int16_t plane : {-1, 0}) {
+				CHECK(place({}, plane).Failed());
+				CHECK(place(exec, plane).Failed());
+			}
+			CHECK_FALSE(_unfinished_road_portals.contains(t));
+			CHECK_FALSE(_unfinished_portals.contains(t));
+			REQUIRE(place({}, INT16_MIN).Succeeded());
+			REQUIRE(place(exec, INT16_MIN).Succeeded());
+			CHECK(_unfinished_road_portals.contains(t) == road);
+			CHECK(_unfinished_portals.contains(t) != road);
+			REQUIRE(Command<CMD_LANDSCAPE_CLEAR>::Do(exec, t).Succeeded());
+			CHECK_FALSE(_unfinished_road_portals.contains(t));
+			CHECK_FALSE(_unfinished_portals.contains(t));
+		}
+	}
+}
+
+static void MakeLoweredGrade(TileIndex t, int16_t low, DiagDirection uphill)
+{
+	const Slope slope = InclinedSlope(uphill);
+	for (const auto &[corner, flag] : std::array{
+			std::pair{t, SLOPE_N}, std::pair{TileAddXY(t, 1, 0), SLOPE_W},
+			std::pair{TileAddXY(t, 0, 1), SLOPE_E}, std::pair{TileAddXY(t, 1, 1), SLOPE_S}}) {
+		if ((slope & flag) == 0) _underground_corners[{low + 1, corner}] = low;
+	}
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Cut grades use both ends without creating a portal", "[underground][cut-grade]")
+{
+	const auto t = TileXY(10, 10);
+	MakeLoweredGrade(t, level, DiagDirection::SW);
+	REQUIRE(GetUndergroundGround(level, t).first == SLOPE_FLAT);
+	REQUIRE(GetUndergroundWayGround(level, t).first == InclinedSlope(DiagDirection::SW));
+	for (int16_t plane : {level, int16_t(level + 1)}) {
+		CHECK(CmdUndergroundPortal({}, t, RAILTYPE_RAIL, plane).Failed());
+		CHECK(CmdUndergroundPortal(DoCommandFlag::Execute, t, RAILTYPE_RAIL, plane).Failed());
+		CHECK(CmdRoadUndergroundPortal(DoCommandFlag::Execute, t, ROADTYPE_ROAD, plane).Failed());
+	}
+	REQUIRE(_buried_tracks.empty());
+	REQUIRE(_buried_roads.empty());
+	const auto exec = DoCommandFlag::Execute;
+	SECTION("Build from the low end and drive in both directions") {
+		CHECK(CmdBuriedTrack(exec, t, t, RAILTYPE_RAIL, TRACK_Y, level, false).Failed());
+		const auto high = TileAddByDiagDir(t, DiagDirection::SW);
+		REQUIRE(CmdBuriedTrack(exec, high, high, RAILTYPE_RAIL, TRACK_X, level + 1, false).Succeeded());
+		REQUIRE(CmdBuriedTrack({}, t, t, RAILTYPE_RAIL, TRACK_X, level, false).Succeeded());
+		REQUIRE(CmdBuriedTrack(exec, t, t, RAILTYPE_RAIL, TRACK_X, level, false).Succeeded());
+		const auto ramp = FindBuriedTile(level, t);
+		REQUIRE(ramp != _buried_tracks.end());
+		CHECK(FindBuriedTile(level + 1, t) == ramp);
+		CHECK_FALSE(ramp->second.portal_mouth);
+		CHECK(GetBuriedRailDisplaySlope(ramp->second) == InclinedSlope(DiagDirection::SW));
+		auto up = GetExtraplanarRailStep(ramp->second, level, TRACKDIR_X_SW);
+		REQUIRE(up.has_value());
+		CHECK(up->exit_level == level + 1);
+		const auto low = TileAddByDiagDir(t, DiagDirection::NE);
+		REQUIRE(CmdBuriedTrack(exec, low, low, RAILTYPE_RAIL, TRACK_X, level, false).Succeeded());
+		auto down = GetExtraplanarRailStep(ramp->second, level + 1, TRACKDIR_X_NE);
+		REQUIRE(down.has_value());
+		CHECK(down->exit_level == level);
+		CHECK(CmdUndergroundPortal(exec, t, RAILTYPE_RAIL, level + 1).Failed());
+		CHECK(CmdBuriedTrack(exec, t, t, RAILTYPE_RAIL, TRACK_X, level + 1, true).Succeeded());
+		CHECK(FindBuriedTile(level, t) == _buried_tracks.end());
+	}
+	SECTION("Wrong axis, corner twists and occupied high ends remain protected") {
+		_buried_tracks[{level + 1, t}] = {t, level + 1, 0, TRACK_BIT_Y, _current_company.base()};
+		CHECK(CmdBuriedTrack(exec, t, t, RAILTYPE_RAIL, TRACK_X, level, false).Failed());
+		_buried_tracks.clear();
+		_buried_roads[{level + 1, t}] = {t, level + 1, ROAD_Y.base(), _current_company.base(), ROADTYPE_ROAD};
+		CHECK(CmdBuriedTrack(exec, t, t, RAILTYPE_RAIL, TRACK_X, level, false).Failed());
+		_buried_roads.clear();
+		_underground_corners.erase(_underground_corners.begin());
+		CHECK(CmdBuriedTrack(exec, t, t, RAILTYPE_RAIL, TRACK_X, level, false).Failed());
+		CHECK(_buried_tracks.empty());
+	}
+	SECTION("A flat platform or depot cannot occupy the space of a lowered grade") {
+		CHECK(CmdBuildBuriedRailDepot({}, t, level, RAILTYPE_RAIL, DiagDirection::SW).Failed());
+		CHECK(CmdBuildBuriedRoadDepot({}, t, level, ROADTYPE_ROAD, DiagDirection::SW).Failed());
+		CHECK(CmdBuriedFacility({}, t, t, level, Axis::X, STAT_CLASS_DFLT, 0, RAILTYPE_RAIL, NEW_STATION, false, INVALID_TRACK).Failed());
+		CHECK(CmdBuriedRoadStation({}, t, t, level, 1, ROADTYPE_ROAD, to_underlying(RoadStopType::Bus), to_underlying(DiagDirection::NE),
+				false, ROADSTOP_CLASS_DFLT, 0, NEW_STATION).Failed());
+	}
+	SECTION("Road grades use the same cut") {
+		REQUIRE(CmdBuriedRoad(exec, t, t, ROADTYPE_ROAD, ROAD_X.base(), level, false).Succeeded());
+		const auto road = FindBuriedRoadTile(level, t);
+		REQUIRE(road != _buried_roads.end());
+		CHECK(road->second.uphill == DiagDirection::SW);
+		CHECK_FALSE(road->second.portal_mouth);
+		CHECK(road == FindBuriedRoadTile(level + 1, t));
+		CHECK(CmdRoadUndergroundPortal(exec, t, ROADTYPE_ROAD, level + 1).Failed());
+	}
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Covered mouths in old saves draw the actual low continuation", "[underground][cut-grade]")
+{
+	const auto t = TileXY(10, 10);
+	MakeLoweredGrade(t, level, DiagDirection::SW);
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, t, t, RAILTYPE_RAIL, TRACK_X, level + 1, false).Succeeded());
+	auto &ramp = _buried_tracks.at({level, t});
+	ramp.portal_mouth = true;
+	const auto next = TileAddByDiagDir(t, DiagDirection::SW);
+	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, next, next, RAILTYPE_RAIL, TRACK_X, level, false).Succeeded());
+	CHECK(GetBuriedRailDisplaySlope(ramp) == SLOPE_FLAT);
+	CHECK(ramp.portal_mouth);
+	CHECK(ramp.uphill == DiagDirection::SW);
+	CHECK(_unfinished_portals.empty());
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "A crossing on the shelf above a ramp does not divert the lower line", "[underground][cut-crossing]")
+{
+	const auto exec = DoCommandFlag::Execute;
+	for (const auto uphill : {DiagDirection::NE, DiagDirection::SE, DiagDirection::SW, DiagDirection::NW}) {
+		CAPTURE(uphill);
+		const auto ramp_tile = TileXY(15 + 6 * to_underlying(uphill), 15);
+		const auto next = TileAddByDiagDir(ramp_tile, uphill);
+		const auto approach = TileAddByDiagDir(ramp_tile, ReverseDiagDir(uphill));
+		const auto track = DiagDirToDiagTrack(uphill);
+		const auto forward = DiagDirToDiagTrackdir(uphill);
+		MakeLoweredGrade(ramp_tile, level, uphill);
+		REQUIRE(CmdBuriedTrack(exec, next, next, RAILTYPE_RAIL, track == TRACK_X ? TRACK_Y : TRACK_X, level + 1, false).Succeeded());
+		REQUIRE(CmdBuriedTrack(exec, ramp_tile, ramp_tile, RAILTYPE_RAIL, track, level + 1, false).Succeeded());
+		auto &ramp = _buried_tracks.at({level, ramp_tile});
+		ramp.portal_mouth = true;
+		REQUIRE(CmdBuriedTrack(exec, next, next, RAILTYPE_RAIL, track, level, false).Succeeded());
+		REQUIRE(CmdBuriedTrack(exec, approach, approach, RAILTYPE_RAIL, track, level, false).Succeeded());
+		const auto out = GetBuriedRailStep(ramp, level, forward);
+		const auto back = GetBuriedRailStep(ramp, level, ReverseTrackdir(forward));
+		REQUIRE(out.has_value());
+		REQUIRE(back.has_value());
+		CHECK(out->exit_level == level);
+		CHECK(back->exit_level == level);
+		CHECK(GetBuriedRailDisplaySlope(ramp) == SLOPE_FLAT);
+		/* A connected track on the high edge must still take precedence. */
+		REQUIRE(CmdBuriedTrack(exec, next, next, RAILTYPE_RAIL, track, level + 1, false).Succeeded());
+		const auto high = GetBuriedRailStep(ramp, level, forward);
+		REQUIRE(high.has_value());
+		CHECK(high->exit_level == level + 1);
+		CHECK(GetBuriedRailDisplaySlope(ramp) == InclinedSlope(uphill));
+	}
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Buried roads at an old covered mouth follow the actual connected edge", "[underground][road-grade]")
+{
+	auto cleanup = scope_guard([] { _vehicle_pool.CleanPool(); });
+	const auto exec = DoCommandFlag::Execute;
+	for (const auto uphill : {DiagDirection::NE, DiagDirection::SE, DiagDirection::SW, DiagDirection::NW}) {
+		CAPTURE(uphill);
+		const auto t = TileXY(15 + 6 * to_underlying(uphill), 22);
+		const auto back = ReverseDiagDir(uphill);
+		const auto low = TileAddByDiagDir(t, back);
+		const auto high = TileAddByDiagDir(t, uphill);
+		const auto straight = AxisToRoadBits(DiagDirToAxis(uphill));
+		const auto across = straight == ROAD_X ? ROAD_Y : ROAD_X;
+		MakeLoweredGrade(t, level, uphill);
+		auto build = [&](TileIndex target, RoadBits bits, int16_t z) {
+			return CmdBuriedRoad(exec, target, target, ROADTYPE_ROAD, bits.base(), z, false);
+		};
+		REQUIRE(build(t, straight, level).Succeeded());
+		REQUIRE(build(low, straight, level).Succeeded());
+		REQUIRE(build(high, across, level + 1).Succeeded());
+		auto &ramp = _buried_roads.at({level, t});
+		ramp.portal_mouth = true;
+		REQUIRE(RoadVehicle::CanAllocateItem());
+		auto *v = RoadVehicle::Create();
+		v->SetFrontEngine();
+		v->owner = _current_company;
+		v->roadtype = ROADTYPE_ROAD;
+		v->tile = low;
+		v->buried_level = level;
+		CHECK(FollowBuriedRoad(v, t, level, uphill).tile == INVALID_TILE);
+		REQUIRE(build(high, straight, level).Succeeded());
+		const auto up = FollowBuriedRoad(v, t, level, uphill);
+		CHECK(up.tile == high);
+		CHECK(up.level == level);
+		CHECK(GetBuriedRoadExitLevel(ramp, uphill) == level);
+		CHECK(FollowBuriedRoad(v, high, level, back).tile == t);
+		CHECK(FollowBuriedRoad(v, t, level, back).tile == low);
+		ramp.portal_mouth = false;
+		CHECK(FollowBuriedRoad(v, t, level, uphill).tile == INVALID_TILE);
+		ramp.portal_mouth = true;
+		REQUIRE(build(high, straight, level + 1).Succeeded());
+		CHECK(FollowBuriedRoad(v, t, level, uphill).level == level + 1);
+		CHECK(FollowBuriedRoad(v, high, level + 1, back).tile == t);
+		CHECK(FollowBuriedRoad(v, high, level, back).tile == INVALID_TILE);
+		CHECK(GetBuriedRoadExitLevel(ramp, uphill) == level + 1);
+		auto &above = _buried_roads.at({level + 1, high});
+		above.one_way.Set({DisallowedRoadDirection::Northbound, DisallowedRoadDirection::Southbound});
+		CHECK(GetBuriedRoadExitLevel(ramp, uphill) == level + 1);
+		CHECK(FollowBuriedRoad(v, t, level, uphill).tile == INVALID_TILE);
+	}
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "A road vehicle can return to a buried depot via a legal dead end", "[underground][road-turnaround]")
+{
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_depot_pool.CleanPool();
+	});
+	const auto exec = DoCommandFlag::Execute;
+	const TileIndex depot = TileXY(12, 16);
+	const TileIndex junction = TileXY(12, 15);
+	const TileIndex end = TileXY(18, 15);
+	const auto dir = DiagDirection::SW;
+	REQUIRE(CmdBuildBuriedRoadDepot(exec, depot, level, ROADTYPE_ROAD, DiagDirection::NW).Succeeded());
+	const Depot *target = FindBuriedRoadDepot(depot, level);
+	REQUIRE(target != nullptr);
+	for (uint x = 10; x <= 18; ++x) {
+		const auto t = TileXY(x, 15);
+		REQUIRE(CmdBuriedRoad(exec, t, t, ROADTYPE_ROAD, ROAD_X.base(), level, false).Succeeded());
+	}
+	REQUIRE(CmdBuriedRoad(exec, junction, junction, ROADTYPE_ROAD, ROAD_SE.base(), level, false).Succeeded());
+	REQUIRE(RoadVehicle::CanAllocateItem());
+	auto *v = RoadVehicle::Create();
+	v->SetFrontEngine();
+	v->owner = _current_company;
+	v->roadtype = ROADTYPE_ROAD;
+	v->buried_level = level;
+	v->state = DiagDirToDiagTrackdir(dir);
+	for (TileIndex start : {TileXY(14, 15), end}) {
+		v->tile = start;
+		auto nearest = FindNearestBuriedRoadDepot(v, start, level, dir);
+		CHECK(nearest.depot == target->index);
+		CHECK(nearest.tile == depot);
+		CHECK(nearest.direction == DiagDirection::SE);
+		const auto named = FindBuriedRoadConnections(v, start, level, dir, nullptr, INVALID_TILE, DiagDirection::Invalid, target->index);
+		CHECK(named.goal_depot == target->index);
+		CHECK(named.goal == depot);
+		CHECK(named.goal_distance == nearest.distance);
+		CHECK(v->FindClosestDepot().found);
+		const auto unrestricted = YapfRoadVehicleFindNearestDepot(v, 0);
+		REQUIRE(unrestricted.buried_depot == target->index);
+		REQUIRE(unrestricted.best_length > 1);
+		const int cost = static_cast<int>(unrestricted.best_length);
+		CHECK(YapfRoadVehicleFindNearestDepot(v, cost).buried_depot == target->index);
+		CHECK(YapfRoadVehicleFindNearestDepot(v, cost - 1).best_length == UINT_MAX);
+	}
+	/* A turnaround must not make the reverse side of a one-way segment traversable. */
+	_buried_roads.at({level, end}).one_way.Set(DisallowedRoadDirection::Southbound);
+	v->tile = TileXY(14, 15);
+	CHECK(FindNearestBuriedRoadDepot(v, v->tile, level, dir).depot == DepotID::Invalid());
+	CHECK_FALSE(v->FindClosestDepot().found);
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Cloning road orders checks the destination depot layer", "[underground][buried-road-orders]")
+{
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_orderlist_pool.CleanPool();
+		_depot_pool.CleanPool();
+		ClearOrderDestinationRefcountMap();
+	});
+	const TileIndex tile = TileXY(16, 16);
+	REQUIRE(CmdBuildBuriedRoadDepot(DoCommandFlag::Execute, tile, level, ROADTYPE_ROAD, DiagDirection::SW).Succeeded());
+	const Depot *depot = FindBuriedRoadDepot(tile, level);
+	REQUIRE(depot != nullptr);
+
+	auto make = [] {
+		auto *rv = RoadVehicle::Create();
+		rv->SetFrontEngine();
+		rv->owner = _current_company;
+		rv->roadtype = ROADTYPE_ROAD;
+		rv->compatible_roadtypes.Set(ROADTYPE_ROAD);
+		return rv;
+	};
+	REQUIRE(RoadVehicle::CanAllocateItem(2));
+	RoadVehicle *source = make();
+	RoadVehicle *dest = make();
+	Order visit;
+	visit.MakeGoToDepot(depot->index, OrderDepotTypeFlag::PartOfOrders);
+	REQUIRE(OrderList::CanAllocateItem());
+	source->orders = OrderList::Create(std::move(visit), source);
+	source->primary_order = source->orders->index;
+
+	auto check = [&](bool expected) {
+		for (CloneOptions action : {CO_COPY, CO_SHARE, CO_COPY_PRIMARY, CO_SHARE_PRIMARY}) {
+			CAPTURE(static_cast<int>(action), expected);
+			CHECK(CmdCloneOrder({}, action, dest->index, source->index).Succeeded() == expected);
+			CHECK(dest->orders == nullptr);
+		}
+	};
+	check(true); // No road on the surface.
+	MakeRoadNormal(tile, ROAD_X, ROADTYPE_ROAD, INVALID_ROADTYPE, TownID::Invalid(), _current_company, OWNER_NONE);
+	check(true);
+	_buried_roads.at({level, tile}).roadtype = ROADTYPE_TRAM;
+	check(false); // The unrelated surface road must not make this depot usable.
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Advance cloned orders at the actual workshop only", "[underground][buried-road-orders][clone-advance]")
+{
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_orderlist_pool.CleanPool();
+		_depot_pool.CleanPool();
+		ClearOrderDestinationRefcountMap();
+	});
+	const TileIndex t = TileXY(14, 16);
+	const auto exec = DoCommandFlag::Execute;
+	REQUIRE(CmdBuildBuriedRoadDepot(exec, t, level, ROADTYPE_ROAD, DiagDirection::NE).Succeeded());
+	REQUIRE(CmdBuildBuriedRoadDepot(exec, t, level - 2, ROADTYPE_ROAD, DiagDirection::SW).Succeeded());
+	const Depot *upper = FindBuriedRoadDepot(t, level);
+	const Depot *lower = FindBuriedRoadDepot(t, level - 2);
+	REQUIRE(upper != nullptr);
+	REQUIRE(lower != nullptr);
+	auto *surface = Depot::Create(t);
+	MakeRoadDepot(t, _current_company, surface->index, DiagDirection::NE, ROADTYPE_ROAD);
+
+	auto make = [&] {
+		auto *rv = RoadVehicle::Create();
+		rv->SetFrontEngine();
+		rv->owner = _current_company;
+		rv->roadtype = ROADTYPE_ROAD;
+		rv->compatible_roadtypes.Set(ROADTYPE_ROAD);
+		rv->state = RVSB_IN_DEPOT;
+		rv->tile = t;
+		rv->vehstatus.Set(VehState::Stopped);
+		return rv;
+	};
+	REQUIRE(RoadVehicle::CanAllocateItem(4));
+	REQUIRE(OrderList::CanAllocateItem(4));
+	auto *source = make();
+	source->buried_level = level;
+	std::vector<Order> orders(3);
+	orders[0].MakeGoToDepot(upper->index, OrderDepotTypeFlag::PartOfOrders);
+	orders[1].MakeGoToDepot(lower->index, OrderDepotTypeFlag::PartOfOrders);
+	orders[2].MakeGoToDepot(surface->index, OrderDepotTypeFlag::PartOfOrders);
+	source->orders = OrderList::Create(std::move(orders), source);
+	source->primary_order = source->orders->index;
+
+	bool &advance = Company::Get(_current_company)->settings.advance_order_on_clone;
+	auto check = [&](int16_t floor, CloneOptions action, VehicleOrderID expected) {
+		auto *rv = make();
+		rv->buried_level = floor;
+		REQUIRE(CmdCloneOrder(exec, action, rv->index, source->index).Succeeded());
+		REQUIRE(rv->GetNumOrders() == 3);
+		CHECK(rv->cur_real_order_index == expected);
+		CHECK(source->cur_real_order_index == 0);
+	};
+	SECTION("Enabled, shared and independent orders") {
+		advance = true;
+		check(level, CO_COPY_PRIMARY, 1);
+		check(level - 2, CO_SHARE_PRIMARY, 2);
+		check(INT16_MIN, CO_COPY, 0);
+	}
+	SECTION("Disabled") {
+		advance = false;
+		check(level, CO_COPY, 0);
+		check(level - 2, CO_SHARE, 0);
+	}
+	SECTION("A surface external connection does not turn either workshop into a portal") {
+		AutoRestoreBackup<bool> external{_settings_game.vehicle.external_connections, true};
+		surface->is_external_connection = true;
+		REQUIRE(Vehicle::IsExternalPortal(t));
+		auto use = [&](VehicleOrderID idx) {
+			return CmdModifyOrder({}, OrderTargetType::Vehicle, source->index.base(), idx, MOF_DEPOT_ACTION, DA_EXTERNAL, INVALID_CARGO, {});
+		};
+		CHECK(use(0).Failed());
+		CHECK(use(1).Failed());
+		CHECK(use(2).Succeeded());
+		CHECK_FALSE(upper->is_external_connection);
+		CHECK_FALSE(lower->is_external_connection);
+	}
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "A specified road depot uses its own type and level", "[underground][road-depot-target]")
+{
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_depot_pool.CleanPool();
+	});
+	const TileIndex tile = TileXY(16, 16);
+	const auto exec = DoCommandFlag::Execute;
+	REQUIRE(CmdBuildBuriedRoadDepot(exec, tile, level, ROADTYPE_ROAD, DiagDirection::NE).Succeeded());
+	const auto *underground = FindBuriedRoadDepot(tile, level);
+	REQUIRE(underground != nullptr);
+	auto *ground = Depot::Create(tile);
+	MakeRoadDepot(tile, _current_company, ground->index, DiagDirection::SE, ROADTYPE_ROAD);
+	auto *rv = RoadVehicle::Create();
+	rv->SetFrontEngine();
+	rv->owner = _current_company;
+	rv->roadtype = ROADTYPE_ROAD;
+	rv->compatible_roadtypes.Set(ROADTYPE_ROAD);
+	rv->buried_level = level;
+	rv->tile = TileXY(15, 16);
+	rv->state = TRACKDIR_X_SW;
+	CHECK(rv->SendToDepot({}, DepotCommandFlag::Specific, tile).Succeeded());
+	MakeRoadNormal(rv->tile, ROAD_X, ROADTYPE_ROAD, INVALID_ROADTYPE, TownID::Invalid(), _current_company, OWNER_NONE);
+	MakeRoadDepot(tile, _current_company, ground->index, DiagDirection::SE, ROADTYPE_TRAM);
+	CHECK(rv->SendToDepot({}, DepotCommandFlag::Specific, tile).Failed());
+
+	rv->tile = tile;
+	rv->state = RVSB_IN_DEPOT;
+	rv->vehstatus.Set(VehState::Stopped);
+	REQUIRE(rv->IsStoppedInDepot());
+	const DepotCommandFlags sell{DepotCommandFlag::Specific, DepotCommandFlag::Sell};
+	CHECK(rv->SendToDepot({}, sell, tile).Failed());
+	CHECK(rv->SendToDepot({}, sell, tile, underground->index).Succeeded());
+	CHECK(rv->SendToDepot({}, DepotCommandFlag::Sell).Succeeded());
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Road depot rotation follows the same floor and keeps its identity", "[underground][buried-depot-rotate]")
+{
+	auto cleanup = scope_guard([] { _depot_pool.CleanPool(); });
+	const auto tile = TileXY(16, 16);
+	const auto exec = DoCommandFlag::Execute;
+	auto build = [&](DoCommandFlags flags, int16_t z, DiagDirection dir) { return CmdBuildBuriedRoadDepot(flags, tile, z, ROADTYPE_ROAD, dir); };
+	REQUIRE(build(exec, level, DiagDirection::NE).Succeeded());
+	REQUIRE(build(exec, level + 1, DiagDirection::SW).Succeeded());
+	auto *depot = GetBuriedRoadDepot(tile, level);
+	REQUIRE(depot != nullptr);
+	const auto id = depot->index;
+	depot->name = "Deep road depot";
+	const auto &door = _buried_roads.at({level, tile});
+	for (const auto dir : {DiagDirection::SE, DiagDirection::SW, DiagDirection::NW, DiagDirection::NE}) {
+		const auto before = door.depot_facing;
+		const auto preview = build({}, level, dir);
+		REQUIRE(preview.Succeeded());
+		CHECK(door.depot_facing == before);
+		const auto result = build(exec, level, dir);
+		REQUIRE(result.Succeeded());
+		CHECK(preview.GetCost() == result.GetCost());
+		CHECK(door.bits == AxisToRoadBits(DiagDirToAxis(dir)).base());
+		CHECK(door.depot_facing == dir);
+		CHECK(GetBuriedRoadDepot(tile, level) == depot);
+		CHECK(depot->index == id);
+		CHECK(depot->name == "Deep road depot");
+		CHECK(_buried_roads.at({level + 1, tile}).depot_facing == DiagDirection::SW);
+		CHECK(ValidateBuriedRoadDepots());
+	}
+	CHECK(build(exec, level, DiagDirection::NE).GetCost() == 0);
+	CHECK(Depot::GetNumItems() == 2);
+	CHECK(CmdRemoveBuriedRoadDepot(exec, tile, level, true).Succeeded());
+	CHECK(GetBuriedRoadDepot(tile, level) == nullptr);
+	CHECK(FindBuriedRoadDepot(tile, level + 1) != nullptr);
+	CHECK(_buried_roads.at({level, tile}).bits == ROAD_X.base());
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Station and depot actions use only the displayed layer", "[underground][cut-pick]")
+{
+	constexpr auto exec = DoCommandFlag::Execute;
+	const TileIndex t = TileXY(18, 18);
+	constexpr int16_t deep = level - 2;
+
+	SECTION("An empty cut cannot pick either station, even at the same horizontal coordinates")
+	{
+		REQUIRE(Command<Commands::BuildRailStation>::Do(exec, t, RAILTYPE_RAIL, Axis::X, 1, 1, STAT_CLASS_DFLT, 0, NEW_STATION, true).Succeeded());
+		const StationID above = GetStationIndex(t);
+		REQUIRE(CmdBuriedRoadStation(exec, t, t, deep, 1, ROADTYPE_ROAD, to_underlying(RoadStopType::Bus),
+				to_underlying(DiagDirection::NE), false, ROADSTOP_CLASS_DFLT, 0, NEW_STATION).Succeeded());
+		const auto below = GetBuriedRoadStationAt(t, deep);
+		REQUIRE(Station::IsValidID(below));
+		REQUIRE(above != below);
+		CHECK(GetStationForView(t) == nullptr);
+		_rail_slice_level = deep;
+		CHECK(GetStationForView(t) == Station::Get(below));
+		_rail_slice_level = 0;
+		CHECK(GetStationForView(t) == Station::Get(above));
+		_rail_slice_level = deep;
+		_underground_rail_view = false;
+		CHECK(GetStationForView(t) == Station::Get(above));
+	}
+
+	SECTION("Rail platform and waypoint have distinct station kinds")
+	{
+		const auto wp = TileXY(25, 18);
+		REQUIRE(CmdBuriedFacility(exec, t, t, level, Axis::X, STAT_CLASS_DFLT, 0, RAILTYPE_RAIL, NEW_STATION, true, INVALID_TRACK).Succeeded());
+		REQUIRE(CmdBuriedTrack(exec, wp, wp, RAILTYPE_RAIL, TRACK_X, level, false).Succeeded());
+		REQUIRE(CmdBuriedFacility(exec, wp, wp, level, Axis::X, STAT_CLASS_WAYP, 0, RAILTYPE_RAIL, NEW_STATION, true, INVALID_TRACK).Succeeded());
+		REQUIRE(GetStationForView(t) != nullptr);
+		CHECK(Station::IsExpected(GetStationForView(t)));
+		REQUIRE(GetStationForView(wp) != nullptr);
+		CHECK(Waypoint::IsExpected(GetStationForView(wp)));
+		_rail_slice_level = deep;
+		CHECK(GetStationForView(t) == nullptr);
+		CHECK(GetStationForView(wp) == nullptr);
+	}
+
+	SECTION("A bridge stop above a visible valley floor stays hidden")
+	{
+		BuildFlatRoadBridge(TileXY(16, 18), TileXY(20, 18));
+		REQUIRE(CmdBridgeRoadStop(exec, t, 1, false, RoadStopType::Bus, NEW_STATION, false, ROADSTOP_CLASS_DFLT, 0).Succeeded());
+		_rail_slice_level = 0;
+		REQUIRE(IsSurfaceTileInView(t));
+		CHECK_FALSE(IsBridgeAboveInView(t));
+		CHECK(GetStationForView(t) == nullptr);
+		_rail_slice_level = 1;
+		CHECK(IsBridgeAboveInView(t));
+		REQUIRE(GetBridgeRoadStop(t).rs != nullptr);
+		CHECK(GetStationForView(t) == GetBridgeRoadStop(t).st);
+	}
+
+	SECTION("Different depot kinds on different floors")
+	{
+		const auto cleanup = scope_guard([] { _depot_pool.CleanPool(); });
+		REQUIRE(CmdBuildBuriedRailDepot(exec, t, level, RAILTYPE_RAIL, DiagDirection::SW).Succeeded());
+		REQUIRE(CmdBuildBuriedRoadDepot(exec, t, deep, ROADTYPE_ROAD, DiagDirection::NE).Succeeded());
+		REQUIRE(GetBuriedDepotForView(t) != nullptr);
+		CHECK(GetBuriedDepotForView(t) == FindBuriedRailDepot(t, level));
+		_rail_slice_level = level - 1;
+		CHECK(GetBuriedDepotForView(t) == nullptr);
+		_rail_slice_level = deep;
+		REQUIRE(GetBuriedDepotForView(t) != nullptr);
+		CHECK(GetBuriedDepotForView(t) == FindBuriedRoadDepot(t, deep));
+		_underground_rail_view = false;
+		CHECK(GetBuriedDepotForView(t) == nullptr);
+	}
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "Station picker and construction agree across a deep cut", "[underground][cut-station]")
+{
+	const TileIndex t = TileXY(18, 18);
+	const TileIndex side = TileXY(18, 19);
+	const TileIndex far = TileXY(18, 24);
+	const int16_t deep = level - 2;
+	auto surface = [](TileIndex tile, StationID target) {
+		return Command<Commands::BuildRailStation>::Do(DoCommandFlag::Execute, tile, RAILTYPE_RAIL, Axis::X, 1, 1, STAT_CLASS_DFLT, 0, target, true);
+	};
+	auto underground = [&](TileIndex tile, StationID target) {
+		return CmdBuriedFacility(DoCommandFlag::Execute, tile, tile, deep, Axis::X, STAT_CLASS_DFLT, 0, RAILTYPE_RAIL, target, true, INVALID_TRACK);
+	};
+	auto bus = [&](TileIndex tile, StationID target) {
+		return CmdBuriedRoadStation(DoCommandFlag::Execute, tile, tile, deep, 1, ROADTYPE_ROAD, to_underlying(RoadStopType::Bus),
+			to_underlying(DiagDirection::NE), false, ROADSTOP_CLASS_DFLT, 0, target);
+	};
+
+	SECTION("Surface first, explicit selection only")
+	{
+		REQUIRE(surface(t, NEW_STATION).Succeeded());
+		const auto id = GetStationIndex(t);
+		const TileArea area(t, 1, 1);
+		REQUIRE(GetAdjacentBuriedFacilities(area, deep, _current_company, false).empty());
+		REQUIRE(GetAdjacentBuriedFacilities(area, deep, _current_company, false, {}, true) == std::vector<StationID>{id});
+		REQUIRE(GetAdjacentBuriedFacilities(area, deep, _current_company, true, {}, true).empty());
+		REQUIRE(GetAdjacentBuriedFacilities(area, deep, Company::Create()->index, false, {}, true).empty());
+		REQUIRE(underground(far, id).Failed());
+		REQUIRE(underground(t, id).Succeeded());
+		REQUIRE(_buried_tracks.at({deep, t}).facility == id.base());
+		REQUIRE(bus(side, id).Succeeded());
+		REQUIRE(_buried_roads.at({deep, side}).facility == id.base());
+	}
+
+	SECTION("Underground first, surface rail")
+	{
+		REQUIRE(underground(t, NEW_STATION).Succeeded());
+		const StationID id{_buried_tracks.at({deep, t}).facility};
+		const auto &st = *Station::Get(id);
+		REQUIRE(TouchesBuriedStation(st, TileArea(t, 1, 1)));
+		REQUIRE(TouchesBuriedStation(st, TileArea(side, 1, 1)));
+		REQUIRE_FALSE(TouchesBuriedStation(st, TileArea(far, 1, 1)));
+		REQUIRE(surface(far, id).Failed());
+		REQUIRE(surface(t, id).Succeeded());
+		REQUIRE(GetStationIndex(t) == id);
+		_settings_game.station.distant_join_stations = true;
+		REQUIRE(surface(far, id).Succeeded());
+		REQUIRE(GetStationIndex(far) == id);
+		REQUIRE(surface(TileXY(18, 40), id).Failed());
+	}
+
+	SECTION("Underground bus stop first, surface stop")
+	{
+		REQUIRE(bus(t, NEW_STATION).Succeeded());
+		const StationID id{_buried_roads.at({deep, t}).facility};
+		REQUIRE(TouchesBuriedStation(*Station::Get(id), TileArea(side, 1, 1)));
+		REQUIRE(Command<Commands::BuildRoadStop>::Do(DoCommandFlag::Execute, side, 1, 1, RoadStopType::Bus, false,
+			DiagDirection::NE, ROADTYPE_ROAD, ROADSTOP_CLASS_DFLT, 0, id, true).Succeeded());
+		REQUIRE(GetStationIndex(side) == id);
+	}
 }
 
 TEST_CASE_METHOD(AuditRegressionFixture, "CmdLevelUnderground blocks reserved rail and updates TraceRestrict level", "[audit][underground]")

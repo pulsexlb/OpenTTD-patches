@@ -62,6 +62,19 @@ std::pair<Slope, int> GetUndergroundGround(int level, TileIndex tile)
 	return GetTileSlopeGivenHeight(GetUndergroundCorner(level, tile), GetUndergroundCorner(level, TileAddXY(tile, 1, 0)),
 			GetUndergroundCorner(level, TileAddXY(tile, 0, 1)), GetUndergroundCorner(level, TileAddXY(tile, 1, 1)));
 }
+/**
+ * A lowered inclined floor is a single ramp accessible from either of its ends.
+ * Never reinterpret a compound slope, or a separately terraformed lower floor.
+ */
+std::pair<Slope, int> GetUndergroundWayGround(int level, TileIndex tile)
+{
+	const auto ground = GetUndergroundGround(level, tile);
+	if (ground.first != SLOPE_FLAT || ground.second != level || _underground_corners.empty()) return ground;
+	const auto above = GetUndergroundGround(level + 1, tile);
+	if (above.second == level && GetInclinedSlopeDirection(above.first) != DiagDirection::Invalid) return above;
+	return ground;
+}
+
 std::map<TileIndex, uint32_t> _unfinished_portals;
 bool _has_laid_tunnels = false;
 static std::map<std::pair<TileIndex, TileIndex>, uint> _laid_tunnel_lengths;

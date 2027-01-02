@@ -3087,7 +3087,7 @@ bool Vehicle::BeginExternalTrip()
 			!IsExternalPortal(this->tile) || !IsInfraTileUsageAllowed(this->type, this->owner, this->tile)) return false;
 	/* A vehicle may turn through another entrance at a dead end. Only the
 	 * explicitly ordered entrance starts the off-map journey, including trains. */
-	if (this->dest_tile != this->tile) return false;
+	if (this->dest_tile != this->tile || GetVehicleDepotWorkshop(this) != DepotID::Invalid()) return false;
 	/* Ground vehicle parts occupy real tiles and must all have cleared the
 	 * entrance. Multipart ships instead have abstract cargo holds without a
 	 * tile or depot state; the physical ship represents their location. */
@@ -4794,6 +4794,22 @@ bool Vehicle::IsWaitingForUnbunching() const
 	return (this->unbunch_state != nullptr) && (this->unbunch_state->depot_unbunching_next_departure > _state_ticks);
 };
 
+/** Keep a broken binding distinct from a vehicle in a surface depot. */
+std::optional<DepotID> GetVehicleDepotWorkshop(const Vehicle *v)
+{
+	if (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
+		if (const auto *depot = GetShelteredBuriedRailDepot(*Train::From(v)); depot != nullptr) return depot->index;
+		return std::nullopt;
+	}
+	if (v->type == VehicleType::Road) {
+		const auto *rv = RoadVehicle::From(v);
+		if (rv->buried_level == INT16_MIN || !rv->IsInDepot()) return DepotID::Invalid();
+		if (const auto *depot = GetShelteredBuriedRoadDepot(*rv); depot != nullptr) return depot->index;
+		return std::nullopt;
+	}
+	return DepotID::Invalid();
+}
+
 /**
  * Send this vehicle to the depot using the given command(s).
  * @param flags   the command flags (like execute and such).
@@ -4820,7 +4836,8 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 
 	if (this->vehstatus.Test(VehState::Crashed)) return CMD_ERROR;
 	if (this->IsStoppedInDepot()) {
-		if (command.Test(DepotCommandFlag::Sell) && !command.Test(DepotCommandFlag::Cancel) && (!command.Test(DepotCommandFlag::Specific) || specific_depot == this->tile)) {
+		if (command.Test(DepotCommandFlag::Sell) && !command.Test(DepotCommandFlag::Cancel) &&
+				(!command.Test(DepotCommandFlag::Specific) || (specific_depot == this->tile && GetVehicleDepotWorkshop(this) == workshop))) {
 			/* Sell vehicle immediately */
 
 			if (flags.Test(DoCommandFlag::Execute)) {
@@ -4911,7 +4928,7 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 				IsInfraTileUsageAllowed(this->type, this->owner, specific_depot))) {
 			return CommandCost(no_depot[this->type]);
 		}
-		if ((this->type == VehicleType::Road && (GetPresentRoadTypes(tile) & RoadVehicle::From(this)->compatible_roadtypes).None()) ||
+		if ((this->type == VehicleType::Road && (GetPresentRoadTypes(specific_depot) & RoadVehicle::From(this)->compatible_roadtypes).None()) ||
 				(this->type == VehicleType::Train && !Train::From(this)->compatible_railtypes.Test(GetRailType(specific_depot)))) {
 			return CommandCost(no_depot[this->type]);
 		}

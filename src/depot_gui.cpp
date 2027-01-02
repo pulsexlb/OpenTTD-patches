@@ -53,6 +53,15 @@
 #include "autoreplace_cmd.h"
 #include "safeguards.h"
 
+/** Look up the workshop on the displayed floor only. Never fall back to its surface tile. */
+const Depot *GetBuriedDepotForView(TileIndex tile)
+{
+	if (IsSurfaceTileInView(tile)) return nullptr;
+	const int level = GetUndergroundGround(_rail_slice_level, tile).second;
+	if (const auto *depot = FindBuriedRailDepot(tile, level)) return depot;
+	return FindBuriedRoadDepot(tile, level);
+}
+
 /*
  * Since all depot window sizes aren't the same, we need to modify sizes a little.
  * It's done with the following arrays of widget indexes. Each of them tells if a widget side should be moved and in what direction.
@@ -372,15 +381,11 @@ struct DepotWindow : Window {
 	void Close([[maybe_unused]] int data = 0) override
 	{
 		CloseWindowById(WindowClass::BuildVehicle, this->window_number);
-		if (this->workshop != DepotID::Invalid()) {
-			this->Window::Close();
-			return;
-		}
 		/* An aircraft list belongs to the airport, not to this hangar. */
 		if (this->type != VehicleType::Aircraft) {
 			CloseWindowById(GetWindowClassForVehicleType(this->type), VehicleListIdentifier(VehicleListType::Depot, this->type, this->owner, this->GetDestinationIndex()).ToWindowNumber(), false);
 		}
-		OrderBackup::Reset(this->depot_tile);
+		OrderBackup::Reset(this->depot_tile, true, this->workshop);
 		this->Window::Close();
 	}
 
@@ -948,7 +953,7 @@ struct DepotWindow : Window {
 				break;
 
 			case WID_D_LOCATION:
-				if (this->type == VehicleType::Train) {
+				if (this->type == VehicleType::Train || this->type == VehicleType::Road) {
 					const Depot *depot = this->Workshop();
 					if (this->workshop != DepotID::Invalid() && depot == nullptr) break;
 					LocateTrainDepot(this->depot_tile, depot != nullptr ? depot->buried_level : INT16_MIN, _ctrl_pressed);
@@ -1111,10 +1116,7 @@ struct DepotWindow : Window {
 		if (this->workshop != DepotID::Invalid()) {
 			const auto *depot = this->Workshop();
 			if (depot == nullptr || v->type != this->type) return false;
-			const auto callback = _ctrl_pressed && !_settings_client.gui.open_vehicle_gui_clone_share ? CommandCallback::None : CommandCallback::CloneVehicle;
-			const bool ok = this->IsBuriedRoad() ?
-					Command<Commands::CloneBuriedRoadVehicle>::Post(STR_ERROR_CAN_T_BUY_TRAIN + to_underlying(v->type), callback, depot->xy, depot->buried_level, depot->index, v->index, _ctrl_pressed) :
-					Command<Commands::CloneBuriedRailVehicle>::Post(STR_ERROR_CAN_T_BUY_TRAIN + to_underlying(v->type), callback, depot->xy, depot->buried_level, depot->index, v->index, _ctrl_pressed);
+			const bool ok = PostBuriedVehicleClone(*depot, *v, _ctrl_pressed, !_ctrl_pressed || _settings_client.gui.open_vehicle_gui_clone_share);
 			if (ok && !_ctrl_pressed) ResetObjectToPlace();
 			return true;
 		}
@@ -1138,11 +1140,14 @@ struct DepotWindow : Window {
 	 */
 	bool OnTemplateVehicleSelect(const TemplateVehicle *tv) override
 	{
-		if (this->workshop != DepotID::Invalid()) return false;
-		/* Copy-clone, open viewport for new vehicle, and deselect the tool (assume player wants to change things on new vehicle) */
-		if (Command<Commands::CloneVehicleFromTemplate>::Post(STR_ERROR_CAN_T_BUY_TRAIN, CommandCallback::CloneVehicle, this->depot_tile, tv->index)) {
-			ResetObjectToPlace();
-		}
+		if (this->type != VehicleType::Train) return false;
+		const auto *depot = this->Workshop();
+		if (this->workshop != DepotID::Invalid() && (depot == nullptr || GetDepotVehicleType(*depot) != VehicleType::Train)) return false;
+
+		const bool ok = depot == nullptr ?
+				Command<Commands::CloneVehicleFromTemplate>::Post(STR_ERROR_CAN_T_BUY_TRAIN, CommandCallback::CloneVehicle, this->depot_tile, tv->index) :
+				Command<Commands::CloneBuriedRailVehicleFromTemplate>::Post(STR_ERROR_CAN_T_BUY_TRAIN, CommandCallback::CloneVehicle, depot->xy, depot->buried_level, depot->index, tv->index);
+		if (ok) ResetObjectToPlace();
 
 		return true;
 	}
@@ -1495,12 +1500,12 @@ enum DepotTooltipMode : uint8_t {
 	DTM_DETAILED
 };
 
-void ShowDepotTooltip(Window *w, const TileIndex tile)
+void ShowDepotTooltip(Window *w, TileIndex tile, const Depot *buried)
 {
 	if (_settings_client.gui.depot_tooltip_mode == DTM_OFF) {
 		return;
 	}
-	if (Depot::IsExternalConnection(tile)) {
+	if (buried == nullptr && Depot::IsExternalConnection(tile)) {
 		GuiShowTooltips(w, GetEncodedString(STR_EXTERNAL_ENTRANCE_TOOLTIP, GetDepotVehicleType(tile), GetDepotIndex(tile)), TooltipCloseCondition::HoverViewport);
 		return;
 	}
@@ -1513,25 +1518,19 @@ void ShowDepotTooltip(Window *w, const TileIndex tile)
 	};
 	depot_totals totals;
 
-	for (const Vehicle *v : VehiclesOnTile(tile, GetDepotVehicleType(tile))) {
-		if (v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN) continue;
-		if (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) continue;
-		if (v->IsInDepot()) {
-			const Vehicle *carrier = v->First()->Primary();
-			if (carrier->IsPrimaryVehicle()) {
-				totals.total_vehicle_count++;
-				if (carrier->IsWaitingInDepot()) totals.waiting_vehicle_count++;
-				if (carrier->IsStoppedInDepot()) totals.stopped_vehicle_count++;
-			}
-			if (v->type == VehicleType::Train) {
-				const Train *t = Train::From(v);
-				if (t->IsFreeWagon()) {
-					for (const Train *u = t; u != nullptr; u = u->GetNextUnit()) {
-						totals.free_wagon_count++;
-					}
-				}
-			}
-		}
+	/* Use the same consist and depot identities as the window, including stacked depots. */
+	VehicleList engines, wagons;
+	if (buried != nullptr) {
+		BuildBuriedDepotVehicleList(*buried, &engines, &wagons, true);
+	} else {
+		BuildDepotVehicleList(GetDepotVehicleType(tile), tile, &engines, &wagons, true);
+	}
+	totals.free_wagon_count = static_cast<uint>(wagons.size());
+	for (const Vehicle *v : engines) {
+		if (!v->IsPrimaryVehicle()) continue;
+		totals.total_vehicle_count++;
+		if (v->IsWaitingInDepot()) totals.waiting_vehicle_count++;
+		if (v->IsStoppedInDepot()) totals.stopped_vehicle_count++;
 	}
 
 	if (totals.total_vehicle_count == 0) {

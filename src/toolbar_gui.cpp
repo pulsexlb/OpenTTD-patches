@@ -22,6 +22,8 @@
 #include "house.h"
 #include "vehicle_gui.h"
 #include "rail_gui.h"
+#include "underground_rail.h"
+#include "underground_road.h"
 #include "road.h"
 #include "road_gui.h"
 #include "dock_gui.h"
@@ -1194,6 +1196,30 @@ static void ShowBuildRoadToolbarFromTile(TileIndex tile)
 
 static void UsePickerTool(TileIndex tile)
 {
+	if (!IsValidTile(tile)) return;
+	/* Resolve the cut before looking at the real map. An empty cut must never
+	 * select a building, road or station hidden above it. */
+	if (!IsSurfaceTileInView(tile)) {
+		const int ground = GetUndergroundGround(_rail_slice_level, tile).second;
+		const auto [rail, tracks] = GetBuriedTrackForView(ground, tile);
+		if (rail != nullptr) {
+			if (tracks != TRACK_BIT_NONE) PickBuriedRail(*rail);
+		} else {
+			const auto [road, bits] = GetBuriedRoadForView(ground, tile);
+			if (road != nullptr && bits.Any()) PickBuriedRoad(*road);
+		}
+		return;
+	}
+	if (_unfinished_portals.contains(tile)) {
+		const auto rt = GetExtraplanarPortalRailType(tile);
+		if (rt != INVALID_RAILTYPE) ShowBuildRailToolbar(_last_built_railtype = rt);
+		return;
+	}
+	if (auto mouth = _unfinished_road_portals.find(tile); mouth != _unfinished_road_portals.end()) {
+		_last_built_roadtype = static_cast<RoadType>(mouth->second);
+		CreateRoadTramToolbarForRoadType(_last_built_roadtype, RoadTramType::Road);
+		return;
+	}
 	switch (GetTileType(tile)) {
 		case TileType::Railway:
 			ShowBuildRailToolbarFromTile(tile);

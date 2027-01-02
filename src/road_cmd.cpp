@@ -2618,11 +2618,12 @@ static void DrawTile_Road(TileInfo *ti, DrawTileProcParams params)
 	DrawBridgeMiddle(ti);
 }
 
-void DrawRoadDepotCanopy(const TileInfo *ti, RoadType rt, DiagDirection dir, Owner owner)
+void DrawRoadDepotCanopy(const TileInfo *ti, const BuriedRoad &road)
 {
+	const DiagDirection dir = road.depot_facing;
 	if (dir >= DiagDirection::End) return;
-	const RoadTypeInfo *rti = GetRoadTypeInfo(rt);
-	int relocation = GetCustomRoadSprite(rti, ti->tile, RoadSpriteType::Depot);
+	const Owner owner = static_cast<Owner>(road.owner);
+	int relocation = GetCustomRoadSprite(road, RoadSpriteType::Depot);
 	if (relocation != 0) relocation -= SPR_ROAD_DEPOT;
 	const DrawTileSprites *dts = &_road_depot[dir];
 	DrawRailTileSeq(ti, dts, TransparencyOption::Buildings, relocation, 0, GetCompanyPalette(owner));

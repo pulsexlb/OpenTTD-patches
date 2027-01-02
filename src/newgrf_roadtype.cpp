@@ -16,6 +16,7 @@
 #include "depot_base.h"
 #include "town.h"
 #include "tunnelbridge_map.h"
+#include "underground_road.h"
 #include "newgrf_dump.h"
 
 #include "safeguards.h"
@@ -60,13 +61,21 @@ uint32_t GetTrackTypesRoad(TileIndex tile, const GRFFile *grffile)
 
 /* virtual */ uint32_t RoadTypeScopeResolver::GetVariable(uint16_t variable, uint32_t parameter, GetVariableExtra &extra) const
 {
-	if (this->tile == INVALID_TILE) {
+	/* A buried road has one road type and no surface crossing or tram. As in
+	 * the purchase preview, report the selected type without reading the map. */
+	if (this->tile == INVALID_TILE || this->buried != nullptr) {
 		switch (variable) {
-			case 0x40: return 0;
+			case 0x40: return this->buried != nullptr ? GetTerrainType(this->tile, TileContext::Underground) : 0;
 			case 0x41: return 0;
 			case 0x42: return 0;
-			case 0x43: return CalTime::CurDate().base();
-			case 0x44: return to_underlying(HouseZone::TownEdge);
+			case 0x43:
+			case 0x44: {
+				if (this->buried == nullptr) return variable == 0x43 ? CalTime::CurDate().base() : to_underlying(HouseZone::TownEdge);
+				const Depot *depot = this->buried->IsDepot() ? FindBuriedRoadDepot(this->tile, this->buried->level) : nullptr;
+				if (variable == 0x43) return (depot != nullptr ? depot->build_date : CalTime::CurDate()).base();
+				const Town *town = depot != nullptr ? depot->town : ClosestTownFromTile(this->tile, UINT_MAX);
+				return to_underlying(town != nullptr ? GetTownRadiusGroup(town, this->tile) : HouseZone::TownEdge);
+			}
 			case 0x45: {
 				RoadType rt = this->rti->Index();
 				uint8_t local = GetReverseRoadTypeTranslation(rt, this->ro.grffile);
@@ -139,6 +148,14 @@ RoadTypeResolverObject::RoadTypeResolverObject(const RoadTypeInfo *rti, TileInde
 	this->root_spritegroup = rti != nullptr ? rti->group[rtsg] : nullptr;
 }
 
+static SpriteID ResolveRoadSprite(RoadTypeResolverObject &object, uint *num_results = nullptr)
+{
+	const ResultSpriteGroup *group = object.Resolve<ResultSpriteGroup>();
+	if (group == nullptr || group->num_sprites == 0) return 0;
+	if (num_results != nullptr) *num_results = group->num_sprites;
+	return group->sprite;
+}
+
 /**
  * Get the sprite to draw for the given tile.
  * @param rti The road type data (spec).
@@ -155,12 +172,21 @@ SpriteID GetCustomRoadSprite(const RoadTypeInfo *rti, TileIndex tile, RoadSprite
 	if (rti->group[rtsg] == nullptr) return 0;
 
 	RoadTypeResolverObject object(rti, tile, context, rtsg);
-	const ResultSpriteGroup *group = object.Resolve<ResultSpriteGroup>();
-	if (group == nullptr || group->num_sprites == 0) return 0;
+	return ResolveRoadSprite(object, num_results);
+}
 
-	if (num_results) *num_results = group->num_sprites;
+/** Resolve a buried road sprite on the road's own layer, including depot roofs. */
+SpriteID GetCustomRoadSprite(const BuriedRoad &road, RoadSpriteType rtsg)
+{
+	assert(rtsg < RoadSpriteType::End);
+	const RoadType rt = static_cast<RoadType>(road.roadtype);
+	if (rt == INVALID_ROADTYPE) return 0;
+	const RoadTypeInfo *rti = GetRoadTypeInfo(rt);
+	if (rti->group[rtsg] == nullptr) return 0;
 
-	return group->sprite;
+	RoadTypeResolverObject object(rti, road.tile, TileContext::Underground, rtsg);
+	object.roadtype_scope.buried = &road;
+	return ResolveRoadSprite(object);
 }
 
 /**

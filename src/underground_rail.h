@@ -74,6 +74,8 @@ extern std::map<std::pair<int, TileIndex>, int16_t> _underground_corners;
 std::pair<Slope, int> GetTileSlopeGivenHeight(int north, int west, int east, int south);
 int GetUndergroundCorner(int level, TileIndex tile);
 std::pair<Slope, int> GetUndergroundGround(int level, TileIndex tile);
+std::pair<Slope, int> GetUndergroundWayGround(int level, TileIndex tile);
+Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail);
 /** A ramp belongs to both the lower and upper cut planes. */
 inline auto FindBuriedTile(int level, TileIndex tile)
 {
@@ -158,6 +160,10 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);
 extern bool _underground_rail_view;
 extern int _rail_slice_level; ///< Absolute elevation of the local cut plane, in terrain levels.
 bool IsSurfaceTileVisibleAtLevel(TileIndex tile, int level);
+bool IsBridgeDeckVisibleAtLevel(TileIndex ramp, TileIndex other, int level);
+/** Local view only. Simulation commands take explicit layer and object identities. */
+inline bool IsSurfaceTileInView(TileIndex tile) { return !_underground_rail_view || IsSurfaceTileVisibleAtLevel(tile, _rail_slice_level); }
+bool IsBridgeAboveInView(TileIndex tile);
 void SetUndergroundRailView(bool enabled, int level);
 /** A route step actually using a portal, at the elevation of its mouth. */
 bool IsBuriedPortal(const UndergroundRouteStep &step);

@@ -69,7 +69,9 @@
 #include <variant>
 
 #include "underground_rail.h"
+#include "underground_road.h"
 #include "buried_rail_depot.h"
+#include "underground_reservation.h"
 #include "safeguards.h"
 
 
@@ -289,6 +291,30 @@ static constexpr std::array<DiagDirectionIndexArray<DiagDirection>, 3> _place_de
 	{DiagDirection::SW, DiagDirection::NW, DiagDirection::NE, DiagDirection::SE}, // Second additional track
 	{DiagDirection::NW, DiagDirection::NE, DiagDirection::NW, DiagDirection::NE}, // Third additional track
 }};
+
+/** Connect only the existing plain rail outside this door, never a track
+ * or depot at the same map coordinates on another floor. */
+void CcBuriedRailDepot(const CommandCost &result, TileIndex tile, int16_t level, RailType rt, DiagDirection dir)
+{
+	if (result.Failed()) return;
+	if (_settings_client.sound.confirm) SndPlayTileFx(SND_20_CONSTRUCTION_RAIL, tile);
+	if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
+
+	const TileIndex front = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(dir));
+	if (!IsValidTile(front)) return;
+	const auto it = _buried_tracks.find({level, front});
+	if (it == _buried_tracks.end()) return;
+	const auto &rail = it->second;
+	if (rail.HasFacility() || rail.uphill != DiagDirection::Invalid || rail.signals != 0 ||
+			rail.owner != _local_company.base() || _underground_reservations.GetReservedTracks(front, level) != TRACK_BIT_NONE) return;
+	const TileIndex beyond = AddTileIndexDiffCWrap(front, TileIndexDiffCByDiagDir(dir));
+	for (size_t i = 0; i < _place_depot_extra_track.size(); ++i) {
+		if (i == 1 && FindBuriedRailDepot(beyond, level) != nullptr) continue;
+		const auto track = _place_depot_extra_track[i][dir];
+		if ((rail.bits & DiagdirReachesTracks(_place_depot_extra_dir[i][dir])) == 0 || HasBit(rail.bits, track)) continue;
+		Command<Commands::BuriedTrack>::Post(front, front, rt, track, level, false);
+	}
+}
 
 void CcRailDepot(const CommandCost &result, TileIndex tile, RailType railtype, DiagDirection dir)
 {
@@ -627,12 +653,12 @@ static void EnterUndergroundViewAt(int level)
 }
 
 /** Command callback for adding an underground portal. */
-void CcBuildUndergroundPortal(const CommandCost &result, TileIndex tile, [[maybe_unused]] uint8_t type, int16_t level)
+void CcBuildUndergroundPortal(const CommandCost &result, TileIndex tile, [[maybe_unused]] uint8_t type, [[maybe_unused]] int16_t level)
 {
 	if (result.Failed()) return;
 	if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
 	/* A surface portal continues at the elevation of its sloped tile. */
-	EnterUndergroundViewAt(level == INT16_MIN ? int(GetTileZ(tile)) : int(level));
+	EnterUndergroundViewAt(GetTileZ(tile));
 }
 
 /**
@@ -1216,7 +1242,7 @@ struct BuildRailToolbarWindow : Window {
 
 			case WID_RAT_BUILD_DEPOT:
 				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
-					Command<Commands::BuildBuriedRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, CommandCallback::PlaySound_CONSTRUCTION_RAIL,
+					Command<Commands::BuildBuriedRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, CommandCallback::RailDepot,
 							tile, int16_t(_rail_slice_level), _cur_railtype, _build_depot_direction);
 				} else {
 					Command<Commands::BuildRailDepot>::Post(STR_ERROR_CAN_T_BUILD_TRAIN_DEPOT, CommandCallback::RailDepot, tile, _cur_railtype, _build_depot_direction);
@@ -1376,8 +1402,8 @@ struct BuildRailToolbarWindow : Window {
 							if (test) return Command<Commands::BuildDiagonalRailStation>::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuildDiagonalRailStation>()), start_tile, end_tile, track, StationID::Invalid(), adjacent).Succeeded();
 							return Command<Commands::BuildDiagonalRailStation>::Post(STR_ERROR_CAN_T_BUILD_RAILROAD_STATION, CommandCallback::Station, start_tile, end_tile, track, to_join, adjacent);
 						};
-						const auto pieces = buried_here ? GetDiagonalStationDrag(start_tile, end_tile, track) : std::vector<RailPlatformPosition>{};
-						ShowSelectStationIfNeeded(TileArea(start_tile, end_tile), proc, level, pieces);
+						const auto pieces = GetDiagonalStationDrag(start_tile, end_tile, track);
+						ShowSelectStationIfNeeded(TileArea(start_tile, end_tile), proc, level, pieces, true);
 					}
 					break;
 				}
@@ -1669,27 +1695,20 @@ Window *ShowBuildRailToolbar(RailType railtype)
 	return w;
 }
 
-/** Elevation of a tile, or of a portal standing on it, for the height picker. */
+/** Pick only the visible level of a facility. A ramp is visible from both ends. */
 static int GetUndergroundViewLevel(TileIndex tile)
 {
 	if (!IsValidTile(tile)) return _rail_slice_level;
-	if (_unfinished_portals.contains(tile)) return int(GetTileZ(tile));
-
-	int best = INT_MIN;
-	for (const auto &[position, track] : _buried_tracks) {
-		if (position.second != tile || !track.portal_mouth) continue;
-		const int distance = track.level > _rail_slice_level ? track.level - _rail_slice_level : _rail_slice_level - track.level;
-		if (best == INT_MIN) {
-			best = track.level;
-		} else {
-			const int best_distance = best > _rail_slice_level ? best - _rail_slice_level : _rail_slice_level - best;
-			if (distance < best_distance) best = track.level;
-		}
+	if (!IsSurfaceTileInView(tile)) {
+		const int z = GetUndergroundGround(_rail_slice_level, tile).second;
+		const auto [rail, tracks] = GetBuriedTrackForView(z, tile);
+		if (rail != nullptr && tracks != TRACK_BIT_NONE) return rail->uphill == DiagDirection::Invalid ? rail->level : _rail_slice_level;
+		const auto [road, bits] = GetBuriedRoadForView(z, tile);
+		if (road != nullptr && bits.Any()) return road->uphill == DiagDirection::Invalid ? road->level : _rail_slice_level;
 	}
-	return best == INT_MIN ? int(GetTileZ(tile)) : best;
+	return GetTileZ(tile);
 }
 
-/** View controls remain open independently of the construction tool in use. */
 struct UndergroundViewWindow : Window {
 	bool linked;
 	bool picking_height = false;
@@ -1924,7 +1943,7 @@ static void HandleStationPlacement(TileArea ta)
 		}
 	};
 
-	ShowSelectStationIfNeeded(ta, proc);
+	ShowSelectStationIfNeeded(ta, proc, INT16_MIN, {}, true);
 }
 
 /**
@@ -3290,6 +3309,44 @@ static void OpenBuildSignalWindow(BuildRailToolbarWindow *w, SignalVariant varia
 	}
 
 	signal_window->OnClick(Point(), ((variant == SignalVariant::Semaphore) ? WID_BS_SEMAPHORE_NORM : WID_BS_ELECTRIC_NORM) + BuildSignalWindow::ClickForType(type), 1);
+}
+
+/** Pick from the displayed underground piece, including its station mapping and signal style. */
+void PickBuriedRail(const BuriedTrack &rail)
+{
+	const auto rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
+	if (rt == INVALID_RAILTYPE) return;
+	const int level = _rail_slice_level;
+	auto *w = static_cast<BuildRailToolbarWindow *>(ShowBuildRailToolbar(rt));
+	if (w == nullptr) return;
+	extern RailType _last_built_railtype;
+	_last_built_railtype = rt;
+	if (!_underground_rail_view || _rail_slice_level != level) EnterUndergroundViewAt(level);
+
+	if (rail.IsDepot()) {
+		if (rail.depot_facing >= DiagDirection::End) return;
+		_build_depot_direction = rail.depot_facing;
+		if (!w->IsWidgetLowered(WID_RAT_BUILD_DEPOT)) w->OnHotkey(WID_RAT_BUILD_DEPOT);
+		return;
+	}
+	if (rail.facility != UINT16_MAX) {
+		const auto *st = BaseStation::GetIfValid(StationID{rail.facility});
+		if (st == nullptr) return;
+		const uint index = rail.style >> 8;
+		const StationSpec *spec = index != 0 && index < st->speclist.size() ? st->speclist[index].spec : nullptr;
+		if (rail.bits == TRACK_BIT_X || rail.bits == TRACK_BIT_Y) _station_gui.axis = rail.bits == TRACK_BIT_X ? Axis::X : Axis::Y;
+		ShowBuildRailStationPickerAndSelect(Waypoint::IsExpected(st) ? StationType::RailWaypoint : StationType::Rail, spec);
+		return;
+	}
+	/* Hit-test the parallel tracks before reading the signal on the selected half. */
+	TrackBits pieces = static_cast<TrackBits>(rail.bits);
+	if ((pieces & TRACK_BIT_VERT) == TRACK_BIT_VERT) pieces = _tile_fract_coords.x <= _tile_fract_coords.y ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
+	if ((pieces & TRACK_BIT_HORZ) == TRACK_BIT_HORZ) pieces = _tile_fract_coords.x + _tile_fract_coords.y <= 15 ? TRACK_BIT_UPPER : TRACK_BIT_LOWER;
+	const TrackBits signals = TrackdirBitsToTrackBits(static_cast<TrackdirBits>(rail.signals)) & pieces;
+	if (signals == TRACK_BIT_NONE) return;
+	const Track tr = FindFirstTrack(signals);
+	OpenBuildSignalWindow(w, HasBit(rail.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric,
+			HasBit(rail.one_way, tr) ? SignalType::PathOneWay : SignalType::Path, rail.signal_styles[tr]);
 }
 
 void ShowBuildRailToolbarWithPickTile(RailType railtype, TileIndex tile)

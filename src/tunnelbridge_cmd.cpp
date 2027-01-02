@@ -1486,40 +1486,8 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 	const RailType rt = static_cast<RailType>(type);
 	if (!Company::IsValidID(_current_company) || !ValParamRailType(rt) || !IsValidTile(tile) || !Object::CanAllocateItem()) return CMD_ERROR;
 	if (level != INT16_MIN && (level < -16 || level > _settings_game.construction.map_height_limit)) return CMD_ERROR;
-	if (level != INT16_MIN && int(GetTileZ(tile)) > level) {
-		const auto [slope, z] = GetUndergroundGround(level, tile);
-		auto rail = FindBuriedTile(z, tile);
-		auto uphill = GetInclinedSlopeDirection(slope);
-		if (rail != _buried_tracks.end() && rail->second.uphill != DiagDirection::Invalid) uphill = rail->second.uphill;
-		if (uphill == DiagDirection::Invalid) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
-		const Track piece = DiagDirToDiagTrack(uphill);
-		const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
-		CommandCost cost(ExpensesType::Construction);
-		if (rail == _buried_tracks.end() || rail->second.bits == 0) {
-			const bool new_buried_tile = rail == _buried_tracks.end();
-			auto ret = CmdBuriedTrack(flags, tile, tile, type, piece, level, false);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-			/* A brand-new buried tile already paid the vanilla excavation cost in
-			 * CmdBuriedTrack(); charging BuildTunnel again would double-charge
-			 * the portal tile. An existing tile still needs the portal opening. */
-			if (!new_buried_tile) cost.AddCost(_price[Price::BuildTunnel]);
-			if (!flags.Test(DoCommandFlag::Execute)) return cost;
-			rail = FindBuriedTile(z, tile);
-		} else {
-			if (rail->second.owner != _current_company.base() || rail->second.label != label || rail->second.bits != TrackToTrackBits(piece) ||
-					rail->second.uphill != uphill || rail->second.signals != 0 || rail->second.HasFacility()) return CMD_ERROR;
-			if (rail->second.portal_mouth) return CommandCost(STR_ERROR_ALREADY_BUILT);
-			cost.AddCost(_price[Price::BuildTunnel]);
-		}
-		if (flags.Test(DoCommandFlag::Execute)) {
-			rail->second.portal_mouth = true;
-			RecordBlueprintUndoPortal(tile, level);
-			MarkTileDirtyByTile(tile);
-			if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
-		}
-		return cost;
-	}
+	/* Only an exposed surface can carry an entrance. Underground changes of height are grades. */
+	if (!IsSurfaceTileVisibleAtLevel(tile, level)) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
 	if (FindBuriedRoadTile(GetTileZ(tile), tile) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
 	const auto uphill = GetInclinedSlopeDirection(GetTileSlope(tile));
 	if (uphill == DiagDirection::Invalid || HasTileWaterGround(tile) || !HasUndergroundPortalBridgeClearance(tile, uphill) ||
@@ -2255,6 +2223,12 @@ bool IsSurfaceTileVisibleAtLevel(TileIndex tile, int level)
 	if (GetTileZ(tile) != level) return false;
 	return IsTunnelTile(tile) || (IsTileType(tile, TileType::Object) &&
 			(_unfinished_portals.contains(tile) || _unfinished_road_portals.contains(tile)));
+}
+
+/** A raised deck remains visible if both bridge heads are exposed on the cut. */
+bool IsBridgeDeckVisibleAtLevel(TileIndex ramp, TileIndex other, int level)
+{
+	return GetBridgeHeight(ramp) <= level || (GetTileMaxZ(ramp) <= level && GetTileMaxZ(other) <= level);
 }
 
 void NotifyBuriedTrackLayoutChange()
@@ -3801,8 +3775,7 @@ void DrawBridgeMiddle(const TileInfo *ti)
 
 	TileIndex rampnorth = GetNorthernBridgeEnd(ti->tile);
 	TileIndex rampsouth = GetSouthernBridgeEnd(ti->tile);
-	if (_underground_rail_view && GetBridgeHeight(rampnorth) > _rail_slice_level &&
-			(GetTileMaxZ(rampnorth) > _rail_slice_level || GetTileMaxZ(rampsouth) > _rail_slice_level)) return;
+	if (_underground_rail_view && !IsBridgeDeckVisibleAtLevel(rampnorth, rampsouth, _rail_slice_level)) return;
 	TransportType transport_type = GetTunnelBridgeTransportType(rampsouth);
 	bool is_custom_layout; // Set if rail/road bridge uses a custom layout.
 

@@ -197,6 +197,13 @@ DiagDirection GetBayRoadStopDirForVehicle(const RoadVehicle *v);
 CommandCost ClearBuriedRoadAt(DoCommandFlags flags, TileIndex tile, int16_t level);
 /** Level a vehicle leaves a buried ramp tile on; see underground_road.cpp. */
 int16_t GetBuriedRoadExitLevel(const BuriedRoad &road, DiagDirection travel);
+
+/** Use the actual ramp connection for both the viewport and NewGRF queries. */
+inline Slope GetBuriedRoadDisplaySlope(const BuriedRoad &road)
+{
+	if (road.uphill == DiagDirection::Invalid || GetBuriedRoadExitLevel(road, road.uphill) == road.level) return SLOPE_FLAT;
+	return InclinedSlope(road.uphill);
+}
 /** Station serving a buried road stop at this tile/level, or invalid. */
 StationID GetBuriedRoadStationAt(TileIndex tile, int level);
 

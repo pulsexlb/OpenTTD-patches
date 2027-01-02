@@ -26,6 +26,7 @@
 #include "tilehighlight_func.h"
 #include "network/network.h"
 #include "station_base.h"
+#include "station_gui.h"
 #include "bridge_map.h"
 #include "depot_base.h"
 #include "buried_rail_depot.h"
@@ -2825,7 +2826,7 @@ static bool CanChooseExternalTrip(const Vehicle *v, const Order *order)
 	if (!_settings_game.vehicle.external_connections || (v != nullptr && v->type != VehicleType::Train && v->type != VehicleType::Road && v->type != VehicleType::Ship) ||
 			order == nullptr || !order->IsType(OT_GOTO_DEPOT) || (order->GetDepotActionType() & ODATFB_NEAREST_DEPOT)) return false;
 	const Depot *depot = Depot::GetIfValid(order->GetDestination().ToDepotID());
-	return depot != nullptr && Vehicle::IsExternalPortal(depot->xy);
+	return depot != nullptr && !depot->IsBuried() && Vehicle::IsExternalPortal(depot->xy);
 }
 
 static const StringID _order_refit_action_dropdown[] = {
@@ -3162,7 +3163,7 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 						else AppendStringInPlace(line, policy);
 					}
 				}
-				if (const Depot *exit=Depot::GetIfValid(order->GetExternalReturnDepot());exit!=nullptr&&Depot::IsExternalConnection(exit->xy)) {
+				if (const Depot *exit=Depot::GetIfValid(order->GetExternalReturnDepot());exit!=nullptr&&!exit->IsBuried()&&Depot::IsExternalConnection(exit->xy)) {
 					const ExternalCity *return_city=ExternalCity::GetIfValid(GetExternalCityForEntrance(exit->xy));
 					AppendStringInPlace(line,STR_EXTERNAL_RETURN_SUFFIX,return_city==nullptr?GetString(STR_EXTERNAL_UNASSIGNED_CITY):std::string(return_city->name),TileX(exit->xy),TileY(exit->xy));
 				}
@@ -3817,19 +3818,23 @@ static void MakeBuriedDepotOrder(Order &order, const Depot &depot)
 	if (_ctrl_pressed) order.SetDepotOrderType({OrderDepotTypeFlag::PartOfOrders, OrderDepotTypeFlag::Service});
 }
 
-/**
- * Get the order command a vehicle can do in a given tile.
- * @param v Vehicle involved.
- * @param tile Tile being queried.
- * @return The order associated to vehicle v in given tile (or empty order if vehicle can do nothing in the tile).
- */
+/** Orders may also refer to a neutral station attached to an exposed industry. */
+static const BaseStation *GetOrderStationForView(TileIndex tile)
+{
+	if (IsSurfaceTileInView(tile) && IsTileType(tile, TileType::Industry)) return Industry::GetByTile(tile)->neutral_station;
+	return GetStationForView(tile);
+}
+
 static const BaseStation *GetBridgeOrderTarget(TileIndex tile, bool select_deck)
 {
 	if (!select_deck && IsTileType(tile, TileType::Station)) return nullptr;
-	if (select_deck) {
-		if (const auto *wp = GetBridgeWaypoint(tile)) return wp;
+	if (IsBridgeAboveInView(tile)) {
+		if (select_deck) {
+			if (const auto *wp = GetBridgeWaypoint(tile)) return wp;
+		}
+		if (const Station *st = GetBridgePlatform(tile)) return st;
 	}
-	if (const Station *st = GetBridgePlatform(tile)) return st;
+	if (!IsBridgeTile(tile) || (_underground_rail_view && !IsBridgeDeckVisibleAtLevel(tile, GetOtherBridgeEnd(tile), _rail_slice_level))) return nullptr;
 	if (const auto *st = GetBridgePlatformByRamp(tile)) return st;
 	return GetBridgeWaypointByRamp(tile);
 }
@@ -3847,7 +3852,7 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 {
 	/* Override the index as it is not coming from a pool, so would not be initialised correctly. */
 	Order order;
-	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+	if (!IsSurfaceTileInView(tile)) {
 		if (v->type == VehicleType::Train) {
 			auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 			if (it != _buried_tracks.end() && it->second.IsDepot()) {
@@ -3897,7 +3902,7 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 	/* A bus or lorry can be sent to a stop standing on a road bridge deck. */
 	if (v->type == VehicleType::Road) {
 		const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile);
-		if (deck.rs != nullptr && IsInfraUsageAllowed(v->type, v->owner, deck.st->owner)) {
+		if (deck.rs != nullptr && IsBridgeAboveInView(tile) && IsInfraUsageAllowed(v->type, v->owner, deck.st->owner)) {
 			order.MakeGoToStation(deck.st->index);
 			if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
 			if ((_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) && v->IsGroundVehicle()) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
@@ -4003,7 +4008,7 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = false)
 {
 	Order order;
-	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+	if (!IsSurfaceTileInView(tile)) {
 		auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 		if (it != _buried_tracks.end() && it->second.IsDepot()) {
 			const auto *depot = GetBuriedRailDepot(tile, it->second.level);
@@ -4042,7 +4047,7 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 	}
 
 	/* A stop standing on a road bridge deck has no station tile of its own. */
-	if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile); deck.rs != nullptr) {
+	if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile); deck.rs != nullptr && IsBridgeAboveInView(tile)) {
 		order.MakeGoToStation(deck.st->index);
 		if (_ctrl_pressed) order.SetLoadType(OrderLoadType::FullLoadAny);
 		if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
@@ -8131,7 +8136,7 @@ public:
 		if (this->goto_type == OPOS_EXTERNAL_RETURN) {
 			if (!this->ExternalPickValid()) { ResetObjectToPlace(); return; }
 			if (this->OrderAt(this->external_pick_index)->IsExternalFlightOrder()) {
-				const Station *airport = IsAirportTile(tile) ? Station::GetByTile(tile) : nullptr;
+				const Station *airport = IsSurfaceTileInView(tile) && IsAirportTile(tile) ? Station::GetByTile(tile) : nullptr;
 				if (airport == nullptr || !IsInfraUsageAllowed(VehicleType::Aircraft, this->TargetOwner(), airport->owner) ||
 						(this->HasVehicle() && !CanVehicleUseStation(this->vehicle, airport))) {
 					ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_MODIFY_THIS_ORDER), GetEncodedString(STR_EXTERNAL_FLIGHT_RETURN_PICK_INVALID), WarningLevel::Info);
@@ -8140,7 +8145,7 @@ public:
 				if (this->ModifyOrder(this->external_pick_index, MOF_EXTERNAL_RETURN_DEPOT, airport->index.base())) ResetObjectToPlace();
 				return;
 			}
-			if (!IsExternalReturnHighlighted(tile)) {
+			if (!IsSurfaceTileInView(tile) || !IsExternalReturnHighlighted(tile)) {
 				ShowErrorMessage(GetEncodedString(STR_ERROR_CAN_T_MODIFY_THIS_ORDER), GetEncodedString(STR_EXTERNAL_RETURN_PICK_INVALID), WarningLevel::Info);
 				return;
 			}
@@ -8156,7 +8161,7 @@ public:
 			}
 			/* The bridge ends select their nearest station. A middle station can
 			 * be completely hidden by another station at ground level. */
-			if ((!this->HasVehicle() || this->vehicle->type == VehicleType::Train) && IsRailStationTile(tile)) {
+			if ((!this->HasVehicle() || this->vehicle->type == VehicleType::Train) && IsSurfaceTileInView(tile) && IsRailStationTile(tile) && IsBridgeAboveInView(tile)) {
 				const Station *deck = GetBridgePlatform(tile);
 				if (deck != nullptr && GetBridgePlatformByRamp(GetNorthernBridgeEnd(tile)) != deck &&
 						GetBridgePlatformByRamp(GetSouthernBridgeEnd(tile)) != deck) {
@@ -8186,72 +8191,25 @@ public:
 				if (!_settings_client.gui.quick_goto) ResetObjectToPlace();
 			}
 		} else if (this->goto_type == OPOS_COND_VIA || this->goto_type == OPOS_COND_STATION) {
-			if (IsTileType(tile, TileType::Station) || IsTileType(tile, TileType::Industry)) {
-				const Station *st = nullptr;
-
-				if (IsTileType(tile, TileType::Station)) {
-					st = Station::GetByTile(tile);
-				} else {
-					const Industry *in = Industry::GetByTile(tile);
-					st = in->neutral_station;
-				}
-				if (st != nullptr && (this->HasVehicle() ? IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner) : true)) {
-					if (this->ModifyOrder(this->OrderGetSel(), (this->goto_type == OPOS_COND_VIA ? MOF_COND_VALUE_3 : MOF_COND_STATION_ID), st->index.base())) {
-						ResetObjectToPlace();
-					}
-				}
+			const auto *st = GetOrderStationForView(tile);
+			if (st == nullptr || !Station::IsExpected(st) || (this->HasVehicle() && !IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner))) return;
+			if (this->ModifyOrder(this->OrderGetSel(), this->goto_type == OPOS_COND_VIA ? MOF_COND_VALUE_3 : MOF_COND_STATION_ID, st->index.base())) {
+				ResetObjectToPlace();
 			}
 		} else if (this->goto_type == OPOS_COUPLE_STATION || this->goto_type == OPOS_WAIT_COUPLE_STATION) {
-			const Station *st = nullptr;
-
-			if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
-				/* In the cut view the surface tile says nothing about the buried station. */
-				auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
-				if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
-					const StationID id{it->second.facility};
-					if (Station::IsValidID(id)) st = Station::Get(id);
-				}
-			} else {
-				/* A platform on a bridge deck is not a station tile, so look it up before the tile. */
-				st = GetBridgePlatform(tile);
-				if (st == nullptr) st = GetBridgePlatformByRamp(tile);
-				if (st == nullptr && IsTileType(tile, TileType::Station)) {
-					/* Waypoints and buoys are station tiles but not stations: resolving them with
-					 * Station::GetByTile would pick whatever station has the same index. */
-					if (!IsRailWaypointTile(tile) && !IsRoadWaypointTile(tile) && !IsBuoyTile(tile)) st = Station::GetByTile(tile);
-				} else if (st == nullptr && IsTileType(tile, TileType::Industry)) {
-					const Industry *in = Industry::GetByTile(tile);
-					st = in->neutral_station;
-				}
-			}
-			/* A train can only travel to, or couple at, a station it can actually reach on rails. */
-			if (st != nullptr && st->train_station.tile != INVALID_TILE && (this->HasVehicle() ? IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner) : true)) {
-				/* Encoded as station ID + 1; 0 clears the entry. */
-				const ModifyOrderFlags mof = this->goto_type == OPOS_WAIT_COUPLE_STATION ? MOF_WAIT_COUPLE_STATION : MOF_COUPLE_STATION;
-				if (this->ModifyOrder(this->OrderGetSel(), mof, st->index.base() + 1)) {
-					ResetObjectToPlace();
-				}
-			}
+			const auto *st = IsSurfaceTileInView(tile) ? GetBridgeOrderTarget(tile, true) : nullptr;
+			if (st == nullptr || !Station::IsExpected(st)) st = GetOrderStationForView(tile);
+			if (st == nullptr || !Station::IsExpected(st) || st->train_station.tile == INVALID_TILE ||
+					(this->HasVehicle() && !IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner))) return;
+			const ModifyOrderFlags mof = this->goto_type == OPOS_WAIT_COUPLE_STATION ? MOF_WAIT_COUPLE_STATION : MOF_COUPLE_STATION;
+			if (this->ModifyOrder(this->OrderGetSel(), mof, st->index.base() + 1)) ResetObjectToPlace();
 		} else if (this->goto_type == OPOS_DEPARTURE_VIA) {
-			if (IsTileType(tile, TileType::Station) || IsTileType(tile, TileType::Industry)) {
-				const BaseStation *st = nullptr;
-
-				if (IsTileType(tile, TileType::Station)) {
-					st = BaseStation::GetByTile(tile);
-				} else {
-					const Industry *in = Industry::GetByTile(tile);
-					st = in->neutral_station;
-				}
-				if (st != nullptr && (this->HasVehicle() ? IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner) : true)) {
-					Order order;
-					order.MakeLabel(OLST_DEPARTURES_VIA);
-					order.SetDestination(st->index);
-
-					if (this->InsertNewOrder(order)) {
-						ResetObjectToPlace();
-					}
-				}
-			}
+			const auto *st = GetOrderStationForView(tile);
+			if (st == nullptr || (this->HasVehicle() && !IsInfraUsageAllowed(this->vehicle->type, this->vehicle->owner, st->owner))) return;
+			Order order;
+			order.MakeLabel(OLST_DEPARTURES_VIA);
+			order.SetDestination(st->index);
+			if (this->InsertNewOrder(order)) ResetObjectToPlace();
 		}
 	}
 

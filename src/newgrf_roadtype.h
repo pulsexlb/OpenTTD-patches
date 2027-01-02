@@ -14,11 +14,14 @@
 #include "newgrf_commons.h"
 #include "newgrf_spritegroup.h"
 
-/** Resolver for the railtype scope. */
+struct BuriedRoad;
+
+/** Resolver for the roadtype scope. */
 struct RoadTypeScopeResolver : public ScopeResolver {
 	TileIndex tile;      ///< Tracktile. For track on a bridge this is the southern bridgehead.
 	TileContext context; ///< Are we resolving sprites for the upper halftile, or on a bridge?
 	const RoadTypeInfo *rti;
+	const BuriedRoad *buried = nullptr; ///< Exact piece being drawn, never a surface object at the same coordinates.
 
 	/**
 	 * Constructor of the roadtype scope resolvers.
@@ -55,6 +58,8 @@ struct RoadTypeResolverObject : public ResolverObject {
 };
 
 SpriteID GetCustomRoadSprite(const RoadTypeInfo *rti, TileIndex tile, RoadSpriteType rtsg, TileContext context = TileContext::Normal, uint *num_results = nullptr);
+
+SpriteID GetCustomRoadSprite(const BuriedRoad &road, RoadSpriteType rtsg);
 
 RoadType GetRoadTypeTranslation(RoadTramType rtt, uint8_t tracktype, const GRFFile *grffile);
 uint8_t GetReverseRoadTypeTranslation(RoadType roadtype, const GRFFile *grffile);

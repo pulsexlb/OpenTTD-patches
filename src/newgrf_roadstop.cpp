@@ -18,6 +18,8 @@
 #include "gfx_type.h"
 #include "company_func.h"
 #include "road.h"
+#include "underground_rail.h"
+#include "underground_road.h"
 #include "window_type.h"
 #include "date_func.h"
 #include "town.h"
@@ -60,7 +62,7 @@ uint32_t RoadStopScopeResolver::GetRandomBits() const
 	if (this->st == nullptr) return 0;
 
 	uint32_t bits = this->st->random_bits;
-	if (this->tile != INVALID_TILE && Station::IsExpected(this->st)) {
+	if (this->buried == nullptr && this->tile != INVALID_TILE && Station::IsExpected(this->st)) {
 		bits |= Station::From(this->st)->GetRoadStopRandomBits(this->tile) << 16;
 	}
 	return bits;
@@ -71,6 +73,7 @@ uint32_t RoadStopScopeResolver::GetRandomTriggers() const
 	if (this->st == nullptr) return 0;
 
 	StationRandomTriggers triggers = st->waiting_random_triggers;
+	if (this->buried != nullptr) return triggers.base();
 
 	auto it = this->st->tile_waiting_random_triggers.find(this->tile);
 	if (it != std::end(this->st->tile_waiting_random_triggers)) triggers.Set(it->second);
@@ -78,50 +81,89 @@ uint32_t RoadStopScopeResolver::GetRandomTriggers() const
 	return triggers.base();
 }
 
-uint32_t RoadStopScopeResolver::GetNearbyRoadStopsInfo(uint32_t parameter, RoadStopScopeResolver::NearbyRoadStopInfoMode mode) const
+/** Look up only the requested plane. Road stop offsets are never relative to a rail station above. */
+uint32_t RoadStopScopeResolver::GetNearbyRoadStopsInfo(uint32_t parameter, uint16_t variable) const
 {
-	if (this->tile == INVALID_TILE) return 0xFFFFFFFF;
-	TileIndex nearby_tile = GetNearbyTile(parameter, this->tile);
+	if (this->tile == INVALID_TILE) return UINT_MAX;
+	const TileIndex tile = GetNearbyTile(parameter, this->tile, true, Axis::X);
 
-	if (!IsAnyRoadStopTile(nearby_tile)) return 0xFFFFFFFF;
+	const BaseStation *station;
+	StationType type;
+	uint view;
+	bool same_orientation;
+	uint spec_index;
+	DisallowedRoadDirections one_way{};
+	if (this->buried != nullptr) {
+		const auto it = _buried_roads.find({this->buried->level, tile});
+		if (it == _buried_roads.end() || it->second.stop_kind == 0) return UINT_MAX;
+		const BuriedRoad &stop = it->second;
+		station = Station::GetIfValid(StationID{stop.facility});
+		if (station == nullptr) return UINT_MAX;
+		type = stop.stop_type == static_cast<uint8_t>(RoadStopType::Truck) ? StationType::Truck : StationType::Bus;
+		view = stop.stop_kind == 2 ? to_underlying(stop.bay_dir) : GFX_TRUCK_BUS_DRIVETHROUGH_OFFSET + stop.stop_axis;
+		same_orientation = this->view == view;
+		spec_index = stop.stop_specindex;
+		if (stop.stop_kind == 1) one_way = stop.one_way;
+	} else {
+		if (!IsAnyRoadStopTile(tile)) return UINT_MAX;
+		station = BaseStation::GetByTile(tile);
+		type = GetStationType(tile);
+		view = GetStationGfx(tile);
+		same_orientation = GetStationGfx(this->tile) == view;
+		spec_index = GetCustomRoadStopSpecIndex(tile);
+		if (IsDriveThroughStopTile(tile)) one_way = GetDriveThroughStopDisallowedRoadDirections(tile);
+	}
 
-	GrfID grfid = this->st->roadstop_speclist[GetCustomRoadStopSpecIndex(this->tile)].grfid;
-	bool same_orientation = GetStationGfx(this->tile) == GetStationGfx(nearby_tile);
-	bool same_station = GetStationIndex(nearby_tile) == this->st->index;
-	uint32_t res = GetStationGfx(nearby_tile) << 12 | !same_orientation << 11 | !!same_station << 10;
-	StationType type = GetStationType(nearby_tile);
-	if (type == StationType::Truck) res |= (1 << 16);
-	if (type == StationType::RoadWaypoint) res |= (2 << 16);
+	/* Per-tile animation state is keyed by surface tile, not by layer. */
+	if (variable == 0x66) {
+		if (station != this->st) return UINT_MAX;
+		return this->buried != nullptr ? 0 : station->GetRoadStopAnimationFrame(tile);
+	}
+	const RoadStopSpecList *spec = spec_index != 0 && spec_index < station->roadstop_speclist.size() ? &station->roadstop_speclist[spec_index] : nullptr;
+	const bool same_grf = spec != nullptr && spec->grfid == this->roadstopspec->grf_prop.grfid;
+	if (variable == 0x6A) return spec == nullptr ? 0 : FlattenNewGRFLabel(spec->grfid);
+	if (variable == 0x6B) return same_grf ? spec->localidx : 0xFFFE;
+
+	uint32_t res = view << 12 | !same_orientation << 11 | (station == this->st) << 10;
+	if (type == StationType::Truck) SetBit(res, 16);
+	if (type == StationType::RoadWaypoint) SetBit(res, 17);
 	if (type == this->type) SetBit(res, 20);
-
-	uint16_t localidx = 0;
-	if (IsCustomRoadStopSpecIndex(nearby_tile)) {
-		const RoadStopSpecList &ssl = BaseStation::GetByTile(nearby_tile)->roadstop_speclist[GetCustomRoadStopSpecIndex(nearby_tile)];
-		localidx = ssl.localidx;
-		res |= 1 << (ssl.grfid != grfid ? 9 : 8);
+	if (spec != nullptr) SetBit(res, same_grf ? 8 : 9);
+	res |= one_way.base() << 21;
+	const uint16_t localidx = spec == nullptr ? 0 : spec->localidx;
+	switch (variable) {
+		case A2VRI_ROADSTOP_INFO_NEARBY_TILES_EXT: return res | (localidx & 0xFF) | ((localidx & 0xFF00) << 16);
+		case A2VRI_ROADSTOP_INFO_NEARBY_TILES_V2: return (res << 8) | localidx;
+		default: return res | ClampTo<uint8_t>(localidx);
 	}
-	if (IsDriveThroughStopTile(nearby_tile)) {
-		res |= (GetDriveThroughStopDisallowedRoadDirections(nearby_tile).base() << 21);
+}
+
+/** NewGRF variable 67 for a buried stop. Never inherit surface snow, water or a building above. */
+static uint32_t GetBuriedRoadStopTileInfo(TileIndex tile, int level, bool grf_version8)
+{
+	Slope slope;
+	int height;
+	TileType type = TileType::Clear;
+	if (const BuriedRoad *road = GetBuriedRoadForView(level, tile).first; road != nullptr) {
+		type = road->stop_kind != 0 ? TileType::Station : TileType::Road;
+		height = road->level;
+		slope = GetBuriedRoadDisplaySlope(*road);
+	} else if (const BuriedTrack *track = GetBuriedTrackForView(level, tile).first; track != nullptr) {
+		type = track->facility == UINT16_MAX ? TileType::Railway : TileType::Station;
+		height = track->level;
+		slope = GetBuriedRailDisplaySlope(*track);
+	} else {
+		std::tie(slope, height) = GetUndergroundGround(level, tile);
 	}
-
-	switch (mode) {
-		case NearbyRoadStopInfoMode::Standard:
-		default:
-			return res | ClampTo<uint8_t>(localidx);
-
-		case NearbyRoadStopInfoMode::Extended:
-			return res | (localidx & 0xFF) | ((localidx & 0xFF00) << 16);
-
-		case NearbyRoadStopInfoMode::V2:
-			return (res << 8) | localidx;
-	}
+	return (uint32_t(to_underlying(type)) << 24) | (uint32_t(ClampTo<uint8_t>(height * (grf_version8 ? 1 : int(TILE_HEIGHT)))) << 16) |
+			(GetTerrainType(tile, TileContext::Underground) << 10) | slope;
 }
 
 uint32_t RoadStopScopeResolver::GetVariable(uint16_t variable, uint32_t parameter, GetVariableExtra &extra) const
 {
 	auto get_road_type_variable = [&](RoadTramType rtt) -> uint32_t {
 		RoadType rt;
-		if (this->tile == INVALID_TILE) {
+		if (this->tile == INVALID_TILE || this->buried != nullptr) {
 			rt = (GetRoadTramType(this->roadtype) == rtt) ? this->roadtype : INVALID_ROADTYPE;
 		} else {
 			rt = GetRoadType(this->tile, rtt);
@@ -144,7 +186,9 @@ uint32_t RoadStopScopeResolver::GetVariable(uint16_t variable, uint32_t paramete
 			return 2;
 
 		/* Terrain type */
-		case 0x42: return this->tile == INVALID_TILE ? 0 : (GetTileSlope(this->tile) << 8 | GetTerrainType(this->tile, TileContext::Normal));
+		case 0x42:
+			if (this->buried != nullptr) return GetTerrainType(this->tile, TileContext::Underground); // Stops require a flat tile.
+			return this->tile == INVALID_TILE ? 0 : (GetTileSlope(this->tile) << 8 | GetTerrainType(this->tile, TileContext::Normal));
 
 		/* Road type */
 		case 0x43: return get_road_type_variable(RoadTramType::Road);
@@ -170,10 +214,15 @@ uint32_t RoadStopScopeResolver::GetVariable(uint16_t variable, uint32_t paramete
 		case 0x47: return GetCompanyInfo(this->st == nullptr ? _current_company : this->st->owner);
 
 		/* Animation frame */
-		case 0x49: return this->tile == INVALID_TILE ? 0 : this->st->GetRoadStopAnimationFrame(this->tile);
+		case 0x49: return this->tile == INVALID_TILE || this->buried != nullptr ? 0 : this->st->GetRoadStopAnimationFrame(this->tile);
 
 		/* Misc info */
 		case 0x50: {
+			if (this->buried != nullptr) {
+				/* A drive-through stop is a straight road. Its one-way bits match the non-junction cached state. */
+				const uint32_t directions = this->buried->stop_kind == 1 ? this->buried->one_way.base() : 0;
+				return directions | (directions << 2);
+			}
 			uint32_t result = 0;
 			if (this->tile != INVALID_TILE) {
 				if (IsDriveThroughStopTile(this->tile)) {
@@ -190,70 +239,33 @@ uint32_t RoadStopScopeResolver::GetVariable(uint16_t variable, uint32_t paramete
 		/* Variables which use the parameter */
 		/* Variables 0x60 to 0x65 and 0x69 are handled separately below */
 
-		/* Animation frame of nearby tile */
-		case 0x66: {
-			if (this->tile == INVALID_TILE) return UINT_MAX;
-			TileIndex tile = this->tile;
-			if (parameter != 0) tile = GetNearbyTile(parameter, tile);
-			return (IsAnyRoadStopTile(tile) && GetStationIndex(tile) == this->st->index) ? this->st->GetRoadStopAnimationFrame(tile) : UINT_MAX;
-		}
+		case 0x66: // Animation frame
+		case 0x68: // Stop information
+		case 0x6A: // GRFID
+		case 0x6B: // Local ID
+		case A2VRI_ROADSTOP_INFO_NEARBY_TILES_EXT:
+		case A2VRI_ROADSTOP_INFO_NEARBY_TILES_V2:
+			return this->GetNearbyRoadStopsInfo(parameter, variable);
 
 		/* Land info of nearby tile */
 		case 0x67: {
 			if (this->tile == INVALID_TILE) return 0;
-			TileIndex tile = this->tile;
-			if (parameter != 0) tile = GetNearbyTile(parameter, tile); // only perform if it is required
+			if (this->buried != nullptr) {
+				return GetBuriedRoadStopTileInfo(GetNearbyTile(parameter, this->tile, true, Axis::X), this->buried->level, this->ro.grffile->grf_version >= 8);
+			}
+			TileIndex tile = parameter == 0 ? this->tile : GetNearbyTile(parameter, this->tile);
 			return GetNearbyTileInformation(tile, this->ro.grffile->grf_version >= 8, extra.mask);
 		}
 
-		/* Road stop info of nearby tiles */
-		case 0x68: {
-			return this->GetNearbyRoadStopsInfo(parameter, NearbyRoadStopInfoMode::Standard);
-		}
-
-		/* Road stop info of nearby tiles: extended */
-		case A2VRI_ROADSTOP_INFO_NEARBY_TILES_EXT: {
-			return this->GetNearbyRoadStopsInfo(parameter,  NearbyRoadStopInfoMode::Extended);
-		}
-
-		/* Road stop info of nearby tiles: v2 */
-		case A2VRI_ROADSTOP_INFO_NEARBY_TILES_V2: {
-			return this->GetNearbyRoadStopsInfo(parameter,  NearbyRoadStopInfoMode::V2);
-		}
-
-		/* GRFID of nearby road stop tiles */
-		case 0x6A: {
-			if (this->tile == INVALID_TILE) return 0xFFFFFFFF;
-			TileIndex nearby_tile = GetNearbyTile(parameter, this->tile);
-
-			if (!IsAnyRoadStopTile(nearby_tile)) return 0xFFFFFFFF;
-			if (!IsCustomRoadStopSpecIndex(nearby_tile)) return 0;
-
-			const RoadStopSpecList &sm = BaseStation::GetByTile(nearby_tile)->roadstop_speclist[GetCustomRoadStopSpecIndex(nearby_tile)];
-			return FlattenNewGRFLabel(sm.grfid);
-		}
-
-		/* 16 bit road stop ID of nearby tiles */
-		case 0x6B: {
-			if (this->tile == INVALID_TILE) return 0xFFFFFFFF;
-			TileIndex nearby_tile = GetNearbyTile(parameter, this->tile);
-
-			if (!IsAnyRoadStopTile(nearby_tile)) return 0xFFFFFFFF;
-			if (!IsCustomRoadStopSpecIndex(nearby_tile)) return 0xFFFE;
-
-			GrfID grfid = this->st->roadstop_speclist[GetCustomRoadStopSpecIndex(this->tile)].grfid;
-
-			const RoadStopSpecList &sm = BaseStation::GetByTile(nearby_tile)->roadstop_speclist[GetCustomRoadStopSpecIndex(nearby_tile)];
-			if (sm.grfid == grfid) {
-				return sm.localidx;
-			}
-
-			return 0xFFFE;
-		}
-
-		/* Road info of nearby tiles */
 		case A2VRI_ROADSTOP_ROAD_INFO_NEARBY_TILES: {
 			if (this->tile == INVALID_TILE) return 0xFFFFFFFF;
+			extern uint GetRoadSpriteOffset(Slope slope, RoadBits bits);
+			if (this->buried != nullptr) {
+				const TileIndex tile = GetNearbyTile(parameter, this->tile, true, Axis::X);
+				const auto [road, bits] = GetBuriedRoadForView(this->buried->level, tile);
+				if (road == nullptr || road->HasFacility() || bits.None()) return UINT_MAX;
+				return (0xFFU << 16) | (GetRoadSpriteOffset(GetBuriedRoadDisplaySlope(*road), bits) << 8) | bits.base();
+			}
 			TileIndex nearby_tile = GetNearbyTile(parameter, this->tile);
 
 			if (!IsNormalRoadTile(nearby_tile)) return 0xFFFFFFFF;
@@ -261,7 +273,6 @@ uint32_t RoadStopScopeResolver::GetVariable(uint16_t variable, uint32_t paramete
 			RoadBits road = GetRoadBits(nearby_tile, RoadTramType::Road);
 			RoadBits tram = GetRoadBits(nearby_tile, RoadTramType::Tram);
 			Slope tileh = GetTileSlope(nearby_tile);
-			extern uint GetRoadSpriteOffset(Slope slope, RoadBits bits);
 			uint road_offset = (road.None()) ? 0xFF : GetRoadSpriteOffset(tileh, road);
 			uint tram_offset = (tram.None()) ? 0xFF : GetRoadSpriteOffset(tileh, tram);
 
@@ -406,9 +417,10 @@ void DrawRoadStopTile(int x, int y, RoadType roadtype, const RoadStopSpec *spec,
 	DrawCommonTileSeqInGUI(x, y, &dts, 0, 0, palette, true);
 }
 
-const TileLayoutSpriteGroup *GetRoadStopLayout(TileInfo *ti, const RoadStopSpec *spec, BaseStation *st, StationType type, int view)
+const TileLayoutSpriteGroup *GetRoadStopLayout(TileInfo *ti, const RoadStopSpec *spec, BaseStation *st, StationType type, int view, const BuriedRoad *buried)
 {
-	RoadStopResolverObject object(spec, st, ti->tile, INVALID_ROADTYPE, type, view);
+	RoadStopResolverObject object(spec, st, ti->tile, buried == nullptr ? INVALID_ROADTYPE : static_cast<RoadType>(buried->roadtype), type, view);
+	object.roadstop_scope.buried = buried;
 	return object.Resolve<TileLayoutSpriteGroup>();
 }
 

@@ -9,11 +9,13 @@
 #include "../3rdparty/catch2/catch.hpp"
 #include "../train.h"
 #include "../newgrf_engine.h"
+#include "../engine_func.h"
 #include "../buried_rail_depot.h"
 #include "../debug_port/train_data.h"
 #include "../vehiclelist.h"
 #include "../vehicle_cmd.h"
 #include "../tbtr_template_vehicle_func.h"
+#include "../tbtr_template_vehicle_cmd.h"
 #include "../waypoint_cmd.h"
 #include "../clear_map.h"
 #include "../debug.h"
@@ -29,6 +31,7 @@
 #include "../network/network.h"
 #include "../tile_cmd.h"
 #include "../order_func.h"
+#include "../order_backup.h"
 #include "../order_cmd.h"
 #include "../company_base.h"
 #include "../company_func.h"
@@ -11758,6 +11761,96 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Old underground workshop waypoints reta
 	}
 }
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "Rotate an underground depot without replacing it or disturbing another layer", "[buried-depot-rotate]")
+{
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Town::Create(TileXY(32, 32));
+	RebuildTownKdtree();
+	auto cleanup = scope_guard([] {
+		_underground_reservations = {};
+		_depot_pool.CleanPool();
+		_buried_tracks.clear();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+	});
+	const auto tile = TileXY(25, 25);
+	const int16_t level = -2;
+	auto *surface = Depot::Create(tile);
+	MakeRailDepot(tile, _current_company, surface->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetDepotReservation(tile, true);
+	const auto exec = DoCommandFlag::Execute;
+	REQUIRE(CmdBuildBuriedRailDepot(exec, tile, -1, RAILTYPE_RAIL, DiagDirection::SW).Succeeded());
+	REQUIRE(CmdBuildBuriedRailDepot(exec, tile, level, RAILTYPE_RAIL, DiagDirection::SW).Succeeded());
+	auto *shop = GetBuriedRailDepot(tile, level);
+	REQUIRE(shop != nullptr);
+	const auto id = shop->index;
+	shop->name = "Deep workshop";
+	Order visit;
+	visit.MakeGoToDepot(id, {OrderDepotTypeFlag::PartOfOrders});
+	auto rotate = [&](DoCommandFlags flags, DiagDirection dir) { return CmdBuildBuriedRailDepot(flags, tile, level, RAILTYPE_RAIL, dir); };
+	const auto &door = _buried_tracks.at({level, tile});
+	for (const auto dir : {DiagDirection::NW, DiagDirection::NE, DiagDirection::SE, DiagDirection::SW}) {
+		const auto before = door.depot_facing;
+		const auto cost = rotate({}, dir);
+		REQUIRE(cost.Succeeded());
+		CHECK(door.depot_facing == before);
+		const auto result = rotate(exec, dir);
+		REQUIRE(result.Succeeded());
+		CHECK(cost.GetCost() == result.GetCost());
+		CHECK(door.depot_facing == dir);
+		CHECK(door.bits == TrackToTrackBits(DiagDirToDiagTrack(dir)));
+		CHECK(GetOrderedBuriedRailDepot(visit) == shop);
+		CHECK(shop->index == id);
+		CHECK(shop->name == "Deep workshop");
+		CHECK(Depot::GetNumItems() == 3);
+		CHECK(ValidateBuriedRailDepots());
+		CHECK(HasDepotReservation(tile));
+		CHECK(GetRailDepotDirection(tile) == DiagDirection::NE);
+		CHECK(_buried_tracks.at({-1, tile}).depot_facing == DiagDirection::SW);
+	}
+	REQUIRE(_underground_reservations.Restore(slow->index, {{tile, TRACKDIR_X_NE, level, level}}, 0));
+	CHECK(rotate(exec, DiagDirection::NE).Failed());
+	CHECK(door.depot_facing == DiagDirection::SW);
+	CHECK(_underground_reservations.Claims().contains(slow->index));
+	_underground_reservations = {};
+	Place(slow, 25, 25);
+	slow->z_pos = level * int(TILE_HEIGHT);
+	slow->track = TRACK_BIT_DEPOT;
+	slow->vehstatus.Set(VehState::Hidden);
+	slow->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);
+	CHECK(rotate(exec, DiagDirection::NE).Failed());
+	CHECK(rotate(exec, DiagDirection::SW).Succeeded());
+	CHECK(rotate(exec, DiagDirection::SW).GetCost() == 0);
+	CHECK(door.depot_facing == DiagDirection::SW);
+	CHECK(CmdBuildBuriedRailDepot(exec, tile, -1, RAILTYPE_RAIL, DiagDirection::NW).Succeeded());
+	CHECK(GetShelteredBuriedRailDepot(*slow) == shop);
+
+	/* A sale can be undone by buying again in the same workshop. Closing
+	 * the surface or the other buried window must not discard its orders. */
+	REQUIRE(OrderBackup::GetNumItems() == 0);
+	auto clear_backup = scope_guard([&] { OrderBackup::ResetWorkshop(id); });
+	OrderBackup::Backup(slow, ClientID::Server);
+	REQUIRE(OrderBackup::GetNumItems() == 1);
+	OrderBackup::Reset(tile, false);
+	OrderBackup::Reset(tile, false, GetBuriedRailDepot(tile, -1)->index);
+	CHECK(OrderBackup::GetNumItems() == 1);
+	OrderBackup::Reset(tile, false, id);
+	CHECK(OrderBackup::GetNumItems() == 0);
+
+	/* After the tail clears the door the stored tile still names the depot. */
+	slow->flags.Reset(VehicleRailFlag::ShelteredInBuriedDepot);
+	slow->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	slow->track = TRACK_BIT_X;
+	slow->x_pos = TileX(tile) * TILE_SIZE + TILE_SIZE / 2;
+	slow->y_pos = TileY(tile) * TILE_SIZE + TILE_SIZE / 2;
+	CHECK(rotate(exec, DiagDirection::NE).Failed());
+	slow->x_pos += 3 * TILE_SIZE;
+	CHECK(rotate(exec, DiagDirection::NE).Succeeded());
+	CHECK(GetOrderedBuriedRailDepot(visit) == shop);
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "Native workshop identities are layer specific and survive reindexing", "[buried-depot-native]")
 {
 	REQUIRE(_buried_tracks.empty());
@@ -12550,6 +12643,88 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Drive-through buried depots between bac
 	CHECK_FALSE(slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
 }
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "Cloning a template uses the selected train workshop even below a reserved surface depot", "[buried-template]")
+{
+	REQUIRE(_buried_tracks.empty());
+	REQUIRE(TemplateVehicle::GetNumItems() == 0);
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup limit(_settings_game.vehicle.max_trains, UnitID{100});
+	AutoRestoreBackup price(_price[Price::BuildVehicleTrain], Money{10000});
+	AutoRestoreBackup funds(_settings_game.difficulty.infinite_money, false);
+	auto *company = Company::Get(_current_company);
+	company->avail_railtypes.Set(RAILTYPE_RAIL);
+	company->money = 1000000;
+	engine->company_avail.Set(_current_company);
+	engine->info.cargo_type = CargoType{0};
+	slow->cargo_type = engine->info.cargo_type;
+	engine->info.climates.Set(_settings_game.game_creation.landscape);
+	engine->VehInfo<RailVehicleInfo>().railtypes.Set(RAILTYPE_RAIL);
+	engine->VehInfo<RailVehicleInfo>().cost_factor = 128;
+	SavedRandomSeeds saved;
+	SaveRandomSeeds(&saved);
+	Town::Create(TileXY(32, 32));
+	RebuildTownKdtree();
+	auto cleanup = scope_guard([&] {
+		RestoreRandomSeeds(saved);
+		_template_pool.CleanPool();
+		_vehicle_pool.CleanPool();
+		_depot_pool.CleanPool();
+		_buried_tracks.clear();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+	});
+	const TileIndex tile = TileXY(25, 25);
+	auto *surface = Depot::Create(tile);
+	MakeRailDepot(tile, _current_company, surface->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetDepotReservation(tile, true);
+	const auto exec = DoCommandFlag::Execute;
+	for (int16_t z : {-1, -2}) REQUIRE(CmdBuildBuriedRailDepot(exec, tile, z, RAILTYPE_RAIL, DiagDirection::SW).Succeeded());
+	const auto *upper = FindBuriedRailDepot(tile, -1);
+	const auto *lower = FindBuriedRailDepot(tile, -2);
+	REQUIRE(upper != nullptr);
+	REQUIRE(lower != nullptr);
+	BindTrainPrimary(slow, slow);
+	const auto *tv = TemplateVehicleFromVirtualTrain(slow);
+	REQUIRE(tv != nullptr);
+	const auto count = Train::GetNumItems();
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, upper->index, tv->index).Failed());
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -1, lower->index, tv->index).Failed());
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, surface->index, tv->index).Failed());
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, lower->index, TemplateID::Invalid()).Failed());
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, TileXY(26, 25), -2, lower->index, tv->index).Failed());
+	REQUIRE(IsEngineBuildable(engine->index, VehicleType::Train, _current_company));
+	SavedRandomSeeds before, after;
+	SaveRandomSeeds(&before);
+	const auto quote = CmdCloneBuriedRailVehicleFromTemplate({}, tile, -2, lower->index, tv->index);
+	SaveRandomSeeds(&after);
+	REQUIRE(quote.Succeeded());
+	REQUIRE(quote.GetCost() > 0);
+	const auto native = CmdCloneVehicleFromTemplate({}, tile, tv->index);
+	REQUIRE(native.Succeeded());
+	CHECK(native.GetCost() == quote.GetCost());
+	CHECK(before.random.state[0] == after.random.state[0]);
+	CHECK(before.random.state[1] == after.random.state[1]);
+	CHECK(Train::GetNumItems() == count);
+	{
+		AutoRestoreBackup insufficient(company->money, Money{0});
+		CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, lower->index, tv->index).Failed());
+		CHECK(Train::GetNumItems() == count);
+	}
+	const auto built = CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, lower->index, tv->index);
+	REQUIRE(built.Succeeded());
+	CHECK(built.GetCost() == quote.GetCost());
+	REQUIRE(built.GetResultData<VehicleID>().has_value());
+	const auto *copy = Train::Get(*built.GetResultData<VehicleID>());
+	CHECK(GetShelteredBuriedRailDepot(*copy) == lower);
+	CHECK(copy->IsStoppedInDepot());
+	CHECK(copy->engine_type == slow->engine_type);
+	CHECK_FALSE(copy->IsVirtual());
+	CHECK(Train::GetNumItems() == count + 1);
+	CHECK(HasDepotReservation(tile));
+	CHECK(TemplateVehicle::GetNumItems() == 1);
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "Template replacement reuses stock only on the incoming depot layer", "[buried-depot-replacement]")
 {
 	const auto tile = TileXY(25, 25);
@@ -12684,6 +12859,12 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A sheltered legacy buried depot arrival
 	{
 		AutoRestoreBackup stopped_speed(slow->cur_speed, decltype(slow->cur_speed){0});
 		CHECK(slow->IsChainInDepot());
+		AutoRestoreBackup saved_status(slow->vehstatus, AutoRestoreBackupNoNewValueTag{});
+		slow->vehstatus.Set(VehState::Stopped);
+		REQUIRE(slow->IsStoppedInDepot());
+		const DepotCommandFlags sell{DepotCommandFlag::Specific, DepotCommandFlag::Sell};
+		CHECK(slow->SendToDepot({}, sell, tile).Failed());
+		CHECK(slow->SendToDepot({}, sell, tile, depot->index).Succeeded());
 		tail->flags.Reset(VehicleRailFlag::ShelteredInBuriedDepot);
 		CHECK_FALSE(slow->IsChainInDepot());
 		tail->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);

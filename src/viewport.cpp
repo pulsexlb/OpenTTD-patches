@@ -1119,10 +1119,20 @@ TileIndex GetBridgeDeckBelowCursor(TransportType transport_type, bool allow_unde
 		if (!IsBridgeAbove(tile)) continue;
 		const TileIndex ramp = GetNorthernBridgeEnd(tile);
 		if (GetTunnelBridgeTransportType(ramp) != transport_type || GetBridgeHeight(ramp) != height) continue;
+		if (_underground_rail_view && !IsBridgeDeckVisibleAtLevel(ramp, GetOtherBridgeEnd(ramp), _rail_slice_level)) continue;
 		if (transport_type == TransportType::Rail && !IsRailBridgeHeadTile(ramp)) continue;
 		return tile;
 	}
 	return INVALID_TILE;
+}
+
+/** A valley floor may be visible while its bridge is still above the cut. */
+bool IsBridgeAboveInView(TileIndex tile)
+{
+	if (!IsBridgeAbove(tile)) return false;
+	if (!_underground_rail_view) return true;
+	const TileIndex ramp = GetNorthernBridgeEnd(tile);
+	return IsBridgeDeckVisibleAtLevel(ramp, GetOtherBridgeEnd(ramp), _rail_slice_level);
 }
 
 TileIndex GetBridgeDeckBelowCursor(TransportType transport_type)
@@ -2051,6 +2061,20 @@ static int GetViewportY(Point tile)
 	return (tile.y * (int)(TILE_PIXELS / 2) + tile.x * (int)(TILE_PIXELS / 2) - TilePixelHeightOutsideMap(tile.x, tile.y)) << ZOOM_BASE_SHIFT;
 }
 
+/** Draw a buried grade at the same elevation used by the train. */
+Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail)
+{
+	if (rail.uphill == DiagDirection::Invalid) return SLOPE_FLAT;
+	/* Old saves may have a decorative mouth on the return face of a depression.
+	 * Use the same low-level continuation as the route step, without changing the saved track. */
+	const auto step = GetExtraplanarRailStep(rail, rail.level, DiagDirToDiagTrackdir(rail.uphill));
+	if (step && step->exit_level == rail.level) {
+		const TileIndex next = AddTileIndexDiffCWrap(rail.tile, TileIndexDiffCByDiagDir(rail.uphill));
+		if (rail.portal_mouth || (IsValidTile(next) && HasExtraplanarRailPiece(rail.level, next))) return SLOPE_FLAT;
+	}
+	return InclinedSlope(rail.uphill);
+}
+
 /** A graded rail intersects both endpoint elevations, including an unfinished uphill end. */
 std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile)
 {
@@ -2191,20 +2215,20 @@ static void ViewportAddLandscape()
 					/* Terraforming supplies a continuous mesh of shared corners. Drawing a flat
 					 * tile over that mesh hides the downhill face of the preceding tile. Only
 					 * a legacy rail ramp independent of the cut needs its own background. */
-					const bool rail_ramp = track != nullptr &&
-							(track->level != height || (track->uphill != DiagDirection::Invalid && InclinedSlope(track->uphill) != slope));
-					const bool road_ramp = track == nullptr && road != nullptr &&
-							(road->level != height || (road->uphill != DiagDirection::Invalid && InclinedSlope(road->uphill) != slope));
+					const Slope rail_slope = track == nullptr ? SLOPE_FLAT : GetBuriedRailDisplaySlope(*track);
+					const bool rail_ramp = track != nullptr && (track->level != height || rail_slope != slope);
+					const Slope road_slope = road == nullptr ? SLOPE_FLAT : GetBuriedRoadDisplaySlope(*road);
+					const bool road_ramp = track == nullptr && road != nullptr && (road->level != height || road_slope != slope);
 					const bool separate_ramp = rail_ramp || road_ramp;
 					if (separate_ramp) {
 						DrawGroundSprite(SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(slope), PAL_NONE);
 					}
 					if (track != nullptr) {
 						_cur_ti.z = track->level * int(TILE_HEIGHT);
-						_cur_ti.tileh = track->uphill == DiagDirection::Invalid ? SLOPE_FLAT : InclinedSlope(track->uphill);
+						_cur_ti.tileh = rail_slope;
 					} else if (road != nullptr) {
 						_cur_ti.z = road->level * int(TILE_HEIGHT);
-						_cur_ti.tileh = road->uphill == DiagDirection::Invalid ? SLOPE_FLAT : InclinedSlope(road->uphill);
+						_cur_ti.tileh = road_slope;
 					}
 					const SpriteID ground = SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(_cur_ti.tileh);
 					if (separate_ramp) {
@@ -6065,16 +6089,11 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 
 	if (pt.x != -1) {
 		const TileIndex tile = TileVirtXY(pt.x, pt.y);
-		/* A stop standing on a bridge deck has no station tile of its own. */
-		if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile); deck.rs != nullptr) {
-			ShowStationViewWindow(deck.st->index);
-			return true;
-		}
-		if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+		if (!IsSurfaceTileInView(tile)) {
 			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 			if (rail != _buried_tracks.end() && rail->second.IsDepot()) {
 				const auto *depot = GetBuriedRailDepot(tile, rail->second.level);
-				if (depot != nullptr && !_ctrl_pressed) ShowBuriedDepotWindow(*depot);
+				if (depot != nullptr) ShowBuriedDepotWindow(*depot);
 				return true;
 			}
 			if (rail != _buried_tracks.end() && rail->second.facility != UINT16_MAX) {
@@ -6087,7 +6106,7 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 			const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
 			if (road != _buried_roads.end() && road->second.IsDepot()) {
 				const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
-				if (depot != nullptr && !_ctrl_pressed) ShowBuriedDepotWindow(*depot);
+				if (depot != nullptr) ShowBuriedDepotWindow(*depot);
 				return true;
 			}
 			if (road != _buried_roads.end() && road->second.stop_kind != 0 && road->second.facility != UINT16_MAX) {
@@ -6095,6 +6114,11 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 				return true;
 			}
 			return false; // The surface facility is hidden above this cut.
+		}
+		/* The deck is not selectable through the roof of a cut. */
+		if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(tile); deck.rs != nullptr && IsBridgeAboveInView(tile)) {
+			ShowStationViewWindow(deck.st->index);
+			return true;
 		}
 		return ClickTile(tile);
 	}

@@ -83,8 +83,11 @@ enum RoadStopView : uint8_t {
 	RSV_DRIVE_THROUGH_Y         = 5, ///< Drive through road stop, Y axis
 };
 
+struct BuriedRoad;
+
 /** Scope resolver for road stops. */
 struct RoadStopScopeResolver : public ScopeResolver {
+	const BuriedRoad *buried = nullptr; ///< Underground stop being drawn, if any.
 	TileIndex tile{};                                  ///< %Tile of the station.
 	struct BaseStation *st = nullptr;                  ///< Instance of the station.
 	const struct RoadStopSpec *roadstopspec = nullptr; ///< Station (type) specification.
@@ -105,12 +108,7 @@ struct RoadStopScopeResolver : public ScopeResolver {
 	uint32_t GetVariable(uint16_t variable, uint32_t parameter, GetVariableExtra &extra) const override;
 
 private:
-	enum class NearbyRoadStopInfoMode {
-		Standard,
-		Extended,
-		V2,
-	};
-	uint32_t GetNearbyRoadStopsInfo(uint32_t parameter, NearbyRoadStopInfoMode mode) const;
+	uint32_t GetNearbyRoadStopsInfo(uint32_t parameter, uint16_t variable) const;
 };
 
 /** Road stop resolver. */
@@ -183,7 +181,7 @@ using RoadStopClass = NewGRFClass<RoadStopSpec, RoadStopClassID>;
 static const RoadStopClass::GlobalID ROADSTOP_CLASS_LABEL_DEFAULT{"DFLT"}; ///< Class label for default road stops.
 static const RoadStopClass::GlobalID ROADSTOP_CLASS_LABEL_WAYPOINT{"WAYP"}; ///< Class label for default road waypoints.
 
-const TileLayoutSpriteGroup *GetRoadStopLayout(TileInfo *ti, const RoadStopSpec *spec, BaseStation *st, StationType type, int view);
+const TileLayoutSpriteGroup *GetRoadStopLayout(TileInfo *ti, const RoadStopSpec *spec, BaseStation *st, StationType type, int view, const BuriedRoad *buried = nullptr);
 void DrawRoadStopTile(int x, int y, RoadType roadtype, const RoadStopSpec *spec, StationType type, int view);
 
 uint16_t GetRoadStopCallback(CallbackID callback, uint32_t param1, uint32_t param2, const RoadStopSpec *roadstopspec, BaseStation *st, TileIndex tile, RoadType roadtype, StationType type, uint8_t view);

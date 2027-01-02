@@ -1488,6 +1488,19 @@ static inline bool OrderGoesToRoadDepot(const Vehicle *v, const Order *o)
 	return (v->type == VehicleType::Road) && o->IsType(OT_GOTO_DEPOT) && !(o->GetDepotActionType() & ODATFB_NEAREST_DEPOT);
 }
 
+/** Validate the named depot on its own layer for both new and cloned orders. */
+static bool CanUseRoadDepotOrder(const RoadVehicle &vehicle, const Order &order, const Depot &depot)
+{
+	if (!depot.IsBuried()) return GetPresentRoadTypes(depot.xy).Any(vehicle.compatible_roadtypes);
+
+	if (GetOrderedBuriedRoadDepot(order) != &depot) return false;
+	const auto road = _buried_roads.find({depot.buried_level, depot.xy});
+	if (road == _buried_roads.end() || !road->second.IsDepot() || road->second.depot != depot.index.base() ||
+			road->second.roadtype >= ROADTYPE_END) return false;
+	return vehicle.compatible_roadtypes.Test(static_cast<RoadType>(road->second.roadtype)) &&
+			IsInfraUsageAllowed(VehicleType::Road, vehicle.owner, GetDepotOwner(depot));
+}
+
 /**
  * Delete all news items regarding defective orders about a vehicle
  * This could kill still valid warnings (for example about void order when just
@@ -2173,13 +2186,7 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 							if (GetOrderedBuriedRailDepot(new_order) == nullptr ||
 									!IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*dp))) return CMD_ERROR;
 						} else if (v->type == VehicleType::Road) {
-							if (GetOrderedBuriedRoadDepot(new_order) != dp) return CMD_ERROR;
-							const auto road = _buried_roads.find({dp->buried_level, dp->xy});
-							if (road == _buried_roads.end() || !road->second.IsDepot() || road->second.depot != dp->index.base() ||
-									road->second.roadtype >= ROADTYPE_END) return CMD_ERROR;
-							const RoadType rt = static_cast<RoadType>(road->second.roadtype);
-							if (!RoadVehicle::From(v)->compatible_roadtypes.Test(rt) ||
-									!IsInfraUsageAllowed(VehicleType::Road, v->owner, GetDepotOwner(*dp))) return CMD_ERROR;
+							if (!CanUseRoadDepotOrder(*RoadVehicle::From(v), new_order, *dp)) return CMD_ERROR;
 						} else {
 							return CMD_ERROR;
 						}
@@ -2194,7 +2201,7 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 
 							case VehicleType::Road:
 								if (!IsRoadDepotTile(dp->xy)) return CMD_ERROR;
-								if ((GetPresentRoadTypes(dp->xy) & RoadVehicle::From(v)->compatible_roadtypes).None()) return CMD_ERROR;
+								if (!CanUseRoadDepotOrder(*RoadVehicle::From(v), new_order, *dp)) return CMD_ERROR;
 								break;
 
 							case VehicleType::Ship:
@@ -2220,7 +2227,7 @@ static CommandCost PreInsertOrderCheck(Vehicle *v, const Order &new_order, CmdIn
 			if (new_order.IsExternalTripOrder()) {
 				const Depot *portal = Depot::GetIfValid(new_order.GetDestination().ToDepotID());
 				if (!_settings_game.vehicle.external_connections || (v->type != VehicleType::Train && v->type != VehicleType::Road && v->type != VehicleType::Ship) || portal == nullptr ||
-						!Vehicle::IsExternalPortal(portal->xy) || new_order.GetDepotActionType() != ODATF_SERVICE_ONLY ||
+						portal->IsBuried() || !Vehicle::IsExternalPortal(portal->xy) || new_order.GetDepotActionType() != ODATF_SERVICE_ONLY ||
 						new_order.GetDepotOrderType().Test(OrderDepotTypeFlag::Service)) return CommandCost(STR_EXTERNAL_TRIP_INVALID_PORTAL);
 			}
 
@@ -3448,7 +3455,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			if (data == DA_EXTERNAL) {
 				const Depot *portal = Depot::GetIfValid(order->GetDestination().ToDepotID());
 				if (!_settings_game.vehicle.external_connections || (!is_list && v->type != VehicleType::Train && v->type != VehicleType::Road && v->type != VehicleType::Ship) ||
-						(order->GetDepotActionType() & ODATFB_NEAREST_DEPOT) || portal == nullptr || !Vehicle::IsExternalPortal(portal->xy)) return CommandCost(STR_EXTERNAL_TRIP_INVALID_PORTAL);
+						(order->GetDepotActionType() & ODATFB_NEAREST_DEPOT) || portal == nullptr || portal->IsBuried() || !Vehicle::IsExternalPortal(portal->xy)) return CommandCost(STR_EXTERNAL_TRIP_INVALID_PORTAL);
 			}
 
 			/* Check if we are allowed to add unbunching. We are always allowed to remove it. */
@@ -3789,7 +3796,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 			if (!order->IsExternalTripOrder() || (!is_list && v->type != VehicleType::Train && v->type != VehicleType::Road && v->type != VehicleType::Ship)) return CMD_ERROR;
 			if (data != UINT16_MAX) {
 				const Depot *exit = Depot::GetIfValid(DepotID{data});
-				if (exit == nullptr || !Depot::IsExternalConnection(exit->xy) || !IsInfraTileUsageAllowed(GetDepotVehicleType(exit->xy), target_owner, exit->xy)) return CommandCost(STR_EXTERNAL_RETURN_INVALID);
+				if (exit == nullptr || exit->IsBuried() || !Depot::IsExternalConnection(exit->xy) || !IsInfraTileUsageAllowed(GetDepotVehicleType(exit->xy), target_owner, exit->xy)) return CommandCost(STR_EXTERNAL_RETURN_INVALID);
 				const Depot *entry = Depot::GetIfValid(order->GetDestination().ToDepotID());
                 if (entry == nullptr || !entry->IsOfType(exit)) return CommandCost(STR_EXTERNAL_RETURN_INCOMPATIBLE);
                 if (!is_list && v->type == VehicleType::Train && (!IsRailDepotTile(exit->xy) || !Train::From(v)->compatible_railtypes.Test(GetRailType(exit->xy)))) return CommandCost(STR_EXTERNAL_RETURN_INCOMPATIBLE);
@@ -4076,7 +4083,7 @@ CommandCost CmdModifyOrder(DoCommandFlags flags, OrderTargetType target_type, ui
 						order->SetDepotOrderType(OrderDepotTypeFlags{OrderDepotTypeFlag::PartOfOrders});
 						order->SetDepotActionType(ODATF_SERVICE_ONLY);
 						order->SetRefit(CARGO_NO_REFIT);
-						if (Depot *portal = Depot::GetIfValid(order->GetDestination().ToDepotID()); portal != nullptr && GetTileOwner(portal->xy) == _current_company) {
+						if (Depot *portal = Depot::GetIfValid(order->GetDestination().ToDepotID()); portal != nullptr && !portal->IsBuried() && GetTileOwner(portal->xy) == _current_company) {
 							portal->is_external_connection = true;
 							MarkTileDirtyByTile(portal->xy);
 						}
@@ -4763,7 +4770,14 @@ static bool CheckAircraftOrderDistance(const Aircraft *v_new, const Vehicle *v_o
 static void CheckAdvanceVehicleOrdersAfterClone(Vehicle *v, DoCommandFlags flags)
 {
 	const Company *owner = Company::GetIfValid(v->owner);
-	if (!owner || !owner->settings.advance_order_on_clone || !v->IsInDepot() || !IsDepotTile(v->tile)) return;
+	if (!owner || !owner->settings.advance_order_on_clone || !v->IsInDepot()) return;
+
+	/* Vehicle tiles can have multiple depots. An unresolved sheltered consist
+	 * must not inherit a surface depot or another workshop at the same XY. */
+	const auto workshop = GetVehicleDepotWorkshop(v);
+	if (!workshop.has_value()) return;
+	const bool surface = *workshop == DepotID::Invalid();
+	if (surface && (!IsDepotTile(v->tile) || GetDepotVehicleType(v->tile) != v->type)) return;
 
 	std::vector<VehicleOrderID> target_orders;
 
@@ -4775,10 +4789,11 @@ static void CheckAdvanceVehicleOrdersAfterClone(Vehicle *v, DoCommandFlags flags
 				target_orders.push_back(idx);
 			}
 		}
-	} else if (GetDepotVehicleType(v->tile) == v->type) {
+	} else {
+		const DestinationID destination = surface ? GetDepotDestinationIndex(v->tile) : DestinationID(*workshop);
 		for (VehicleOrderID idx = 0; idx < order_count; idx++) {
 			const Order *o = v->GetOrder(idx);
-			if (o->IsType(OT_GOTO_DEPOT) && o->GetDestination() == GetDepotDestinationIndex(v->tile)) {
+			if (o->IsType(OT_GOTO_DEPOT) && !(o->GetDepotActionType() & ODATFB_NEAREST_DEPOT) && o->GetDestination() == destination) {
 				target_orders.push_back(idx + 1 < order_count ? idx + 1 : 0);
 			}
 		}
@@ -4993,7 +5008,7 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 				}
 				if (OrderGoesToRoadDepot(dst, order)) {
 					const Depot *dp = Depot::GetIfValid(order->GetDestination().ToDepotID());
-					if (dp != nullptr && (GetPresentRoadTypes(dp->xy) & RoadVehicle::From(dst)->compatible_roadtypes).None()) {
+					if (dp != nullptr && !CanUseRoadDepotOrder(*RoadVehicle::From(dst), *order, *dp)) {
 						return CommandCost::DualErrorMessage(STR_ERROR_CAN_T_COPY_SHARE_ORDER, RoadTypeIsTram(RoadVehicle::From(dst)->roadtype) ? STR_ERROR_NO_STOP_COMPATIBLE_TRAM_TYPE : STR_ERROR_NO_STOP_COMPATIBLE_ROAD_TYPE);
 					}
 				}
@@ -5093,7 +5108,7 @@ CommandCost CmdCloneOrder(DoCommandFlags flags, CloneOptions action, VehicleID v
 				}
 				if (OrderGoesToRoadDepot(dst, order)) {
 					const Depot *dp = Depot::GetIfValid(order->GetDestination().ToDepotID());
-					if (dp != nullptr && (GetPresentRoadTypes(dp->xy) & RoadVehicle::From(dst)->compatible_roadtypes).None()) {
+					if (dp != nullptr && !CanUseRoadDepotOrder(*RoadVehicle::From(dst), *order, *dp)) {
 						return CommandCost::DualErrorMessage(STR_ERROR_CAN_T_COPY_SHARE_ORDER, RoadTypeIsTram(RoadVehicle::From(dst)->roadtype) ? STR_ERROR_NO_STOP_COMPATIBLE_TRAM_TYPE : STR_ERROR_NO_STOP_COMPATIBLE_ROAD_TYPE);
 					}
 				}

@@ -40,6 +40,7 @@ DEF_CMD_TUPLE_NT (Commands::DeleteTemplateVehicle,     CmdDeleteTemplateVehicle,
 DEF_CMD_TUPLE_NT (Commands::IssueTemplateReplacement,  CmdIssueTemplateReplacement,                           {}, CommandType::VehicleManagement,   CmdDataT<GroupID, TemplateID>)
 DEF_CMD_TUPLE_NT (Commands::DeleteTemplateReplacement, CmdDeleteTemplateReplacement,                          {}, CommandType::VehicleManagement,   CmdDataT<GroupID>)
 DEF_CMD_TUPLE    (Commands::CloneVehicleFromTemplate,  CmdCloneVehicleFromTemplate,                  CMD_NO_TEST, CommandType::VehicleConstruction, CmdDataT<TemplateID>) // NewGRF callbacks influence building and refitting making it impossible to correctly estimate the cost
+DEF_CMD_TUPLE    (Commands::CloneBuriedRailVehicleFromTemplate, CmdCloneBuriedRailVehicleFromTemplate, CMD_NO_TEST, CommandType::VehicleConstruction, CmdDataT<int16_t, DepotID, TemplateID>)
 DEF_CMD_TUPLE_NT (Commands::TemplateReplaceVehicle,    CmdTemplateReplaceVehicle,                    CMD_NO_TEST, CommandType::VehicleConstruction, CmdDataT<VehicleID>)
 
 

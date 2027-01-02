@@ -43,6 +43,7 @@
 #include "company_base.h"
 #include "engine_func.h"
 #include "station_base.h"
+#include "station_gui.h"
 #include "infrastructure_func.h"
 #include "tilehighlight_func.h"
 #include "train.h"
@@ -2995,48 +2996,61 @@ public:
 		Command<Commands::CreateGroupFromList>::Post(STR_ERROR_GROUP_CAN_T_CREATE, this->vli, this->GetCargoFilter(), str.has_value() ? *str : std::string{});
 	}
 
+	/** For a stacked road depot the street above may be absent or carry trams. */
+	static RoadTramTypes DepotRoadTramTypes(const Depot &depot)
+	{
+		if (!depot.IsBuried()) return GetPresentRoadTramTypes(depot.xy);
+		const auto road = _buried_roads.find({depot.buried_level, depot.xy});
+		if (road == _buried_roads.end() || road->second.depot != depot.index.base() || road->second.roadtype >= ROADTYPE_END) return {};
+		return RoadTramTypes{GetRoadTramType(static_cast<RoadType>(road->second.roadtype))};
+	}
+
 	virtual void OnPlaceObject(Point pt, TileIndex tile) override
 	{
-		/* check depot first */
-		if (IsDepotTile(tile) && GetDepotVehicleType(tile) == this->vli.vtype) {
-			if (this->vli.type != VehicleListType::Depot) return;
-			if (!IsInfraTileUsageAllowed(this->vli.vtype, this->vli.company, tile)) return;
-			if (this->vli.vtype == VehicleType::Road && GetPresentRoadTramTypes(Depot::Get(this->vli.index)->xy) != GetPresentRoadTramTypes(tile)) return;
-
-			DestinationID dest = (this->vli.vtype == VehicleType::Aircraft) ? DestinationID(GetStationIndex(tile)) : DestinationID(GetDepotIndex(tile));
-			Command<Commands::MassChangeOrder>::Post(this->vli.index, this->vli.vtype, OT_GOTO_DEPOT, this->GetCargoFilter(), dest);
-			ResetObjectToPlace();
-			return;
-		}
-
-		/* check rail waypoint or buoy (no ownership) */
-		if ((IsRailWaypointTile(tile) && this->vli.vtype == VehicleType::Train && IsInfraTileUsageAllowed(VehicleType::Train, this->vli.company, tile))
-				|| (IsRoadWaypointTile(tile) && this->vli.vtype == VehicleType::Road && IsInfraTileUsageAllowed(VehicleType::Road, this->vli.company, tile))
-				|| (IsBuoyTile(tile) && this->vli.vtype == VehicleType::Ship)) {
-			if (this->vli.type != VehicleListType::Station) return;
-			if (!Station::Get(this->vli.index)->facilities.Test(StationFacility::Waypoint)) return;
-			Command<Commands::MassChangeOrder>::Post(this->vli.index, this->vli.vtype, OT_GOTO_WAYPOINT, this->GetCargoFilter(), GetStationIndex(tile));
-			ResetObjectToPlace();
-			return;
-		}
-
-		if (IsTileType(tile, TileType::Station)) {
-			if (this->vli.type != VehicleListType::Station) return;
-			if (BaseStation::Get(this->vli.index)->facilities.Test(StationFacility::Waypoint)) return;
-
-			StationID st_index = GetStationIndex(tile);
-			const Station *st = Station::Get(st_index);
-
-			if (!IsInfraUsageAllowed(this->vli.vtype, this->vli.company, st->owner)) return;
-
-			if ((this->vli.vtype == VehicleType::Ship && st->facilities.Test(StationFacility::Dock)) ||
-					(this->vli.vtype == VehicleType::Train && st->facilities.Test(StationFacility::Train)) ||
-					(this->vli.vtype == VehicleType::Aircraft && st->facilities.Test(StationFacility::Airport)) ||
-					(this->vli.vtype == VehicleType::Road && st->facilities.Any({StationFacility::BusStop, StationFacility::TruckStop}))) {
-				Command<Commands::MassChangeOrder>::Post(this->vli.index, this->vli.vtype, OT_GOTO_STATION, this->GetCargoFilter(), GetStationIndex(tile));
-				ResetObjectToPlace();
+		const VehicleType type = this->vli.vtype;
+		if (this->vli.type == VehicleListType::Depot) {
+			const auto *buried = GetBuriedDepotForView(tile);
+			if (buried != nullptr) {
+				if (GetDepotVehicleType(*buried) != type || !IsInfraUsageAllowed(type, this->vli.company, GetDepotOwner(*buried))) return;
+			} else if (!IsSurfaceTileInView(tile) || !IsDepotTile(tile) || GetDepotVehicleType(tile) != type || !IsInfraTileUsageAllowed(type, this->vli.company, tile)) {
 				return;
 			}
+			if (type == VehicleType::Road) {
+				const auto *source = Depot::GetIfValid(this->vli.index);
+				const auto target = buried == nullptr ? GetPresentRoadTramTypes(tile) : DepotRoadTramTypes(*buried);
+				if (source == nullptr || target.None() || DepotRoadTramTypes(*source) != target) return;
+			}
+			const DestinationID dest = type == VehicleType::Aircraft ? DestinationID(GetStationIndex(tile)) :
+					DestinationID(buried == nullptr ? GetDepotIndex(tile) : buried->index);
+			Command<Commands::MassChangeOrder>::Post(this->vli.index, type, OT_GOTO_DEPOT, this->GetCargoFilter(), dest);
+			ResetObjectToPlace();
+			return;
+		}
+
+		if (this->vli.type != VehicleListType::Station) return;
+		const auto *st = GetStationForView(tile);
+		if (st == nullptr || Waypoint::IsExpected(st) != Waypoint::IsValidID(this->vli.ToStationID())) return;
+		if (Waypoint::IsExpected(st)) {
+			if (type == VehicleType::Ship) {
+				if (!IsSurfaceTileInView(tile) || !IsBuoyTile(tile)) return;
+			} else {
+				if (type != VehicleType::Train && type != VehicleType::Road) return;
+				if (type == VehicleType::Train && !st->facilities.Test(StationFacility::Train)) return;
+				if (type == VehicleType::Road && !HasBit(Waypoint::From(st)->waypoint_flags, WPF_ROAD)) return;
+				if (!IsInfraUsageAllowed(type, this->vli.company, st->owner)) return;
+			}
+			Command<Commands::MassChangeOrder>::Post(this->vli.index, type, OT_GOTO_WAYPOINT, this->GetCargoFilter(), st->index);
+			ResetObjectToPlace();
+			return;
+		}
+
+		if (!IsInfraUsageAllowed(type, this->vli.company, st->owner)) return;
+		if ((type == VehicleType::Ship && st->facilities.Test(StationFacility::Dock)) ||
+				(type == VehicleType::Train && st->facilities.Test(StationFacility::Train)) ||
+				(type == VehicleType::Aircraft && st->facilities.Test(StationFacility::Airport)) ||
+				(type == VehicleType::Road && st->facilities.Any({StationFacility::BusStop, StationFacility::TruckStop}))) {
+			Command<Commands::MassChangeOrder>::Post(this->vli.index, type, OT_GOTO_STATION, this->GetCargoFilter(), st->index);
+			ResetObjectToPlace();
 		}
 	}
 
@@ -4351,6 +4365,21 @@ static constexpr VehicleTypeIndexArray<const StringID> _vehicle_msg_translation_
 	},
 };
 
+/** Both clone buttons must send the exact destination, even when the surface has a matching depot. */
+bool PostBuriedVehicleClone(const Depot &depot, const Vehicle &source, bool share_orders, bool open_window)
+{
+	if (!depot.IsBuried() || GetDepotVehicleType(depot) != source.type) return false;
+	const auto callback = open_window ? CommandCallback::CloneVehicle : CommandCallback::None;
+	const StringID error = _vehicle_msg_translation_table[VCT_CMD_CLONE_VEH][source.type];
+	switch (source.type) {
+		case VehicleType::Road:
+			return Command<Commands::CloneBuriedRoadVehicle>::Post(error, callback, depot.xy, depot.buried_level, depot.index, source.index, share_orders);
+		case VehicleType::Train:
+			return Command<Commands::CloneBuriedRailVehicle>::Post(error, callback, depot.xy, depot.buried_level, depot.index, source.index, share_orders);
+		default: return false;
+	}
+}
+
 /**
  * This is the Callback method after attempting to start/stop a vehicle
  * @param result the result of the start/stop command
@@ -4987,6 +5016,13 @@ public:
 				} else if (front->type == VehicleType::Train && front->IsInDepot()) {
 					const bool buried = Train::From(front)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
 					LocateTrainDepot(front->tile, buried ? GetUndergroundDisplayLevel(front->z_pos) : INT16_MIN, _ctrl_pressed);
+				} else if (front->type == VehicleType::Road && front->IsInDepot()) {
+					LocateTrainDepot(front->tile, RoadVehicle::From(front)->buried_level, _ctrl_pressed);
+				} else if (front->type == VehicleType::Train && front->vehstatus.Test(VehState::Hidden) && IsTrainOnBuriedRail(Train::From(front))) {
+					/* The stored tile can still be the depot/portal long after leaving it. */
+					LocateTrainDepot(TileVirtXY(front->x_pos, front->y_pos), GetUndergroundDisplayLevel(front->z_pos), _ctrl_pressed);
+				} else if (front->type == VehicleType::Road && RoadVehicle::From(front)->buried_level != INT16_MIN) {
+					LocateTrainDepot(TileVirtXY(front->x_pos, front->y_pos), RoadVehicle::From(front)->buried_level, _ctrl_pressed);
 				} else if (_ctrl_pressed) {
 					ShowExtraViewportWindow(TileVirtXY(shown->x_pos, shown->y_pos));
 				} else {
@@ -5067,15 +5103,21 @@ public:
 					ShowVehicleDetailsWindow(v);
 				}
 				break;
-			case WID_VV_CLONE: // clone vehicle
+			case WID_VV_CLONE: { // clone vehicle
 				/* Suppress the vehicle GUI when share-cloning.
 				 * There is no point to it except for starting the vehicle.
 				 * For starting the vehicle the player has to open the depot GUI, which is
 				 * most likely already open, but is also visible in the vehicle viewport. */
-				Command<Commands::CloneVehicle>::Post(_vehicle_msg_translation_table[VCT_CMD_CLONE_VEH][v->type],
-										_ctrl_pressed ? CommandCallback::None : CommandCallback::CloneVehicle,
-										v->tile, v->index, _ctrl_pressed);
+				const auto workshop = GetVehicleDepotWorkshop(v);
+				if (!workshop.has_value()) break;
+				if (*workshop != DepotID::Invalid()) {
+					PostBuriedVehicleClone(*Depot::Get(*workshop), *v, _ctrl_pressed, !_ctrl_pressed);
+				} else {
+					Command<Commands::CloneVehicle>::Post(_vehicle_msg_translation_table[VCT_CMD_CLONE_VEH][v->type],
+							_ctrl_pressed ? CommandCallback::None : CommandCallback::CloneVehicle, v->tile, v->index, _ctrl_pressed);
+				}
 				break;
+			}
 			case WID_VV_TURN_AROUND: // turn around
 				assert(v->IsGroundVehicle());
 				if (v->type == VehicleType::Road) {
@@ -5162,21 +5204,16 @@ public:
 	virtual void OnPlaceObject(Point pt, TileIndex tile) override
 	{
 		const Vehicle *v = Vehicle::Get(this->window_number);
-		if (v->type == VehicleType::Train && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
-			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
-			if (rail == _buried_tracks.end()) return;
-			const auto *depot = GetBuriedRailDepot(tile, rail->second.level);
-			if (depot == nullptr || !IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) return;
-			Command<Commands::SendTrainToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
-			ResetObjectToPlace();
-			this->UpdateButtons();
-		} else if (v->type == VehicleType::Road && _underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
-			const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
-			if (road == _buried_roads.end()) return;
-			const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
-			if (depot == nullptr || !IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) return;
-			if (road->second.roadtype >= ROADTYPE_END || !RoadVehicle::From(v)->compatible_roadtypes.Test(static_cast<RoadType>(road->second.roadtype))) return;
-			Command<Commands::SendRoadVehicleToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
+		if (!IsSurfaceTileInView(tile)) {
+			const auto *depot = GetBuriedDepotForView(tile);
+			if (depot == nullptr || GetDepotVehicleType(*depot) != v->type || !IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) return;
+			if (v->type == VehicleType::Train) {
+				Command<Commands::SendTrainToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
+			} else if (v->type == VehicleType::Road) {
+				const auto &road = _buried_roads.at({depot->buried_level, tile});
+				if (road.roadtype >= ROADTYPE_END || !RoadVehicle::From(v)->compatible_roadtypes.Test(static_cast<RoadType>(road.roadtype))) return;
+				Command<Commands::SendRoadVehicleToBuriedDepot>::Post(GetCmdSendToDepotMsg(v), depot->xy, depot->buried_level, depot->index, v->index, this->depot_select_ctrl_pressed);
+			}
 			ResetObjectToPlace();
 			this->UpdateButtons();
 		} else if (IsDepotTile(tile) && GetDepotVehicleType(tile) == v->type && IsInfraTileUsageAllowed(v->type, v->owner, tile)) {

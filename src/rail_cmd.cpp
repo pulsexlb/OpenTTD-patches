@@ -1664,13 +1664,10 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		const Track added_track = TrackdirToTrack(td);
 		const uint8_t bit = TrackToTrackBits(added_track);
 		if (!IsValidTile(t)) return CMD_ERROR;
-		const auto [slope, z] = GetUndergroundGround(level, t);
+		const auto [slope, z] = GetUndergroundWayGround(level, t);
 		const auto dir = GetInclinedSlopeDirection(slope);
 		if (!remove && slope != SLOPE_FLAT && (dir == DiagDirection::Invalid || track != DiagDirToDiagTrack(dir))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
-		/* A flat track needs the level above to keep clear of this level. A slope
-		 * in the level above that reaches down to us means its floor has been dug
-		 * into our space, so there is no room here: the transition has to be made
-		 * with a buried grade from the level above instead. */
+		/* An inclined transition uses both levels. A flat track still requires full clearance. */
 		if (!remove && slope == SLOPE_FLAT) {
 			const auto [above_slope, above] = GetUndergroundGround(level + 1, t);
 			if (above < level || (above == level && above_slope != SLOPE_FLAT)) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
@@ -1679,7 +1676,16 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		if (!remove && int(GetTileZ(t)) <= z + GetSlopeMaxZ(slope)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 		if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 		/* No level crossings underground: rail and road never share a tile on one level. A grade counts on both of its levels. */
-		if (!remove && FindBuriedRoadTile(z, t) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
+		if (!remove) {
+			for (int height = z; height <= z + GetSlopeMaxZ(slope); ++height) {
+				if (FindBuriedRoadTile(height, t) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
+				auto other = FindBuriedTile(height, t);
+				if (other != _buried_tracks.end() && other != it) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+			}
+			if (dir != DiagDirection::Invalid && it != _buried_tracks.end() && (it->second.level != z || it->second.uphill != dir)) {
+				return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+			}
+		}
 		if (it != _buried_tracks.end()) {
 			auto owner = CheckOwnership(static_cast<Owner>(it->second.owner));
 			if (owner.Failed()) return owner;
@@ -1716,7 +1722,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	if (changes.empty()) return CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
 	if (flags.Test(DoCommandFlag::Execute)) {
 		for (auto [t, bits, added_track] : changes) {
-			const auto [slope, z] = GetUndergroundGround(level, t);
+			const auto [slope, z] = GetUndergroundWayGround(level, t);
 			const auto uphill = GetInclinedSlopeDirection(slope);
 			auto it = FindBuriedTile(z, t);
 			if (it == _buried_tracks.end()) {
@@ -5774,10 +5780,6 @@ extern const TileTypeProcs _tile_type_rail_procs = {
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 {
 	if (pieces == TRACK_BIT_NONE) return;
-	if (track.portal_mouth) {
-		DrawUnfinishedPortal(ti, track.label, true);
-		return;
-	}
 	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track.label));
 	if (rt == INVALID_RAILTYPE) return;
 	const RailTypeInfo *rti = GetRailTypeInfo(rt);
@@ -5830,7 +5832,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 		return;
 	}
 	const TrackBits reserved = _settings_client.gui.show_track_reservation ? _underground_reservations.GetReservedTracks(track.tile, track.level) & pieces : TRACK_BIT_NONE;
-	if (track.uphill != DiagDirection::Invalid) {
+	if (ti->tileh != SLOPE_FLAT) {
 		DrawGroundSprite(base.single_sloped + _track_sloped_sprites[ti->tileh] - 20, reserved != TRACK_BIT_NONE ? PALETTE_CRASH : PAL_NONE);
 		return;
 	}

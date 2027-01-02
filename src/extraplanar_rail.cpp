@@ -162,6 +162,17 @@ std::optional<ExtraplanarRouteStep> GetExtraplanarPortalStep(TileIndex tile)
 	return ExtraplanarRouteStep{tile, DiagDirToDiagTrackdir(info->inward_dir), info->level, info->level};
 }
 
+/** A track crossing the neighbour at another height or across the direction
+ * of travel is not a continuation of this ramp. Only test physical geometry
+ * here. A red signal or a reservation must never select a different level. */
+static bool HasRailOnApproachEdge(TileIndex tile, int level, DiagDirection travel)
+{
+	if (!IsValidTile(tile)) return false;
+	const auto *next = FindExtraplanarRailPieceConst(level, tile);
+	if (next == nullptr || (next->bits & DiagdirReachesTracks(travel)) == 0) return false;
+	return next->level + (next->uphill == ReverseDiagDir(travel)) == level;
+}
+
 std::optional<ExtraplanarRouteStep> GetExtraplanarRailStep(const ExtraplanarRailPiece &rail, int level, Trackdir direction)
 {
 	if (!HasBit(rail.bits, TrackdirToTrack(direction))) return std::nullopt;
@@ -176,7 +187,7 @@ std::optional<ExtraplanarRouteStep> GetExtraplanarRailStep(const ExtraplanarRail
 			const auto mouth = GetExtraplanarPortalStep(next);
 			/* Preserve a level passage at the low end of older grades, but
 			 * keep the high end when it leads to a real surface outlet. */
-			if ((!IsValidTile(next) || !HasExtraplanarRailPiece(next_level, next)) &&
+			if (!HasRailOnApproachEdge(next, next_level, travel) &&
 					(!mouth || mouth->entry_level != next_level || mouth->direction != ReverseTrackdir(direction))) next_level = level;
 		}
 	}

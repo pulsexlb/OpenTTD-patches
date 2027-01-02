@@ -132,10 +132,33 @@ void RebuildBuriedRoadFacilities()
 
 /* ---- Vehicle side ---- */
 
-/** The physical level at the outward face of a ramp, regardless of its neighbour. */
+/** A neighbour must present an actual road end at this height. A crossing,
+ * one-way restrictions and access rights must not switch the physical level. */
+static bool HasRoadOnApproachEdge(TileIndex tile, int level, DiagDirection back)
+{
+	const auto it = FindBuriedRoadTile(level, tile);
+	if (it == _buried_roads.end()) return false;
+	const BuriedRoad &next = it->second;
+	if (next.IsDepot()) return next.level == level && next.depot_facing == back;
+	if (next.stop_kind == 2) return next.level == level && next.bay_dir == back;
+	return next.level + (next.uphill == back) == level && static_cast<RoadBits>(next.bits).Any(DiagDirToRoadBits(back));
+}
+
+/** Resolve the same edge for routing, travel in both directions and drawing. */
 int16_t GetBuriedRoadExitLevel(const BuriedRoad &road, DiagDirection travel)
 {
-	return road.level + (road.uphill != DiagDirection::Invalid && road.uphill == travel);
+	if (road.uphill == DiagDirection::Invalid || road.uphill != travel) return road.level;
+	const int16_t high = road.level + 1;
+	/* Older saves could place a cosmetic opening on an underground slope.
+	 * Only these pieces can continue on their lower level. A real exit and
+	 * an existing upper connection always retain priority, even if blocked. */
+	if (!road.portal_mouth) return high;
+	const TileIndex next = AddTileIndexDiffCWrap(road.tile, TileIndexDiffCByDiagDir(travel));
+	if (!IsValidTile(next)) return high;
+	const DiagDirection back = ReverseDiagDir(travel);
+	if (_unfinished_road_portals.contains(next) && GetTileZ(next) == high && GetRoadPortalDirection(next) == back) return high;
+	if (HasRoadOnApproachEdge(next, high, back)) return high;
+	return HasRoadOnApproachEdge(next, road.level, back) ? road.level : high;
 }
 
 bool IsBuriedRoadUsableBy(const BuriedRoad &road, const RoadVehicle *v)
@@ -237,14 +260,33 @@ BuriedRoadTransition FollowBuriedRoad(const RoadVehicle *v, TileIndex from, int1
 	return trackdirs == TRACKDIR_BIT_NONE ? BuriedRoadTransition{} : BuriedRoadTransition{next, out, trackdirs};
 }
 
+/** Use the same dead-end reversal as the road vehicle controller and the
+ * surface road track follower. This is a search edge on the current tile,
+ * not a movement into the missing neighbour. */
+static BuriedRoadTransition FollowBuriedRoadForSearch(const RoadVehicle *v, TileIndex from, int16_t level, DiagDirection &travel)
+{
+	const auto next = FollowBuriedRoad(v, from, level, travel);
+	if (next.tile != INVALID_TILE || level == INT16_MIN || v == nullptr || !IsValidTile(from) ||
+			!IsValidDiagDirection(travel) || RoadTypeIsTram(v->roadtype)) return next;
+
+	const auto it = FindBuriedRoadTile(level, from);
+	if (it == _buried_roads.end() || it->second.IsDepot() || it->second.stop_kind == 2) return {};
+	const auto trackdirs = GetBuriedRoadTrackdirs(it->second, v);
+	const auto back = ReverseDiagDir(travel);
+	const TrackdirBits reverse = trackdirs & DiagdirReachesTrackdirs(back);
+	if (reverse == TRACKDIR_BIT_NONE) return {};
+	travel = back;
+	return {from, level, reverse};
+}
+
 BuriedRoadConnections FindBuriedRoadConnections(const RoadVehicle *v, TileIndex from, int16_t level, DiagDirection travel,
 		const Station *goal_station, TileIndex route_exit, DiagDirection goal_direction, DepotID goal_depot)
 {
 	BuriedRoadConnections result;
-	const auto first = FollowBuriedRoad(v, from, level, travel);
+	const auto first = FollowBuriedRoadForSearch(v, from, level, travel);
 	if (first.tile == INVALID_TILE) return result;
 
-	/* Every edge advances one tile. Keep direction and level in the visited key:
+	/* Include heading and level in the visited key, including at a dead end:
 	 * arriving from another face can expose different turns on the same road. */
 	using Position = std::tuple<TileIndex, int16_t, DiagDirection>;
 	struct Node {
@@ -293,12 +335,15 @@ BuriedRoadConnections FindBuriedRoadConnections(const RoadVehicle *v, TileIndex 
 
 		uint continuations = 0;
 		for (Trackdir td : SetTrackdirBitIterator(node.trackdirs)) {
-			const DiagDirection direction = TrackdirToExitdir(td);
-			const auto next = FollowBuriedRoad(v, tile, entry, direction);
+			DiagDirection direction = TrackdirToExitdir(td);
+			const auto next = FollowBuriedRoadForSearch(v, tile, entry, direction);
 			if (next.tile == INVALID_TILE) continue;
 			++continuations;
 			const Position successor{next.tile, next.level, direction};
-			const BuriedRoadStep step{tile, entry, GetBuriedRoadExitLevel(road, direction), direction};
+			/* Keep the turn's approach in the cache. Its actual reversal is
+			 * performed by the vehicle when it reaches the missing edge. */
+			const auto exit = TrackdirToExitdir(td);
+			const BuriedRoadStep step{tile, entry, GetBuriedRoadExitLevel(road, exit), exit};
 			if (previous.try_emplace(successor, node.position, step).second) {
 				frontier.push({successor, next.trackdirs, node.distance + 1});
 			}
@@ -323,7 +368,7 @@ BuriedRoadDepotReach FindNearestBuriedRoadDepot(const RoadVehicle *v, TileIndex 
 {
 	BuriedRoadDepotReach result;
 	if (v == nullptr) return result;
-	const auto first = FollowBuriedRoad(v, from, level, travel);
+	const auto first = FollowBuriedRoadForSearch(v, from, level, travel);
 	if (first.tile == INVALID_TILE) return result;
 
 	using Position = std::tuple<TileIndex, int16_t, DiagDirection>;
@@ -356,8 +401,8 @@ BuriedRoadDepotReach FindNearestBuriedRoadDepot(const RoadVehicle *v, TileIndex 
 		}
 		if (road.stop_kind == 2 || node.distance >= max_distance) continue;
 		for (Trackdir td : SetTrackdirBitIterator(node.trackdirs)) {
-			const DiagDirection direction = TrackdirToExitdir(td);
-			const auto next = FollowBuriedRoad(v, tile, entry, direction);
+			DiagDirection direction = TrackdirToExitdir(td);
+			const auto next = FollowBuriedRoadForSearch(v, tile, entry, direction);
 			if (next.tile == INVALID_TILE) continue;
 			const Position successor{next.tile, next.level, direction};
 			if (visited.insert(successor).second) frontier.push({successor, next.trackdirs, node.distance + 1});
@@ -410,30 +455,29 @@ void DrawBuriedRoad(TileInfo *ti, const BuriedRoad &road)
 {
 	const RoadBits bits = static_cast<RoadBits>(road.bits);
 	if (bits.None()) return;
-	if (road.portal_mouth) {
-		DrawRoadPortalMouth(ti, road.uphill, road.roadtype);
-		return;
-	}
 	extern uint GetRoadSpriteOffset(Slope slope, RoadBits bits);
 	/* Draw the ground sprite directly. DrawRoadBits() would inspect the real map
 	 * tile (which may be a station or depot) and paint its overlays and trams. */
 	/* Match the surface road's Barren roadside: the bare-land palette turns
 	 * the grass sprite into exposed earth. */
+	auto draw_layers = [&](uint offset, PaletteID palette) {
+		const SpriteID ground = GetCustomRoadSprite(road, RoadSpriteType::Ground);
+		if (ground != 0) DrawGroundSprite(ground + offset, palette);
+		const SpriteID overlay = GetCustomRoadSprite(road, RoadSpriteType::Overlay);
+		if (overlay != 0) DrawGroundSprite(overlay + offset, palette);
+	};
 	const uint offset = GetRoadSpriteOffset(ti->tileh, bits);
 	const RoadType road_rt = static_cast<RoadType>(road.roadtype);
 	const RoadTypeInfo *rti = road_rt == INVALID_ROADTYPE ? nullptr : GetRoadTypeInfo(road_rt);
 	if (rti != nullptr && rti->UsesOverlay()) {
 		/* NewGRF roads draw a bare cut face and supply their own ground/overlay. */
 		DrawGroundSprite(SPR_FLAT_GRASS_TILE + SlopeToSpriteOffset(ti->tileh), PALETTE_TO_BARE_LAND);
-		const SpriteID ground = GetCustomRoadSprite(rti, ti->tile, RoadSpriteType::Ground);
-		if (ground != 0) DrawGroundSprite(ground + offset, PALETTE_TO_BARE_LAND);
-		const SpriteID overlay = GetCustomRoadSprite(rti, ti->tile, RoadSpriteType::Overlay);
-		if (overlay != 0) DrawGroundSprite(overlay + offset, PALETTE_TO_BARE_LAND);
+		draw_layers(offset, PALETTE_TO_BARE_LAND);
 	} else {
 		DrawGroundSprite(SPR_ROAD_Y + offset, PALETTE_TO_BARE_LAND);
 	}
 	if (road.IsDepot()) {
-		DrawRoadDepotCanopy(ti, road_rt, road.depot_facing, static_cast<Owner>(road.owner));
+		DrawRoadDepotCanopy(ti, road);
 		return;
 	}
 	if (road.stop_kind != 0) {
@@ -454,7 +498,7 @@ void DrawBuriedRoad(TileInfo *ti, const BuriedRoad &road)
 			spec = st->roadstop_speclist[road.stop_specindex].spec;
 		}
 		if (spec != nullptr) {
-			const TileLayoutSpriteGroup *group = GetRoadStopLayout(ti, spec, st, type, view);
+			const TileLayoutSpriteGroup *group = GetRoadStopLayout(ti, spec, st, type, view, &road);
 			if (group != nullptr) {
 				processor = group->ProcessRegisters(nullptr);
 				span = processor.GetLayout();
@@ -471,23 +515,20 @@ void DrawBuriedRoad(TileInfo *ti, const BuriedRoad &road)
 		RoadStopDrawModes draw_mode{};
 		if (spec != nullptr) draw_mode = spec->draw_mode;
 		else draw_mode = {RoadStopDrawMode::Road, RoadStopDrawMode::Overlay};
-		const RoadType road_rt = static_cast<RoadType>(road.roadtype);
-		const RoadTypeInfo *road_rti = road_rt == INVALID_ROADTYPE ? nullptr : GetRoadTypeInfo(road_rt);
-		if (road_rti != nullptr && road_rti->UsesOverlay()) {
+		if (rti != nullptr && rti->UsesOverlay()) {
 			if (road.stop_kind == 1) {
 				if (draw_mode.Test(RoadStopDrawMode::Overlay)) {
-					const uint offset = road.stop_axis == 0 ? 1 : 0;
-					DrawRoadOverlays(ti, PAL_NONE, road_rti, nullptr, offset, offset);
+					draw_layers(road.stop_axis == 0 ? 1 : 0, PAL_NONE);
 				}
 			} else if (draw_mode.Test(RoadStopDrawMode::Road)) {
-				SpriteID road_ground = GetCustomRoadSprite(road_rti, ti->tile, RoadSpriteType::Roadstop);
+				SpriteID road_ground = GetCustomRoadSprite(road, RoadSpriteType::Roadstop);
 				if (road_ground != 0) DrawGroundSprite(road_ground + view, PAL_NONE);
 			}
 		}
 		DrawRailTileSeq(ti, &span, TransparencyOption::Buildings, 0, 0, palette);
 	}
 	if (road.one_way.Any() && IsStraightRoad(bits)) {
-		SpriteID oneway = rti == nullptr ? 0 : GetCustomRoadSprite(rti, ti->tile, RoadSpriteType::Oneway);
+		SpriteID oneway = GetCustomRoadSprite(road, RoadSpriteType::Oneway);
 		if (oneway == 0) oneway = SPR_ONEWAY_BASE;
 		if (ti->tileh == SLOPE_NE || ti->tileh == SLOPE_NW) oneway += ONEWAY_SLOPE_N_OFFSET;
 		if (ti->tileh == SLOPE_SE || ti->tileh == SLOPE_SW) oneway += ONEWAY_SLOPE_S_OFFSET;
@@ -534,20 +575,29 @@ static CommandCost EnsureNoVehicleOnBuriedRoad(const BuriedRoad &road)
 CommandCost CmdBuildBuriedRoadDepot(DoCommandFlags flags, TileIndex tile, int16_t level, RoadType type, DiagDirection dir)
 {
 	if (!IsValidTile(tile) || !ValParamRoadType(type) || RoadTypeIsTram(type) || !IsValidDiagDirection(dir) ||
-			level < -16 || level > _settings_game.construction.map_height_limit || !Depot::CanAllocateItem()) return CMD_ERROR;
+			level < -16 || level > _settings_game.construction.map_height_limit) return CMD_ERROR;
 	const RoadBits required = AxisToRoadBits(DiagDirToAxis(dir));
 	auto it = _buried_roads.find({level, tile});
 	const bool new_road = it == _buried_roads.end();
+	Depot *existing = GetBuriedRoadDepot(tile, level);
+	if (existing == nullptr && !Depot::CanAllocateItem()) return CMD_ERROR;
 	CommandCost cost(ExpensesType::Construction);
 	if (it != _buried_roads.end()) {
 		const BuriedRoad &road = it->second;
 		if (auto ret = CheckOwnership(static_cast<Owner>(road.owner)); ret.Failed()) return ret;
 		if (road.portal_mouth || road.uphill != DiagDirection::Invalid || road.facility != UINT16_MAX ||
-				road.stop != UINT16_MAX || road.stop_kind != 0 || road.depot != UINT16_MAX || road.one_way.Any() ||
-				road.roadtype != static_cast<uint8_t>(type) || static_cast<RoadBits>(road.bits) != required) return CMD_ERROR;
+				road.stop != UINT16_MAX || road.stop_kind != 0 || road.one_way.Any() ||
+				road.roadtype != static_cast<uint8_t>(type)) return CMD_ERROR;
+		if (road.IsDepot()) {
+			if (existing == nullptr) return CMD_ERROR;
+			if (road.depot_facing == dir) return CommandCost();
+			cost.AddCost(_price[Price::ClearDepotRoad]);
+		} else if (static_cast<RoadBits>(road.bits) != required) {
+			return CMD_ERROR;
+		}
 		if (auto ret = EnsureNoVehicleOnBuriedRoad(road); ret.Failed()) return ret;
 	} else {
-		const auto [slope, height] = GetUndergroundGround(level, tile);
+		const auto [slope, height] = GetUndergroundWayGround(level, tile);
 		if (slope != SLOPE_FLAT || height != level) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
 		auto check = CmdBuriedRoad({}, tile, tile, static_cast<uint8_t>(type), required.base(), level, false);
 		if (check.Failed()) return check;
@@ -556,21 +606,23 @@ CommandCost CmdBuildBuriedRoadDepot(DoCommandFlags flags, TileIndex tile, int16_
 	cost.AddCost(_price[Price::BuildDepotRoad]);
 	if (!flags.Test(DoCommandFlag::Execute)) return cost;
 
-	Depot *d = Depot::Create(tile);
-	d->buried_level = level;
-	if (it == _buried_roads.end()) {
-		BuriedRoad road{tile, level, static_cast<uint8_t>(required.base()), static_cast<uint8_t>(_current_company.base()), static_cast<uint8_t>(type)};
-		road.depot = d->index.base();
-		road.depot_facing = dir;
-		it = _buried_roads.emplace(std::make_pair(level, tile), road).first;
+	if (existing != nullptr) {
+		existing->build_date = CalTime::CurDate();
+		it->second.bits = required.base();
 	} else {
+		Depot *d = Depot::Create(tile);
+		d->buried_level = level;
+		if (new_road) {
+			BuriedRoad road{tile, level, static_cast<uint8_t>(required.base()), _current_company.base(), static_cast<uint8_t>(type)};
+			it = _buried_roads.emplace(std::make_pair(level, tile), road).first;
+		}
 		it->second.depot = d->index.base();
-		it->second.depot_facing = dir;
+		MakeDefaultName(d);
+		SetBlueprintUndoGroupLevel(level);
+		RecordBlueprintUndoRoadDepot(tile, dir, type);
+		if (new_road) RecordBlueprintUndoBuriedRoad(tile, level, type, required, DRD_NONE, DRD_NONE);
 	}
-	MakeDefaultName(d);
-	SetBlueprintUndoGroupLevel(level);
-	RecordBlueprintUndoRoadDepot(tile, dir, type);
-	if (new_road) RecordBlueprintUndoBuriedRoad(tile, level, type, required, DRD_NONE, DRD_NONE);
+	it->second.depot_facing = dir;
 	MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, level);
 	NotifyBuriedRoadLayoutChange();
 	MarkAllViewportMapLandscapesDirty();
@@ -702,7 +754,7 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 	uint new_tiles = 0;
 	uint removed_tiles = 0;
 	for (TileIndex tile : tiles) {
-		const auto [slope, ground] = GetUndergroundGround(level, tile);
+		const auto [slope, ground] = GetUndergroundWayGround(level, tile);
 		const auto it = FindBuriedRoadTile(ground, tile);
 		const BuriedRoad *road = it == _buried_roads.end() ? nullptr : &it->second;
 		const int z = road == nullptr ? ground : road->level;
@@ -730,7 +782,7 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 			}
 			const int high = z + (uphill != DiagDirection::Invalid);
 			/* Existing mouths open the boundary between the surface and this level. */
-			const bool is_portal = _unfinished_road_portals.contains(tile) || (road != nullptr && road->portal_mouth);
+			const bool is_portal = _unfinished_road_portals.contains(tile) && GetTileZ(tile) == z;
 			if (!is_portal && int(GetTileZ(tile)) <= high) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 			for (int h = z; h <= high; ++h) {
 				const auto other = FindBuriedRoadTile(h, tile);
@@ -849,7 +901,7 @@ static bool CanConnectToBuriedRoad(TileIndex tile, DiagDirection dir, int level,
 	const TileIndexDiffC offs = TileIndexDiffCByDiagDir(dir);
 	const TileIndex other = TileAddWrap(tile, offs.x, offs.y);
 	if (!IsValidTile(other)) return false;
-	const auto [slope, ground] = GetUndergroundGround(level, tile);
+	const auto [slope, ground] = GetUndergroundWayGround(level, tile);
 	const auto source = FindBuriedRoadTile(ground, tile);
 	const int out = source != _buried_roads.end() ? GetBuriedRoadExitLevel(source->second, dir) :
 			ground + (GetInclinedSlopeDirection(slope) == dir);
@@ -949,7 +1001,7 @@ CommandCost CmdBuildLongBuriedRoad(DoCommandFlags flags, TileIndex end, TileInde
 	return had_success ? cost : last_error;
 }
 
-/** Open a mouth on the surface, or turn an existing buried tile into one. */
+/** Open a road mouth on an exposed surface slope. */
 CommandCost CmdRoadUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t type, int16_t level)
 {
 	const RoadType rt = static_cast<RoadType>(type);
@@ -957,40 +1009,7 @@ CommandCost CmdRoadUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8
 			!Object::CanAllocateItem()) return CMD_ERROR;
 	if (level != INT16_MIN && (level < -16 || level > _settings_game.construction.map_height_limit)) return CMD_ERROR;
 
-	if (level != INT16_MIN && int(GetTileZ(tile)) > level) {
-		const auto [slope, z] = GetUndergroundGround(level, tile);
-		auto road = FindBuriedRoadTile(z, tile);
-		DiagDirection uphill = GetInclinedSlopeDirection(slope);
-		if (road != _buried_roads.end() && road->second.uphill != DiagDirection::Invalid) uphill = road->second.uphill;
-		if (uphill == DiagDirection::Invalid) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
-		/* The record keeps the uphill half; what is laid is the whole straight piece,
-		 * because a lone half is not drivable, exactly as on the surface. */
-		const RoadBits piece = DiagDirToRoadBits(uphill);
-		const RoadBits straight = piece | DiagDirToRoadBits(ReverseDiagDir(uphill));
-		const uint8_t rt_byte = static_cast<uint8_t>(rt);
-		CommandCost cost(ExpensesType::Construction);
-		if (road == _buried_roads.end() || road->second.bits == 0) {
-			const bool new_tile = road == _buried_roads.end();
-			auto ret = CmdBuriedRoad(flags, tile, tile, rt_byte, straight.base(), level, false);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-			if (!new_tile) cost.AddCost(_price[Price::BuildTunnel]);
-			if (!flags.Test(DoCommandFlag::Execute)) return cost;
-			road = FindBuriedRoadTile(z, tile);
-		} else {
-			if (road->second.owner != _current_company.base() || road->second.roadtype != rt_byte ||
-					road->second.bits != straight.base() || road->second.uphill != uphill ||
-					road->second.HasFacility()) return CMD_ERROR;
-			if (road->second.portal_mouth) return CommandCost(STR_ERROR_ALREADY_BUILT);
-			cost.AddCost(_price[Price::BuildTunnel]);
-		}
-		if (flags.Test(DoCommandFlag::Execute)) {
-			road->second.portal_mouth = true;
-			MarkTileDirtyByTile(tile);
-			NotifyBuriedRoadLayoutChange();
-		}
-		return cost;
-	}
+	if (!IsSurfaceTileVisibleAtLevel(tile, level)) return CommandCost(STR_ERROR_UNDERGROUND_PORTALS);
 
 	/* The mouth must be an inclined, clear slope, clear of tunnels and bridges, and must not replace a rail portal. */
 	const DiagDirection uphill = GetRoadPortalDirection(tile);
@@ -1056,7 +1075,7 @@ static std::vector<TileIndex> BuriedRoadStopTiles(TileIndex start, TileIndex end
 static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int16_t level, uint8_t kind, RoadType rt,
 		RoadStopType stop_type, DiagDirection dir, bool remove, TileArea area, Station *&join, const RoadStopSpec *statspec)
 {
-	const auto [slope, z] = GetUndergroundGround(level, tile);
+	const auto [slope, z] = GetUndergroundWayGround(level, tile);
 	auto road = FindBuriedRoadTile(z, tile);
 	CommandCost cost(ExpensesType::Construction);
 	const bool truck = stop_type == RoadStopType::Truck;
@@ -1104,6 +1123,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 		return cost;
 	}
 
+	if (slope != SLOPE_FLAT) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
 	/* Lay only the road the stop needs, as a surface stop does: a straight
 	 * road along the stop axis for a drive-through stop, a single approach
 	 * road for a bay stop. */
@@ -1186,16 +1206,15 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 	return cost;
 }
 
-/** Explicit joins without distant joining must touch an actual tile of that station on this level. */
+/** Explicit joins need a touching facility. A surface station can be above any cut. */
 static bool IsAdjacentBuriedRoadStation(TileArea area, int level, const Station *st)
 {
+	const auto nearby = GetAdjacentBuriedFacilities(area, level, _current_company, false, {}, true);
+	if (std::ranges::find(nearby, st->index) != nearby.end()) return true;
+
+	/* Also keep the existing explicit bridge road-stop join. */
 	area.Expand(1);
 	for (TileIndex tile : area) {
-		const auto road = _buried_roads.find({level, tile});
-		if (road != _buried_roads.end() && road->second.facility == st->index.base()) return true;
-		const auto rail = _buried_tracks.find({level, tile});
-		if (rail != _buried_tracks.end() && rail->second.facility == st->index.base()) return true;
-		if (IsTileType(tile, TileType::Station) && GetStationIndex(tile) == st->index && GetTileZ(tile) == level) return true;
 		if (IsBridgeAbove(tile) && GetBridgeHeight(GetNorthernBridgeEnd(tile)) == level &&
 				(GetBridgePlatform(tile) == st || GetBridgeRoadStop(tile).st == st)) return true;
 	}

@@ -17,6 +17,7 @@
 #include "dropdown_type.h"
 
 struct Window *ShowBuildRoadToolbar(RoadType roadtype);
+void PickBuriedRoad(const struct BuriedRoad &road);
 struct Window *ShowBuildRoadScenToolbar(RoadType roadtype);
 struct Window *CreateRoadTramToolbarForRoadType(RoadType roadtype, RoadTramType rtt);
 void ShowBuildRoadStopPickerAndSelect(StationType station_type, const RoadStopSpec *spec, RoadTramType rtt_preferred);

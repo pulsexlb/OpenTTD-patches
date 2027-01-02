@@ -33,12 +33,17 @@ bool MigrateLegacyBuriedRailDepots();
 /** Owner of a depot, read from the buried rail for underground workshops. */
 Owner GetDepotOwner(const Depot &depot);
 
+/** Depot identity for a sheltered train or road vehicle. Invalid for surface, nullopt for a broken link. */
+std::optional<DepotID> GetVehicleDepotWorkshop(const Vehicle *v);
+
 /** Validate that every buried workshop reference and marker matches. */
 bool ValidateBuriedRailDepots();
 
 /** Buried depot windows use the DepotID with the high bit set. */
 inline uint32_t BuriedDepotWindowNumber(DepotID id) { return 0x80000000U | id.base(); }
+const Depot *GetBuriedDepotForView(TileIndex tile);
 void ShowBuriedDepotWindow(const Depot &depot);
+bool PostBuriedVehicleClone(const Depot &depot, const Vehicle &source, bool share_orders, bool open_window);
 void ShowBuriedDepotVehicleList(const Depot &depot);
 void ShowBuriedDepotDepartures(const Depot &depot);
 void CloseBuriedDepotVehicleList(const Depot &depot);
