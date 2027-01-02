@@ -1106,11 +1106,11 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 			for (const RoadStop *left = *primary; left != nullptr; left = left->next) area->Add(left->xy);
 			st->facilities.Reset(is_truck ? StationFacility::TruckStop : StationFacility::BusStop);
 			if (*primary != nullptr) st->facilities.Set(is_truck ? StationFacility::TruckStop : StationFacility::BusStop);
-			st->rect.AfterRemoveTile(st, tile);
 			Company::Get(st->owner)->infrastructure.station--;
 			if (rs->IsDriveThroughStop()) rs->ClearDriveThrough();
 			delete rs;
 			ClearBuriedRoadStop(road->second);
+			MakeStationSpreadAreaSmaller(st);
 			ForgetBuriedRoadLevel(st, z);
 			ZoningMarkDirtyStationCoverageArea(st);
 			st->AfterStationTileSetChange(false, is_truck ? StationType::Truck : StationType::Bus);
@@ -1183,7 +1183,7 @@ static CommandCost BuriedRoadStationAt(DoCommandFlags flags, TileIndex tile, int
 		st->buried_levels.insert(z);
 		if (truck) st->truck_station.Add(tile);
 		else st->bus_station.Add(tile);
-		st->rect.BeforeAddTile(tile, StationRect::ADD_TRY);
+		st->spread.Add(tile);
 		Company::Get(st->owner)->infrastructure.station++;
 
 		road = FindBuriedRoadTile(z, tile);
@@ -1435,7 +1435,6 @@ void ChangeOwnerOfBuriedRoads(Owner old_owner, Owner new_owner)
 						for (const RoadStop *left = *primary; left != nullptr; left = left->next) area->Add(left->xy);
 						st->facilities.Reset(is_truck ? StationFacility::TruckStop : StationFacility::BusStop);
 						if (*primary != nullptr) st->facilities.Set(is_truck ? StationFacility::TruckStop : StationFacility::BusStop);
-						st->rect.AfterRemoveTile(st, it->second.tile);
 						if (old_c != nullptr) old_c->infrastructure.station--;
 						if (rs->IsDriveThroughStop()) rs->ClearDriveThrough();
 						delete rs;
@@ -1457,6 +1456,7 @@ void ChangeOwnerOfBuriedRoads(Owner old_owner, Owner new_owner)
 	for (const auto &[id, levels] : affected) {
 		Station *st = Station::GetIfValid(id);
 		if (st == nullptr) continue;
+		MakeStationSpreadAreaSmaller(st);
 		for (int16_t z : levels) ForgetBuriedRoadLevel(st, z);
 		ZoningMarkDirtyStationCoverageArea(st);
 		st->AfterStationTileSetChange(false, StationType::Truck);

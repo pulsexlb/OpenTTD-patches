@@ -15,12 +15,16 @@
  * functions may still be available if you return an older API version
  * in GetAPIVersion() in info.nut.
  *
- * \b 16.0
+ * \b 17.0
  *
  * This version is not yet released. The following changes are not set in stone yet.
  *
+ * \b 16.0
+ *
  * API additions:
- * \li GSRail.RemoveRailDepot
+ * \li GSRail::RemoveRailDepot
+ * \li GSDepot
+ * \li GSError::ERR_CAT_DEPOT
  * \li GSRail::GetRailStationPlatformTracks queries the track bits with platforms on a station tile.
  *
  * Other changes:

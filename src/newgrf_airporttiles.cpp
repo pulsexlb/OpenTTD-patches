@@ -431,7 +431,7 @@ const AirportTileTable *AirportTileScopeResolver::GetSourceTileAtOffset(uint8_t 
 		}
 	}
 
-	Debug(grf, 1, "Unhandled airport tile variable 0x{:X}", variable);
+	this->ro.UnhandledVariable(variable);
 
 	extra.available = false;
 	return UINT_MAX;

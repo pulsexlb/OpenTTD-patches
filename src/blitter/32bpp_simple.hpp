@@ -29,7 +29,7 @@ public:
 	void DarkenRect(void *dst, int width, int height, uint8_t nom) override;
 	Sprite *Encode(SpriteType sprite_type, const SpriteLoader::SpriteCollection &sprite, SpriteAllocator &allocator) override;
 
-	const char *GetName() const override { return "32bpp-simple"; }
+	std::string_view GetName() const override { return "32bpp-simple"; }
 };
 
 /** Factory for the simple 32 bpp blitter. */

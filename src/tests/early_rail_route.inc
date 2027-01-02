@@ -29,7 +29,7 @@ protected:
 		station->train_station = TileArea(station->xy, length, 1);
 		for (uint i = 0; i < length; i++) {
 			const TileIndex tile = TileXY(x + i, y);
-			station->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
+			station->spread.Add(tile);
 			MakeRailStation(tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 		}
 		return station;
@@ -128,7 +128,7 @@ TEST_CASE_METHOD(EarlyRailRouteFixture, "Native early rail route - skipped middl
 	const bool target_platform = GENERATE(false, true);
 	Station *platform = StationAt(12, 10, 4);
 	for (uint x = 12; x <= 15; x++) {
-		platform->rect.BeforeAddTile(TileXY(x, 12), StationRect::ADD_FORCE);
+		platform->spread.Add(TileXY(x, 12));
 		MakeRailStation(TileXY(x, 12), _current_company, platform->index, Axis::X, 0, RAILTYPE_RAIL);
 	}
 	if (target_platform) { slow->current_order.MakeGoToStation(platform->index); slow->dest_tile = platform->xy; }

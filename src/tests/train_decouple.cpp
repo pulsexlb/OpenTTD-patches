@@ -1021,7 +1021,7 @@ TEST_CASE("External industry - unlimited incoming stock, original recipes and ou
   auto *spec = const_cast<IndustrySpec *>(GetIndustrySpec(type)); spec->enabled = true;
   spec->produced_cargo.fill(INVALID_CARGO); spec->accepts_cargo.fill(INVALID_CARGO);
   spec->produced_cargo[0] = product; spec->accepts_cargo[0] = input;
-  spec->production_rate[0] = uint8_t(rate); spec->input_cargo_multiplier[0][0] = 256;
+  spec->production_rate[0] = uint8_t(rate); spec->input_cargo_multiplier.Set(0, 0, 256);
  };
  setup(0, ore, INVALID_CARGO, 15); setup(1, steel, ore, 0); setup(2, goods, steel, 0);
  auto *city = ExternalCity::Create(); city->economy_seed = 12345;
@@ -1056,7 +1056,7 @@ TEST_CASE("External industry - unlimited incoming stock, original recipes and ou
   CHECK(city->industry_month_consumed[ore_input] == 6); CHECK(city->industry_month_produced[steel_output] == 6);
  }
  SECTION("fractional conversion survives small separate deliveries") {
-  const_cast<IndustrySpec *>(GetIndustrySpec(2))->input_cargo_multiplier[0][0] = 64;
+  const_cast<IndustrySpec *>(GetIndustrySpec(2))->input_cargo_multiplier.Set(0, 0, 64);
   for (uint i = 1; i <= 8; ++i) {
    StoreExternalCityInputs(city, steel, 1); RefillExternalCityMarkets();
    CHECK(city->stock[goods] == i / 4); CHECK(city->industry_remainders[goods_output] == (i % 4) * 64);
@@ -1122,7 +1122,7 @@ TEST_CASE("External industry - NewGRF fixed definitions use recipes without impe
  *spec = IndustrySpec{}; spec->enabled = true; spec->grf_prop.grffile = &grf;
  spec->produced_cargo.fill(INVALID_CARGO); spec->accepts_cargo.fill(INVALID_CARGO);
  spec->produced_cargo[0] = product; spec->accepts_cargo[0] = input;
- spec->input_cargo_multiplier[0][0] = 128; // Two input units per output.
+ spec->input_cargo_multiplier.Set(0, 0, 128); // Two input units per output.
  spec->callback_mask = {IndustryCallbackMask::WindowMoreText, IndustryCallbackMask::DecideColour};
  CHECK(ExternalIndustryUsesRecipe(type));
  auto *city = ExternalCity::Create(); city->industries_initialized = true;
@@ -2636,7 +2636,7 @@ protected:
 		station->owner = _current_company;
 		station->facilities = {StationFacility::Train};
 		station->train_station = TileArea(station->xy, 1, 1);
-		station->rect.BeforeAddTile(station->xy, StationRect::ADD_FORCE);
+		station->spread.Add(station->xy);
 		MakeRailStation(station->xy, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 		low = MakeTrain(); strong = MakeTrain(); waiting = MakeTrain();
 		Place(low, 8, 8); Place(strong, 12, 12); Place(waiting, 25);
@@ -3112,7 +3112,7 @@ TEST_CASE_METHOD(CouplePowerFixture, "Couple power - checkpoint contenders must 
 	checkpoint->owner = _current_company;
 	checkpoint->facilities = {StationFacility::Train};
 	checkpoint->train_station = TileArea(checkpoint->xy, 1, 1);
-	checkpoint->rect.BeforeAddTile(checkpoint->xy, StationRect::ADD_FORCE);
+	checkpoint->spread.Add(checkpoint->xy);
 	MakeRailStation(checkpoint->xy, _current_company, checkpoint->index, Axis::X, 0, RAILTYPE_RAIL);
 	Order point;
 	point.MakeGoToStation(checkpoint->index);
@@ -3150,7 +3150,7 @@ TEST_CASE_METHOD(CouplePowerFixture, "Couple power - an arriving checkpoint call
 	checkpoint->owner = _current_company;
 	checkpoint->facilities = {StationFacility::Train};
 	checkpoint->train_station = TileArea(checkpoint->xy, 1, 1);
-	checkpoint->rect.BeforeAddTile(checkpoint->xy, StationRect::ADD_FORCE);
+	checkpoint->spread.Add(checkpoint->xy);
 	MakeRailStation(checkpoint->xy, _current_company, checkpoint->index, Axis::X, 0, RAILTYPE_RAIL);
 	Order point;
 	point.MakeGoToStation(checkpoint->index);
@@ -3429,7 +3429,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "PBS - a detached turnback beyond an emp
 	station->facilities = {StationFacility::Train};
 	station->train_station = TileArea(at(15), 6, 1);
 	for (uint x = 15; x <= 20; ++x) {
-		station->rect.BeforeAddTile(at(x), StationRect::ADD_FORCE);
+		station->spread.Add(at(x));
 		MakeRailStation(at(x), _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 	}
 	Waypoint *waypoint = Waypoint::Create(at(28));
@@ -4259,7 +4259,7 @@ TEST_CASE_METHOD(AutomaticYieldWideFixture, "Automatic yield free lanes - a dist
 	Marker(19,12,AutoYieldRole::Clear);
 	for(uint x=41;x<=400;x++)MakeRailNormal(TileXY(x,10),_current_company,TRACK_BIT_X,RAILTYPE_RAIL);
 	Station*target=Station::Create(TileXY(380,10));target->owner=_current_company;target->facilities={StationFacility::Train};
-	target->train_station=TileArea(target->xy,1,1);target->rect.BeforeAddTile(target->xy,StationRect::ADD_FORCE);
+	target->train_station=TileArea(target->xy,1,1);target->spread.Add(target->xy);
 	MakeRailStation(target->xy,_current_company,target->index,Axis::X,0,RAILTYPE_RAIL);
 	slow->current_order.MakeGoToStation(target->index);slow->dest_tile=target->xy;
 	Register(slow);
@@ -4457,8 +4457,8 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Automatic yield - station platforms are
 	station->owner = _current_company;
 	station->facilities = {StationFacility::Train};
 	station->train_station = TileArea(station->xy, platform_length, 1);
-	station->rect.BeforeAddTile(station->xy, StationRect::ADD_FORCE);
-	station->rect.BeforeAddTile(TileXY(10 + platform_length,12), StationRect::ADD_FORCE);
+	station->spread.Add(station->xy);
+	station->spread.Add(TileXY(10 + platform_length,12));
 	for (uint x = 11; x < 11 + platform_length; x++) MakeRailStation(TileXY(x,12), _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 	Register(slow); Register(medium);
 	GameRandomSeedChecker random_checker;
@@ -4751,7 +4751,7 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		target->owner = _current_company;
 		target->facilities = {StationFacility::Train};
 		target->train_station = TileArea(target->xy, 1, 1);
-		target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
+		target->spread.Add(target->xy);
 		MakeRailStation(target->xy, _current_company, target->index, Axis::X, 0, RAILTYPE_RAIL);
 		slow->current_order.MakeGoToStation(target->index);
 		slow->dest_tile = target->xy;
@@ -4984,7 +4984,7 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 			target->owner = _current_company;
 			target->facilities = {StationFacility::Train};
 			target->train_station = TileArea(target->xy, 1, 1);
-			target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
+			target->spread.Add(target->xy);
 			target->buried_level = 0;
 			target->buried_levels.insert(0);
 			_buried_tracks.at({0, target->xy}).facility = target->index.base();
@@ -5110,7 +5110,7 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 		target->owner = _current_company;
 		target->facilities = {StationFacility::Train};
 		target->train_station = TileArea(target->xy, 1, 1);
-		target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
+		target->spread.Add(target->xy);
 		target->buried_level = 0;
 		target->buried_levels.insert(0);
 		_buried_tracks.at({0, target->xy}).facility = target->index.base();
@@ -5516,7 +5516,7 @@ TEST_CASE_METHOD(AutomaticYieldNativeLayoutFixture, "PBS - reserve through conse
 	target->owner = _current_company;
 	target->facilities = {StationFacility::Train};
 	target->train_station = TileArea(target->xy, 1, 1);
-	target->rect.BeforeAddTile(target->xy, StationRect::ADD_FORCE);
+	target->spread.Add(target->xy);
 	MakeRailStation(target->xy, _current_company, target->index, Axis::X, 0, RAILTYPE_RAIL);
 	CAPTURE(entrances.size(), blocked, request);
 	AutoRestoreBackup no_temporary(_settings_game.vehicle.train_no_depot_temporary_stop, true);
@@ -6034,8 +6034,8 @@ protected:
 		platform_station->owner = _current_company;
 		platform_station->facilities = {StationFacility::Train};
 		platform_station->train_station = TileArea(platform_station->xy, 5, 1);
-		platform_station->rect.BeforeAddTile(platform_station->xy, StationRect::ADD_FORCE);
-		platform_station->rect.BeforeAddTile(TileXY(15,12), StationRect::ADD_FORCE);
+		platform_station->spread.Add(platform_station->xy);
+		platform_station->spread.Add(TileXY(15,12));
 		for (uint x = 11; x <= 15; x++) MakeRailStation(TileXY(x,12),_current_company,platform_station->index,Axis::X,0,RAILTYPE_RAIL);
 		Marker(18,12,AutoYieldRole::Exit,membership->index.base(),TEST_YIELD_CONFIG | AUTO_YIELD_PLATFORM);
 	}
@@ -6145,7 +6145,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield platform - mark
 {
 	SetupPlatform(true);
 	platform_station->train_station = TileArea(TileXY(11,8),5,5);
-	platform_station->rect.BeforeAddTile(TileXY(14,8),StationRect::ADD_FORCE);
+	platform_station->spread.Add(TileXY(14,8));
 	MakeRailStation(TileXY(14,8),_current_company,platform_station->index,Axis::X,0,RAILTYPE_RAIL);
 	Register(slow); Register(medium);
 	Place(medium,14,8);
@@ -6581,7 +6581,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield target predicti
 	MakeRailNormal(TileXY(15,22),_current_company,TRACK_BIT_LEFT,RAILTYPE_RAIL);
 	Station *target=Station::Create(TileXY(40,20));
 	target->owner=_current_company; target->facilities={StationFacility::Train};
-	target->train_station=TileArea(target->xy,1,1);target->rect.BeforeAddTile(target->xy,StationRect::ADD_FORCE);
+	target->train_station=TileArea(target->xy,1,1);target->spread.Add(target->xy);
 	MakeRailStation(target->xy,_current_company,target->index,Axis::X,0,RAILTYPE_RAIL);
 	Place(slow,9,10); Place(fast,7,20);
 	fast->current_order.MakeGoToStation(target->index);
@@ -6866,7 +6866,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield turnover - foll
 	fast->current_order.MakeGoToStation(platform_station->index);
 	for (uint x = 11; x <= 15; x++) MakeRailStation(TileXY(x, 8), _current_company, platform_station->index, Axis::X, 0, RAILTYPE_RAIL);
 	platform_station->train_station = TileArea(TileXY(11, 8), 5, 5);
-	platform_station->rect.BeforeAddTile(TileXY(11, 8), StationRect::ADD_FORCE);
+	platform_station->spread.Add(TileXY(11, 8));
 	Marker(18, 8, AutoYieldRole::Exit, membership->index.base(), TEST_YIELD_CONFIG | AUTO_YIELD_PLATFORM);
 	Train *expected = medium;
 	const char *scenario = "fastest";
@@ -6937,7 +6937,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield station access 
 	SECTION("a free suitable platform needs no turnover") { scenario = "a free suitable platform needs no turnover";
 		for (uint x = 11; x <= 15; x++) MakeRailStation(TileXY(x, 8), _current_company, platform_station->index, Axis::X, 0, RAILTYPE_RAIL);
 		platform_station->train_station = TileArea(TileXY(11, 8), 5, 5);
-		platform_station->rect.BeforeAddTile(TileXY(11, 8), StationRect::ADD_FORCE);
+		platform_station->spread.Add(TileXY(11, 8));
 		Marker(18, 8, AutoYieldRole::Exit, membership->index.base(), TEST_YIELD_CONFIG | AUTO_YIELD_PLATFORM);
 		release = false;
 	}
@@ -7014,7 +7014,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield station access 
 	SetupPlatform(exit_only);
 	for (uint x = 11; x <= 15; x++) MakeRailStation(TileXY(x, 8), _current_company, platform_station->index, Axis::X, 0, RAILTYPE_RAIL);
 	platform_station->train_station = TileArea(TileXY(11, 8), 5, 5);
-	platform_station->rect.BeforeAddTile(TileXY(11, 8), StationRect::ADD_FORCE);
+	platform_station->spread.Add(TileXY(11, 8));
 	Marker(18, 8, AutoYieldRole::Exit, membership->index.base(), TEST_YIELD_CONFIG | AUTO_YIELD_PLATFORM);
 	slow->vcache.cached_max_speed = 180; slow->current_order.MakeGoToStation(platform_station->index);
 	medium->vcache.cached_max_speed = 140; fast->vcache.cached_max_speed = 100;
@@ -7124,7 +7124,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield - ordinary plat
 	if (layout == 1) {
 		for (uint x=11; x<=15; x++) MakeRailStation(TileXY(x,8),_current_company,platform_station->index,Axis::X,0,RAILTYPE_RAIL);
 		platform_station->train_station = TileArea(TileXY(11,8),5,5);
-		platform_station->rect.BeforeAddTile(TileXY(11,8),StationRect::ADD_FORCE);
+		platform_station->spread.Add(TileXY(11,8));
 		Marker(18,8,AutoYieldRole::Exit,membership->index.base(),TEST_YIELD_CONFIG|AUTO_YIELD_PLATFORM);
 	}
 	Register(slow); Register(medium); Register(fast);
@@ -7764,7 +7764,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield pre-fork refres
 {
 	Station *target=Station::Create(TileXY(40,10));target->owner=_current_company;
 	target->facilities={StationFacility::Train};target->train_station=TileArea(target->xy,1,1);
-	target->rect.BeforeAddTile(target->xy,StationRect::ADD_FORCE);
+	target->spread.Add(target->xy);
 	MakeRailStation(target->xy,_current_company,target->index,Axis::X,0,RAILTYPE_RAIL);
 	slow->current_order.MakeGoToStation(target->index);slow->dest_tile=target->xy;
 	Register(slow);Register(medium);
@@ -8047,7 +8047,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield independent exi
 	if (station_target) {
 		Station *target = Station::Create(TileXY(40,20)); target->owner = _current_company;
 		target->facilities = {StationFacility::Train}; target->train_station = TileArea(target->xy,1,1);
-		target->rect.BeforeAddTile(target->xy,StationRect::ADD_FORCE);
+		target->spread.Add(target->xy);
 		MakeRailStation(target->xy,_current_company,target->index,Axis::X,0,RAILTYPE_RAIL);
 		slow->current_order.MakeGoToStation(target->index);
 	} else {
@@ -8088,7 +8088,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield station access 
 	const bool exit_only = GENERATE(false,true);
 	SetupPlatform(exit_only);
 	for (uint x = 11; x <= 15; x++) MakeRailStation(TileXY(x,8),_current_company,platform_station->index,Axis::X,0,RAILTYPE_RAIL);
-	platform_station->rect.BeforeAddTile(TileXY(11,8),StationRect::ADD_FORCE);
+	platform_station->spread.Add(TileXY(11,8));
 	platform_station->train_station = TileArea(TileXY(11,8),5,5);
 	Marker(18,8,AutoYieldRole::Exit,membership->index.base(),TEST_YIELD_CONFIG | AUTO_YIELD_PLATFORM);
 	slow->current_order.MakeGoToStation(platform_station->index);
@@ -8578,7 +8578,7 @@ TEST_CASE_METHOD(AutomaticYieldPlatformFixture, "Automatic yield pre-fork refres
 {
 	Station *target=Station::Create(TileXY(40,10));target->owner=_current_company;
 	target->facilities={StationFacility::Train};target->train_station=TileArea(target->xy,1,1);
-	target->rect.BeforeAddTile(target->xy,StationRect::ADD_FORCE);
+	target->spread.Add(target->xy);
 	MakeRailStation(target->xy,_current_company,target->index,Axis::X,0,RAILTYPE_RAIL);
 	Place(slow,5,10);Place(medium,2,10);
 	slow->current_order.MakeGoToStation(target->index);slow->dest_tile=target->xy;
@@ -8637,7 +8637,7 @@ TEST_CASE_METHOD(AutomaticYieldWideFixture, "Automatic yield split admission - p
 	for(auto [train,row]:{std::pair{slow,10u},std::pair{fast,8u}}){
 		Station*station=Station::Create(TileXY(260,row));station->owner=_current_company;
 		station->facilities={StationFacility::Train};station->train_station=TileArea(station->xy,1,1);
-		station->rect.BeforeAddTile(station->xy,StationRect::ADD_FORCE);
+		station->spread.Add(station->xy);
 		MakeRailStation(station->xy,_current_company,station->index,Axis::X,0,RAILTYPE_RAIL);
 		train->current_order.MakeGoToStation(station->index);train->dest_tile=station->xy;
 	}
@@ -8679,7 +8679,7 @@ protected:
 	Station *StationAt(uint x,uint y)
 	{
 		Station*s=Station::Create(TileXY(x,y));s->owner=_current_company;s->facilities={StationFacility::Train};
-		s->train_station=TileArea(s->xy,1,1);s->rect.BeforeAddTile(s->xy,StationRect::ADD_FORCE);
+		s->train_station=TileArea(s->xy,1,1);s->spread.Add(s->xy);
 		MakeRailStation(s->xy,_current_company,s->index,Axis::X,0,RAILTYPE_RAIL);return s;
 	}
 };
@@ -8754,7 +8754,7 @@ protected:
 		std::array<StationID,2> stations{};
 		for(uint i=0;i<stations.size();i++){
 			Station*s=Station::Create(TileXY(380+i*20,10));s->owner=_current_company;s->facilities={StationFacility::Train};
-			s->train_station=TileArea(s->xy,1,1);s->rect.BeforeAddTile(s->xy,StationRect::ADD_FORCE);
+			s->train_station=TileArea(s->xy,1,1);s->spread.Add(s->xy);
 			MakeRailStation(s->xy,_current_company,s->index,Axis::X,0,RAILTYPE_RAIL);stations[i]=s->index;
 		}
 		Order first;first.MakeGoToStation(stations[0]);slow->orders=OrderList::Create(Order(first),slow);slow->primary_order=slow->orders->index;
@@ -8798,7 +8798,7 @@ TEST_CASE_METHOD(AutomaticYieldLongDestinationFixture,"Automatic yield distant d
 	SECTION("a positively reachable common main retains the later express"){}
 	SECTION("a disconnected feeder creates no new waiting relation"){MakeClear(TileXY(200,21),ClearGround::Grass,0);conflict=false;}
 	SECTION("a mandatory stop before Main remains unresolved"){
-		Station*s=Station::Create(TileXY(190,22));s->owner=_current_company;s->facilities={StationFacility::Train};s->train_station=TileArea(s->xy,1,1);s->rect.BeforeAddTile(s->xy,StationRect::ADD_FORCE);MakeRailStation(s->xy,_current_company,s->index,Axis::X,0,RAILTYPE_RAIL);medium->current_order.MakeGoToStation(s->index);medium->dest_tile=s->xy;conflict=false;
+		Station*s=Station::Create(TileXY(190,22));s->owner=_current_company;s->facilities={StationFacility::Train};s->train_station=TileArea(s->xy,1,1);s->spread.Add(s->xy);MakeRailStation(s->xy,_current_company,s->index,Axis::X,0,RAILTYPE_RAIL);medium->current_order.MakeGoToStation(s->index);medium->dest_tile=s->xy;conflict=false;
 	}
 	Register(medium);GameRandomSeedChecker random;
 	AutoRestoreBackup tick(_state_ticks,StateTicks{(8-(slow->index.base()&7))&7});AutoYieldGameTick();
@@ -8850,7 +8850,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "PBS reservation - a split partner behin
 	station->owner = _current_company;
 	station->facilities = {StationFacility::Train};
 	station->train_station = TileArea(station->xy, 1, 1);
-	station->rect.BeforeAddTile(station->xy, StationRect::ADD_FORCE);
+	station->spread.Add(station->xy);
 	MakeRailStation(station->xy, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 	SB(_m[TileXY(12, 10)].m5, 6, 2, to_underlying(RailTileType::Signals));
 	SetPresentSignals(TileXY(12, 10), SignalAlongTrackdir(TRACKDIR_X_NE));
@@ -8902,7 +8902,7 @@ protected:
 		station->owner = _current_company;
 		station->facilities = {StationFacility::Train};
 		station->train_station = TileArea(station->xy, 1, 1);
-		station->rect.BeforeAddTile(station->xy, StationRect::ADD_FORCE);
+		station->spread.Add(station->xy);
 		MakeRailStation(station->xy, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 		moving = MakeTrain();
 		waiting = MakeTrain();
@@ -9635,7 +9635,7 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - reserved approach recog
 	waiting->SetNext(rear);
 	Place(rear, 11);
 	station->train_station = TileArea(TileXY(11, 10), 2, 1);
-	station->rect.BeforeAddTile(rear->tile, StationRect::ADD_FORCE);
+	station->spread.Add(rear->tile);
 	MakeRailStation(rear->tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 	waiting->gcache.cached_total_length += VEHICLE_LENGTH;
 	REQUIRE(rear->Primary() == waiting);
@@ -9699,7 +9699,7 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a clear approach wins b
 	near->vcache.cached_max_speed = waiting->vcache.cached_max_speed;
 	Place(near, 11);
 	station->train_station = TileArea(near->tile, 2, 1);
-	station->rect.BeforeAddTile(near->tile, StationRect::ADD_FORCE);
+	station->spread.Add(near->tile);
 	MakeRailStation(near->tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 
 	GameRandomSeedChecker random_checker;
@@ -9860,7 +9860,7 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a blocked checkpoint ca
 	point->owner = _current_company;
 	point->facilities = {StationFacility::Train};
 	point->train_station = TileArea(point->xy, 1, 1);
-	point->rect.BeforeAddTile(point->xy, StationRect::ADD_FORCE);
+	point->spread.Add(point->xy);
 	MakeRailStation(point->xy, _current_company, point->index, Axis::X, 0, RAILTYPE_RAIL);
 	REQUIRE(TryReserveRailTrack(moving->tile, TRACK_X));
 	moving->current_order.SetCoupleSlot(slot->index);
@@ -12072,7 +12072,7 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Buried signal - use an empty branch up 
 		goal->owner = _current_company;
 		goal->facilities = {StationFacility::Train};
 		goal->train_station = TileArea(goal->xy, 1, 1);
-		goal->rect.BeforeAddTile(goal->xy, StationRect::ADD_FORCE);
+		goal->spread.Add(goal->xy);
 		MakeRailStation(goal->xy, _current_company, goal->index, Axis::X, 0, RAILTYPE_RAIL);
 		slow->current_order.MakeGoToStation(goal->index);
 		slow->dest_tile = goal->xy;

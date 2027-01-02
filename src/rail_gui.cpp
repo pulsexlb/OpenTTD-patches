@@ -1182,6 +1182,9 @@ struct BuildRailToolbarWindow : Window {
 
 	EventState OnHotkey(int hotkey) override
 	{
+		/* Remove any supression of ctrl and shift modifier state. */
+		ClearHotkeyModifierOverride();
+
 		if (IsSpecialHotkey(hotkey)) return this->ChangeRailTypeOnHotkey(hotkey);
 		MarkTileDirtyByTile(TileVirtXY(_thd.pos.x, _thd.pos.y)); // redraw tile selection
 
@@ -1199,7 +1202,6 @@ struct BuildRailToolbarWindow : Window {
 				HandlePlacePushButton(this, WID_RAT_CONVERT_RAIL, GetRailTypeInfo(_cur_railtype)->cursor.convert, HT_RECT | HT_DIAGONAL);
 				this->last_user_action = WID_RAT_CONVERT_RAIL;
 				this->UpdateRemoveWidgetStatus(WID_RAT_CONVERT_RAIL);
-				if (_ctrl_pressed) RailToolbar_CtrlChanged(this);
 				return EventState::Handled;
 			}
 
@@ -1208,7 +1210,6 @@ struct BuildRailToolbarWindow : Window {
 				if (active) _thd.square_palette = SPR_ZONING_INNER_HIGHLIGHT_GREEN;
 				this->last_user_action = WID_RAT_CONVERT_RAIL;
 				this->UpdateRemoveWidgetStatus(WID_RAT_CONVERT_RAIL);
-				if (_ctrl_pressed) RailToolbar_CtrlChanged(this);
 				return EventState::Handled;
 			}
 
@@ -2114,6 +2115,7 @@ public:
 	{
 		const StationSpec *statspec = _station_gui.GetSpec();
 		this->UpdatePlacementWidgets(statspec);
+		SetRailStationSelectionSize();
 		int rad = (_settings_game.station.modified_catchment) ? CA_TRAIN : CA_UNMODIFIED;
 		rad += _settings_game.station.catchment_increase;
 

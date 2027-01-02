@@ -801,7 +801,7 @@ void UpdateStationAcceptance(Station *st, bool show_msg)
 
 	/* And retrieve the acceptance. */
 	CargoArray acceptance{};
-	if (!st->rect.IsEmpty()) {
+	if (!st->spread.IsEmpty()) {
 		std::tie(acceptance, st->always_accepted) = GetAcceptanceAroundStation(st);
 	}
 
@@ -844,13 +844,18 @@ void UpdateStationAcceptance(Station *st, bool show_msg)
 
 static void UpdateStationSignCoord(BaseStation *st)
 {
-	const StationRect *r = &st->rect;
-
-	if (r->IsEmpty()) return; // no tiles belong to this station
+	if (st->spread.IsEmpty()) return; // no tiles belong to this station
 
 	/* clamp sign coord to be inside the station rect */
-	TileIndex new_xy = TileXY(ClampU(TileX(st->xy), r->left, r->right), ClampU(TileY(st->xy), r->top, r->bottom));
-	st->MoveSign(new_xy);
+	if (!st->spread.Contains(st->xy)) {
+		int left = TileX(st->spread.tile);
+		int right = left + st->spread.w - 1;
+		int top = TileY(st->spread.tile);
+		int bottom = top + st->spread.h - 1;
+
+		TileIndex new_xy = TileXY(ClampU(TileX(st->xy), left, right), ClampU(TileY(st->xy), top, bottom));
+		st->MoveSign(new_xy);
+	}
 
 	if (!Station::IsExpected(st)) return;
 	Station *full_station = Station::From(st);
@@ -880,7 +885,7 @@ CommandCost BuildStationPart(Station **st, DoCommandFlags flags, bool reuse, Til
 			return CommandCost(CMD_ERROR);
 		}
 
-		CommandCost ret = (*st)->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_TEST);
+		CommandCost ret = CheckStationSpread((*st)->spread, area);
 		if (ret.Failed()) return ret;
 	} else {
 		/* allocate and initialize new station */
@@ -1375,48 +1380,6 @@ CommandCost CheckFlatLandRoadStop(TileArea tile_area, const RoadStopSpec *spec, 
 }
 
 /**
- * Checks if an airport can be built at the given location and clear the area.
- * @param tile_iter Airport tile iterator.
- * @param flags Operation to perform.
- * @param station StationID of airport allowed in search area.
- * @return The cost in case of success, or an error code if it failed.
- */
-static CommandCost CheckFlatLandAirport(const TileArea &tile_area, DoCommandFlags flags, StationID *station)
-{
-	CommandCost cost(ExpensesType::Construction);
-	int allowed_z = -1;
-
-	for (TileIndex tile_cur : tile_area) {
-		CommandCost ret = CheckBuildableTile(tile_cur, {}, allowed_z, true, true);
-		if (ret.Failed()) return ret;
-		cost.AddCost(ret.GetCost());
-
-		/* if station is set, then allow building on top of an already
-		 * existing airport, either the one in *station if it is not
-		 * StationID::Invalid(), or anyone otherwise and store which one
-		 * in *station */
-		if (station != nullptr && IsTileType(tile_cur, TileType::Station)) {
-			if (!IsAirport(tile_cur)) {
-				return ClearTile_Station(tile_cur, DoCommandFlag::Auto); // get error message
-			} else {
-				StationID st = GetStationIndex(tile_cur);
-				if (*station == StationID::Invalid()) {
-					*station = st;
-				} else if (*station != st) {
-					return CommandCost(STR_ERROR_ADJOINS_MORE_THAN_ONE_EXISTING);
-				}
-			}
-		} else {
-			ret = Command<Commands::LandscapeClear>::Do(flags, tile_cur);
-			if (ret.Failed()) return ret;
-			cost.AddCost(ret.GetCost());
-		}
-	}
-
-	return cost;
-}
-
-/**
  * Check whether we can expand the rail part of the given station.
  * @param st the station to expand
  * @param new_ta the current (and if all is fine new) tile area of the rail part of the station
@@ -1785,9 +1748,9 @@ void RemoveRailBridgePlatform(Station *st, const TileArea &area)
 	if (st->train_station.IsEmpty()) st->facilities.Reset(StationFacility::Train);
 	if (Company *owner = Company::GetIfValid(GetTileOwner(ramp))) owner->infrastructure.station -= area.w * area.h;
 	for (TileIndex t : area) {
-		st->rect.AfterRemoveTile(st, t);
 		MarkTileDirtyByTile(t);
 	}
+	MakeStationSpreadAreaSmaller(st);
 	st->AfterStationTileSetChange(false, StationType::Rail);
 	YapfNotifyTrackLayoutChange(ramp, AxisToTrack(axis));
 	UpdateBridgeSignalsAfterPlatformChange(ramp, end, previous_signal_count);
@@ -1818,7 +1781,7 @@ void RemoveBridgeRoadStop(Station *st, TileIndex tile)
 	if (*primary != nullptr) st->facilities.Set(truck ? StationFacility::TruckStop : StationFacility::BusStop);
 	if (Company *owner = Company::GetIfValid(st->owner)) owner->infrastructure.station--;
 	st->IndexBridgeRoadStop(true);
-	st->rect.AfterRemoveTile(st, tile); // It looks for the stops that are left, and finds them only now.
+	MakeStationSpreadAreaSmaller(st); // It looks for the stops that are left, and finds them only now.
 	MarkTileDirtyByTile(tile, {}, height);
 	st->AfterStationTileSetChange(false, truck ? StationType::Truck : StationType::Bus);
 }
@@ -1955,7 +1918,7 @@ CommandCost CmdBridgeRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t leng
 				(truck ? st->truck_station : st->bus_station).Add(part);
 			}
 			st->AddFacility(truck ? StationFacility::TruckStop : StationFacility::BusStop, tile);
-			st->rect.BeforeAddRect(tile, area.w, area.h, StationRect::ADD_FORCE);
+			st->spread.Add(area);
 			Company::Get(st->owner)->infrastructure.station += changed;
 			st->IndexBridgeRoadStop(true);
 			st->UpdateVirtCoord();
@@ -2086,7 +2049,7 @@ static CommandCost RemoveBuriedFacility(DoCommandFlags flags, BaseStation *st, i
 	MakeRailStationAreaSmaller(st);
 	if (st->train_station.IsEmpty()) st->facilities.Reset(StationFacility::Train);
 	for (uint8_t spec : specs) DeallocateSpecFromStation(st, spec);
-	for (TileIndex tile : emptied) st->rect.AfterRemoveTile(st, tile);
+	MakeStationSpreadAreaSmaller(st);
 	Company::Get(st->owner)->infrastructure.station -= emptied.size();
 	if (station != nullptr) {
 		RefreshLayeredPlatformLayouts(station, true);
@@ -2158,7 +2121,7 @@ void ChangeOwnerOfBuriedRail(Owner old_owner, Owner new_owner)
 		MakeRailStationAreaSmaller(st);
 		if (st->train_station.IsEmpty()) st->facilities.Reset(StationFacility::Train);
 		for (uint8_t spec : info.specs) DeallocateSpecFromStation(st, spec);
-		for (TileIndex tile : info.tiles) st->rect.AfterRemoveTile(st, tile);
+		MakeStationSpreadAreaSmaller(st);
 		if (old_c != nullptr) old_c->infrastructure.station -= info.tiles.size();
 		if (station != nullptr) {
 			RefreshLayeredPlatformLayouts(station, true);
@@ -2658,7 +2621,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		if (wp == nullptr && join != NEW_STATION) wp = FindDeletedWaypointCloseTo(area.tile, STR_SV_STNAME_WAYPOINT, _current_company, false);
 		if (wp != nullptr) {
 			if (wp->bridge_ramp != INVALID_TILE || wp->owner != _current_company || HasBit(wp->waypoint_flags, WPF_ROAD) || (wp->IsInUse() && !wp->facilities.Test(StationFacility::Train))) return CMD_ERROR;
-			auto ret = wp->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_TEST);
+			auto ret = CheckStationSpread(wp->spread, area);
 			if (ret.Failed()) return ret;
 		} else if (!Waypoint::CanAllocateItem()) {
 			return CommandCost(STR_ERROR_TOO_MANY_STATIONS_LOADING);
@@ -2692,7 +2655,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		if (waypoint) facility->facilities.Set(StationFacility::Train);
 		facility->train_station.Add(area.tile);
 		facility->train_station.Add(TileAddXY(area.tile, area.w - 1, area.h - 1));
-		facility->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
+		facility->spread.Add(area);
 		for (TileIndex portal : portals) OpenLaidTunnelForSignals(flags, portal);
 		const int index = AllocateSpecToStation(spec, facility, true);
 		for (TileIndex part : area) {
@@ -2891,7 +2854,7 @@ static CommandCost BuildBuriedDiagonalFacility(DoCommandFlags flags, TileIndex s
 		}
 		st->AddFacility(StationFacility::Train, start);
 		Company::Get(st->owner)->infrastructure.station += added_tiles;
-		st->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_TRY);
+		st->spread.Add(area);
 		AddBuriedRailLevel(st, level);
 		st->MarkTilesDirty(false);
 		st->AfterStationTileSetChange(true, StationType::Rail);
@@ -2904,14 +2867,14 @@ static CommandCost BuildBuriedDiagonalFacility(DoCommandFlags flags, TileIndex s
 /** Update the common waypoint bounds after changing the deck tiles. */
 static void UpdateBridgeWaypointExtent(Waypoint &wp)
 {
-	wp.rect.MakeEmpty();
+	wp.spread.Clear();
 	if (wp.bridge_waypoint_tiles.empty()) {
 		wp.train_station.Clear();
 		wp.facilities.Reset(StationFacility::Train);
 		DeleteStationIfEmpty(&wp);
 	} else {
 		wp.train_station = TileArea(wp.bridge_waypoint_tiles.front(), wp.bridge_waypoint_tiles.back());
-		wp.rect.BeforeAddRect(wp.train_station.tile, wp.train_station.w, wp.train_station.h, StationRect::ADD_FORCE);
+		wp.spread.Add(wp.train_station);
 		wp.facilities.Set(StationFacility::Train);
 		if (!wp.train_station.Contains(wp.xy)) wp.xy = wp.bridge_waypoint_tiles.front();
 		wp.IndexBridgeWaypoint(true);
@@ -2995,7 +2958,7 @@ static CommandCost BuildOrRemoveBridgeWaypoint(DoCommandFlags flags, TileIndex r
 		if (wp == nullptr) {
 			if (!Waypoint::CanAllocateItem()) return CommandCost(STR_ERROR_TOO_MANY_STATIONS_LOADING);
 		} else {
-			result = wp->rect.BeforeAddRect(tile, area.w, area.h, StationRect::ADD_TEST);
+			result = CheckStationSpread(wp->spread, area);
 			if (result.Failed()) return result;
 		}
 
@@ -3197,7 +3160,7 @@ CommandCost CmdBridgePlatform(DoCommandFlags flags, TileIndex tile, uint8_t leng
 			if (added != 0) {
 				st->platform_bridge = GetNorthernBridgeEnd(st->bridge_platform_tiles.front());
 				st->AddFacility(StationFacility::Train, tile);
-				st->rect.BeforeAddRect(tile, area.w, area.h, StationRect::ADD_FORCE);
+				st->spread.Add(area);
 				st->IndexBridgePlatform(true);
 				Company::Get(st->owner)->infrastructure.station += added;
 				st->AfterStationTileSetChange(true, StationType::Rail);
@@ -3266,6 +3229,9 @@ CommandCost CmdBuildRailStation(DoCommandFlags flags, TileIndex tile_org, RailTy
 	TileArea new_location(tile_org, w_org, h_org);
 	if (distant_join && (!Station::IsValidID(station_to_join) ||
 			(!_settings_game.station.distant_join_stations && !HasRailStationInArea(new_location, station_to_join)))) return CMD_ERROR;
+
+	ret = CheckStationSpread({}, new_location);
+	if (ret.Failed()) return ret;
 
 	/* Make sure the area below consists of clear tiles. (OR tiles belonging to a certain rail station) */
 	StationID est = StationID::Invalid();
@@ -3337,10 +3303,10 @@ CommandCost CmdBuildRailStation(DoCommandFlags flags, TileIndex tile_org, RailTy
 	}
 
 	if (flags.Test(DoCommandFlag::Execute)) {
-		st->train_station = new_location;
 		st->AddFacility(StationFacility::Train, new_location.tile);
 
-		st->rect.BeforeAddRect(tile_org, w_org, h_org, StationRect::ADD_TRY);
+		st->train_station.Add(new_location);
+		st->spread.Add(new_location);
 
 		if (statspec != nullptr) {
 			/* Include this station spec's animation trigger bitmask
@@ -3640,7 +3606,7 @@ CommandCost CmdBuildDiagonalRailStation(DoCommandFlags flags, TileIndex start, T
 		for (Train *v : affected) FreeTrainReservation(v);
 		st->train_station = rail_area;
 		st->AddFacility(StationFacility::Train, start);
-		st->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_TRY);
+		st->spread.Add(area);
 		Company *company = Company::Get(st->owner);
 		for (auto p : pieces) {
 			const TrackBits bit = TrackToTrackBits(p.GetTrack());
@@ -3720,6 +3686,34 @@ restart:
 	}
 
 	return ta;
+}
+
+/**
+ * Make the spread area of a station as small as possible.
+ * @param st The station.
+ */
+void MakeStationSpreadAreaSmaller(BaseStation *st)
+{
+	auto belongs = [](BaseStation *st, TileIndex tile) {
+		if (IsTileType(tile, TileType::Station) && GetStationIndex(tile) == st->index) return true;
+		for (int16_t level : st->buried_levels) {
+			auto rail = _buried_tracks.find({level, tile});
+			if (rail != _buried_tracks.end() && rail->second.facility == st->index.base()) return true;
+		}
+		if (GetBridgePlatform(tile) == st) return true;
+		if (GetBridgeRoadStop(tile).st == st) return true;
+		if (GetBridgeWaypoint(tile) == st) return true;
+		if (Station::IsExpected(st) && !st->buried_road_levels.empty()) {
+			const Station *station = Station::From(st);
+			for (const RoadStop *first : {station->bus_stops, station->truck_stops}) {
+				for (const RoadStop *rs = first; rs != nullptr; rs = rs->next) {
+					if (rs->IsBuried() && rs->xy == tile) return true;
+				}
+			}
+		}
+		return false;
+	};
+	st->spread = MakeStationAreaSmaller(st, st->spread, belongs);
 }
 
 static bool TileBelongsToRailStation(BaseStation *st, TileIndex tile)
@@ -3805,7 +3799,7 @@ static void RemoveDiagonalRailPlatforms(Station *st, TileIndex tile, TrackBits r
 			DoClearSquare(tile);
 		}
 		--infrastructure.station;
-		st->rect.AfterRemoveTile(st, tile);
+		MakeStationSpreadAreaSmaller(st);
 	}
 	for (Track track : SetTrackBitIterator(removed)) {
 		RefreshDiagonalRailPlatform({tile, TrackToTrackdir(track)}, owner);
@@ -3959,7 +3953,6 @@ CommandCost RemoveFromRailBaseStation(TileArea ta, std::vector<T *> &affected_st
 			DirtyCompanyInfrastructureWindows(owner);
 
 			st->tile_waiting_random_triggers.erase(tile);
-			st->rect.AfterRemoveTile(st, tile);
 			AddTrackToSignalBuffer(tile, track, owner);
 			YapfNotifyTrackLayoutChange(tile, track);
 
@@ -3977,6 +3970,7 @@ CommandCost RemoveFromRailBaseStation(TileArea ta, std::vector<T *> &affected_st
 		 * if we deleted something at the edges.
 		 * we also need to adjust train_tile. */
 		MakeRailStationAreaSmaller(st);
+		MakeStationSpreadAreaSmaller(st);
 		UpdateStationSignCoord(st);
 
 		/* if we deleted the whole station, delete the train facility. */
@@ -4203,6 +4197,7 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 	if (!IsValidTile(tile) || TileAddWrap(tile, width - 1, length - 1) == INVALID_TILE) return CMD_ERROR;
 
 	TileArea roadstop_area(tile, width, length);
+	if (CommandCost ret = CheckStationSpread({}, roadstop_area); ret.Failed()) return ret;
 
 	if (distant_join) {
 		if (!Station::IsValidID(station_to_join)) return CMD_ERROR;
@@ -4309,7 +4304,7 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 			/* Initialize an empty station. */
 			st->AddFacility(is_truck_stop ? StationFacility::TruckStop : StationFacility::BusStop, cur_tile);
 
-			st->rect.BeforeAddTile(cur_tile, StationRect::ADD_TRY);
+			st->spread.Add(cur_tile);
 
 			if (is_drive_through) {
 				/* Update company infrastructure counts. If the current tile is a normal road tile, remove the old
@@ -4389,7 +4384,7 @@ CommandCost RemoveRoadWaypointStop(TileIndex tile, DoCommandFlags flags, int rep
 
 		DoClearSquare(tile);
 
-		wp->rect.AfterRemoveTile(wp, tile);
+		MakeStationSpreadAreaSmaller(wp);
 
 		wp->tile_waiting_random_triggers.erase(tile);
 		wp->RemoveRoadStopTileData(tile);
@@ -4519,7 +4514,7 @@ CommandCost RemoveRoadStop(TileIndex tile, DoCommandFlags flags, int replacement
 			}
 		}
 
-		st->rect.AfterRemoveTile(st, tile);
+		MakeStationSpreadAreaSmaller(st);
 
 		if (replacement_spec_index < 0) st->AfterStationTileSetChange(false, is_truck ? StationType::Truck: StationType::Bus);
 
@@ -4646,126 +4641,6 @@ CommandCost CmdRemoveFromRoadWaypoint(DoCommandFlags flags, TileIndex start, Til
 }
 
 /**
- * Get a possible noise reduction factor based on distance from town center.
- * The further you get, the less noise you generate.
- * So all those folks at city council can now happily slee...  work in their offices
- * @param as airport information
- * @param distance minimum distance between town and airport
- * @return the noise that will be generated, according to distance
- */
-uint8_t GetAirportNoiseLevelForDistance(const AirportSpec *as, uint distance)
-{
-	/* 0 cannot be accounted, and 1 is the lowest that can be reduced from town.
-	 * So no need to go any further*/
-	if (as->GetAirportNoise(as->airtype) < 2) return as->GetAirportNoise(as->airtype);
-
-	auto tolerance = _settings_game.difficulty.town_council_tolerance;
-	if (tolerance == TOWN_COUNCIL_PERMISSIVE) tolerance = TOWN_COUNCIL_LENIENT;
-
-	/* The steps for measuring noise reduction are based on the "magical" (and arbitrary) 8 base distance
-	 * adding the town_council_tolerance 4 times, as a way to graduate, depending of the tolerance.
-	 * Basically, it says that the less tolerant a town is, the bigger the distance before
-	 * an actual decrease can be granted */
-	uint8_t town_tolerance_distance = 8 + (tolerance * 4);
-
-	/* now, we want to have the distance segmented using the distance judged bareable by town
-	 * This will give us the coefficient of reduction the distance provides. */
-	uint noise_reduction = distance / town_tolerance_distance;
-
-	/* If the noise reduction equals the airport noise itself, don't give it for free.
-	 * Otherwise, simply reduce the airport's level. */
-	return noise_reduction >= as->GetAirportNoise(as->airtype) ? 1 : as->GetAirportNoise(as->airtype) - noise_reduction;
-}
-
-/**
- * Finds the town nearest to given airport. Based on minimal manhattan distance to any airport's tile.
- * If two towns have the same distance, town with lower index is returned.
- * @param as airport's description
- * @param rotation airport's rotation
- * @param tile origin tile (top corner of the airport)
- * @param it An iterator over all airport tiles (consumed)
- * @param[out] mindist Minimum distance to town
- * @return nearest town to airport
- */
-Town *AirportGetNearestTown(const AirportSpec *as, Direction rotation, TileIndex tile, TileIterator &&it, uint &mindist)
-{
-	assert(Town::GetNumItems() > 0);
-
-	Town *nearest = nullptr;
-
-	auto width = as->layouts[0].size_x;
-	auto height = as->layouts[0].size_y;
-	if (rotation == Direction::E || rotation == Direction::W) std::swap(width, height);
-
-	uint perimeter_min_x = TileX(tile);
-	uint perimeter_min_y = TileY(tile);
-	uint perimeter_max_x = perimeter_min_x + width - 1;
-	uint perimeter_max_y = perimeter_min_y + height - 1;
-
-	mindist = UINT_MAX - 1; // prevent overflow
-
-	for (TileIndex cur_tile = *it; cur_tile != INVALID_TILE; cur_tile = ++it) {
-		assert(IsInsideBS(TileX(cur_tile), perimeter_min_x, width));
-		assert(IsInsideBS(TileY(cur_tile), perimeter_min_y, height));
-		if (TileX(cur_tile) == perimeter_min_x || TileX(cur_tile) == perimeter_max_x || TileY(cur_tile) == perimeter_min_y || TileY(cur_tile) == perimeter_max_y) {
-			Town *t = CalcClosestTownFromTile(cur_tile, mindist + 1);
-			if (t == nullptr) continue;
-
-			uint dist = DistanceManhattan(t->xy, cur_tile);
-			if (dist == mindist && t->index < nearest->index) nearest = t;
-			if (dist < mindist) {
-				nearest = t;
-				mindist = dist;
-			}
-		}
-	}
-
-	return nearest;
-}
-
-/**
- * Finds the town nearest to given existing airport. Based on minimal manhattan distance to any airport's tile.
- * If two towns have the same distance, town with lower index is returned.
- * @param st Existing station with airport.
- * @param[out] mindist Minimum distance to town
- * @return nearest town to airport
- */
-static Town *AirportGetNearestTown(const Station *st, uint &mindist)
-{
-	return AirportGetNearestTown(st->airport.GetSpec(), st->airport.rotation, st->airport.tile, AirportTileIterator(st), mindist);
-}
-
-/** Recalculate the noise generated by the airports of each town */
-
-/**
- * Checks if an airport can be removed (no aircraft on it or landing)
- * @param st Station whose airport is to be removed
- * @param flags Operation to perform
- * @return Cost or failure of operation
- */
-static CommandCost CanRemoveAirport(Station *st, DoCommandFlags flags)
-{
-	for (const Aircraft *a : Aircraft::Iterate()) {
-		if (!a->IsNormalAircraft()) continue;
-		if (a->targetairport == st->index && !a->IsAircraftFlying())
-			return CommandCost(STR_ERROR_AIRCRAFT_IN_THE_WAY);
-	}
-
-	CommandCost cost(ExpensesType::Construction);
-
-	for (TileIndex tile_cur : st->airport) {
-		if (!st->TileBelongsToAirport(tile_cur)) continue;
-
-		CommandCost ret = EnsureNoVehicleOnGround(tile_cur);
-		if (ret.Failed()) return ret;
-
-		cost.AddCost(_price[Price::ClearStationAirport]);
-	}
-
-	return cost;
-}
-
-/**
  * Tests whether the company's vehicles have this station in orders
  * @param station station ID
  * @param include_company If true only check vehicles of \a company, if false only check vehicles of other companies
@@ -4878,7 +4753,7 @@ CommandCost CmdBuildDock(DoCommandFlags flags, TileIndex tile, StationID station
 		st->ship_station.Add(flat_tile);
 		st->AddFacility(StationFacility::Dock, tile);
 
-		st->rect.BeforeAddRect(dock_area.tile, dock_area.w, dock_area.h, StationRect::ADD_TRY);
+		st->spread.Add(dock_area);
 
 		/* If the water part of the dock is on a canal, update infrastructure counts.
 		 * This is needed as we've cleared that tile before.
@@ -4987,10 +4862,9 @@ static CommandCost RemoveDock(TileIndex tile, DoCommandFlags flags)
 		MarkTileDirtyByTile(tile1);
 		MakeWaterKeepingClass(tile2, st->owner);
 
-		st->rect.AfterRemoveTile(st, tile1);
-		st->rect.AfterRemoveTile(st, tile2);
-
 		MakeShipStationAreaSmaller(st);
+		MakeStationSpreadAreaSmaller(st);
+
 		if (st->ship_station.IsEmpty()) {
 			st->docking_station.Clear();
 			st->docking_tiles.clear();
@@ -5065,28 +4939,28 @@ bool SplitGroundSpriteForOverlay(const TileInfo *ti, SpriteID *ground, RailTrack
 		case SPR_MONO_TRACK_X:
 		case SPR_MGLV_TRACK_X:
 			snow_desert = false;
-			*overlay_offset = RTO_X;
+			*overlay_offset = RailTrackOffset::X;
 			break;
 
 		case SPR_RAIL_TRACK_Y:
 		case SPR_MONO_TRACK_Y:
 		case SPR_MGLV_TRACK_Y:
 			snow_desert = false;
-			*overlay_offset = RTO_Y;
+			*overlay_offset = RailTrackOffset::Y;
 			break;
 
 		case SPR_RAIL_TRACK_X_SNOW:
 		case SPR_MONO_TRACK_X_SNOW:
 		case SPR_MGLV_TRACK_X_SNOW:
 			snow_desert = true;
-			*overlay_offset = RTO_X;
+			*overlay_offset = RailTrackOffset::X;
 			break;
 
 		case SPR_RAIL_TRACK_Y_SNOW:
 		case SPR_MONO_TRACK_Y_SNOW:
 		case SPR_MGLV_TRACK_Y_SNOW:
 			snow_desert = true;
-			*overlay_offset = RTO_Y;
+			*overlay_offset = RailTrackOffset::Y;
 			break;
 
 		default:
@@ -7226,8 +7100,7 @@ CommandCost CmdMoveStationName(DoCommandFlags flags, StationID station_id, TileI
 		if (ret.Failed()) return ret;
 	}
 
-	const StationRect *r = &st->rect;
-	if (!r->PtInExtendedRect(TileX(tile), TileY(tile))) {
+	if (!st->spread.Contains(tile)) {
 		return CommandCost(STR_ERROR_SITE_UNSUITABLE);
 	}
 
@@ -7530,7 +7403,7 @@ void BuildOilRig(TileIndex tile)
 	st->build_date = CalTime::CurDate();
 	UpdateStationDockingTiles(st);
 
-	st->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
+	st->spread.Add(tile);
 
 	st->UpdateVirtCoord();
 

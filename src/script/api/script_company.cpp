@@ -49,6 +49,8 @@
 
 /* static */ ScriptCompany::CompanyID ScriptCompany::ResolveCompanyID(ScriptCompany::CompanyID company)
 {
+	if (company == ScriptCompany::COMPANY_SPECTATOR) return ScriptCompany::COMPANY_INVALID;
+
 	if (company == ScriptCompany::COMPANY_SELF) {
 		if (!::Company::IsValidID(_current_company)) return ScriptCompany::COMPANY_INVALID;
 		return ScriptCompany::ToScriptCompanyID(_current_company);
@@ -307,7 +309,7 @@
 	EnforcePrecondition(false, company != ScriptCompany::COMPANY_INVALID);
 
 	/* Network commands only allow 0 to indicate invalid tiles, not INVALID_TILE */
-	return ScriptObject::Command<Commands::ChangeBankBalance>::Do(tile == INVALID_TILE ? (TileIndex)0U : tile, delta, ScriptCompany::FromScriptCompanyID(company), (::ExpensesType)expenses_type);
+	return ScriptObject::Command<Commands::ChangeBankBalance>::Do(tile == INVALID_TILE ? TileIndex{} : tile, delta, ScriptCompany::FromScriptCompanyID(company), (::ExpensesType)expenses_type);
 }
 
 /* static */ bool ScriptCompany::BuildCompanyHQ(TileIndex tile)

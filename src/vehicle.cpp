@@ -279,8 +279,22 @@ bool Vehicle::NeedsServicing() const
 	bool service_not_due;
 	/* Service intervals can be measured in different units, which we handle individually. */
 	if (this->ServiceIntervalIsPercent()) {
-		/* Service interval is in percents. */
-		service_not_due = (this->reliability >= this->GetEngine()->reliability * (100 - this->GetServiceInterval()) / 100);
+		/* Service interval is in percents, check all engines when using improved breakdowns. */
+		const auto interval = this->GetServiceInterval();
+		bool is_due = (this->reliability < this->GetEngine()->reliability * (100 - interval) / 100);
+
+		if (!is_due && this->type == VehicleType::Train && _settings_game.vehicle.improved_breakdowns && Train::From(this)->tcache.cached_num_engines > 1) {
+			for (const Vehicle *u = this->Next(); u != nullptr; u = u->Next()) {
+				if (Train::From(u)->IsEngine() || Train::From(u)->IsMultiheaded()) {
+					if (u->reliability < u->GetEngine()->reliability * (100 - interval) / 100) {
+						is_due = true;
+						break;
+					}
+				}
+			}
+		}
+
+		service_not_due = !is_due;
 	} else if (EconTime::UsingWallclockUnits()) {
 		/* Service interval is in minutes. */
 		service_not_due = (this->date_of_last_service + (this->GetServiceInterval() * EconTime::DAYS_IN_ECONOMY_WALLCLOCK_MONTH) >= EconTime::CurDate());
@@ -1803,16 +1817,16 @@ void VehicleTickMotion(Vehicle *v, Vehicle *front)
 	/* Do not play any sound when in depot or tunnel */
 	if (v->vehstatus.Test(VehState::Hidden)) return;
 
-	v->motion_counter += front->cur_speed;
+	v->motion_counter += front->IsDrivingBackwards() ? -front->cur_speed : front->cur_speed;
 	if (_settings_client.sound.vehicle && _settings_client.music.effect_vol != 0) {
 		/* Play a running sound if the motion counter passes 256 (Do we not skip sounds?) */
-		if (GB(v->motion_counter, 0, 8) < front->cur_speed) PlayVehicleSound(v, VSE_RUNNING);
+		if (GB(v->motion_counter, 0, 8) < front->cur_speed) PlayVehicleSound(v, VehicleSoundEvent::Running);
 
 		/* Play an alternating running sound every 16 ticks */
 		if (GB(v->tick_counter, 0, 4) == 0) {
 			/* Play running sound when speed > 0 and not braking */
 			bool running = (front->cur_speed > 0) && !front->vehstatus.Any({VehState::Stopped, VehState::TrainSlowing});
-			PlayVehicleSound(v, running ? VSE_RUNNING_16 : VSE_STOPPED_16);
+			PlayVehicleSound(v, running ? VehicleSoundEvent::Running16 : VehicleSoundEvent::Stopped16);
 		}
 	}
 }
@@ -2691,12 +2705,12 @@ void CheckVehicleBreakdown(Vehicle *v)
 	if (_settings_game.difficulty.vehicle_breakdowns == VehicleBreakdowns::None && _settings_game.order.no_servicing_if_no_breakdowns) return;
 
 	/* With Reduced breakdowns, vehicles (un)loading at stations don't lose reliability. */
-	if (_settings_game.difficulty.vehicle_breakdowns != VehicleBreakdowns::Normal && v->current_order.IsType(OT_LOADING)) return;
+	if (_settings_game.difficulty.vehicle_breakdowns != VehicleBreakdowns::Normal && v->First()->current_order.IsType(OT_LOADING)) return;
 
 	/* Decrease reliability. */
 	const int rel_old = v->reliability;
 	const int reliability_dec = (v->reliability_spd_dec << 5) >> (5 - _settings_game.difficulty.reliability_decay_speed);
-	const int rel = std::max(rel_old - reliability_dec, 0);
+	const int rel = Clamp(rel_old - reliability_dec, 0, Engine::Get(v->engine_type)->reliability);
 	v->reliability = rel;
 	if ((rel_old >> 8) != (rel >> 8)) SetWindowDirty(WindowClass::VehicleDetails, v->Primary()->index);
 
@@ -2797,7 +2811,7 @@ bool Vehicle::HandleBreakdown()
 							if (_settings_game.vehicle.improved_breakdowns) t->flags.Set(VehicleRailFlag::HasHitRoadVehicle);
 						/* FALL THROUGH */
 						case BREAKDOWN_CRITICAL:
-							if (!PlayVehicleSound(this, VSE_BREAKDOWN)) {
+							if (!PlayVehicleSound(this, VehicleSoundEvent::Breakdown)) {
 								SndPlayVehicleFx((_settings_game.game_creation.landscape != LandscapeType::Toyland) ? SND_10_BREAKDOWN_TRAIN_SHIP : SND_3A_BREAKDOWN_TRAIN_SHIP_TOYLAND, this);
 							}
 							if (!this->vehstatus.Test(VehState::Hidden) && !EngInfo(this->engine_type)->misc_flags.Test(EngineMiscFlag::NoBreakdownSmoke) && this->breakdown_delay > 0) {
@@ -2849,7 +2863,7 @@ bool Vehicle::HandleBreakdown()
 			} else {
 				switch (this->breakdown_type) {
 					case BREAKDOWN_CRITICAL:
-						if (!PlayVehicleSound(this, VSE_BREAKDOWN)) {
+						if (!PlayVehicleSound(this, VehicleSoundEvent::Breakdown)) {
 							bool train_or_ship = this->type == VehicleType::Train || this->type == VehicleType::Ship;
 							SndPlayVehicleFx((_settings_game.game_creation.landscape != LandscapeType::Toyland) ?
 								(train_or_ship ? SND_10_BREAKDOWN_TRAIN_SHIP : SND_0F_BREAKDOWN_ROADVEHICLE) :
@@ -5283,7 +5297,7 @@ void Vehicle::ShowVisualEffect(uint max_speed) const
 		if (HasBit(v->vcache.cached_veh_flags, VCF_LAST_VISUAL_EFFECT)) break;
 	} while ((v = v->Next()) != nullptr);
 
-	if (sound) PlayVehicleSound(this, VSE_VISUAL_EFFECT);
+	if (sound) PlayVehicleSound(this, VehicleSoundEvent::VisualEffect);
 }
 
 /**

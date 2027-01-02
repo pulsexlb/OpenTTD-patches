@@ -1850,8 +1850,7 @@ static TileHighlightType GetTileHighlightType(TileIndex t)
 	if (_viewport_highlight_station_rect != nullptr && visible_station(_viewport_highlight_station_rect)) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_station_rect->index) return TileHighlightType::White;
 		if (const BridgeRoadStopEntry deck = GetBridgeRoadStop(t); deck.rs != nullptr && deck.st == _viewport_highlight_station_rect) return TileHighlightType::White;
-		const StationRect *r = &_viewport_highlight_station_rect->rect;
-		if (r->PtInExtendedRect(TileX(t), TileY(t))) return TileHighlightType::Blue;
+		if (_viewport_highlight_station_rect->spread.Contains(t)) return TileHighlightType::Blue;
 	}
 
 	if (_viewport_highlight_waypoint != nullptr) {
@@ -1860,8 +1859,7 @@ static TileHighlightType GetTileHighlightType(TileIndex t)
 
 	if (_viewport_highlight_waypoint_rect != nullptr && _viewport_highlight_waypoint_rect->bridge_waypoint_tiles.empty()) {
 		if (IsTileType(t, TileType::Station) && GetStationIndex(t) == _viewport_highlight_waypoint_rect->index) return TileHighlightType::White;
-		const StationRect *r = &_viewport_highlight_waypoint_rect->rect;
-		if (r->PtInExtendedRect(TileX(t), TileY(t))) return TileHighlightType::Blue;
+		if (_viewport_highlight_waypoint_rect->spread.Contains(t)) return TileHighlightType::Blue;
 	}
 
 	if (_viewport_highlight_town != nullptr) {

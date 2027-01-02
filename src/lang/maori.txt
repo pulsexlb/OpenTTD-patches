@@ -1623,6 +1623,7 @@ STR_CONFIG_SETTING_TERRAIN_TYPE_HELPTEXT                        :Kōwhiri i te t
 STR_CONFIG_SETTING_INDUSTRY_DENSITY                             :Apiapi ahumahi: {STRING}
 STR_CONFIG_SETTING_INDUSTRY_DENSITY_HELPTEXT                    :Tautuhi kia whia ngā ahumahi i te tīmata, i te toenga hoki o te kēmu
 
+
 STR_CONFIG_SETTING_OIL_REF_EDGE_DISTANCE                        :Roa mōrahi ki te tapa mō ngā ahumahi Hinu: {STRING}
 STR_CONFIG_SETTING_OIL_REF_EDGE_DISTANCE_HELPTEXT               :Te tepe mō te mamao ki te tapa o te mahere me hangaia ai ngā whare whakapai hinu me ngā papahinu. I ngā mahere moutere, ka whakatūturu tēnei ka tata ngaua ahumahi ki te takutai. I ngā mahere rahi ake i te 256 papariki, ka whakarahia taua uara
 
@@ -3176,11 +3177,7 @@ STR_FUND_INDUSTRY_REMOVE_ALL_INDUSTRIES_QUERY                   :{YELLOW}Kei te 
 # Industry cargoes window
 STR_INDUSTRY_CARGOES_INDUSTRY_CAPTION                           :{WHITE}Ara Tukutuku - {STRING}
 STR_INDUSTRY_CARGOES_CARGO_CAPTION                              :{WHITE}Ara Utanga - {STRING}
-STR_INDUSTRY_CARGOES_PRODUCERS                                  :{WHITE}Ahumahi e whakaputa ana
-STR_INDUSTRY_CARGOES_CUSTOMERS                                  :{WHITE}Ahumahi e whiwhi ana
 STR_INDUSTRY_CARGOES_HOUSES                                     :{WHITE}Whare
-STR_INDUSTRY_CARGOES_INDUSTRY_TOOLTIP                           :{BLACK}Pāwhiria te ahumahi kia kite i ngā kaiwhakarato me ngā kiritaki
-STR_INDUSTRY_CARGOES_CARGO_TOOLTIP                              :{BLACK}{STRING}{}Pāwhiria te utanga kia kite i ngā kaiwhakarato me ngā kiritaki
 STR_INDUSTRY_DISPLAY_CHAIN                                      :{BLACK}Ara tukutuku
 STR_INDUSTRY_DISPLAY_CHAIN_TOOLTIP                              :{BLACK}Whakaari i ngā ahumahi ka whakaputa utanga, whiwhi utanga hoki
 STR_INDUSTRY_CARGOES_NOTIFY_SMALLMAP                            :{BLACK}Honoa ki te mahereiti
@@ -4621,9 +4618,7 @@ STR_VEHICLE_INFO_PROFIT_THIS_PERIOD_LAST_PERIOD_MIN_PERFORMANCE :{BLACK}Monihua 
 STR_VEHICLE_INFO_RELIABILITY_BREAKDOWNS                         :{BLACK}Horopū: {LTBLUE}{COMMA}% (mōrahi: {COMMA}%)  {BLACK}Turingonge mai rānō i te tapi i mua: {LTBLUE}{COMMA}
 
 STR_VEHICLE_INFO_BUILT_VALUE                                    :{LTBLUE}{ENGINE} {BLACK}Rā i hangaia ai: {LTBLUE}{NUM}{BLACK} Uara: {LTBLUE}{CURRENCY_LONG}
-STR_VEHICLE_INFO_NO_CAPACITY                                    :{BLACK}Kītanga: {LTBLUE}None{STRING}
 STR_VEHICLE_INFO_CAPACITY                                       :{BLACK}Kītanga: {LTBLUE}{CARGO_LONG}{STRING}
-STR_VEHICLE_INFO_CAPACITY_MULT                                  :{BLACK}Kītanga: {LTBLUE}{CARGO_LONG}{STRING} (x{NUM})
 STR_VEHICLE_INFO_CAPACITY_CAPACITY                              :{BLACK}Kītanga: {LTBLUE}{CARGO_LONG}, {CARGO_LONG}{STRING}
 
 STR_VEHICLE_INFO_FEEDER_CARGO_VALUE                             :{BLACK}Moniwhiwhi kua whakawhitia mai i wāhi kē: {LTBLUE}{CURRENCY_LONG}
@@ -4656,22 +4651,18 @@ STR_QUERY_RENAME_AIRCRAFT_CAPTION                               :{WHITE}Tapaia t
 STR_VEHICLE_DETAILS_TRAIN_ENGINE_BUILT_AND_VALUE                :{LTBLUE}{ENGINE}{BLACK}   Rā i hangaia ai: {LTBLUE}{NUM}{BLACK} Uara: {LTBLUE}{CURRENCY_LONG}
 STR_VEHICLE_DETAILS_TRAIN_WAGON_VALUE                           :{LTBLUE}{ENGINE}{BLACK}   Uara: {LTBLUE}{CURRENCY_LONG}
 
+
 STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY_TEXT                   :{BLACK}Kītanga utanga tapeke o tēnei tereina:
 STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY                        :{LTBLUE}{CARGO_LONG} ({CARGO_SHORT})
-STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY_MULT                   :{LTBLUE}{CARGO_LONG} ({CARGO_SHORT}) (x{NUM})
+
 
 STR_VEHICLE_DETAILS_CARGO_EMPTY                                 :{LTBLUE}Hemahema
 STR_VEHICLE_DETAILS_CARGO_FROM                                  :{LTBLUE}{CARGO_LONG} mai i {STATION}
-STR_VEHICLE_DETAILS_CARGO_FROM_MULT                             :{LTBLUE}{CARGO_LONG} mai i {STATION} (x{NUM})
 
 STR_VEHICLE_DETAIL_TAB_CARGO                                    :{BLACK}Utanga
 STR_VEHICLE_DETAILS_TRAIN_CARGO_TOOLTIP                         :{BLACK}Whakaaria ngā taipitopito o te utanga e kawea ana
 STR_VEHICLE_DETAIL_TAB_INFORMATION                              :{BLACK}Pārongo
 STR_VEHICLE_DETAILS_TRAIN_INFORMATION_TOOLTIP                   :{BLACK}Whakaari i ngā taipitopito o ngā waka rerewhenua
-STR_VEHICLE_DETAIL_TAB_CAPACITIES                               :{BLACK}Kītanga
-STR_VEHICLE_DETAILS_TRAIN_CAPACITIES_TOOLTIP                    :{BLACK}Whakaaria ngā kītanga o ia waka
-STR_VEHICLE_DETAIL_TAB_TOTAL_CARGO                              :{BLACK}Utanga Tapeke
-STR_VEHICLE_DETAILS_TRAIN_TOTAL_CARGO_TOOLTIP                   :{BLACK}Whakaari i te kītanga tapeke o te tereina, kua wehea ki ia momo utanga
 
 STR_VEHICLE_DETAILS_TRAIN_ARTICULATED_RV_CAPACITY               :{BLACK}Kītanga: {LTBLUE}{STRING}
 
@@ -4728,9 +4719,9 @@ STR_ORDER_DROP_FULL_LOAD_ANY                                    :Uta katoa i tē
 STR_ORDER_DROP_NO_LOADING                                       :Kaua e uta
 STR_ORDER_TOOLTIP_FULL_LOAD                                     :{BLACK}Panoni i te whanonga utauta o te mahi e miramiratia nei
 
-STR_ORDER_TOGGLE_UNLOAD                                         :{BLACK}Tuku katoatia te utanga
+STR_ORDER_TOGGLE_UNLOAD                                         :{BLACK}Mea kia tuku katoa i te utanga
 STR_ORDER_DROP_UNLOAD_IF_ACCEPTED                               :Tuku i te utanga mēnā ka whiwhi
-STR_ORDER_DROP_UNLOAD                                           :Tuku katoatia te utanga
+STR_ORDER_DROP_UNLOAD                                           :Tuku katoa i te utanga mēnā kāore hoki e whiwhi
 STR_ORDER_DROP_TRANSFER                                         :Whakawhiti atu i te utanga
 STR_ORDER_DROP_NO_UNLOADING                                     :Kaua e tuku
 STR_ORDER_TOOLTIP_UNLOAD                                        :{BLACK}Panoni i te whanonga tukutuku o te mahi e miramiratia nei
@@ -4833,10 +4824,10 @@ STR_ORDER_IMPLICIT                                              :{SPACE}(Matahun
 STR_ORDER_FULL_LOAD                                             :{SPACE}(Uta katoatia)
 STR_ORDER_FULL_LOAD_ANY                                         :{SPACE}(Uta katoa i tētahi momo utanga)
 STR_ORDER_NO_LOAD                                               :{SPACE}(Kaua e uta)
-STR_ORDER_UNLOAD                                                :{SPACE}(Tukuna atu, uta mai)
-STR_ORDER_UNLOAD_FULL_LOAD                                      :{SPACE}(Tukuna atu, tatari kia kī katoa)
-STR_ORDER_UNLOAD_FULL_LOAD_ANY                                  :{SPACE}(Tukuna atu, tatari kia kī i tētahi momo utanga)
-STR_ORDER_UNLOAD_NO_LOAD                                        :{SPACE}(Tukuna atu kia hemahema)
+STR_ORDER_UNLOAD                                                :{SPACE}(Mea kia tuku atu, uta mai)
+STR_ORDER_UNLOAD_FULL_LOAD                                      :{SPACE}(Mea kia tuku atu, tatari kia kī katoa)
+STR_ORDER_UNLOAD_FULL_LOAD_ANY                                  :{SPACE}(Mea kia tuku atu, tatari kia kī i tētahi momo utanga)
+STR_ORDER_UNLOAD_NO_LOAD                                        :{SPACE}(Mea kia tuku atu kia hemahema)
 STR_ORDER_TRANSFER                                              :{SPACE}(Whakawhiti atu, uta mai)
 STR_ORDER_TRANSFER_FULL_LOAD                                    :{SPACE}(Whakawhiti atu, tatari kia kī katoa)
 STR_ORDER_TRANSFER_FULL_LOAD_ANY                                :{SPACE}(Whakawhiti atu, tatari kia kī i tētahi momo utanga)
@@ -4849,9 +4840,9 @@ STR_ORDER_NO_UNLOAD_NO_LOAD                                     :{SPACE}(Kaua e 
 STR_ORDER_AUTO_REFIT                                            :{SPACE}(Urutau ki te {STRING})
 STR_ORDER_FULL_LOAD_REFIT                                       :{SPACE}(Uta katoa, urutau ki te {STRING})
 STR_ORDER_FULL_LOAD_ANY_REFIT                                   :{SPACE}(Uta katoa i tētahi momo utanga, urutau ki te {STRING})
-STR_ORDER_UNLOAD_REFIT                                          :{SPACE}(Tukuna atu, uta mai, urutau ki te {STRING})
-STR_ORDER_UNLOAD_FULL_LOAD_REFIT                                :{SPACE}(Tukuna atu, tatari kia kī katoa, urutau ki te {STRING})
-STR_ORDER_UNLOAD_FULL_LOAD_ANY_REFIT                            :{SPACE}(Tukuna atu, tatari kia kī i tētahi momo utanga, urutau ki te {STRING})
+STR_ORDER_UNLOAD_REFIT                                          :{SPACE}(Mea kia tuku atu, uta mai, urutau ki te {STRING})
+STR_ORDER_UNLOAD_FULL_LOAD_REFIT                                :{SPACE}(Mea kia tuku atu, tatari kia kī katoa, urutau ki te {STRING})
+STR_ORDER_UNLOAD_FULL_LOAD_ANY_REFIT                            :{SPACE}(Mea kia tuku atu, tatari kia kī i tētahi momo utanga, urutau ki te {STRING})
 STR_ORDER_TRANSFER_REFIT                                        :{SPACE}(Whakawhiti atu, uta mai, urutau ki te {STRING})
 STR_ORDER_TRANSFER_FULL_LOAD_REFIT                              :{SPACE}(Whakawhiti atu, tatari kia kī katoa, urutau ki te {STRING})
 STR_ORDER_TRANSFER_FULL_LOAD_ANY_REFIT                          :{SPACE}(Whakawhiti atu, tatari kia kī i tētahi momo utanga, urutau ki te {STRING})

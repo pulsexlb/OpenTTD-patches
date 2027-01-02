@@ -6611,7 +6611,7 @@ void Train::PlayLeaveStationSound(bool force) const
 		SND_41_DEPARTURE_MAGLEV
 	};
 
-	if (PlayVehicleSound(this, VSE_START, force)) return;
+	if (PlayVehicleSound(this, VehicleSoundEvent::Start, force)) return;
 
 	SndPlayVehicleFx(sfx[to_underlying(RailVehInfo(this->engine_type)->engclass)], this);
 }
@@ -16629,7 +16629,7 @@ static void DeleteLastWagon(Train *v)
 	/* check if the wagon was on a road/rail-crossing */
 	if (IsLevelCrossingTile(tile)) UpdateLevelCrossing(tile);
 
-	if (IsRailStationTile(tile) && HasBit(GetRailStationPlatformBits(tile), track)) {
+	if (IsRailStationTile(tile) && IsValidTrack(track) && HasBit(GetRailStationPlatformBits(tile), track)) {
 		const RailPlatformPosition position{tile, TrackToTrackdir(track)};
 		bool occupied = IsRailStationPlatformOccupied(position);
 		SetRailStationPlatformReservation(tile, position.td, occupied);
@@ -18233,7 +18233,7 @@ void Train::OnPeriodic()
 			DirtyVehicleListWindowForVehicle(this);
 		}
 	}
-	if (IsEngine() || IsMultiheaded()) {
+	if (this->IsEngine() || this->IsMultiheaded()) {
 		CheckVehicleBreakdown(this);
 	}
 }

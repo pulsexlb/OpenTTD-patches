@@ -80,7 +80,7 @@ CommandCost CmdIncreaseLoan(DoCommandFlags flags, LoanCommand cmd, Money amount)
 		c->money        += loan;
 		c->current_loan += loan;
 		RecordMoneyMutation(c->index, loan, MMC_LOAN);
-		InvalidateCompanyWindows(c);
+		InvalidateCompanyWindows(c, true);
 	}
 
 	return CommandCost(ExpensesType::Other);
@@ -125,7 +125,7 @@ CommandCost CmdDecreaseLoan(DoCommandFlags flags, LoanCommand cmd, Money amount)
 		c->money        -= loan;
 		c->current_loan -= loan;
 		RecordMoneyMutation(c->index, -loan, MMC_LOAN);
-		InvalidateCompanyWindows(c);
+		InvalidateCompanyWindows(c, true);
 	}
 	return CommandCost();
 }
@@ -152,7 +152,7 @@ CommandCost CmdSetCompanyMaxLoan(DoCommandFlags flags, CompanyID company, Money 
 		if (amount != COMPANY_MAX_LOAN_DEFAULT) amount -= (int64_t)amount % LOAN_INTERVAL;
 
 		c->max_loan = amount;
-		InvalidateCompanyWindows(c);
+		InvalidateCompanyWindows(c, true);
 	}
 	return CommandCost();
 }
@@ -406,7 +406,7 @@ CommandCost CmdChangeBankBalance(DoCommandFlags flags, TileIndex tile, Money del
 	}
 
 	/* This command doesn't cost anything for deity. */
-	CommandCost zero_cost(expenses_type, 0);
+	CommandCost zero_cost(expenses_type);
 	return zero_cost;
 }
 

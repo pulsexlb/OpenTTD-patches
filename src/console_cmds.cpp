@@ -2831,7 +2831,7 @@ static bool ConContent(std::span<std::string_view> argv)
 
 	if (StrEqualsIgnoreCase(argv[1], "download")) {
 		uint files;
-		uint bytes;
+		uint64_t bytes;
 		_network_content_client.DownloadSelectedContent(files, bytes);
 		IConsolePrint(CC_DEFAULT, "Downloading {} file(s) ({} bytes).", files, bytes);
 		return true;
@@ -5200,11 +5200,10 @@ static bool ConRVTransport(std::span<std::string_view> argv)
 		extern int GetTrainDetailsWndVScroll(VehicleID veh_id, TrainDetailsWindowTabs det_tab);
 		std::vector<const Vehicle *> carried;
 		RVTransportGetCarriedVehicles(v->First(), carried);
-		IConsolePrint(CC_DEFAULT, "vscroll: train #{} lines per tab: cargo={} info={} capacity={} totals={} perf={} carried_tab={}, carried={}",
+		IConsolePrint(CC_DEFAULT, "vscroll: train #{} lines per tab: cargo={} info={} totals={} perf={} carried_tab={}, carried={}",
 				v->First()->index.base(),
 				GetTrainDetailsWndVScroll(v->First()->index, TDW_TAB_CARGO),
 				GetTrainDetailsWndVScroll(v->First()->index, TDW_TAB_INFO),
-				GetTrainDetailsWndVScroll(v->First()->index, TDW_TAB_CAPACITY),
 				GetTrainDetailsWndVScroll(v->First()->index, TDW_TAB_TOTALS),
 				GetTrainDetailsWndVScroll(v->First()->index, TDW_TAB_PERF),
 				GetTrainDetailsWndVScroll(v->First()->index, TDW_TAB_CARRIED),

@@ -55,6 +55,8 @@
 
 #include "safeguards.h"
 
+extern EventState HandleHotkey(Window *w, int hotkey);
+
 static Point _drag_delta; ///< delta between mouse cursor and upper left corner of dragged window
 static Window *_mouseover_last_w = nullptr; ///< Window of the last OnMouseOver event.
 static Window *_last_scroll_window = nullptr; ///< Window of the last scroll event.
@@ -969,8 +971,8 @@ static void DispatchMouseWheelEvent(Window *w, NWidgetCore *nwid, int wheel)
 		return;
 	}
 
-	/* Wheeling a vertical scrollbar. */
-	if (nwid->type == NWID_VSCROLLBAR) {
+	/* Wheeling a scrollbar. */
+	if (nwid->type == NWID_VSCROLLBAR || nwid->type == NWID_HSCROLLBAR) {
 		NWidgetScrollbar *sb = static_cast<NWidgetScrollbar *>(nwid);
 		if (sb->GetCount() > sb->GetCapacity()) {
 			if (sb->UpdatePosition(wheel)) {
@@ -2882,18 +2884,18 @@ EventState Window::HandleEditBoxKey(WidgetID wid, char32_t key, uint16_t keycode
 	int action = QueryString::ACTION_NOTHING;
 
 	switch (query->text.HandleKeyPress(key, keycode)) {
-		case HKPR_EDITING:
+		case HandleKeyPressResult::Editing:
 			this->SetWidgetDirty(wid);
 			this->OnEditboxChanged(wid);
 			break;
 
-		case HKPR_CURSOR:
+		case HandleKeyPressResult::Cursor:
 			this->SetWidgetDirty(wid);
 			/* For the OSK also invalidate the parent window */
 			if (this->window_class == WindowClass::OnScreenKeyboard) this->InvalidateData();
 			break;
 
-		case HKPR_CONFIRM:
+		case HandleKeyPressResult::Confirm:
 			if (this->window_class == WindowClass::OnScreenKeyboard) {
 				this->OnClick(Point(), WID_OSK_OK, 1);
 			} else if (query->ok_button >= 0) {
@@ -2903,7 +2905,7 @@ EventState Window::HandleEditBoxKey(WidgetID wid, char32_t key, uint16_t keycode
 			}
 			break;
 
-		case HKPR_CANCEL:
+		case HandleKeyPressResult::Cancel:
 			if (this->window_class == WindowClass::OnScreenKeyboard) {
 				this->OnClick(Point(), WID_OSK_CANCEL, 1);
 			} else if (query->cancel_button >= 0) {
@@ -2913,7 +2915,7 @@ EventState Window::HandleEditBoxKey(WidgetID wid, char32_t key, uint16_t keycode
 			}
 			break;
 
-		case HKPR_NOT_HANDLED:
+		case HandleKeyPressResult::NotHandled:
 			return EventState::NotHandled;
 
 		default: break;
@@ -2972,22 +2974,6 @@ bool FocusWindowById(WindowClass cls, WindowNumber number)
 		return true;
 	}
 	return false;
-}
-
-/**
- * Call the OnHotkey handler for a window.
- * @note Clears shift and ctrl keystate to allow hotkeys to use modifiers.
- * @param w The window.
- * @param hotkey The hotkey.
- * @return EventState of the hotkey handler.
- */
-static EventState HandleHotkey(Window *w, int hotkey)
-{
-	/* Clear global modifier keys so they do not interfere with modifiers assigned to hotkeys. */
-	AutoRestoreBackup _shift_backup{_shift_pressed, false};
-	AutoRestoreBackup _ctrl_backup{_ctrl_pressed, false};
-
-	return w->OnHotkey(hotkey);
 }
 
 /**
@@ -3487,6 +3473,13 @@ void InputLoop()
 	assert(HasModalProgress() || IsLocalCompany());
 
 	CheckSoftLimit();
+
+	/* Process scheduled invalidations before input.
+	 * This is to avoid any stale/dangling state which would be refreshed/removed by invalidation handlers from being read
+	 * when handling input events. */
+	for (Window *w : Window::Iterate()) {
+		w->ProcessScheduledInvalidations();
+	}
 
 	Window::DeleteClosedWindows();
 

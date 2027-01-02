@@ -1300,14 +1300,11 @@ TEST_CASE_METHOD(AuditRegressionFixture, "A station that loses a stop on a bridg
 			StationID::Invalid(), false, ROADSTOP_CLASS_DFLT, 0).Succeeded());
 
 	/* Without bounds the stops that are left would have no catchment. */
-	CHECK(st->rect.left == 23);
-	CHECK(st->rect.right == 24);
-	CHECK(st->rect.top == 20);
-	CHECK(st->rect.bottom == 20);
+	CHECK(st->spread == TileArea(TileXY(23, 20), 2, 1));
 
 	/* A player who joins a network game loads it, and is refused when anything here differs. */
 	const DerivedStateDigest running = ComputeDerivedStateDigest();
-	st->rect.MakeEmpty();
+	st->spread.Clear();
 	AfterLoadStations();
 	Station::RecomputeCatchmentForAll();
 	CHECK(running.DifferenceSummary(ComputeDerivedStateDigest()) == "none");

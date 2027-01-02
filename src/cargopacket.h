@@ -372,6 +372,27 @@ public:
 		return this->next_hop;
 	}
 
+	/**
+	 * Are the two CargoPackets mergeable.
+	 * @param cp1 First cargo packet to check.
+	 * @param cp2 Second cargo packet to check.
+	 * @return \c true iff they are mergeable.
+	 */
+	static bool AreMergable(const CargoPacket *cp1, const CargoPacket *cp2)
+	{
+		return cp1->passenger_destination == cp2->passenger_destination &&
+				cp1->first_station == cp2->first_station &&
+				cp1->periods_in_transit == cp2->periods_in_transit &&
+				cp1->ticket.train == cp2->ticket.train &&
+				cp1->passenger_alight == cp2->passenger_alight &&
+				cp1->source_xy == cp2->source_xy &&
+				cp1->source == cp2->source &&
+				cp1->external_source_city == cp2->external_source_city &&
+				cp1->external_distance == cp2->external_distance &&
+				cp1->ticket.SameForMerging(cp2->ticket) &&
+				cp1->SameThroughFare(*cp2);
+	}
+
 	static void InvalidateAllFrom(Source src);
 	static void InvalidateAllFrom(StationID sid);
 	static void AfterLoad();
@@ -634,28 +655,6 @@ public:
 	uint DeliverToExternal(uint max_move, CargoType cargo, TileIndex tile, uint16_t city, uint16_t distance, Money &income, StationID destination = StationID::Invalid(), const GoodsEntry *goods = nullptr, const Vehicle *carrier = nullptr);
 	uint Reroute(uint max_move, VehicleCargoList *dest, StationID avoid, StationID avoid2, const GoodsEntry *ge);
 	uint RerouteFromSource(uint max_move, VehicleCargoList *dest, StationID source, StationID avoid, StationID avoid2, const GoodsEntry *ge);
-
-	/**
-	 * Are the two CargoPackets mergeable in the context of
-	 * a list of CargoPackets for a Vehicle?
-	 * @param cp1 First CargoPacket.
-	 * @param cp2 Second CargoPacket.
-	 * @return True if they are mergeable.
-	 */
-	static bool AreMergable(const CargoPacket *cp1, const CargoPacket *cp2)
-	{
-		return cp1->passenger_destination == cp2->passenger_destination &&
-				cp1->first_station == cp2->first_station &&
-				cp1->periods_in_transit == cp2->periods_in_transit &&
-				cp1->ticket.train == cp2->ticket.train &&
-				cp1->passenger_alight == cp2->passenger_alight &&
-				cp1->source_xy == cp2->source_xy &&
-				cp1->source == cp2->source &&
-				cp1->external_source_city == cp2->external_source_city &&
-				cp1->external_distance == cp2->external_distance &&
-				cp1->ticket.SameForMerging(cp2->ticket) &&
-				cp1->SameThroughFare(*cp2);
-	}
 };
 
 typedef MultiMap<StationID, CargoPacket *, CargoPacketList> StationCargoPacketMap;
@@ -784,28 +783,6 @@ public:
 	void LoadSetReservedCount(uint count)
 	{
 		this->reserved_count = count;
-	}
-
-	/**
-	 * Are the two CargoPackets mergeable in the context of
-	 * a list of CargoPackets for a Station?
-	 * @param cp1 First CargoPacket.
-	 * @param cp2 Second CargoPacket.
-	 * @return True if they are mergeable.
-	 */
-	static bool AreMergable(const CargoPacket *cp1, const CargoPacket *cp2)
-	{
-		return cp1->passenger_destination == cp2->passenger_destination &&
-				cp1->first_station == cp2->first_station &&
-				cp1->periods_in_transit == cp2->periods_in_transit &&
-				cp1->ticket.train == cp2->ticket.train &&
-				cp1->passenger_alight == cp2->passenger_alight &&
-				cp1->source_xy == cp2->source_xy &&
-				cp1->source == cp2->source &&
-				cp1->external_source_city == cp2->external_source_city &&
-				cp1->external_distance == cp2->external_distance &&
-				cp1->ticket.SameForMerging(cp2->ticket) &&
-				cp1->SameThroughFare(*cp2);
 	}
 };
 

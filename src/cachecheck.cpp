@@ -958,10 +958,7 @@ DerivedStateDigest ComputeDerivedStateDigest()
 		}
 		if (st == nullptr) continue;
 
-		stations.Add(st->rect.left);
-		stations.Add(st->rect.top);
-		stations.Add(st->rect.right);
-		stations.Add(st->rect.bottom);
+		AddTileArea(stations, st->spread);
 		stations.Add(st->platform_bridge);
 		stations.Add(st->station_tiles);
 		AddBitmap(stations, st->catchment_tiles);

@@ -1836,9 +1836,6 @@ public:
 		this->Initialize(v);
 	}
 
-	/** Destructor. Invalidates OrderList for re-usage by the pool. */
-	~OrderList() {}
-
 	PassengerTariff passenger_tariff{}; ///< Shared by services sold against this specific plan.
 	LegacyScheduleFare legacy_schedule_fare;
 	static void PostDestructor(size_t index);

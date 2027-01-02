@@ -26,6 +26,10 @@ void UpdateAllStationVirtCoords();
 void ClearAllStationCachedNames();
 
 class BitmapTileArea;
+struct BaseStation;
+CommandCost CheckStationSpread(TileArea area, const TileArea &new_area);
+void MakeStationSpreadAreaSmaller(BaseStation *st);
+
 CargoArray GetProductionAroundTiles(TileIndex tile, int w, int h, int rad, const BitmapTileArea *coverage = nullptr);
 std::pair<CargoArray, CargoTypes> GetAcceptanceAroundTiles(TileIndex tile, int w, int h, int rad, const BitmapTileArea *coverage = nullptr);
 

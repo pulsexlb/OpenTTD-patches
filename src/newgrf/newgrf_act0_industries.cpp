@@ -145,16 +145,16 @@ static ChangeInfoResult IndustrytilesChangeInfo(uint first, uint last, int prop,
 			}
 
 			case 0x0D: // Land shape flags
-				tsp->slopes_refused = (Slope)buf.ReadByte();
+				tsp->slopes_refused = Slope{buf.ReadByte()};
 				break;
 
 			case 0x0E: // Callback mask
-				tsp->callback_mask = static_cast<IndustryTileCallbackMasks>(buf.ReadByte());
+				tsp->callback_mask = IndustryTileCallbackMasks{buf.ReadByte()};
 				break;
 
 			case 0x0F: // Animation information
 				tsp->animation.frames = buf.ReadByte();
-				tsp->animation.status = static_cast<AnimationStatus>(buf.ReadByte());
+				tsp->animation.status = AnimationStatus{buf.ReadByte()};
 				break;
 
 			case 0x10: // Animation speed
@@ -162,7 +162,7 @@ static ChangeInfoResult IndustrytilesChangeInfo(uint first, uint last, int prop,
 				break;
 
 			case 0x11: // Triggers for callback 25
-				tsp->animation.triggers = static_cast<IndustryAnimationTriggers>(buf.ReadByte());
+				tsp->animation.triggers = IndustryAnimationTriggers{buf.ReadByte()};
 				break;
 
 			case 0x12: // Special flags
@@ -180,7 +180,7 @@ static ChangeInfoResult IndustrytilesChangeInfo(uint first, uint last, int prop,
 					if (i < num_cargoes) {
 						tsp->accepts_cargo[i] = GetCargoTranslation(buf.ReadByte(), _cur_gps.grffile);
 						/* Tile acceptance can be negative to counteract the IndustryTileSpecialFlag::AcceptsAllCargo flag */
-						tsp->acceptance[i] = (int8_t)buf.ReadByte();
+						tsp->acceptance[i] = static_cast<int8_t>(buf.ReadByte());
 					} else {
 						tsp->accepts_cargo[i] = INVALID_CARGO;
 						tsp->acceptance[i] = 0;
@@ -364,7 +364,7 @@ static ChangeInfoResult IndustriesChangeInfo(uint first, uint last, int prop, co
 				if (subs_id == 0xFF) {
 					/* Instead of defining a new industry, a substitute industry id
 					 * of 0xFF disables the old industry with the current id. */
-					_industry_specs[id].enabled = false;
+					if (id < NEW_INDUSTRYOFFSET) _industry_specs[id].enabled = false;
 					continue;
 				} else if (subs_id >= NEW_INDUSTRYOFFSET) {
 					/* The substitute id must be one of the original industry. */
@@ -552,7 +552,7 @@ static ChangeInfoResult IndustriesChangeInfo(uint first, uint last, int prop, co
 			case 0x15: { // Random sound effects
 				uint8_t num_sounds = buf.ReadByte();
 
-				std::vector<uint8_t> sounds;
+				ankerl::svector<uint8_t, 1> sounds;
 				sounds.reserve(num_sounds);
 				for (uint8_t j = 0; j < num_sounds; ++j) {
 					sounds.push_back(buf.ReadByte());
@@ -590,8 +590,8 @@ static ChangeInfoResult IndustriesChangeInfo(uint first, uint last, int prop, co
 			case 0x1D:
 			case 0x1E: {
 					uint32_t multiples = buf.ReadDWord();
-					indsp->input_cargo_multiplier[prop - 0x1C][0] = GB(multiples, 0, 16);
-					indsp->input_cargo_multiplier[prop - 0x1C][1] = GB(multiples, 16, 16);
+					indsp->input_cargo_multiplier.Set(prop - 0x1C, 0, GB(multiples, 0, 16));
+					indsp->input_cargo_multiplier.Set(prop - 0x1C, 1, GB(multiples, 16, 16));
 					break;
 				}
 
@@ -688,11 +688,11 @@ static ChangeInfoResult IndustriesChangeInfo(uint first, uint last, int prop, co
 					error->param_value[1] = prop;
 					return ChangeInfoResult::Disabled;
 				}
-				for (uint i = 0; i < std::size(indsp->accepts_cargo); i++) {
-					for (uint j = 0; j < std::size(indsp->produced_cargo); j++) {
-						uint16_t mult = 0;
-						if (i < num_inputs && j < num_outputs) mult = buf.ReadWord();
-						indsp->input_cargo_multiplier[i][j] = mult;
+				IndustryCargoMultipliers &multipliers = indsp->input_cargo_multiplier;
+				multipliers.Clear();
+				for (uint8_t i = 0; i < num_inputs; i++) {
+					for (uint8_t j = 0; j < num_outputs; j++) {
+						multipliers.Append(i, j, buf.ReadWord());
 					}
 				}
 				break;

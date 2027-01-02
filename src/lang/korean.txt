@@ -1624,6 +1624,9 @@ STR_CONFIG_SETTING_TERRAIN_TYPE_HELPTEXT                        :지형의 언�
 STR_CONFIG_SETTING_INDUSTRY_DENSITY                             :산업시설 수: {STRING}
 STR_CONFIG_SETTING_INDUSTRY_DENSITY_HELPTEXT                    :게임을 플레이하는 동안 얼마나 많은 산업시설이 생성되고 유지되어야 할 지를 설정합니다.
 
+STR_CONFIG_SETTING_SPAWN_PRIMARY_INDUSTRY_ONLY                  :1차 산업시설만 생성: {STRING}
+STR_CONFIG_SETTING_SPAWN_PRIMARY_INDUSTRY_ONLY_HELPTEXT         :이 설정을 켜면, 지도 생성 및 게임 플레이 중에는 1차 산업시설만 생성됩니다.
+
 STR_CONFIG_SETTING_OIL_REF_EDGE_DISTANCE                        :석유 관련 산업시설의 최대 건설 범위: 지도 맨 끝에서부터 {STRING} 이내
 STR_CONFIG_SETTING_OIL_REF_EDGE_DISTANCE_HELPTEXT               :정유 공장과 유전이 맵 가장자리에서 얼마나 멀리 떨어진 곳까지 건설될 수 있는지를 나타냅니다. 섬 맵에서는 이 설정을 이용해서 해당 산업시설이 해안에 가까이 있도록 조정할 수 있습니다. 256칸보다 큰 맵의 경우에는 이 값은 더 크게 조정됩니다
 
@@ -1682,7 +1685,7 @@ STR_CONFIG_SETTING_HEIGHTMAP_ROTATION_CLOCKWISE                 :시계방향
 
 STR_CONFIG_SETTING_SE_FLAT_WORLD_HEIGHT                         :평지 시나리오의 평지 높이: {STRING}
 ###length 2
-STR_CONFIG_SETTING_EDGES_NOT_EMPTY                              :지도 북쪽 맨 가장자리에 있는 지형의 칸 중 하나 이상이 비어있지 않습니다
+STR_CONFIG_SETTING_EDGES_NOT_EMPTY                              :지도 북쪽 맨 가장자리에 있는 지형의 칸 중 하나 이상이 비어 있지 않습니다
 STR_CONFIG_SETTING_EDGES_NOT_WATER                              :지도 맨 가장자리에 있는 칸 중 하나 이상이 물이 아닙니다
 
 STR_CONFIG_SETTING_STATION_SPREAD                               :역의 최대 크기: {STRING}
@@ -3175,21 +3178,20 @@ STR_FUND_INDUSTRY_REMOVE_ALL_INDUSTRIES_CAPTION                 :{WHITE}모든 �
 STR_FUND_INDUSTRY_REMOVE_ALL_INDUSTRIES_QUERY                   :{YELLOW}정말 모든 산업시설을 제거하시겠습니까?
 
 # Industry cargoes window
-STR_INDUSTRY_CARGOES_INDUSTRY_CAPTION                           :{WHITE}화물 연계도 - {STRING}
-STR_INDUSTRY_CARGOES_CARGO_CAPTION                              :{WHITE}화물 연계망 - {STRING}
-STR_INDUSTRY_CARGOES_PRODUCERS                                  :{WHITE}생산 산업시설
-STR_INDUSTRY_CARGOES_CUSTOMERS                                  :{WHITE}소비 산업시설
-STR_INDUSTRY_CARGOES_HOUSES                                     :{WHITE}도시 가구
-STR_INDUSTRY_CARGOES_INDUSTRY_TOOLTIP                           :{BLACK}이 산업시설의 공급자와 고객을 보려면 클릭하세요
-STR_INDUSTRY_CARGOES_CARGO_TOOLTIP                              :{BLACK}{STRING}{}이 화물의 공급자와 고객을 보려면 클릭하세요
-STR_INDUSTRY_DISPLAY_CHAIN                                      :{BLACK}산업시설 연계도
-STR_INDUSTRY_DISPLAY_CHAIN_TOOLTIP                              :{BLACK}이 산업시설에서 생산/소비하는 화물을 보여줍니다
-STR_INDUSTRY_CARGOES_NOTIFY_SMALLMAP                            :{BLACK}지도에 표시
-STR_INDUSTRY_CARGOES_NOTIFY_SMALLMAP_TOOLTIP                    :{BLACK}위 산업망에 표시된 산업을 소형 지도에서 볼 수 있게 합니다
-STR_INDUSTRY_CARGOES_SELECT_CARGO                               :{BLACK}화물 선택
-STR_INDUSTRY_CARGOES_SELECT_CARGO_TOOLTIP                       :{BLACK}표시할 화물을 선택하세요
-STR_INDUSTRY_CARGOES_SELECT_INDUSTRY                            :{BLACK}산업시설 선택
-STR_INDUSTRY_CARGOES_SELECT_INDUSTRY_TOOLTIP                    :{BLACK}표시할 산업시설을 선택하세요
+STR_INDUSTRY_CARGOES_INDUSTRY_CAPTION                           :화물 연계도 - {STRING}
+STR_INDUSTRY_CARGOES_CARGO_CAPTION                              :화물 연계망 - {STRING}
+STR_INDUSTRY_CARGOES_SOURCES                                    :원재료
+STR_INDUSTRY_CARGOES_DESTINATIONS                               :목적지
+STR_INDUSTRY_CARGOES_HOUSES                                     :도시 가구
+STR_INDUSTRY_CARGOES_ACCEPTS_PRODUCES_TOOLTIP                   :{STRING}{}받음: {CARGO_LIST}{}생산: {CARGO_LIST}
+STR_INDUSTRY_DISPLAY_CHAIN                                      :산업시설 연계도
+STR_INDUSTRY_DISPLAY_CHAIN_TOOLTIP                              :이 산업시설에서 생산/소비하는 화물을 보여줍니다
+STR_INDUSTRY_CARGOES_NOTIFY_SMALLMAP                            :지도에 표시
+STR_INDUSTRY_CARGOES_NOTIFY_SMALLMAP_TOOLTIP                    :위 산업망에 표시된 산업을 소형 지도에서 볼 수 있게 합니다
+STR_INDUSTRY_CARGOES_SELECT_CARGO                               :화물 선택
+STR_INDUSTRY_CARGOES_SELECT_CARGO_TOOLTIP                       :표시할 화물을 선택하세요
+STR_INDUSTRY_CARGOES_SELECT_INDUSTRY                            :산업시설 선택
+STR_INDUSTRY_CARGOES_SELECT_INDUSTRY_TOOLTIP                    :표시할 산업시설을 선택하세요
 
 # Land area window
 STR_LAND_AREA_INFORMATION_CAPTION                               :{WHITE}이 지역의 지형 정보
@@ -4359,10 +4361,10 @@ STR_DEPOT_VEHICLE_TOOLTIP_CHAIN                                 :{BLACK}차량 {
 STR_DEPOT_VEHICLE_TOOLTIP_CARGO                                 :{}{CARGO_LONG} ({CARGO_SHORT})
 
 ###length VEHICLE_TYPES
-STR_DEPOT_TRAIN_LIST_TOOLTIP                                    :{BLACK}열차 - 열차에 차량을 추가하거나 제거하려면 차량을 왼쪽 클릭으로 드래그하시고, 열차 정보를 보려면 오른쪽 클릭하세요. CTRL+클릭하면 두 기능 중 하나를 해당 차량 뒤에 딸려오는 차량에 적용할 수 있습니다
-STR_DEPOT_ROAD_VEHICLE_LIST_TOOLTIP                             :{BLACK}차량 - 차량의 정보를 보려면 오른쪽 클릭하세요
-STR_DEPOT_SHIP_LIST_TOOLTIP                                     :{BLACK}선박 - 선박의 정보를 보려면 오른쪽 클릭하세요
-STR_DEPOT_AIRCRAFT_LIST_TOOLTIP                                 :{BLACK}항공기 - 항공기의 정보를 보려면 오른쪽 클릭하세요
+STR_DEPOT_TRAIN_LIST_TOOLTIP                                    :{BLACK}열차 - 열차에 차량을 추가하거나 제거하려면 차량을 왼쪽 클릭으로 드래그하시고, 열차 정보를 보려면 오른쪽 클릭하세요. CTRL+클릭하면 두 기능 중 하나를 해당 차량 뒤에 딸려오는 차량에 적용할 수 있습니다.  CTRL+SHIFT를 누른 채로 사용하면 화물 종류를 위에 표시합니다
+STR_DEPOT_ROAD_VEHICLE_LIST_TOOLTIP                             :{BLACK}차량 - 차량의 정보를 보려면 오른쪽 클릭하세요. CTRL+SHIFT를 누른 채로 사용하면 화물 종류를 위에 표시합니다
+STR_DEPOT_SHIP_LIST_TOOLTIP                                     :{BLACK}선박 - 선박의 정보를 보려면 오른쪽 클릭하세요. CTRL+SHIFT를 누른 채로 사용하면 화물 종류를 위에 표시합니다
+STR_DEPOT_AIRCRAFT_LIST_TOOLTIP                                 :{BLACK}항공기 - 항공기의 정보를 보려면 오른쪽 클릭하세요. CTRL+SHIFT를 누른 채로 사용하면 화물 종류를 위에 표시합니다
 
 ###length VEHICLE_TYPES
 STR_DEPOT_TRAIN_SELL_TOOLTIP                                    :{BLACK}기관차/객차/화차 한 량만 팔려면 여기로 드래그하세요
@@ -4624,9 +4626,7 @@ STR_VEHICLE_INFO_PROFIT_THIS_PERIOD_LAST_PERIOD_MIN_PERFORMANCE :{BLACK}이번 �
 STR_VEHICLE_INFO_RELIABILITY_BREAKDOWNS                         :{BLACK}신뢰도: {LTBLUE}{COMMA}% (최대: {COMMA}%) {BLACK}최근 점검 이후 고장 횟수: {LTBLUE}{COMMA}
 
 STR_VEHICLE_INFO_BUILT_VALUE                                    :{LTBLUE}{ENGINE} {BLACK}생산: {LTBLUE}{NUM}{BLACK} 가격: {LTBLUE}{CURRENCY_LONG}
-STR_VEHICLE_INFO_NO_CAPACITY                                    :{BLACK}수송량: {LTBLUE}없음{STRING}
 STR_VEHICLE_INFO_CAPACITY                                       :{BLACK}수송량: {LTBLUE}{CARGO_LONG}{STRING}
-STR_VEHICLE_INFO_CAPACITY_MULT                                  :{BLACK}수송량: {LTBLUE}{CARGO_LONG}{STRING} (x{NUM})
 STR_VEHICLE_INFO_CAPACITY_CAPACITY                              :{BLACK}수송량: {LTBLUE}{CARGO_LONG}, {CARGO_LONG}{STRING}
 
 STR_VEHICLE_INFO_FEEDER_CARGO_VALUE                             :{BLACK}환승 수익: {LTBLUE}{CURRENCY_LONG}
@@ -4659,22 +4659,23 @@ STR_QUERY_RENAME_AIRCRAFT_CAPTION                               :{WHITE}항공�
 STR_VEHICLE_DETAILS_TRAIN_ENGINE_BUILT_AND_VALUE                :{LTBLUE}{ENGINE}{BLACK}   생산: {LTBLUE}{NUM}{BLACK} 가격: {LTBLUE}{CURRENCY_LONG}
 STR_VEHICLE_DETAILS_TRAIN_WAGON_VALUE                           :{LTBLUE}{ENGINE}{BLACK}   가격: {LTBLUE}{CURRENCY_LONG}
 
-STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY_TEXT                   :{BLACK}이 열차의 총 수송량:
-STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY                        :{LTBLUE}{CARGO_LONG} ({CARGO_SHORT})
-STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY_MULT                   :{LTBLUE}{CARGO_LONG} ({CARGO_SHORT}) (x{NUM})
+STR_VEHICLE_DETAILS_TRAIN_LENGTH                                :{BLACK}열차 길이: {LTBLUE}{DECIMAL}칸
 
-STR_VEHICLE_DETAILS_CARGO_EMPTY                                 :{LTBLUE}비어있음
+STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY_TEXT                   :{BLACK}이 열차의 전체 화물:
+STR_VEHICLE_DETAILS_TRAIN_TOTAL_CAPACITY                        :{LTBLUE}{CARGO_LONG} ({CARGO_SHORT})
+
+STR_VEHICLE_DETAILS_TRAIN_CARGO_EMPTY                           :{LTBLUE}비어 있음 ({CARGO_LONG}){STRING}
+STR_VEHICLE_DETAILS_TRAIN_CARGO_FROM                            :{LTBLUE}{2:STATION}{3:STRING}에서 출발한 {0:CARGO_LONG} ({1:CARGO_SHORT})
+
+STR_VEHICLE_DETAILS_CARGO_EMPTY                                 :{LTBLUE}비어 있음
 STR_VEHICLE_DETAILS_CARGO_FROM                                  :{LTBLUE}{CARGO_LONG} (출발지: {STATION})
-STR_VEHICLE_DETAILS_CARGO_FROM_MULT                             :{LTBLUE}{CARGO_LONG} (출발지: {STATION}) (x{NUM})
 
 STR_VEHICLE_DETAIL_TAB_CARGO                                    :{BLACK}화물
 STR_VEHICLE_DETAILS_TRAIN_CARGO_TOOLTIP                         :{BLACK}현재 싣고 있는 화물 정보를 보여줍니다
 STR_VEHICLE_DETAIL_TAB_INFORMATION                              :{BLACK}정보
 STR_VEHICLE_DETAILS_TRAIN_INFORMATION_TOOLTIP                   :{BLACK}각 차량의 상세 정보를 보여줍니다
-STR_VEHICLE_DETAIL_TAB_CAPACITIES                               :{BLACK}수송량
-STR_VEHICLE_DETAILS_TRAIN_CAPACITIES_TOOLTIP                    :{BLACK}각 차량의 수송량 정보를 보여줍니다
-STR_VEHICLE_DETAIL_TAB_TOTAL_CARGO                              :{BLACK}총 화물량
-STR_VEHICLE_DETAILS_TRAIN_TOTAL_CARGO_TOOLTIP                   :{BLACK}각 화물 종류에 따른 총 수송량을 보여줍니다
+STR_VEHICLE_DETAIL_TAB_TOTALS                                   :{BLACK}전체
+STR_VEHICLE_DETAILS_TRAIN_TOTALS_TOOLTIP                        :{BLACK}열차의 전체 화물, 수송량, 길이를 보여줍니다
 
 STR_VEHICLE_DETAILS_TRAIN_ARTICULATED_RV_CAPACITY               :{BLACK}수송량: {LTBLUE}{STRING}
 
