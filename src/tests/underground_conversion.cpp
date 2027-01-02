@@ -152,6 +152,32 @@ TEST_CASE_METHOD(UndergroundConversionFixture, "Rail ramp upgrade uses its store
 	CHECK(_buried_tracks.at({low, parallel}).label == old_label);
 }
 
+TEST_CASE_METHOD(UndergroundConversionFixture, "A stored road ramp without a lowered cut can be upgraded at either end", "[underground-conversion][cut-grade]")
+{
+	constexpr int16_t low = -3;
+	const auto level = static_cast<int16_t>(low + GENERATE(0, 1));
+	for (const auto uphill : {DiagDirection::NE, DiagDirection::SE, DiagDirection::SW, DiagDirection::NW}) {
+		CAPTURE(uphill, level);
+		const auto tile = TileXY(10 + 5 * to_underlying(uphill), 12);
+		const auto next = TileAddByDiagDir(tile, uphill);
+		const auto bits = AxisToRoadBits(DiagDirToAxis(uphill)).base();
+		auto &ramp = _buried_roads[{low, tile}] = {tile, low, bits, company->index.base(), ROADTYPE_ROAD, uphill};
+		ramp.portal_mouth = true;
+		auto &other = _buried_roads[{low, next}] = {next, low, bits, company->index.base(), ROADTYPE_ROAD};
+		CHECK(GetBuriedRoadDisplaySlope(ramp) == InclinedSlope(uphill));
+		CHECK(GetBuriedRoadForView(level, tile).first == &ramp);
+		CHECK(GetBuriedRoadForView(low + 1, next).first == nullptr);
+		auto convert = [&](DoCommandFlags flags) { return CmdConvertRoadAtLevel(flags, tile, tile, new_road, false, level); };
+		REQUIRE(convert({}).Succeeded());
+		CHECK(ramp.roadtype == ROADTYPE_ROAD);
+		REQUIRE(convert(DoCommandFlag::Execute).Succeeded());
+		CHECK(ramp.roadtype == new_road);
+		CHECK(ramp.uphill == uphill);
+		CHECK(other.roadtype == ROADTYPE_ROAD);
+		CHECK_FALSE(_buried_roads.contains({low + 1, tile}));
+	}
+}
+
 TEST_CASE_METHOD(UndergroundConversionFixture, "Road conversion preserves a graded one-way mouth and isolated levels", "[underground-conversion]")
 {
 	const TileIndex mouth = TileXY(10, 10);

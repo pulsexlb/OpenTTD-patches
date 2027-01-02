@@ -198,12 +198,8 @@ CommandCost ClearBuriedRoadAt(DoCommandFlags flags, TileIndex tile, int16_t leve
 /** Level a vehicle leaves a buried ramp tile on; see underground_road.cpp. */
 int16_t GetBuriedRoadExitLevel(const BuriedRoad &road, DiagDirection travel);
 
-/** Use the actual ramp connection for both the viewport and NewGRF queries. */
-inline Slope GetBuriedRoadDisplaySlope(const BuriedRoad &road)
-{
-	if (road.uphill == DiagDirection::Invalid || GetBuriedRoadExitLevel(road, road.uphill) == road.level) return SLOPE_FLAT;
-	return InclinedSlope(road.uphill);
-}
+/** Resolve the road grade for the viewport, the picker and NewGRF queries. */
+Slope GetBuriedRoadDisplaySlope(const BuriedRoad &road);
 
 /** As for rail, only a road which actually reaches the upper floor spans both cuts. */
 inline auto FindBuriedRoadOnCut(int floor, TileIndex tile)

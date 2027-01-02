@@ -75,6 +75,15 @@ std::pair<Slope, int> GetUndergroundWayGround(int level, TileIndex tile)
 	return ground;
 }
 
+/** A stored ramp can exist without an excavated floor. Only the return face of
+ * a lowered cut can hide its upper end when the way continues at the bottom. */
+static Slope GetLowContinuationSlope(int level, TileIndex tile, DiagDirection uphill)
+{
+	const auto [cut, height] = GetUndergroundGround(level + 1, tile);
+	const Slope slope = InclinedSlope(uphill);
+	return height == level && cut == slope ? SLOPE_FLAT : slope;
+}
+
 /** Resolve the physical grade for drawing and selecting track on a cut. */
 Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail)
 {
@@ -84,9 +93,18 @@ Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail)
 	const auto step = GetExtraplanarRailStep(rail, rail.level, DiagDirToDiagTrackdir(rail.uphill));
 	if (step && step->exit_level == rail.level) {
 		const TileIndex next = AddTileIndexDiffCWrap(rail.tile, TileIndexDiffCByDiagDir(rail.uphill));
-		if (rail.portal_mouth || (IsValidTile(next) && HasExtraplanarRailPiece(rail.level, next))) return SLOPE_FLAT;
+		if (rail.portal_mouth || (IsValidTile(next) && HasExtraplanarRailPiece(rail.level, next))) {
+			return GetLowContinuationSlope(rail.level, rail.tile, rail.uphill);
+		}
 	}
 	return InclinedSlope(rail.uphill);
+}
+
+Slope GetBuriedRoadDisplaySlope(const BuriedRoad &road)
+{
+	if (road.uphill == DiagDirection::Invalid) return SLOPE_FLAT;
+	if (GetBuriedRoadExitLevel(road, road.uphill) == road.level) return GetLowContinuationSlope(road.level, road.tile, road.uphill);
+	return InclinedSlope(road.uphill);
 }
 
 std::map<TileIndex, uint32_t> _unfinished_portals;
