@@ -186,6 +186,7 @@ struct TileInfo;
 void DrawUnfinishedPortal(TileInfo *ti, uint32_t label, bool buried);
 std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile, const BuriedTrack **covered = nullptr);
 DiagDirections GetBuriedRampFootDirections(const BuriedTrack &bed);
+bool IsBuriedRampFootOccluded(int level, const BuriedTrack &ramp);
 bool IsBuriedRampFootShoulder(int level, TileIndex tile, Slope slope);
 SpriteID GetBuriedRampFootSprite(const BuriedTrack &bed, DiagDirection uphill);
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);

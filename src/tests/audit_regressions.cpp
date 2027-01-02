@@ -555,12 +555,19 @@ TEST_CASE_METHOD(AuditRegressionFixture, "The bed under a ramp lip is scenery on
 			CHECK(GetBuriedTrackForView(upper, toe, &covered).first == nullptr);
 			REQUIRE(covered == &_buried_tracks.at({level, toe}));
 			CHECK(GetBuriedRampFootDirections(*covered) == DiagDirections{uphill});
+			const auto &ramp = _buried_tracks.at({level, t});
+			const bool towards_camera = uphill == DiagDirection::NE || uphill == DiagDirection::NW;
+			CHECK(IsBuriedRampFootOccluded(upper, ramp) == towards_camera);
+			CHECK_FALSE(IsBuriedRampFootOccluded(level, ramp));
 			auto &bed = _buried_tracks.at({level, toe});
 			const uint8_t straight = bed.bits;
 			bed.bits |= TRACK_BIT_LOWER;
 			CHECK(GetBuriedRampFootDirections(bed) == DiagDirections{uphill});
 			CHECK(GetBuriedTrackForView(upper, toe).first == nullptr);
 			CHECK(GetBuriedTrackForView(level, toe).second == (straight | TRACK_BIT_LOWER));
+			CHECK(IsBuriedRampFootOccluded(upper, ramp) == towards_camera);
+			bed.bits = TRACK_BIT_X | TRACK_BIT_Y;
+			CHECK_FALSE(IsBuriedRampFootOccluded(upper, ramp));
 			bed.bits = straight;
 			CHECK(GetBuriedTrackForView(level, toe, &covered).first != nullptr);
 			CHECK(covered == nullptr);
@@ -589,6 +596,7 @@ TEST_CASE_METHOD(AuditRegressionFixture, "The bed under a ramp lip is scenery on
 		/* A completely lowered terrace still exposes its flat floor. */
 		MakeLoweredGrade(toe, level, uphill);
 		CHECK(GetUndergroundViewFloor(level + 1, toe) == level);
+		if (!road) CHECK_FALSE(IsBuriedRampFootOccluded(upper, _buried_tracks.at({level, t})));
 		CHECK(CmdClearBuriedArea({}, toe, toe, level + 1, false).Succeeded());
 	}
 }

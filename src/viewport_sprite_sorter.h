@@ -37,7 +37,8 @@ struct alignas(16) ParentSpriteToDraw {
 #endif
 	uint8_t special_flags;          ///< special flags
 
-	/* 3 bytes spare! */
+	int8_t cut_slope = 0;           ///< Signed rise per two pixels of the foreground soil edge, or zero for no cut.
+	int16_t cut_offset = 0;         ///< Edge Y at the sprite anchor, relative to its Y in viewport units.
 
 	int32_t left;                   ///< minimal screen X coordinate of sprite (= x + sprite->x_offs), reference point for child sprites
 	int32_t top;                    ///< minimal screen Y coordinate of sprite (= y + sprite->y_offs), reference point for child sprites
