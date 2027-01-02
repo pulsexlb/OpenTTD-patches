@@ -204,6 +204,15 @@ inline Slope GetBuriedRoadDisplaySlope(const BuriedRoad &road)
 	if (road.uphill == DiagDirection::Invalid || GetBuriedRoadExitLevel(road, road.uphill) == road.level) return SLOPE_FLAT;
 	return InclinedSlope(road.uphill);
 }
+
+/** As for rail, only a road which actually reaches the upper floor spans both cuts. */
+inline auto FindBuriedRoadOnCut(int floor, TileIndex tile)
+{
+	const auto it = FindBuriedRoadTile(floor, tile);
+	if (it == _buried_roads.end() || it->second.level == floor) return it;
+	return it->second.bits != 0 && GetBuriedRoadDisplaySlope(it->second) != SLOPE_FLAT ? it : _buried_roads.end();
+}
+
 /** Station serving a buried road stop at this tile/level, or invalid. */
 StationID GetBuriedRoadStationAt(TileIndex tile, int level);
 

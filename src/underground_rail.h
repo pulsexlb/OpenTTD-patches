@@ -76,13 +76,35 @@ int GetUndergroundCorner(int level, TileIndex tile);
 std::pair<Slope, int> GetUndergroundGround(int level, TileIndex tile);
 std::pair<Slope, int> GetUndergroundWayGround(int level, TileIndex tile);
 Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail);
-/** A ramp belongs to both the lower and upper cut planes. */
+
+/** The low corner of a slope is not a window into the level below. Only a
+ * fully lowered floor exposes flat infrastructure on the lower level. */
+inline int GetUndergroundViewFloor(int level, Slope slope, int height)
+{
+	return slope != SLOPE_FLAT && height < level ? level : height;
+}
+
+inline int GetUndergroundViewFloor(int level, TileIndex tile)
+{
+	const auto [slope, height] = GetUndergroundGround(level, tile);
+	return GetUndergroundViewFloor(level, slope, height);
+}
+
+/** Physical lookup for routing and clearance, including both ends of a stored grade. */
 inline auto FindBuriedTile(int level, TileIndex tile)
 {
 	auto it = _buried_tracks.find({level, tile});
 	if (it != _buried_tracks.end()) return it;
 	it = _buried_tracks.find({level - 1, tile});
 	return it != _buried_tracks.end() && it->second.uphill != DiagDirection::Invalid ? it : _buried_tracks.end();
+}
+
+/** A legacy grade with a level continuation has no upper end to display or select. */
+inline auto FindBuriedRailOnCut(int floor, TileIndex tile)
+{
+	const auto it = FindBuriedTile(floor, tile);
+	if (it == _buried_tracks.end() || it->second.level == floor) return it;
+	return it->second.bits != 0 && GetBuriedRailDisplaySlope(it->second) != SLOPE_FLAT ? it : _buried_tracks.end();
 }
 
 extern std::map<TileIndex, uint32_t> _unfinished_portals;

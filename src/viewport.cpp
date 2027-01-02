@@ -329,6 +329,7 @@ struct ViewportDrawerDynamic {
 	int offset_y;
 
 	StringSpriteToDrawVector string_sprites_to_draw;
+	TileSpriteToDrawVector cut_ground_sprites;
 	TileSpriteToDrawVector tile_sprites_to_draw;
 	ParentSpriteToDrawVector parent_sprites_to_draw;
 	std::vector<ViewportProcessParentSpritesData> parent_sprite_sets;
@@ -1188,6 +1189,7 @@ void HandleZoomMessage(Window *w, const Viewport *vp, WidgetID widget_zoom_in, W
 /**
  * Schedules a tile sprite for drawing.
  *
+ * @param sprites layer to draw into
  * @param image the image to draw.
  * @param pal the provided palette.
  * @param x position x (world coordinates) of the sprite.
@@ -1197,11 +1199,11 @@ void HandleZoomMessage(Window *w, const Viewport *vp, WidgetID widget_zoom_in, W
  * @param extra_offs_x Pixel X offset for the sprite position.
  * @param extra_offs_y Pixel Y offset for the sprite position.
  */
-static void AddTileSpriteToDraw(SpriteID image, PaletteID pal, int32_t x, int32_t y, int z, const SubSprite *sub = nullptr, int extra_offs_x = 0, int extra_offs_y = 0)
+static void AddTileSpriteToDraw(TileSpriteToDrawVector &sprites, SpriteID image, PaletteID pal, int32_t x, int32_t y, int z, const SubSprite *sub = nullptr, int extra_offs_x = 0, int extra_offs_y = 0)
 {
 	dbg_assert((image & SPRITE_MASK) < MAX_SPRITES);
 
-	TileSpriteToDraw &ts = _vdd->tile_sprites_to_draw.emplace_back();
+	TileSpriteToDraw &ts = sprites.emplace_back();
 	ts.image = image;
 	ts.pal = pal;
 	ts.sub = sub;
@@ -1260,7 +1262,7 @@ void DrawGroundSpriteAt(SpriteID image, PaletteID pal, int32_t x, int32_t y, int
 		Point pt = RemapCoords(x, y, z);
 		AddChildSpriteToFoundation(image, pal, sub, _vd.foundation_part, pt.x + extra_offs_x * ZOOM_BASE, pt.y + extra_offs_y * ZOOM_BASE);
 	} else {
-		AddTileSpriteToDraw(image, pal, _cur_ti.x + x, _cur_ti.y + y, _cur_ti.z + z, sub, extra_offs_x * ZOOM_BASE, extra_offs_y * ZOOM_BASE);
+		AddTileSpriteToDraw(_vdd->tile_sprites_to_draw, image, pal, _cur_ti.x + x, _cur_ti.y + y, _cur_ti.z + z, sub, extra_offs_x * ZOOM_BASE, extra_offs_y * ZOOM_BASE);
 	}
 }
 
@@ -1631,7 +1633,7 @@ void DrawSelectionSprite(SpriteID image, PaletteID pal, const TileInfo *ti, int 
 {
 	if (_vd.foundation[foundation_part] == -1) {
 		/* draw on real ground */
-		AddTileSpriteToDraw(image, pal, ti->x, ti->y, ti->z + z_offset, sub, extra_offs_x, extra_offs_y);
+		AddTileSpriteToDraw(_vdd->tile_sprites_to_draw, image, pal, ti->x, ti->y, ti->z + z_offset, sub, extra_offs_x, extra_offs_y);
 	} else {
 		/* draw on top of foundation */
 		AddChildSpriteToFoundation(image, pal, sub, foundation_part, extra_offs_x, extra_offs_y - z_offset * ZOOM_BASE);
@@ -2055,26 +2057,12 @@ static int GetViewportY(Point tile)
 	return (tile.y * (int)(TILE_PIXELS / 2) + tile.x * (int)(TILE_PIXELS / 2) - TilePixelHeightOutsideMap(tile.x, tile.y)) << ZOOM_BASE_SHIFT;
 }
 
-/** Draw a buried grade at the same elevation used by the train. */
-Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail)
-{
-	if (rail.uphill == DiagDirection::Invalid) return SLOPE_FLAT;
-	/* Old saves may have a decorative mouth on the return face of a depression.
-	 * Use the same low-level continuation as the route step, without changing the saved track. */
-	const auto step = GetExtraplanarRailStep(rail, rail.level, DiagDirToDiagTrackdir(rail.uphill));
-	if (step && step->exit_level == rail.level) {
-		const TileIndex next = AddTileIndexDiffCWrap(rail.tile, TileIndexDiffCByDiagDir(rail.uphill));
-		if (rail.portal_mouth || (IsValidTile(next) && HasExtraplanarRailPiece(rail.level, next))) return SLOPE_FLAT;
-	}
-	return InclinedSlope(rail.uphill);
-}
-
 /** A graded rail intersects both endpoint elevations, including an unfinished uphill end. */
 std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile)
 {
 	if (_buried_tracks.empty()) return {nullptr, TRACK_BIT_NONE};
-	const auto found = FindBuriedTile(level, tile);
-	if (found != _buried_tracks.end() && (found->second.level == level || found->second.bits != 0)) {
+	const auto found = FindBuriedRailOnCut(level, tile);
+	if (found != _buried_tracks.end()) {
 		return {&found->second, static_cast<TrackBits>(found->second.bits)};
 	}
 	return {nullptr, TRACK_BIT_NONE};
@@ -2186,7 +2174,7 @@ static void ViewportAddLandscape()
 
 				if (_settings_game.construction.map_edge_mode == MapEdgeMode::InfiniteWater && _cur_ti.tileh == SLOPE_FLAT && _cur_ti.z == 0 && min_visible_height <= 0) {
 					last_row = false;
-					AddTileSpriteToDraw(SPR_FLAT_WATER_TILE, PAL_NONE, _cur_ti.x, _cur_ti.y, _cur_ti.z);
+					AddTileSpriteToDraw(_vdd->tile_sprites_to_draw, SPR_FLAT_WATER_TILE, PAL_NONE, _cur_ti.x, _cur_ti.y, _cur_ti.z);
 					continue;
 				}
 			}
@@ -2204,40 +2192,25 @@ static void ViewportAddLandscape()
 				if (cut) {
 					const Slope slope = _cur_ti.tileh;
 					const int height = _cur_ti.z / int(TILE_HEIGHT);
-					const auto [track, pieces] = GetBuriedTrackForView(height, _cur_ti.tile);
-					[[maybe_unused]] const auto [road, road_bits] = GetBuriedRoadForView(height, _cur_ti.tile);
-					/* Terraforming supplies a continuous mesh of shared corners. Drawing a flat
-					 * tile over that mesh hides the downhill face of the preceding tile. Only
-					 * a legacy rail ramp independent of the cut needs its own background. */
-					const Slope rail_slope = track == nullptr ? SLOPE_FLAT : GetBuriedRailDisplaySlope(*track);
-					const bool rail_ramp = track != nullptr && (track->level != height || rail_slope != slope);
-					const Slope road_slope = road == nullptr ? SLOPE_FLAT : GetBuriedRoadDisplaySlope(*road);
-					const bool road_ramp = track == nullptr && road != nullptr && (road->level != height || road_slope != slope);
-					const bool separate_ramp = rail_ramp || road_ramp;
-					if (separate_ramp) {
-						DrawGroundSprite(SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(slope), PAL_NONE);
-					}
+					const int floor = GetUndergroundViewFloor(_rail_slice_level, slope, height);
+					const auto [track, pieces] = GetBuriedTrackForView(floor, _cur_ti.tile);
+					const auto *road = track == nullptr ? GetBuriedRoadForView(floor, _cur_ti.tile).first : nullptr;
+					/* The edge of a scaled terrain sprite can overlap the neighbouring track
+					 * by several pixels. Finish the cut surface before drawing any road or
+					 * rail bed. A ramp visible on both slices keeps its physical elevation. */
+					AddTileSpriteToDraw(_vdd->cut_ground_sprites, SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(slope), PAL_NONE, _cur_ti.x, _cur_ti.y, _cur_ti.z);
 					if (track != nullptr) {
 						_cur_ti.z = track->level * int(TILE_HEIGHT);
-						_cur_ti.tileh = rail_slope;
+						_cur_ti.tileh = GetBuriedRailDisplaySlope(*track);
 					} else if (road != nullptr) {
 						_cur_ti.z = road->level * int(TILE_HEIGHT);
-						_cur_ti.tileh = road_slope;
+						_cur_ti.tileh = GetBuriedRoadDisplaySlope(*road);
 					}
-					const SpriteID ground = SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(_cur_ti.tileh);
-					if (separate_ramp) {
-						/* A following tile's flat cut fill must not paint over the downhill joint. */
-						/* Keep the cut ground behind vehicles even at the downhill toe.
-						 * Its image remains at the real elevation. */
-						const SpriteBounds bounds{{0, 0, -1}, {TILE_SIZE, TILE_SIZE, 1}, {0, 0, 1}};
-						AddSortableSpriteToDraw(ground, PAL_NONE, _cur_ti, bounds);
-						_vd.foundation_part = FoundationPart::None;
-						OffsetGroundSprite(0, 0);
-					} else {
-						DrawGroundSprite(ground, PAL_NONE);
+					if (_cur_ti.tileh != slope || _cur_ti.z != height * int(TILE_HEIGHT)) {
+						AddTileSpriteToDraw(_vdd->cut_ground_sprites, SPR_FLAT_BARE_LAND + SlopeToSpriteOffset(_cur_ti.tileh), PAL_NONE, _cur_ti.x, _cur_ti.y, _cur_ti.z);
 					}
 					if (track != nullptr) DrawBuriedTrack(&_cur_ti, *track, pieces);
-					if (track == nullptr && road != nullptr) DrawBuriedRoad(&_cur_ti, *road);
+					if (road != nullptr) DrawBuriedRoad(&_cur_ti, *road);
 				}
 				else {
 					/* The portal is drawn on a slope but its neighbours on the cut
@@ -2548,9 +2521,9 @@ void ViewportSign::MarkDirty(ZoomLevel maxzoom) const
 	}
 }
 
-static void ViewportDrawTileSprites(const ViewportDrawerDynamic *vdd)
+static void ViewportDrawTileSprites(const ViewportDrawerDynamic *vdd, const TileSpriteToDrawVector &sprites)
 {
-	for (const TileSpriteToDraw &ts : vdd->tile_sprites_to_draw) {
+	for (const TileSpriteToDraw &ts : sprites) {
 		DrawSpriteViewport(vdd->sprite_data, &vdd->dpi, ts.image, ts.pal, ts.x, ts.y, ts.sub);
 	}
 }
@@ -4579,8 +4552,10 @@ void ViewportDoDraw(Viewport *vp, int left, int top, int right, int bottom, NWid
 		if (!_underground_rail_view) DrawExternalFlightBeacons();
 		ViewportAddVehicles(&_vdd->dpi, vp->update_vehicles);
 
-		for (const TileSpriteToDraw &ts : _vdd->tile_sprites_to_draw) {
-			PrepareDrawSpriteViewportSpriteStore(_vdd->sprite_data, &_vdd->dpi, ts.image, ts.pal);
+		for (const auto *sprites : {&_vdd->cut_ground_sprites, &_vdd->tile_sprites_to_draw}) {
+			for (const TileSpriteToDraw &ts : *sprites) {
+				PrepareDrawSpriteViewportSpriteStore(_vdd->sprite_data, &_vdd->dpi, ts.image, ts.pal);
+			}
 		}
 		for (const ParentSpriteToDraw &ps : _vdd->parent_sprites_to_draw) {
 			if (ps.image != SPR_EMPTY_BOUNDING_BOX) PrepareDrawSpriteViewportSpriteStore(_vdd->sprite_data, &_vdd->dpi, ps.image, ps.pal);
@@ -4629,9 +4604,8 @@ static void ViewportDoDrawRenderJob(Viewport *vp, ViewportDrawerDynamic *vdd)
 
 	DrawTextEffects(vdd, &vdd->dpi, vdd->IsTransparencySet(TransparencyOption::Loading));
 
-	if (vdd->tile_sprites_to_draw.size() != 0) {
-		ViewportDrawTileSprites(vdd);
-	}
+	ViewportDrawTileSprites(vdd, vdd->cut_ground_sprites);
+	ViewportDrawTileSprites(vdd, vdd->tile_sprites_to_draw);
 
 	vdd->parent_sprite_sets.resize(1);
 	vdd->parent_sprite_sets[0].psts.reserve(vdd->parent_sprites_to_draw.size());
@@ -4812,6 +4786,7 @@ static void ViewportDoDrawPhase3(Viewport *vp)
 	_vdd->bridge_to_map_x.clear();
 	_vdd->bridge_to_map_y.clear();
 	_vdd->string_sprites_to_draw.clear();
+	_vdd->cut_ground_sprites.clear();
 	_vdd->tile_sprites_to_draw.clear();
 	_vdd->parent_sprites_to_draw.clear();
 	_vdd->parent_sprite_sets.clear();
@@ -6084,7 +6059,8 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 	if (pt.x != -1) {
 		const TileIndex tile = TileVirtXY(pt.x, pt.y);
 		if (!IsSurfaceTileInView(tile)) {
-			const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			const int floor = GetUndergroundViewFloor(_rail_slice_level, tile);
+			const auto rail = FindBuriedRailOnCut(floor, tile);
 			if (rail != _buried_tracks.end() && rail->second.IsDepot()) {
 				const auto *depot = GetBuriedRailDepot(tile, rail->second.level);
 				if (depot != nullptr) ShowBuriedDepotWindow(*depot);
@@ -6097,7 +6073,7 @@ static bool CheckClickOnLandscape(const Viewport *vp, int x, int y)
 				return true;
 			}
 			/* Same handling for a buried road stop. */
-			const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			const auto road = FindBuriedRoadOnCut(floor, tile);
 			if (road != _buried_roads.end() && road->second.IsDepot()) {
 				const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
 				if (depot != nullptr) ShowBuriedDepotWindow(*depot);

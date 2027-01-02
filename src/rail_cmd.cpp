@@ -1757,6 +1757,10 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 				if (above < level || (above == level && above_slope != SLOPE_FLAT)) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 			}
 			auto it = FindBuriedTile(z, t);
+			/* A lowered corner must not make an invisible track below editable. */
+			if (remove && it != _buried_tracks.end() && it != FindBuriedRailOnCut(GetUndergroundViewFloor(level, slope, z), t)) {
+				return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+			}
 			const int high = z + GetSlopeMaxZ(slope);
 			if (!remove && GetTileZ(t) <= high) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 			if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
@@ -3259,8 +3263,8 @@ static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flag
 	const bool surface = IsSurfaceTileVisibleAtLevel(tile, level);
 	const auto mouth = surface ? _unfinished_portals.find(tile) : _unfinished_portals.end();
 	if (surface && mouth == _unfinished_portals.end()) return std::nullopt;
-	const int floor = surface ? GetTileZ(tile) : GetUndergroundGround(level, tile).second;
-	auto buried = surface ? _buried_tracks.find({floor, tile}) : FindBuriedTile(floor, tile);
+	const int floor = surface ? GetTileZ(tile) : GetUndergroundViewFloor(level, tile);
+	auto buried = surface ? _buried_tracks.find({floor, tile}) : FindBuriedRailOnCut(floor, tile);
 	BuriedTrack *rail = buried == _buried_tracks.end() ? nullptr : &buried->second;
 	const CommandCost no_track(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
 	TrackBits bits;

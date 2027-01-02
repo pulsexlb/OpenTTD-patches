@@ -57,7 +57,7 @@
 const Depot *GetBuriedDepotForView(TileIndex tile)
 {
 	if (IsSurfaceTileInView(tile)) return nullptr;
-	const int level = GetUndergroundGround(_rail_slice_level, tile).second;
+	const int level = GetUndergroundViewFloor(_rail_slice_level, tile);
 	if (const auto *depot = FindBuriedRailDepot(tile, level)) return depot;
 	return FindBuriedRoadDepot(tile, level);
 }

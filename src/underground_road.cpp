@@ -461,10 +461,8 @@ DiagDirection GetRoadDepotExitDirection(const RoadVehicle &v)
 
 std::pair<const BuriedRoad *, RoadBits> GetBuriedRoadForView(int level, TileIndex tile)
 {
-	const auto it = FindBuriedRoadTile(level, tile);
+	const auto it = FindBuriedRoadOnCut(level, tile);
 	if (it == _buried_roads.end()) return {nullptr, ROAD_NONE};
-	/* A ramp belongs to two planes but must only be drawn once per plane. */
-	if (it->second.level != level && it->second.uphill == DiagDirection::Invalid) return {nullptr, ROAD_NONE};
 	return {&it->second, static_cast<RoadBits>(it->second.bits)};
 }
 
@@ -487,8 +485,7 @@ void DrawBuriedRoad(TileInfo *ti, const BuriedRoad &road)
 	const RoadType road_rt = static_cast<RoadType>(road.roadtype);
 	const RoadTypeInfo *rti = road_rt == INVALID_ROADTYPE ? nullptr : GetRoadTypeInfo(road_rt);
 	if (rti != nullptr && rti->UsesOverlay()) {
-		/* NewGRF roads draw a bare cut face and supply their own ground/overlay. */
-		DrawGroundSprite(SPR_FLAT_GRASS_TILE + SlopeToSpriteOffset(ti->tileh), PALETTE_TO_BARE_LAND);
+		/* The viewport has already queued the entire cut below the road sprites. */
 		draw_layers(offset, PALETTE_TO_BARE_LAND);
 	} else {
 		DrawGroundSprite(SPR_ROAD_Y + offset, PALETTE_TO_BARE_LAND);
@@ -765,6 +762,10 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 	for (TileIndex tile : tiles) {
 		const auto [slope, ground] = GetUndergroundWayGround(level, tile);
 		const auto it = FindBuriedRoadTile(ground, tile);
+		if (it != _buried_roads.end() && it != FindBuriedRoadOnCut(GetUndergroundViewFloor(level, slope, ground), tile)) {
+			if (remove) continue;
+			return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+		}
 		const BuriedRoad *road = it == _buried_roads.end() ? nullptr : &it->second;
 		const int z = road == nullptr ? ground : road->level;
 		const DiagDirection uphill = road == nullptr ? GetInclinedSlopeDirection(slope) : road->uphill;
@@ -859,8 +860,8 @@ std::optional<CommandCost> ConvertUndergroundRoadType(DoCommandFlags flags, Tile
 	const bool surface = level == INT16_MIN;
 	const auto mouth = surface ? _unfinished_road_portals.find(tile) : _unfinished_road_portals.end();
 	if (surface && mouth == _unfinished_road_portals.end()) return std::nullopt;
-	const int floor = surface ? GetTileZ(tile) : GetUndergroundGround(level, tile).second;
-	auto road = surface ? _buried_roads.find({floor, tile}) : FindBuriedRoadTile(floor, tile);
+	const int floor = surface ? GetTileZ(tile) : GetUndergroundViewFloor(level, tile);
+	auto road = surface ? _buried_roads.find({floor, tile}) : FindBuriedRoadOnCut(floor, tile);
 	BuriedRoad *piece = road == _buried_roads.end() ? nullptr : &road->second;
 	if (!surface && (piece == nullptr || piece->bits == 0)) return std::nullopt;
 	if (piece != nullptr && piece->IsDepot()) return CMD_ERROR;
@@ -934,7 +935,7 @@ static bool CanConnectToBuriedRoad(TileIndex tile, DiagDirection dir, int level,
  */
 CommandCost ClearBuriedRoadAt(DoCommandFlags flags, TileIndex tile, int16_t level)
 {
-	const int z = GetUndergroundGround(level, tile).second;
+	const int z = GetUndergroundViewFloor(level, tile);
 	auto road = FindBuriedRoadTile(z, tile);
 	if (road == _buried_roads.end() || road->second.bits == 0) return CommandCost(STR_ERROR_THERE_IS_NO_ROAD);
 	if (road->second.IsDepot()) return CmdRemoveBuriedRoadDepot(flags, tile, level, false);

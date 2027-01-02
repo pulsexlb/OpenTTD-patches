@@ -2292,7 +2292,14 @@ static bool IsRoadVehicleVisibleInCut(const Vehicle *v)
 {
 	if (!_underground_rail_view || v->type != VehicleType::Road) return false;
 	const int16_t level = RoadVehicle::From(v)->buried_level;
-	return level != INT16_MIN && level == _rail_slice_level;
+	if (level == INT16_MIN || RoadVehicle::From(v)->IsInDepot()) return false;
+	if (level == _rail_slice_level) return true;
+	/* A vehicle on a ramp is visible from either end, regardless of travel direction. */
+	if (std::abs(level - _rail_slice_level) > 1) return false;
+	const TileIndex tile = TileVirtXY(v->x_pos, v->y_pos);
+	const auto road = FindBuriedRoadOnCut(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
+	/* The vehicle stores its entry level, which is the high edge on a descent. */
+	return road != _buried_roads.end() && road == FindBuriedRoadTile(level, tile);
 }
 
 /** A PXP train changes simulation layer at the tile edge. On the surface,
@@ -2335,11 +2342,10 @@ static bool IsTrainVisibleInCut(const Vehicle *v)
 	if (!_underground_rail_view || v->type != VehicleType::Train || !IsTrainInsideRailTunnel(Train::From(v))) return false;
 	if (GetUndergroundDisplayLevel(v->z_pos) == _rail_slice_level || IsFollowedTrainPartOnAdjacentLevel(Train::From(v))) return true;
 	const TileIndex tile = TileVirtXY(v->x_pos, v->y_pos);
-	const auto [slope, height] = GetUndergroundGround(_rail_slice_level, tile);
-	const auto [rail, visible] = GetBuriedTrackForView(height, tile);
+	const auto [rail, visible] = GetBuriedTrackForView(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
 	if (rail == nullptr || visible == TRACK_BIT_NONE) return false;
 	const int base = rail->level * int(TILE_HEIGHT);
-	return v->z_pos >= base && v->z_pos <= base + (rail->uphill == DiagDirection::Invalid ? 0 : int(TILE_HEIGHT));
+	return v->z_pos >= base && v->z_pos <= base + GetSlopeMaxPixelZ(GetBuriedRailDisplaySlope(*rail));
 }
 
 /** Tunnel transparency is a surface overlay. In a cutaway, only the
@@ -2378,7 +2384,7 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 				const SubSprite *portal_clip = _underground_rail_view ? nullptr : GetSurfaceTrainPortalClip(v);
 				const bool tunnel_train = portal_clip != nullptr || IsTrainVisibleInCut(v);
 				const bool road_cut = IsRoadVehicleVisibleInCut(v);
-				/* Like a train on buried rail: a buried road vehicle is only shown at its own cut plane. */
+				/* In a cut, show a buried road vehicle only on its visible road. */
 				const bool road_hidden = v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN && !road_cut;
 				if (road_hidden) { v = v->hash_viewport_next; continue; }
 				if (tunnel_train || road_cut || v->IsDrawn()) {

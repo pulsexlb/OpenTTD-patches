@@ -163,9 +163,11 @@ public:
 		if (this->inspected_level != INT_MIN) {
 			this->landinfo_data.clear();
 			this->cargo_acceptance.clear();
-			const auto [slope, z] = GetUndergroundGround(this->inspected_level, this->tile);
-			const auto [rail, pieces] = GetBuriedTrackForView(z, this->tile);
+			const int floor = GetUndergroundViewFloor(this->inspected_level, this->tile);
+			const auto [rail, pieces] = GetBuriedTrackForView(floor, this->tile);
+			int z = floor;
 			if (rail != nullptr && pieces != TRACK_BIT_NONE) {
+				z = rail->level;
 				const auto *station = BaseStation::GetIfValid(StationID{rail->facility});
 				if (rail->IsDepot()) {
 					this->landinfo_data.push_back(GetString(STR_LAI_RAIL_DESCRIPTION_TRAIN_DEPOT));
@@ -191,7 +193,8 @@ public:
 				if (station != nullptr && idx > 0 && size_t(idx) < station->speclist.size() && station->speclist[idx].spec != nullptr) {
 					this->landinfo_data.push_back(GetString(STR_LAND_AREA_INFORMATION_STATION_TYPE, station->speclist[idx].spec->name));
 				}
-			} else if (const auto [road, bits] = GetBuriedRoadForView(z, this->tile); road != nullptr && bits.Any()) {
+			} else if (const auto [road, bits] = GetBuriedRoadForView(floor, this->tile); road != nullptr && bits.Any()) {
+				z = road->level;
 				if (road->IsDepot()) {
 					this->landinfo_data.push_back(GetString(STR_LAI_ROAD_DESCRIPTION_ROAD_VEHICLE_DEPOT));
 					if (const auto *depot = FindBuriedRoadDepot(this->tile, road->level)) {

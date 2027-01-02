@@ -2243,10 +2243,11 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 	for (OrthogonalOrDiagonalTileIterator it(start, end, diagonal); *it != INVALID_TILE; ++it) {
 		const TileIndex t = *it;
 		if (int(GetTileMaxZ(t)) <= level) return CommandCost(STR_UNDERGROUND_CLEAR_MIXED);
-		const int z = GetUndergroundGround(level, t).second;
-		const auto rail = FindBuriedTile(z, t);
+		const int z = GetUndergroundViewFloor(level, t);
+		const auto rail = FindBuriedRailOnCut(z, t);
 		if (rail == _buried_tracks.end() || rail->second.bits == 0) {
 			/* Buried road shares the bulldozer with railway; a tile holds either of the two. */
+			if (FindBuriedRoadOnCut(z, t) == _buried_roads.end()) continue;
 			auto ret = ClearBuriedRoadAt({}, t, level);
 			if (ret.Failed()) continue;
 			cost.AddCost(ret.GetCost());

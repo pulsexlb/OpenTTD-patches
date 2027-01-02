@@ -781,8 +781,8 @@ static void HandleAutoSignalPlacement()
 	const TileIndex end = TileVirtXY(_thd.selend.x, _thd.selend.y);
 	const bool autofill = selection != end && _ctrl_pressed;
 	const bool surface = !_underground_rail_view || IsSurfaceTileVisibleAtLevel(selection, _rail_slice_level);
-	const int level = surface ? _rail_slice_level : GetUndergroundGround(_rail_slice_level, selection).second;
-	const auto buried = !surface ? FindBuriedTile(level, selection) :
+	const int level = surface ? _rail_slice_level : GetUndergroundViewFloor(_rail_slice_level, selection);
+	const auto buried = !surface ? FindBuriedRailOnCut(level, selection) :
 			_underground_rail_view && _unfinished_portals.contains(selection) ? _buried_tracks.find({level, selection}) : _buried_tracks.end();
 	if (buried != _buried_tracks.end() && buried->second.bits != TRACK_BIT_NONE) {
 		const TileIndex start = selection;
@@ -1706,7 +1706,7 @@ static int GetUndergroundViewLevel(TileIndex tile)
 {
 	if (!IsValidTile(tile)) return _rail_slice_level;
 	if (!IsSurfaceTileInView(tile)) {
-		const int z = GetUndergroundGround(_rail_slice_level, tile).second;
+		const int z = GetUndergroundViewFloor(_rail_slice_level, tile);
 		const auto [rail, tracks] = GetBuriedTrackForView(z, tile);
 		if (rail != nullptr && tracks != TRACK_BIT_NONE) return rail->uphill == DiagDirection::Invalid ? rail->level : _rail_slice_level;
 		const auto [road, bits] = GetBuriedRoadForView(z, tile);

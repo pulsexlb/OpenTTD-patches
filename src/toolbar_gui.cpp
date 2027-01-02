@@ -1192,7 +1192,7 @@ static void UsePickerTool(TileIndex tile)
 	/* Resolve the cut before looking at the real map. An empty cut must never
 	 * select a building, road or station hidden above it. */
 	if (!IsSurfaceTileInView(tile)) {
-		const int ground = GetUndergroundGround(_rail_slice_level, tile).second;
+		const int ground = GetUndergroundViewFloor(_rail_slice_level, tile);
 		const auto [rail, tracks] = GetBuriedTrackForView(ground, tile);
 		if (rail != nullptr) {
 			if (tracks != TRACK_BIT_NONE) PickBuriedRail(*rail);

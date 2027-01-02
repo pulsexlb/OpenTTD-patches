@@ -357,7 +357,7 @@ static std::optional<BuriedCatenaryRail> GetBuriedCatenaryNeighbour(const Buried
 	const TileIndex tile = AddTileIndexDiffCWrap(home.tile, TileIndexDiffCByDiagDir(direction));
 	if (!IsValidTile(tile) || IsSurfaceTileVisibleAtLevel(tile, _rail_slice_level)) return std::nullopt;
 
-	const auto [track, pieces] = GetBuriedTrackForView(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+	const auto [track, pieces] = GetBuriedTrackForView(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
 	/* Portal roofs are separate sprites; they never place a shared pylon. */
 	if (track == nullptr || (pieces & DiagdirReachesTracks(direction)) == TRACK_BIT_NONE) return std::nullopt;
 	const RailType type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track->label));

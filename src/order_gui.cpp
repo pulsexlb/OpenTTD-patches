@@ -3883,7 +3883,7 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 	Order order;
 	if (!IsSurfaceTileInView(tile)) {
 		if (v->type == VehicleType::Train) {
-			auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+			auto it = FindBuriedRailOnCut(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
 			if (it != _buried_tracks.end() && it->second.IsDepot()) {
 				const auto *depot = GetBuriedRailDepot(tile, it->second.level);
 				if (depot != nullptr && IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot))) MakeBuriedDepotOrder(order, *depot);
@@ -3904,8 +3904,8 @@ static Order GetOrderCmdFromTile(const Vehicle *v, TileIndex tile, bool select_d
 			return order;
 		}
 		if (v->type == VehicleType::Road) {
-			const int ground = GetUndergroundGround(_rail_slice_level, tile).second;
-			const auto road = FindBuriedRoadTile(ground, tile);
+			const int ground = GetUndergroundViewFloor(_rail_slice_level, tile);
+			const auto road = FindBuriedRoadOnCut(ground, tile);
 			if (road != _buried_roads.end() && road->second.IsDepot()) {
 				const auto *depot = FindBuriedRoadDepot(tile, road->second.level);
 				if (depot != nullptr && IsInfraUsageAllowed(v->type, v->owner, GetDepotOwner(*depot)) &&
@@ -4038,7 +4038,7 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 {
 	Order order;
 	if (!IsSurfaceTileInView(tile)) {
-		auto it = FindBuriedTile(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+		auto it = FindBuriedRailOnCut(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
 		if (it != _buried_tracks.end() && it->second.IsDepot()) {
 			const auto *depot = GetBuriedRailDepot(tile, it->second.level);
 			if (depot != nullptr) MakeBuriedDepotOrder(order, *depot);
@@ -4057,8 +4057,8 @@ static Order GetOrderCmdFromTileStandalone(TileIndex tile, bool select_deck = fa
 			if (_settings_client.gui.new_nonstop || _settings_game.order.nonstop_only) order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 			return order;
 		}
-		const int ground = GetUndergroundGround(_rail_slice_level, tile).second;
-		const auto buried_road = FindBuriedRoadTile(ground, tile);
+		const int ground = GetUndergroundViewFloor(_rail_slice_level, tile);
+		const auto buried_road = FindBuriedRoadOnCut(ground, tile);
 		if (buried_road != _buried_roads.end() && buried_road->second.IsDepot()) {
 			const auto *depot = FindBuriedRoadDepot(tile, buried_road->second.level);
 			if (depot != nullptr) MakeBuriedDepotOrder(order, *depot);

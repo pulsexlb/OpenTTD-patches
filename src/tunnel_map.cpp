@@ -75,6 +75,20 @@ std::pair<Slope, int> GetUndergroundWayGround(int level, TileIndex tile)
 	return ground;
 }
 
+/** Resolve the physical grade for drawing and selecting track on a cut. */
+Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail)
+{
+	if (rail.uphill == DiagDirection::Invalid) return SLOPE_FLAT;
+	/* Old saves may have a decorative mouth on the return face of a depression.
+	 * Use the same low-level continuation as the route step, without changing the saved track. */
+	const auto step = GetExtraplanarRailStep(rail, rail.level, DiagDirToDiagTrackdir(rail.uphill));
+	if (step && step->exit_level == rail.level) {
+		const TileIndex next = AddTileIndexDiffCWrap(rail.tile, TileIndexDiffCByDiagDir(rail.uphill));
+		if (rail.portal_mouth || (IsValidTile(next) && HasExtraplanarRailPiece(rail.level, next))) return SLOPE_FLAT;
+	}
+	return InclinedSlope(rail.uphill);
+}
+
 std::map<TileIndex, uint32_t> _unfinished_portals;
 bool _has_laid_tunnels = false;
 static std::map<std::pair<TileIndex, TileIndex>, uint> _laid_tunnel_lengths;

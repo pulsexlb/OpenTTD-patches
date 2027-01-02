@@ -481,6 +481,51 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Cut grades use both ends without creat
 	}
 }
 
+TEST_CASE_METHOD(AuditRegressionFixture, "A downhill cut ends at the toe without exposing a flat tile below", "[underground][cut-grade]")
+{
+	const auto exec = DoCommandFlag::Execute;
+	const bool road = GENERATE(false, true);
+	CAPTURE(road);
+	for (const auto uphill : {DiagDirection::NE, DiagDirection::SE, DiagDirection::SW, DiagDirection::NW}) {
+		CAPTURE(uphill);
+		const auto t = TileXY(15 + 6 * to_underlying(uphill), 15);
+		const auto toe = TileAddByDiagDir(t, ReverseDiagDir(uphill));
+		const auto track = DiagDirToDiagTrack(uphill);
+		const auto bits = AxisToRoadBits(DiagDirToAxis(uphill));
+		/* Older layouts can have ordinary flat track under a sloping cut.
+		 * Leave the upper end unfinished: that must not hide the actual ramp. */
+		if (!road) {
+			REQUIRE(CmdBuriedTrack(exec, toe, toe, RAILTYPE_RAIL, track, level, false).Succeeded());
+		} else {
+			REQUIRE(CmdBuriedRoad(exec, toe, toe, ROADTYPE_ROAD, bits.base(), level, false).Succeeded());
+		}
+		MakeLoweredGrade(t, level, uphill);
+		const auto upper = GetUndergroundViewFloor(level + 1, toe);
+		CHECK(upper == level + 1);
+		CHECK(GetUndergroundGround(level + 1, toe).second == level);
+		CHECK(GetUndergroundViewFloor(level, toe) == level);
+		if (!road) {
+			REQUIRE(CmdBuriedTrack(exec, t, t, RAILTYPE_RAIL, track, level, false).Succeeded());
+			CHECK(GetBuriedTrackForView(upper, toe).first == nullptr);
+			CHECK(GetBuriedTrackForView(level, toe).first != nullptr);
+			CHECK(GetBuriedTrackForView(upper, t).first == &_buried_tracks.at({level, t}));
+			CHECK(CmdBuriedTrack(exec, toe, toe, RAILTYPE_RAIL, track, upper, true).Failed());
+		} else {
+			REQUIRE(CmdBuriedRoad(exec, t, t, ROADTYPE_ROAD, bits.base(), level, false).Succeeded());
+			CHECK(GetBuriedRoadForView(upper, toe).first == nullptr);
+			CHECK(GetBuriedRoadForView(level, toe).first != nullptr);
+			CHECK(GetBuriedRoadForView(upper, t).first == &_buried_roads.at({level, t}));
+			CHECK(CmdBuriedRoad(exec, toe, toe, ROADTYPE_ROAD, bits.base(), upper, true).Failed());
+		}
+		CHECK(CmdClearBuriedArea(exec, toe, toe, level + 1, false).Failed());
+		CHECK(CmdClearBuriedArea({}, toe, toe, level, false).Succeeded());
+		/* A completely lowered terrace still exposes its flat floor. */
+		MakeLoweredGrade(toe, level, uphill);
+		CHECK(GetUndergroundViewFloor(level + 1, toe) == level);
+		CHECK(CmdClearBuriedArea({}, toe, toe, level + 1, false).Succeeded());
+	}
+}
+
 TEST_CASE_METHOD(AuditRegressionFixture, "Covered mouths in old saves draw the actual low continuation", "[underground][cut-grade]")
 {
 	const auto t = TileXY(10, 10);
@@ -520,12 +565,18 @@ TEST_CASE_METHOD(AuditRegressionFixture, "A crossing on the shelf above a ramp d
 		CHECK(out->exit_level == level);
 		CHECK(back->exit_level == level);
 		CHECK(GetBuriedRailDisplaySlope(ramp) == SLOPE_FLAT);
+		CHECK(GetBuriedTrackForView(level, ramp_tile).first == &ramp);
+		CHECK(GetBuriedTrackForView(GetUndergroundViewFloor(level + 1, ramp_tile), ramp_tile).first == nullptr);
+		CHECK(CmdClearBuriedArea(exec, ramp_tile, ramp_tile, level + 1, false).Failed());
+		CHECK(CmdBuriedTrack(exec, ramp_tile, ramp_tile, RAILTYPE_RAIL, track, level + 1, true).Failed());
 		/* A connected track on the high edge must still take precedence. */
 		REQUIRE(CmdBuriedTrack(exec, next, next, RAILTYPE_RAIL, track, level + 1, false).Succeeded());
 		const auto high = GetBuriedRailStep(ramp, level, forward);
 		REQUIRE(high.has_value());
 		CHECK(high->exit_level == level + 1);
 		CHECK(GetBuriedRailDisplaySlope(ramp) == InclinedSlope(uphill));
+		CHECK(GetBuriedTrackForView(level + 1, ramp_tile).first == &ramp);
+		CHECK(CmdClearBuriedArea({}, ramp_tile, ramp_tile, level + 1, false).Succeeded());
 	}
 }
 
@@ -563,6 +614,10 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Buried roads at an old covered mouth f
 		CHECK(up.tile == high);
 		CHECK(up.level == level);
 		CHECK(GetBuriedRoadExitLevel(ramp, uphill) == level);
+		CHECK(GetBuriedRoadForView(level, t).first == &ramp);
+		CHECK(GetBuriedRoadForView(GetUndergroundViewFloor(level + 1, t), t).first == nullptr);
+		CHECK(CmdClearBuriedArea(exec, t, t, level + 1, false).Failed());
+		CHECK(CmdBuriedRoad(exec, t, t, ROADTYPE_ROAD, straight.base(), level + 1, true).Failed());
 		CHECK(FollowBuriedRoad(v, high, level, back).tile == t);
 		CHECK(FollowBuriedRoad(v, t, level, back).tile == low);
 		ramp.portal_mouth = false;
@@ -573,6 +628,8 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Buried roads at an old covered mouth f
 		CHECK(FollowBuriedRoad(v, high, level + 1, back).tile == t);
 		CHECK(FollowBuriedRoad(v, high, level, back).tile == INVALID_TILE);
 		CHECK(GetBuriedRoadExitLevel(ramp, uphill) == level + 1);
+		CHECK(GetBuriedRoadForView(level + 1, t).first == &ramp);
+		CHECK(CmdClearBuriedArea({}, t, t, level + 1, false).Succeeded());
 		auto &above = _buried_roads.at({level + 1, high});
 		above.one_way.Set({DisallowedRoadDirection::Northbound, DisallowedRoadDirection::Southbound});
 		CHECK(GetBuriedRoadExitLevel(ramp, uphill) == level + 1);
