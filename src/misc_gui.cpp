@@ -166,7 +166,7 @@ public:
 			const int floor = GetUndergroundViewFloor(this->inspected_level, this->tile);
 			const auto [rail, pieces] = GetBuriedTrackForView(floor, this->tile);
 			int z = floor;
-			if (rail != nullptr && pieces != TRACK_BIT_NONE) {
+			if (rail != nullptr) {
 				z = rail->level;
 				const auto *station = BaseStation::GetIfValid(StationID{rail->facility});
 				if (rail->IsDepot()) {
@@ -184,7 +184,7 @@ public:
 				auto owner_params = GetParamsForOwnedBy(static_cast<Owner>(rail->owner), this->tile);
 				this->landinfo_data.push_back(GetStringWithArgs(STR_LAND_AREA_INFORMATION_OWNER, owner_params));
 				const auto rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
-				if (rt != INVALID_RAILTYPE) {
+				if (pieces != TRACK_BIT_NONE && rt != INVALID_RAILTYPE) {
 					const auto *info = GetRailTypeInfo(rt);
 					this->landinfo_data.push_back(GetString(STR_LANG_AREA_INFORMATION_RAIL_TYPE, info->strings.name));
 					if (info->max_speed != 0) this->landinfo_data.push_back(GetString(STR_LANG_AREA_INFORMATION_RAIL_SPEED_LIMIT, PackVelocity(info->max_speed, VehicleType::Train)));

@@ -6037,7 +6037,6 @@ extern const TileTypeProcs _tile_type_rail_procs = {
 
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 {
-	if (pieces == TRACK_BIT_NONE) return;
 	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track.label));
 	if (rt == INVALID_RAILTYPE) return;
 	const RailTypeInfo *rti = GetRailTypeInfo(rt);
@@ -6063,10 +6062,11 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 			if (track.platform_bits != 0) {
 				for (Track t : SetTrackBitIterator(static_cast<TrackBits>(track.platform_bits))) DrawBuriedDiagonalPlatform(*ti, t, track.level, *st);
 			} else {
-				DrawBuriedPlatform(*ti, rt, pieces == TRACK_BIT_X ? Axis::X : Axis::Y, *st, track.style);
+				DrawBuriedPlatform(*ti, rt, track.GetPlatformAxis(), *st, track.style);
 			}
 		}
 	}
+	if (pieces == TRACK_BIT_NONE) return;
 	if (!depot && track.signals != 0) {
 		static constexpr SignalOffsets images[] = {SIGNAL_TO_SOUTHWEST,SIGNAL_TO_SOUTHEAST,SIGNAL_TO_WEST,SIGNAL_TO_WEST,SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,
 				SIGNAL_TO_NORTH,SIGNAL_TO_NORTH,SIGNAL_TO_NORTHEAST,SIGNAL_TO_NORTHWEST,SIGNAL_TO_EAST,SIGNAL_TO_EAST,SIGNAL_TO_SOUTH,SIGNAL_TO_SOUTH};

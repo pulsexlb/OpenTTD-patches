@@ -76,9 +76,9 @@ const BaseStation *GetStationForView(TileIndex tile)
 {
 	if (!IsSurfaceTileInView(tile)) {
 		const int level = GetUndergroundViewFloor(_rail_slice_level, tile);
-		const auto [rail, tracks] = GetBuriedTrackForView(level, tile);
+		const auto *rail = GetBuriedTrackForView(level, tile).first;
 		if (rail != nullptr) {
-			if (tracks == TRACK_BIT_NONE || rail->facility == UINT16_MAX) return nullptr;
+			if (rail->facility == UINT16_MAX) return nullptr;
 			return BaseStation::GetIfValid(StationID{rail->facility});
 		}
 		return Station::GetIfValid(GetBuriedRoadStationAt(tile, level));

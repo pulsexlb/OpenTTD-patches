@@ -2057,12 +2057,12 @@ static int GetViewportY(Point tile)
 	return (tile.y * (int)(TILE_PIXELS / 2) + tile.x * (int)(TILE_PIXELS / 2) - TilePixelHeightOutsideMap(tile.x, tile.y)) << ZOOM_BASE_SHIFT;
 }
 
-/** A graded rail intersects both endpoint elevations, including an unfinished uphill end. */
+/** A visible station tile can have no track. Empty terrain markers are not selectable facilities. */
 std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile)
 {
 	if (_buried_tracks.empty()) return {nullptr, TRACK_BIT_NONE};
 	const auto found = FindBuriedRailOnCut(level, tile);
-	if (found != _buried_tracks.end()) {
+	if (found != _buried_tracks.end() && (found->second.bits != TRACK_BIT_NONE || found->second.HasFacility())) {
 		return {&found->second, static_cast<TrackBits>(found->second.bits)};
 	}
 	return {nullptr, TRACK_BIT_NONE};

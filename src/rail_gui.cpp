@@ -1707,8 +1707,8 @@ static int GetUndergroundViewLevel(TileIndex tile)
 	if (!IsValidTile(tile)) return _rail_slice_level;
 	if (!IsSurfaceTileInView(tile)) {
 		const int z = GetUndergroundViewFloor(_rail_slice_level, tile);
-		const auto [rail, tracks] = GetBuriedTrackForView(z, tile);
-		if (rail != nullptr && tracks != TRACK_BIT_NONE) return rail->uphill == DiagDirection::Invalid ? rail->level : _rail_slice_level;
+		const auto *rail = GetBuriedTrackForView(z, tile).first;
+		if (rail != nullptr) return rail->uphill == DiagDirection::Invalid ? rail->level : _rail_slice_level;
 		const auto [road, bits] = GetBuriedRoadForView(z, tile);
 		if (road != nullptr && bits.Any()) return road->uphill == DiagDirection::Invalid ? road->level : _rail_slice_level;
 	}
@@ -3341,7 +3341,7 @@ void PickBuriedRail(const BuriedTrack &rail)
 		if (st == nullptr) return;
 		const uint index = rail.style >> 8;
 		const StationSpec *spec = index != 0 && index < st->speclist.size() ? st->speclist[index].spec : nullptr;
-		if (rail.bits == TRACK_BIT_X || rail.bits == TRACK_BIT_Y) _station_gui.axis = rail.bits == TRACK_BIT_X ? Axis::X : Axis::Y;
+		if (rail.IsTracklessStationTile() || rail.bits == TRACK_BIT_X || rail.bits == TRACK_BIT_Y) _station_gui.axis = rail.GetPlatformAxis();
 		ShowBuildRailStationPickerAndSelect(Waypoint::IsExpected(st) ? StationType::RailWaypoint : StationType::Rail, spec);
 		return;
 	}

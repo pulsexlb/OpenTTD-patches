@@ -372,7 +372,7 @@ uint32_t StationScopeResolver::GetNearbyStationInfo(uint32_t parameter, StationS
 						int count = 0;
 						for (TileIndex t = this->tile + step;; t += step) {
 							auto it = _buried_tracks.find({level, t});
-							if (it == _buried_tracks.end() || it->second.facility != origin.facility || it->second.bits != origin.bits) break;
+							if (it == _buried_tracks.end() || it->second.facility != origin.facility || it->second.platform_bits != 0 || it->second.GetPlatformAxis() != this->axis) break;
 							if (same_type) {
 								const uint index = it->second.style >> 8;
 								if (index == 0 || this->st->speclist[index].spec != this->statspec) break;
@@ -444,7 +444,7 @@ uint32_t StationScopeResolver::GetNearbyStationInfo(uint32_t parameter, StationS
 					if (rail == _buried_tracks.end() || rail->second.facility == UINT16_MAX) return UINT_MAX;
 					other = BaseStation::Get(StationID{rail->second.facility});
 					style = rail->second.style;
-					axis = rail->second.bits == TRACK_BIT_X ? Axis::X : Axis::Y;
+					axis = rail->second.GetPlatformAxis();
 				} else {
 					if (!IsBridgeAbove(nearby) || GetBridgeHeight(GetNorthernBridgeEnd(nearby)) != GetBridgeHeight(GetNorthernBridgeEnd(this->tile))) return UINT_MAX;
 					if (const auto *wp = GetBridgeWaypoint(nearby); wp != nullptr) {
@@ -1064,9 +1064,9 @@ static bool DrawStationStyle(int x, int y, RailType railtype, Axis axis, const S
 	SpriteID image = sprites->ground.sprite;
 	PaletteID pal = sprites->ground.pal;
 	if (deck != nullptr) {
-		/* The bridge already supplies the track surface. Only a station-specific
-		 * ground sprite replaces it. The other sprites sort alongside the train. */
-		if (HasBit(image, SPRITE_MODIFIER_CUSTOM_SPRITE) || (statspec->renderdata.size() && total_offset == 0 && image >= SPR_NEWGRFS_BASE)) {
+		/* Trackless tiles also supply their own ground when using base-set paving. */
+		const bool trackless_ground = image != 0 && !statspec->renderdata.empty() && GetStationTileFlags(initial_gfx, statspec).Test(StationSpec::TileFlag::Blocked);
+		if (trackless_ground || HasBit(image, SPRITE_MODIFIER_CUSTOM_SPRITE) || (!statspec->renderdata.empty() && total_offset == 0 && image >= SPR_NEWGRFS_BASE)) {
 			image += HasBit(image, SPRITE_MODIFIER_CUSTOM_SPRITE) ? ground_relocation : total_offset;
 			if (HasBit(pal, SPRITE_MODIFIER_CUSTOM_SPRITE)) pal += ground_relocation;
 			AddSortableSpriteToDraw(image, GroundSpritePaletteTransform(image, pal, palette), deck->x, deck->y, deck->z,
@@ -1104,7 +1104,7 @@ bool DrawStationTile(int x, int y, RailType railtype, Axis axis, StationClassID 
 void DrawBuriedPlatform(const TileInfo &ti, RailType rt, Axis axis, BaseStation &st, uint16_t style)
 {
 	const uint index = style >> 8;
-	if (index != 0 && index < st.speclist.size() && DrawStationStyle(0, 0, rt, axis, st.speclist[index].spec, style & 0xFF, GetCompanyPalette(st.owner), &ti, &st)) return;
+	if (index != 0 && index < st.speclist.size() && DrawStationStyle(0, 0, rt, axis, st.speclist[index].spec, style & 0xFE, GetCompanyPalette(st.owner), &ti, &st)) return;
 	const bool wp = Waypoint::IsExpected(&st);
 	if (!wp) {
 		DrawRailTileSeq(&ti, GetStationTileLayout(StationType::Rail, (style & 0xFE) + to_underlying(axis)), TransparencyOption::Buildings, GetRailTypeInfo(rt)->GetRailtypeSpriteOffset(), 0, GetCompanyPalette(st.owner));

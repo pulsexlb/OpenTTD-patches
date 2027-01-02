@@ -329,8 +329,7 @@ void ShowTooltipForTile(Window *w, const TileIndex tile)
 	/* Do not leak the overlying station, industry or depot through a cut. */
 	if (!IsSurfaceTileInView(tile)) {
 		const int z = GetUndergroundViewFloor(_rail_slice_level, tile);
-		const auto [rail, tracks] = GetBuriedTrackForView(z, tile);
-		if (rail != nullptr && tracks != TRACK_BIT_NONE) {
+		if (const auto *rail = GetBuriedTrackForView(z, tile).first; rail != nullptr) {
 			if (rail->IsDepot()) {
 				if (const auto *depot = FindBuriedRailDepot(tile, rail->level)) ShowDepotTooltip(w, tile, depot);
 			} else if (rail->facility != UINT16_MAX) {

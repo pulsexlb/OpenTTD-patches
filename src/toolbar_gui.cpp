@@ -1193,9 +1193,8 @@ static void UsePickerTool(TileIndex tile)
 	 * select a building, road or station hidden above it. */
 	if (!IsSurfaceTileInView(tile)) {
 		const int ground = GetUndergroundViewFloor(_rail_slice_level, tile);
-		const auto [rail, tracks] = GetBuriedTrackForView(ground, tile);
-		if (rail != nullptr) {
-			if (tracks != TRACK_BIT_NONE) PickBuriedRail(*rail);
+		if (const auto *rail = GetBuriedTrackForView(ground, tile).first; rail != nullptr) {
+			PickBuriedRail(*rail);
 		} else {
 			const auto [road, bits] = GetBuriedRoadForView(ground, tile);
 			if (road != nullptr && bits.Any()) PickBuriedRoad(*road);

@@ -136,7 +136,7 @@ void AfterLoadStations()
 	for (const auto &[key, rail] : _buried_tracks) {
 		if (rail.facility == UINT16_MAX) continue;
 		auto *st = BaseStation::GetIfValid(StationID{rail.facility});
-		if (st == nullptr || !st->train_station.Contains(rail.tile)) SlErrorCorrupt("invalid underground platform owner");
+		if (st == nullptr || !st->train_station.Contains(rail.tile) || (rail.IsTracklessStationTile() && !Station::IsExpected(st))) SlErrorCorrupt("invalid underground platform owner");
 		st->buried_levels.insert(rail.level);
 		lowest_rail_levels.try_emplace(st->index.base(), rail.level);
 	}

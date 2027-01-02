@@ -39,7 +39,7 @@ struct ExtraplanarRailPiece {
 	uint8_t one_way = 0; ///< Tracks whose signal prohibits reverse travel.
 	uint8_t semaphore = 0;
 	uint16_t facility = UINT16_MAX; ///< Station or waypoint occupying this rail at this level.
-	uint16_t style = 0; ///< Station spec and even layout.
+	uint16_t style = 0; ///< Station spec and layout; bit 0 stores the axis on trackless tiles.
 	uint8_t platform_bits = 0; ///< Tracks used as platform on a diagonal layered station; 0 for ordinary facilities.
 	bool portal_mouth = false; ///< Entrance at a layered change of level.
 	uint32_t signal_programs[6]{}; ///< Pool index plus one, zero denotes no restriction.
@@ -53,6 +53,13 @@ struct ExtraplanarRailPiece {
 	bool IsDepot() const { return this->depot != UINT16_MAX; }
 	/** Whether a station, waypoint or workshop occupies this piece. */
 	bool HasFacility() const { return this->facility != UINT16_MAX || this->depot != UINT16_MAX; }
+	bool IsTracklessStationTile() const { return this->facility != UINT16_MAX && this->bits == TRACK_BIT_NONE; }
+
+	Axis GetPlatformAxis() const
+	{
+		if (this->IsTracklessStationTile()) return static_cast<Axis>(this->style & 1);
+		return this->bits == TRACK_BIT_X ? Axis::X : Axis::Y;
+	}
 };
 
 using ExtraplanarRailMap = std::map<std::pair<int, TileIndex>, ExtraplanarRailPiece>;
