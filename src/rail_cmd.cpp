@@ -1549,7 +1549,7 @@ CommandCost CmdUndergroundGrade(DoCommandFlags flags, TileIndex tile, TileIndex 
 		MarkWholeScreenDirty();
 	}
 	CommandCost cost(ExpensesType::Construction, _price[Price::Terraform]);
-	if (creates_new_tile) cost.AddCost(_price[Price::BuildTunnel]);
+	if (creates_new_tile) cost.AddCost(UndergroundTileExcavationCost(tile, low + 1));
 	return cost;
 }
 
@@ -1738,7 +1738,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	if (start != end && ValidateAutoDrag(&td, start, end).Failed()) return CMD_ERROR;
 	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(rt)->label);
 	std::vector<std::tuple<TileIndex, uint8_t, Track>> changes;
-	uint new_tiles = 0;
+	UndergroundRailExcavation excavation;
 	uint removed_tiles = 0;
 	CommandCost last_error(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
 
@@ -1757,7 +1757,8 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 				if (above < level || (above == level && above_slope != SLOPE_FLAT)) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 			}
 			auto it = FindBuriedTile(z, t);
-			if (!remove && int(GetTileZ(t)) <= z + GetSlopeMaxZ(slope)) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
+			const int high = z + GetSlopeMaxZ(slope);
+			if (!remove && GetTileZ(t) <= high) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 			if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 			/* No level crossings underground: rail and road never share a tile on one level. A grade counts on both of its levels. */
 			if (!remove) {
@@ -1796,7 +1797,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 			const uint8_t updated = remove ? old & ~bit : old | bit;
 			if (old == updated) return CommandCost(remove ? STR_ERROR_THERE_IS_NO_RAILROAD_TRACK : STR_ERROR_ALREADY_BUILT);
 			changes.emplace_back(t, updated, added_track);
-			if (!remove && it == _buried_tracks.end()) new_tiles++;
+			if (!remove && it == _buried_tracks.end()) excavation.AddTile(t, high);
 			if (remove && updated == 0 && it != _buried_tracks.end() &&
 					(it->second.uphill == DiagDirection::Invalid || (it->second.level == z && it->second.uphill == dir))) removed_tiles++;
 			return CommandCost();
@@ -1839,7 +1840,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	if (remove) {
 		cost.AddCost(_price[Price::ClearTunnel] * static_cast<int>(removed_tiles));
 	} else {
-		cost.AddCost(TunnelExcavationCost(new_tiles));
+		cost.AddCost(excavation.GetCost());
 	}
 	return cost;
 }

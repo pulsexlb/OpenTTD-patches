@@ -1172,12 +1172,14 @@ static CommandCost BuildStraightUndergroundRail(DoCommandFlags flags, TileIndex 
 		return CommandCost(STR_ERROR_CLEARING_LIMIT_REACHED);
 	}
 
+	UndergroundRailExcavation excavation;
 	for (auto tile = TileAddByDiagDir(start, direction); tile != end; tile = TileAddByDiagDir(tile, direction)) {
 		if (GetTileZ(tile) <= level || GetUndergroundGround(level, tile) != std::pair{SLOPE_FLAT, int(level)}) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 		if (FindBuriedRoadTile(level, tile) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
 		if (IsTunnelInWay(tile, level)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+		excavation.AddTile(tile, level);
 	}
-	CommandCost cost(ExpensesType::Construction, TunnelExcavationCost(distance - 1) + (distance - 1) * RailBuildCost(rt));
+	CommandCost cost(ExpensesType::Construction, excavation.GetCost() + (distance - 1) * RailBuildCost(rt));
 	const auto test_flags = DoCommandFlags{flags}.Reset(DoCommandFlag::Execute);
 	for (const auto tile : {start, end}) {
 		auto portal = CmdUndergroundPortal(test_flags, tile, rail_type, INT16_MIN);
@@ -1224,6 +1226,35 @@ Money TunnelExcavationCost(uint tiles)
 		cost += cost >> tiles_coef;
 	}
 	return cost;
+}
+
+static int UndergroundExcavationFactor(TileIndex tile, int top_z)
+{
+	const int depth = std::max(1, GetTileZ(tile) - top_z);
+	return _settings_game.construction.underground_excavation_cost_mode == UndergroundExcavationCostMode::Quadratic ? depth * depth : depth;
+}
+
+Money UndergroundTileExcavationCost(TileIndex tile, int top_z)
+{
+	return _price[Price::BuildTunnel] * UndergroundExcavationFactor(tile, top_z);
+}
+
+void UndergroundRailExcavation::AddTile(TileIndex tile, int top_z)
+{
+	this->total_factor += UndergroundExcavationFactor(tile, top_z);
+	++this->tiles;
+}
+
+Money UndergroundRailExcavation::GetCost() const
+{
+	if (this->tiles == 0) return 0;
+
+	/* Apply the mean factor after the length surcharge so reversing a drag costs the same. */
+	const Money base = TunnelExcavationCost(this->tiles);
+	const int whole = this->total_factor / this->tiles;
+	const int remainder = this->total_factor % this->tiles;
+	/* Split the product to avoid saturating Money before division. */
+	return base * whole + (base / this->tiles) * remainder + (base % this->tiles) * remainder / this->tiles;
 }
 
 /**
@@ -2163,15 +2194,16 @@ CommandCost CmdUndergroundRail(DoCommandFlags flags, TileIndex start, TileIndex 
 	if (std::ranges::all_of(levels, [height](int z) { return z == height; })) levels.clear();
 	if (start > end) { std::reverse(route.begin(), route.end()); std::reverse(levels.begin(), levels.end()); }
 
-	if (IsTunnelInWay(start, height) || IsTunnelInWay(end, height) || (route.empty() && !alignment.Walk([&](TileIndex tile) { return !IsTunnelInWay(tile, height) && !_buried_tracks.contains({height, tile}); }))) {
-		return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
-	}
+	if (IsTunnelInWay(start, height) || IsTunnelInWay(end, height)) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 	CommandCost cost(ExpensesType::Construction);
 	if (route.empty()) {
-		/* Direct dig through untouched hillside: this command creates the whole
-		 * tunnel, so it must pay the same excavation, portal and rail costs as
-		 * CmdBuildTunnel(). */
-		cost.AddCost(TunnelExcavationCost(length - 1));
+		UndergroundRailExcavation excavation;
+		if (!alignment.Walk([&](TileIndex tile) {
+			if (IsTunnelInWay(tile, height) || _buried_tracks.contains({height, tile})) return false;
+			if (tile != start && tile != end) excavation.AddTile(tile, height);
+			return true;
+		})) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
+		cost.AddCost(excavation.GetCost());
 		cost.AddCost(2 * _price[Price::BuildTunnel]);
 		cost.AddCost((length + 1) * RailBuildCost(rt));
 	}

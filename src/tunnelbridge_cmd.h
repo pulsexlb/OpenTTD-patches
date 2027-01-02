@@ -37,5 +37,15 @@ DEF_CMD_TUPLE(Commands::BuriedSignal, CmdBuriedSignal, CMD_AUTO, CommandType::La
 
 CommandCost OpenLaidTunnelForSignals(DoCommandFlags flags, TileIndex portal);
 Money TunnelExcavationCost(uint tiles);
+Money UndergroundTileExcavationCost(TileIndex tile, int top_z);
+
+class UndergroundRailExcavation {
+	int tiles = 0;
+	int64_t total_factor = 0;
+
+public:
+	void AddTile(TileIndex tile, int top_z);
+	Money GetCost() const;
+};
 
 #endif /* TUNNELBRIDGE_CMD_H */
