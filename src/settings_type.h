@@ -702,6 +702,12 @@ enum class TrainSignalSide : uint8_t {
 	Right, ///< Signals at the right side.
 };
 
+/** Possible values for the "construction.underground_excavation_cost_mode" setting. */
+enum class UndergroundExcavationCostMode : uint8_t {
+	Linear,
+	Quadratic,
+};
+
 /** Settings related to construction in-game */
 struct ConstructionSettings {
 	uint8_t  map_height_limit;               ///< the maximum allowed heightlevel
@@ -710,6 +716,7 @@ struct ConstructionSettings {
 	uint16_t max_bridge_length;              ///< maximum length of bridges
 	uint8_t  max_bridge_height;              ///< maximum height of bridges
 	uint16_t max_tunnel_length;              ///< maximum length of tunnels
+	UndergroundExcavationCostMode underground_excavation_cost_mode; ///< how underground excavation cost scales with depth
 	TrainSignalSide train_signal_side;       ///< show signals on left / driving / right side
 	bool     extra_dynamite;                 ///< extra dynamite
 	bool     road_stop_on_town_road;         ///< allow building of drive-through road stops on town owned roads

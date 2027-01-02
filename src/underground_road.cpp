@@ -39,6 +39,7 @@
 #include "tile_map.h"
 #include "tile_cmd.h"
 #include "tunnel_map.h"
+#include "tunnelbridge_cmd.h"
 #include "bridge_map.h"
 #include "table/strings.h"
 #include "table/sprites.h"
@@ -727,7 +728,7 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 	};
 	std::vector<Change> changes;
 	uint changed_pieces = 0;
-	uint new_tiles = 0;
+	Money excavation = 0;
 	uint removed_tiles = 0;
 	for (TileIndex tile : tiles) {
 		const auto [slope, ground] = GetUndergroundGround(level, tile);
@@ -735,6 +736,7 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 		const BuriedRoad *road = it == _buried_roads.end() ? nullptr : &it->second;
 		const int z = road == nullptr ? ground : road->level;
 		const DiagDirection uphill = road == nullptr ? GetInclinedSlopeDirection(slope) : road->uphill;
+		const int high = z + (uphill != DiagDirection::Invalid);
 		const RoadBits old = road == nullptr ? ROAD_NONE : static_cast<RoadBits>(road->bits);
 		const RoadBits updated = remove ? old & ~bits : old | bits;
 		const auto old_one_way = road == nullptr ? DRD_NONE : road->one_way;
@@ -756,7 +758,6 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 				const auto [above_slope, above] = GetUndergroundGround(level + 1, tile);
 				if (above < level || (above == level && above_slope != SLOPE_FLAT)) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 			}
-			const int high = z + (uphill != DiagDirection::Invalid);
 			/* Existing mouths open the boundary between the surface and this level. */
 			const bool is_portal = _unfinished_road_portals.contains(tile) || (road != nullptr && road->portal_mouth);
 			if (!is_portal && int(GetTileZ(tile)) <= high) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
@@ -790,7 +791,7 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 		if (old == updated && old_one_way == updated_one_way) continue;
 		changes.push_back({tile, static_cast<int16_t>(z), uphill, updated, updated_one_way});
 		if (old != updated) ++changed_pieces;
-		if (road == nullptr) ++new_tiles;
+		if (road == nullptr) excavation += UndergroundTileExcavationCost(tile, high);
 		if (updated.None()) ++removed_tiles;
 	}
 	if (changes.empty()) return CommandCost(remove ? STR_ERROR_THERE_IS_NO_ROAD : STR_ERROR_ALREADY_BUILT);
@@ -815,7 +816,7 @@ CommandCost CmdBuriedRoad(DoCommandFlags flags, TileIndex end, TileIndex start, 
 	if (remove) {
 		cost.AddCost(_price[Price::ClearTunnel] * static_cast<int>(removed_tiles));
 	} else {
-		cost.AddCost(_price[Price::BuildTunnel] * static_cast<int>(new_tiles));
+		cost.AddCost(excavation);
 	}
 	return cost;
 }

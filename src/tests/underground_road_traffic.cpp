@@ -435,3 +435,99 @@ TEST_CASE_METHOD(BuriedStopFixture, "A road that ends in the side of a stop belo
 	}
 }
 
+TEST_CASE_METHOD(RoadTunnelFixture, "Equal cover gives equal rail excavation costs above and below sea level", "[underground-excavation]")
+{
+	const auto mode = GENERATE(UndergroundExcavationCostMode::Linear, UndergroundExcavationCostMode::Quadratic);
+	AutoRestoreBackup setting(_settings_game.construction.underground_excavation_cost_mode, mode);
+	AutoRestoreBackup rail_price(_price[Price::BuildRail], Money{80});
+	const TileIndex sea = TileXY(10, 10), hill = TileXY(20, 10);
+	for (TileIndex corner : TileArea(hill, 2, 2)) SetTileHeight(corner, 5);
+
+	const auto low = CmdBuriedTrack({}, sea, sea, RAILTYPE_RAIL, TRACK_X, -3, false);
+	const auto high = CmdBuriedTrack({}, hill, hill, RAILTYPE_RAIL, TRACK_X, 2, false);
+	const auto shallow = CmdBuriedTrack({}, hill, hill, RAILTYPE_RAIL, TRACK_X, 4, false);
+	REQUIRE(low.Succeeded());
+	REQUIRE(high.Succeeded());
+	REQUIRE(shallow.Succeeded());
+	CHECK(low.GetCost() == high.GetCost());
+	CHECK(low.GetCost() == RailBuildCost(RAILTYPE_RAIL) + TunnelExcavationCost(1) * (mode == UndergroundExcavationCostMode::Linear ? 3 : 9));
+	CHECK(shallow.GetCost() == RailBuildCost(RAILTYPE_RAIL) + TunnelExcavationCost(1));
+}
+
+TEST_CASE_METHOD(RoadTunnelFixture, "Rail excavation averages the individual depth factors in either direction", "[underground-excavation]")
+{
+	const auto mode = GENERATE(UndergroundExcavationCostMode::Linear, UndergroundExcavationCostMode::Quadratic);
+	AutoRestoreBackup setting(_settings_game.construction.underground_excavation_cost_mode, mode);
+	AutoRestoreBackup rail_price(_price[Price::BuildRail], Money{80});
+	const TileIndex first = TileXY(10, 10), last = TileXY(13, 10);
+	RaiseHill(first, Axis::X);
+	for (TileIndex corner : TileArea(TileXY(12, 10), 2, 2)) SetTileHeight(corner, 2);
+
+	/* The four tiles at level -1 have depths 1, 2, 3, 2. */
+	const int sum = mode == UndergroundExcavationCostMode::Linear ? 8 : 18;
+	const Money expected = RailBuildCost(RAILTYPE_RAIL) * 4 + TunnelExcavationCost(4) * sum / 4;
+	const auto forward = CmdBuriedTrack({}, last, first, RAILTYPE_RAIL, TRACK_X, -1, false);
+	const auto reverse = CmdBuriedTrack({}, first, last, RAILTYPE_RAIL, TRACK_X, -1, false);
+	REQUIRE(forward.Succeeded());
+	REQUIRE(reverse.Succeeded());
+	CHECK(forward.GetCost() == expected);
+	CHECK(reverse.GetCost() == expected);
+	const auto built = CmdBuriedTrack(DoCommandFlag::Execute, last, first, RAILTYPE_RAIL, TRACK_X, -1, false);
+	REQUIRE(built.Succeeded());
+	CHECK(built.GetCost() == forward.GetCost());
+	const auto extra = CmdBuriedTrack(DoCommandFlag::Execute, last, last, RAILTYPE_RAIL, TRACK_Y, -1, false);
+	REQUIRE(extra.Succeeded());
+	CHECK(extra.GetCost() == RailBuildCost(RAILTYPE_RAIL));
+}
+
+TEST_CASE_METHOD(RoadTunnelFixture, "Buried road charges for new excavation but not for widening", "[underground-excavation]")
+{
+	const auto mode = GENERATE(UndergroundExcavationCostMode::Linear, UndergroundExcavationCostMode::Quadratic);
+	AutoRestoreBackup setting(_settings_game.construction.underground_excavation_cost_mode, mode);
+	AutoRestoreBackup max_length(_settings_game.construction.max_tunnel_length, uint16_t{64});
+	const TileIndex first = TileXY(10, 10), last = TileXY(12, 10);
+	RaiseHill(first, Axis::X);
+	const int sum = mode == UndergroundExcavationCostMode::Linear ? 1 + 2 + 2 : 1 + 4 + 4;
+	const auto estimate = CmdBuriedRoad({}, last, first, ROADTYPE_ROAD, ROAD_X.base(), -1, false);
+	REQUIRE(estimate.Succeeded());
+	CHECK(estimate.GetCost() == RoadBuildCost(ROADTYPE_ROAD) * 3 + _price[Price::BuildTunnel] * sum);
+	const auto built = CmdBuriedRoad(DoCommandFlag::Execute, last, first, ROADTYPE_ROAD, ROAD_X.base(), -1, false);
+	REQUIRE(built.Succeeded());
+	CHECK(built.GetCost() == estimate.GetCost());
+	const auto extra = CmdBuriedRoad(DoCommandFlag::Execute, last, last, ROADTYPE_ROAD, ROAD_Y.base(), -1, false);
+	REQUIRE(extra.Succeeded());
+	CHECK(extra.GetCost() == RoadBuildCost(ROADTYPE_ROAD));
+}
+
+TEST_CASE_METHOD(RoadTunnelFixture, "Underground grades use the high end for cover in both directions", "[underground-excavation]")
+{
+	AutoRestoreBackup setting(_settings_game.construction.underground_excavation_cost_mode, UndergroundExcavationCostMode::Quadratic);
+	AutoRestoreBackup terraform(_price[Price::Terraform], Money{70});
+	const TileIndex tile = TileXY(10, 10);
+	const auto down = CmdUndergroundGrade({}, tile, TileXY(9, 10), -2, -1);
+	const auto up = CmdUndergroundGrade(DoCommandFlag::Execute, tile, TileXY(11, 10), -3, 1);
+	REQUIRE(down.Succeeded());
+	REQUIRE(up.Succeeded());
+	CHECK(up.GetCost() == _price[Price::Terraform] + _price[Price::BuildTunnel] * 4);
+	CHECK(down.GetCost() == up.GetCost());
+	const auto flat = CmdUndergroundGrade(DoCommandFlag::Execute, tile, tile, -3, 0);
+	REQUIRE(flat.Succeeded());
+	CHECK(flat.GetCost() == _price[Price::Terraform]);
+}
+
+TEST_CASE_METHOD(RoadTunnelFixture, "Direct rail excavation excludes the two surface portals", "[underground-excavation]")
+{
+	AutoRestoreBackup setting(_settings_game.construction.underground_excavation_cost_mode, UndergroundExcavationCostMode::Quadratic);
+	AutoRestoreBackup max_length(_settings_game.construction.max_tunnel_length, uint16_t{64});
+	const TileIndex first = TileXY(10, 10), last = At(first, Axis::X, LENGTH - 1);
+	RaiseHill(first, Axis::X);
+	const auto shallow = CmdBuildTunnel(DoCommandFlag::Auto, first, TransportType::Rail, RAILTYPE_RAIL);
+	REQUIRE(shallow.Succeeded());
+	for (TileIndex corner : TileArea(TileXY(12, 10), 2, 2)) SetTileHeight(corner, 2);
+	const auto deep = CmdBuildTunnel(DoCommandFlag::Auto, first, TransportType::Rail, RAILTYPE_RAIL);
+	const auto link = CmdUndergroundRail(DoCommandFlag::Auto, first, last, RAILTYPE_RAIL);
+	REQUIRE(deep.Succeeded());
+	REQUIRE(link.Succeeded());
+	CHECK(deep.GetCost() - shallow.GetCost() == TunnelExcavationCost(4) * 3 / 4);
+	CHECK(link.GetCost() == deep.GetCost());
+}
