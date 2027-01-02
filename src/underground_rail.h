@@ -11,6 +11,7 @@
 #include "extraplanar_rail.h"
 #include "order_type.h"
 #include "rail_type.h"
+#include "sprite_id_type.h"
 #include "track_type.h"
 #include "tunnel_base.h"
 
@@ -185,7 +186,8 @@ struct TileInfo;
 void DrawUnfinishedPortal(TileInfo *ti, uint32_t label, bool buried);
 std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile, const BuriedTrack **covered = nullptr);
 DiagDirections GetBuriedRampFootDirections(const BuriedTrack &bed);
-void DrawBuriedRampFoot(const TileInfo &ti, const BuriedTrack &bed, DiagDirection uphill);
+bool IsBuriedRampFootShoulder(int level, TileIndex tile, Slope slope);
+SpriteID GetBuriedRampFootSprite(const BuriedTrack &bed, DiagDirection uphill);
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);
 
 extern bool _underground_rail_view;

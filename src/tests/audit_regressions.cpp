@@ -573,6 +573,17 @@ TEST_CASE_METHOD(AuditRegressionFixture, "The bed under a ramp lip is scenery on
 			CHECK(GetBuriedRoadForView(upper, t).first == &_buried_roads.at({level, t}));
 			CHECK(CmdBuriedRoad(exec, toe, toe, ROADTYPE_ROAD, bits.base(), upper, true).Failed());
 		}
+		/* The lip follows only a connected railway, not arbitrary lowered land
+		 * or the adjacent corners facing back along the ramp. */
+		for (auto side : EnumRange(DiagDirection::End)) {
+			if (DiagDirToAxis(side) == DiagDirToAxis(uphill)) continue;
+			const auto shoulder = TileAddByDiagDir(toe, side);
+			const auto flank = TileAddByDiagDir(t, side);
+			const auto [slope, height] = GetUndergroundGround(upper, shoulder);
+			CHECK(height == level);
+			CHECK(IsBuriedRampFootShoulder(upper, shoulder, slope) == !road);
+			CHECK_FALSE(IsBuriedRampFootShoulder(upper, flank, GetUndergroundGround(upper, flank).first));
+		}
 		CHECK(CmdClearBuriedArea(exec, toe, toe, level + 1, false).Failed());
 		CHECK(CmdClearBuriedArea({}, toe, toe, level, false).Succeeded());
 		/* A completely lowered terrace still exposes its flat floor. */

@@ -6035,54 +6035,23 @@ extern const TileTypeProcs _tile_type_rail_procs = {
 	.terraform_tile_proc = TerraformTile_Rail,
 };
 
-/** Draw just the first connected bed under the return face of a cut. Signals,
+/** Select just the first connected bed under the return face of a cut. Signals,
  * wires, reservations and vehicles still belong to the lower slice. */
-void DrawBuriedRampFoot(const TileInfo &ti, const BuriedTrack &bed, DiagDirection uphill)
+SpriteID GetBuriedRampFootSprite(const BuriedTrack &bed, DiagDirection uphill)
 {
 	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(bed.label));
-	if (rt == INVALID_RAILTYPE) return;
+	if (rt == INVALID_RAILTYPE) return 0;
 	const RailTypeInfo *rti = GetRailTypeInfo(rt);
 	const bool axis_x = DiagDirToDiagTrack(uphill) == TRACK_X;
 	SpriteID image = axis_x ? rti->base_sprites.single_x : rti->base_sprites.single_y;
 	if (rti->UsesOverlay()) {
 		const bool complete = rti->flags.Test(RailTypeFlag::NoSpriteCombine);
 		image = GetCustomRailSprite(rti, bed.tile, complete ? RailSpriteType::GroundComplete : RailSpriteType::Ground, TileContext::Underground);
-		if (image == 0) return;
+		if (image == 0) return 0;
 		/* Both sets start with the single X and Y sprites. Never draw the whole switch. */
 		image += to_underlying(axis_x ? RailTrackOffset::X : RailTrackOffset::Y);
 	}
-	const int dz = bed.level * int(TILE_HEIGHT) - ti.z;
-
-	/* Intersect the lower bed with the upper cut along an isometric tile
-	 * edge. One level of cover shifts that edge by TILE_HEIGHT screen
-	 * pixels. Beyond it the original soil must be completely opaque.
-	 * The viewport keeps the clip pointers until the ground pass. */
-	static constexpr auto clips = [] {
-		DiagDirectionIndexArray<std::array<std::array<SubSprite, 4>, 24>> rects{};
-		for (int x = -32; x < 16; x += 2) {
-			const int column = (x + 32) / 2;
-			const int edge = 32 + x / 2 - int(TILE_HEIGHT);
-			/* Tuck the two outer shoulders into the bank just before the rails. */
-			const int side = 2 * edge + x - 30;
-			const int first = edge + std::max(0, (std::max(side, -side) - 12) / 5);
-			size_t layer = 0;
-			for (int width : {32, 5, 3, 1}) {
-				const int end = std::min(32, first + width);
-				rects[DiagDirection::SW][column][layer] = {x, first, x + 1, end - 1};
-				rects[DiagDirection::SE][column][layer] = {-x - 2, first, -x - 1, end - 1};
-				rects[DiagDirection::NW][column][layer] = {x, 32 - end, x + 1, 31 - first};
-				rects[DiagDirection::NE][column][layer] = {-x - 2, 32 - end, -x - 1, 31 - first};
-				++layer;
-			}
-		}
-		return rects;
-	}();
-	const SpriteID shadow = image | (1U << PALETTE_MODIFIER_TRANSPARENT);
-	for (const auto &column : clips[uphill]) {
-		if (column.front().top > column.front().bottom) continue;
-		DrawGroundSpriteAt(image, PAL_NONE, 0, 0, dz, &column.front());
-		for (size_t i = 1; i < column.size(); ++i) DrawGroundSpriteAt(shadow, PALETTE_TO_TRANSPARENT, 0, 0, dz, &column[i]);
-	}
+	return image;
 }
 
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)

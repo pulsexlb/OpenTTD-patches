@@ -201,6 +201,12 @@ struct TileSpriteToDraw {
 	int32_t y;                      ///< screen Y coordinate of sprite
 };
 
+struct BuriedRampFootSprite {
+	SpriteID image;
+	Point origin;
+	DiagDirection uphill;
+};
+
 struct ChildScreenSpriteToDraw {
 	SpriteID image;
 	PaletteID pal;
@@ -330,6 +336,7 @@ struct ViewportDrawerDynamic {
 
 	StringSpriteToDrawVector string_sprites_to_draw;
 	TileSpriteToDrawVector cut_ground_sprites;
+	std::vector<BuriedRampFootSprite> ramp_feet;
 	TileSpriteToDrawVector tile_sprites_to_draw;
 	ParentSpriteToDrawVector parent_sprites_to_draw;
 	std::vector<ViewportProcessParentSpritesData> parent_sprite_sets;
@@ -2092,6 +2099,27 @@ DiagDirections GetBuriedRampFootDirections(const BuriedTrack &bed)
 	return edges;
 }
 
+/** Only carry the flat cut onto the two shoulders sharing the return
+ * face's low edge. A slope on the ramp side keeps its actual profile. */
+bool IsBuriedRampFootShoulder(int level, TileIndex tile, Slope slope)
+{
+	if (!IsSlopeWithThreeCornersRaised(slope) || _buried_tracks.empty()) return false;
+	const Slope low = ComplementSlope(slope);
+	for (const auto side : EnumRange(DiagDirection::End)) {
+		if ((low & InclinedSlope(side)) == 0) continue;
+		const TileIndex toe = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(side));
+		if (!IsValidTile(toe) || IsSurfaceTileVisibleAtLevel(toe, level)) continue;
+		const BuriedTrack *bed;
+		FindBuriedRailOnCut(level, toe, &bed);
+		if (bed == nullptr || GetBuriedRoadForView(level, toe).first != nullptr) continue;
+		const auto [face, height] = GetUndergroundGround(level, toe);
+		if (height != level - 1 || !IsInclinedSlope(face)) continue;
+		const auto uphill = ReverseDiagDir(GetInclinedSlopeDirection(face));
+		if ((InclinedSlope(side) & InclinedSlope(uphill)) == low && GetBuriedRampFootDirections(*bed).Test(uphill)) return true;
+	}
+	return false;
+}
+
 /**
  * Add the landscape to the viewport, i.e. all ground tiles and buildings.
  */
@@ -2236,9 +2264,18 @@ static void ViewportAddLandscape()
 					}
 					if (track != nullptr) DrawBuriedTrack(&_cur_ti, *track, pieces);
 					if (road != nullptr) DrawBuriedRoad(&_cur_ti, *road);
-					if (covered != nullptr && road == nullptr && floor == _rail_slice_level) {
-						for (DiagDirection uphill : GetBuriedRampFootDirections(*covered).IterateSetBits()) {
-							DrawBuriedRampFoot(_cur_ti, *covered, uphill);
+					if (track == nullptr && road == nullptr && floor == _rail_slice_level) {
+						const auto edges = covered != nullptr ? GetBuriedRampFootDirections(*covered) : DiagDirections{};
+						/* Join both shoulders to the same flat soil as the current slice.
+						 * Keep the cap in the terrain pass, clear of neighbouring sprites. */
+						if (height == floor - 1 && (!edges.None() || IsBuriedRampFootShoulder(floor, _cur_ti.tile, slope))) {
+							AddTileSpriteToDraw(_vdd->cut_ground_sprites, SPR_FLAT_BARE_LAND, PAL_NONE, _cur_ti.x, _cur_ti.y, plane);
+						}
+						for (DiagDirection uphill : edges.IterateSetBits()) {
+							const SpriteID image = GetBuriedRampFootSprite(*covered, uphill);
+							if (image == 0) continue;
+							const Point origin = RemapCoords(_cur_ti.x, _cur_ti.y, covered->level * int(TILE_HEIGHT));
+							_vdd->ramp_feet.push_back({image, origin, uphill});
 						}
 					}
 				}
@@ -2555,6 +2592,36 @@ static void ViewportDrawTileSprites(const ViewportDrawerDynamic *vdd, const Tile
 {
 	for (const TileSpriteToDraw &ts : sprites) {
 		DrawSpriteViewport(vdd->sprite_data, &vdd->dpi, ts.image, ts.pal, ts.x, ts.y, ts.sub);
+	}
+}
+
+/** Clip the bed along the projected edge of one level of earth. SubSprite
+ * rectangles use base sprite pixels, which produce large steps on zoomed
+ * NewGRF tracks. Work in pairs of output pixels along the 2:1 edge instead. */
+static void ViewportDrawBuriedRampFeet(const ViewportDrawerDynamic &vdd)
+{
+	if (vdd.ramp_feet.empty()) return;
+	const DrawPixelInfo &dpi = vdd.dpi;
+	const int pixel = ScaleByZoom(1, dpi.zoom);
+	constexpr int span = TILE_PIXELS * ZOOM_BASE;
+	constexpr int depth = TILE_HEIGHT * ZOOM_BASE;
+	auto *blitter = BlitterFactory::GetCurrentBlitter();
+	for (const auto &[image, origin, uphill] : vdd.ramp_feet) {
+		const bool east = uphill == DiagDirection::NE || uphill == DiagDirection::SE;
+		const bool north = uphill == DiagDirection::NE || uphill == DiagDirection::NW;
+		for (int x = -span; x < 2 * depth; x += 2 * pixel) {
+			const int edge = span + x / 2 - depth;
+			const int left = origin.x + (east ? -x - 2 * pixel : x);
+			const int top = origin.y + (north ? 0 : edge);
+			DrawPixelInfo clip = dpi;
+			clip.left = std::max(dpi.left, left);
+			clip.top = std::max(dpi.top, top);
+			clip.width = std::min(dpi.left + dpi.width, left + 2 * pixel) - clip.left;
+			clip.height = std::min(dpi.top + dpi.height, top + span - edge) - clip.top;
+			if (clip.width <= 0 || clip.height <= 0) continue;
+			clip.dst_ptr = blitter->MoveTo(dpi.dst_ptr, (clip.left - dpi.left) / pixel, (clip.top - dpi.top) / pixel);
+			DrawSpriteViewport(vdd.sprite_data, &clip, image, PAL_NONE, origin.x, origin.y, nullptr);
+		}
 	}
 }
 
@@ -4587,6 +4654,9 @@ void ViewportDoDraw(Viewport *vp, int left, int top, int right, int bottom, NWid
 				PrepareDrawSpriteViewportSpriteStore(_vdd->sprite_data, &_vdd->dpi, ts.image, ts.pal);
 			}
 		}
+		for (const auto &foot : _vdd->ramp_feet) {
+			PrepareDrawSpriteViewportSpriteStore(_vdd->sprite_data, &_vdd->dpi, foot.image, PAL_NONE);
+		}
 		for (const ParentSpriteToDraw &ps : _vdd->parent_sprites_to_draw) {
 			if (ps.image != SPR_EMPTY_BOUNDING_BOX) PrepareDrawSpriteViewportSpriteStore(_vdd->sprite_data, &_vdd->dpi, ps.image, ps.pal);
 		}
@@ -4635,6 +4705,7 @@ static void ViewportDoDrawRenderJob(Viewport *vp, ViewportDrawerDynamic *vdd)
 	DrawTextEffects(vdd, &vdd->dpi, vdd->IsTransparencySet(TransparencyOption::Loading));
 
 	ViewportDrawTileSprites(vdd, vdd->cut_ground_sprites);
+	ViewportDrawBuriedRampFeet(*vdd);
 	ViewportDrawTileSprites(vdd, vdd->tile_sprites_to_draw);
 
 	vdd->parent_sprite_sets.resize(1);
@@ -4817,6 +4888,7 @@ static void ViewportDoDrawPhase3(Viewport *vp)
 	_vdd->bridge_to_map_y.clear();
 	_vdd->string_sprites_to_draw.clear();
 	_vdd->cut_ground_sprites.clear();
+	_vdd->ramp_feet.clear();
 	_vdd->tile_sprites_to_draw.clear();
 	_vdd->parent_sprites_to_draw.clear();
 	_vdd->parent_sprite_sets.clear();
