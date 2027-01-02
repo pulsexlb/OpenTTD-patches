@@ -63,7 +63,7 @@ static Station *CreateSpecAirport(TileIndex tile, uint8_t airport_type, uint8_t 
 
 	Station *st = Station::Create(tile);
 	st->facilities = {StationFacility::Airport};
-	st->rect.BeforeAddRect(tile, rotated ? h : w, rotated ? w : h, StationRect::ADD_FORCE);
+	st->spread.Add(TileArea(tile, rotated ? h : w, rotated ? w : h));
 	st->airport.tile = tile;
 	st->airport.w = static_cast<uint16_t>(rotated ? h : w);
 	st->airport.h = static_cast<uint16_t>(rotated ? w : h);
@@ -308,7 +308,7 @@ TEST_CASE("Airport - loading a savegame from another patch pack rebuilds its air
 	const TileIndex tile = TileXY(10, 10);
 	Station *st = Station::Create(tile);
 	st->facilities = {StationFacility::Airport};
-	st->rect.BeforeAddRect(tile, 4, 3, StationRect::ADD_FORCE);
+	st->spread.Add(TileArea(tile, 4, 3));
 	st->airport.tile = tile;
 	st->airport.w = 4;
 	st->airport.h = 3;
@@ -613,6 +613,31 @@ protected:
 		CHECK(east->noise_reached == expected_east);
 	}
 };
+
+TEST_CASE_METHOD(AirportNoiseFixture, "Airport - clearance checks outside the footprint do not build airport tiles")
+{
+	const TileIndex tile = TileXY(10, 10);
+	const TileIndex clearance = TileXY(8, 10);
+	AirportSpec *spec = AirportSpec::GetWithoutOverride(AT_HELIPORT);
+	AutoRestoreBackup year(spec->min_year, CalTime::MIN_YEAR);
+	auto &offsets = spec->layouts[0].clear_tile_offsets[to_underlying(DiagDirection::NE)];
+	AutoRestoreBackup saved_offsets(offsets, AutoRestoreBackupNoNewValueTag{});
+	offsets.push_back({-2, 0});
+	const auto build = [&](DoCommandFlags flags) {
+		return CmdBuildAirport(flags, tile, AT_HELIPORT, 0, AIRTYPE_ASPHALT, DiagDirection::NE, StationID::Invalid(), true);
+	};
+
+	SetTileHeight(clearance, 1);
+	CHECK(build({}).Failed());
+	SetTileHeight(clearance, 0);
+	SetTileType(clearance, TileType::Object);
+	CHECK(build({}).Failed());
+	MakeClear(clearance, ClearGround::Grass, 0);
+	REQUIRE(build({}).Succeeded());
+	REQUIRE(build(DoCommandFlag::Execute).Succeeded());
+	CHECK(IsTileType(clearance, TileType::Clear));
+	CHECK_FALSE(Station::GetByTile(tile)->spread.Contains(clearance));
+}
 
 TEST_CASE_METHOD(AirportNoiseFixture, "Airport noise - standalone spec heliport is silent in both build modes")
 {

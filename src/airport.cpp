@@ -640,7 +640,7 @@ void Station::UpdateAirportDataStructure()
 	 * rig and desynchronizes joining clients. Upgrade legacy tiles to the
 	 * modular built-in heliport representation, which keeps the same map
 	 * features but is fully supported by the airport data structure. */
-	TileArea ta(TileXY(this->rect.left, this->rect.top), TileXY(this->rect.right, this->rect.bottom));
+	const TileArea &ta = this->spread;
 	for (TileIndex t : ta) {
 		if (IsTileType(t, TileType::Station) && IsOilRig(t) && GetStationIndex(t) == this->index) {
 			WaterClass wc = GetWaterClass(t);
@@ -648,7 +648,7 @@ void Station::UpdateAirportDataStructure()
 		}
 	}
 
-	/* Recover the airport area tile rescanning the rect of the station */
+	/* Recover the airport area by rescanning the station spread. */
 	/* At the same time, detect any hangar. */
 	TileIndex first_hangar = INVALID_TILE;
 

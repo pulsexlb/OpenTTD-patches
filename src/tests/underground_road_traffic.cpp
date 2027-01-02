@@ -400,7 +400,7 @@ TEST_CASE_METHOD(RoadTunnelFixture, "A station that loses a stop below the groun
 
 	/* A player who joins a network game loads it, and is refused when anything here differs. */
 	const DerivedStateDigest running = ComputeDerivedStateDigest();
-	st->rect.MakeEmpty();
+	st->spread.Clear();
 	st->bus_station.Clear();
 	st->buried_road_levels.clear();
 	AfterLoadStations();

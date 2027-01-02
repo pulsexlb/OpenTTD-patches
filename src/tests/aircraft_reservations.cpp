@@ -907,7 +907,7 @@ TEST_CASE("Aircraft hangars - construction and occupancy use the physical hangar
 	Station *st = MakeReservationAirport(TRACK_BIT_X);
 	st->owner = _current_company;
 	st->airport.type = AT_CUSTOM;
-	st->rect.BeforeAddRect(st->airport.tile, st->airport.w, st->airport.h, StationRect::ADD_FORCE);
+	st->spread.Add(st->airport);
 	const TileIndex first = TileXY(10, 10);
 	const TileIndex second = TileXY(10, 12);
 	const TileIndex apron = TileXY(13, 10);

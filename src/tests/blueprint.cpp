@@ -789,7 +789,7 @@ TEST_CASE_METHOD(BuriedBlueprintFixture, "Buried road stop removal refreshes cat
 
 	st = Station::GetIfValid(id);
 	REQUIRE(st != nullptr);
-	CHECK(st->rect.IsEmpty());
+	CHECK(st->spread.IsEmpty());
 	CHECK_FALSE(st->buried_levels.contains(level));
 	CHECK_FALSE(st->TileIsInCatchment(tile));
 	CHECK_FALSE(covers(tile));
@@ -1166,7 +1166,7 @@ TEST_CASE("Blueprint - non-rectangular custom airport can be copied")
 		SetAirType(t, AIRTYPE_ASPHALT);
 		SetAirportTileType(t, ATT_SIMPLE_TRACK);
 		SetAirportTileTracks(t, TRACK_BIT_Y);
-		st->rect.BeforeAddTile(t, StationRect::ADD_FORCE);
+		st->spread.Add(t);
 	}
 	st->UpdateAirportDataStructure();
 
@@ -1470,7 +1470,7 @@ TEST_CASE("Airport - rebuilding caches preserves saved hangar depots")
 	st->owner = OWNER_BEGIN;
 	st->facilities = {StationFacility::Airport};
 	st->airport.type = AT_CUSTOM;
-	st->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
+	st->spread.Add(tile);
 	MakeAirport(tile, OWNER_BEGIN, st->index, 0, WaterClass::Invalid);
 	SetAirType(tile, AIRTYPE_ASPHALT);
 	SetAirportTileType(tile, ATT_HANGAR_STANDARD);
@@ -1560,7 +1560,7 @@ TEST_CASE("Airport - edited hangar targets resolve stations before colliding dep
 	for (Station *st : {target, other}) {
 		st->facilities = {StationFacility::Airport};
 		st->airport.type = AT_CUSTOM;
-		st->rect.BeforeAddTile(st->xy, StationRect::ADD_FORCE);
+		st->spread.Add(st->xy);
 		MakeAirport(st->xy, OWNER_BEGIN, st->index, 0, WaterClass::Invalid);
 		SetAirType(st->xy, AIRTYPE_ASPHALT);
 		SetAirportTileType(st->xy, ATT_HANGAR_STANDARD);
@@ -1629,7 +1629,7 @@ TEST_CASE("Airport - duplicate legacy hangars resolve identically for server and
 	auto cleanup = scope_guard([] { _station_pool.CleanPool(); _depot_pool.CleanPool(); DeallocateMap(); });
 	const TileIndex tile = TileXY(10, 10);
 	Station *st = Station::Create(tile);
-	st->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
+	st->spread.Add(tile);
 	st->airport.type = AT_CUSTOM;
 	MakeAirport(tile, OWNER_BEGIN, st->index, 0, WaterClass::Invalid);
 	SetAirType(tile, AIRTYPE_ASPHALT);

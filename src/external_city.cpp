@@ -737,7 +737,7 @@ static void ProcessExternalInputs(ExternalCity *city, Station *station, size_t s
   CargoArray multipliers{};
   for (size_t output = 0; output < outputs.size(); ++output) {
    const CargoType product = outputs[output];
-   if (product < NUM_CARGO && CargoSpec::Get(product)->IsValid()) multipliers[product] += spec->input_cargo_multiplier[input][output];
+   if (product < NUM_CARGO && CargoSpec::Get(product)->IsValid()) multipliers[product] += spec->input_cargo_multiplier.Get(input, output);
   }
   auto fits = [&](uint amount) {
    uint packets = 0;

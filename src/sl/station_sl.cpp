@@ -117,13 +117,13 @@ void MoveBuoysToWaypoints()
 				if (!IsTileType(t, TileType::Station) || GetStationIndex(t) != index) continue;
 
 				SB(_me[t].m6, 3, 3, to_underlying(StationType::RailWaypoint));
-				wp->rect.BeforeAddTile(t, StationRect::ADD_FORCE);
+				wp->spread.Add(t);
 			}
 
 			wp->train_station = train_st;
 			wp->facilities.Set(StationFacility::Train);
 		} else if (IsBuoyTile(xy) && GetStationIndex(xy) == index) {
-			wp->rect.BeforeAddTile(xy, StationRect::ADD_FORCE);
+			wp->spread.Add(xy);
 			wp->facilities.Set(StationFacility::Dock);
 		}
 	}
@@ -174,7 +174,7 @@ void AfterLoadStations()
 			if (!area.Contains(part) || !IsBridgeAbove(part) || GetNorthernBridgeEnd(part) != wp->bridge_ramp ||
 					GetBridgeWaypoint(part) != nullptr || (spec != 0 && spec >= wp->speclist.size())) SlErrorCorrupt("invalid bridge waypoint tile");
 		}
-		wp->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
+		wp->spread.Add(area);
 		wp->IndexBridgeWaypoint(true);
 	}
 	/* Update the speclists of all stations to point to the currently loaded custom stations. */
@@ -215,17 +215,17 @@ void AfterLoadStations()
 				sta->IndexBridgePlatform(true);
 				for (TileIndex part : tiles) ClearBridgeMiddleSignalsAtPlatform(GetNorthernBridgeEnd(part), part);
 				const TileArea &area = sta->train_station;
-				sta->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
+				sta->spread.Add(area);
 			}
 			for (const RoadStop *rs = sta->bus_stops; rs != nullptr; rs = rs->next) sta->bus_station.Add(rs->xy);
 			for (const RoadStop *rs = sta->truck_stops; rs != nullptr; rs = rs->next) sta->truck_station.Add(rs->xy);
 			/* Stops below the ground and on bridges have no station tile on the map that would bring them into the bounds. */
 			for (const RoadStop *first : {sta->bus_stops, sta->truck_stops}) {
 				for (const RoadStop *rs = first; rs != nullptr; rs = rs->next) {
-					if (rs->IsBuried()) sta->rect.BeforeAddTile(rs->xy, StationRect::ADD_FORCE);
+					if (rs->IsBuried()) sta->spread.Add(rs->xy);
 				}
 			}
-			for (TileIndex tile : sta->bridge_road_stop_tiles) sta->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
+			for (TileIndex tile : sta->bridge_road_stop_tiles) sta->spread.Add(tile);
 		}
 
 		/* buried_level is the legacy field for underground railway facilities.
@@ -260,7 +260,7 @@ void AfterLoadStations()
 						((it->second.style >> 8) != 0 && (it->second.style >> 8) >= st->speclist.size())) SlErrorCorrupt("invalid underground platform tile");
 			}
 			if (occupied.tile != area.tile || occupied.w != area.w || occupied.h != area.h) SlErrorCorrupt("invalid underground facility bounds");
-			st->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_FORCE);
+			st->spread.Add(area);
 		}
 		if (Station::IsExpected(st)) {
 			auto *station = Station::From(st);

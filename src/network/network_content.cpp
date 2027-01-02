@@ -334,7 +334,7 @@ private:
  * @param[out] bytes The number of bytes we are going to download.
  * @param fallback Whether to use the fallback or not.
  */
-void ClientNetworkContentSocketHandler::DownloadSelectedContent(uint &files, uint &bytes, bool fallback)
+void ClientNetworkContentSocketHandler::DownloadSelectedContent(uint &files, uint64_t &bytes, bool fallback)
 {
 	bytes = 0;
 
@@ -609,7 +609,7 @@ public:
 			/* We have data, so write it to the file. */
 			if (this->file.has_value() && fwrite(data.get(), 1, data.size(), *this->file) == data.size()) {
 				/* Just received the data. */
-				this->parent.OnDownloadProgress(*this->info, (int)data.size());
+				this->parent.OnDownloadProgress(*this->info, static_cast<int64_t>(data.size()));
 			} else {
 				/* Writing failed somehow; mark this download as failed. */
 				this->OnFailure();
@@ -665,13 +665,22 @@ bool ClientNetworkContentSocketHandler::ReceiveServerContent(Packet &p)
 		this->cur_info->filesize = p.Recv_uint32();
 		this->cur_info->filename = p.Recv_string(NETWORK_CONTENT_FILENAME_LENGTH);
 
+		/* Check for the server sneaking in '..', '/' or '\'. */
+		if (this->cur_info->filename.find("..") != std::string::npos ||
+				this->cur_info->filename.find('/') != std::string::npos ||
+				this->cur_info->filename.find('\\') != std::string::npos) {
+			Debug(net, 1, "Invalid filename received [{}]", this->cur_info->filename);
+			this->CloseConnection();
+			return false;
+		}
+
 		if (!this->BeforeDownload()) {
 			this->CloseConnection();
 			return false;
 		}
 	} else {
 		/* We have a file opened, thus are downloading internal content */
-		ssize_t to_read = p.RemainingBytesToTransfer();
+		std::ptrdiff_t to_read = p.RemainingBytesToTransfer();
 		auto write_to_disk = [this](std::span<const uint8_t> buffer) {
 			return fwrite(buffer.data(), 1, buffer.size(), *this->cur_file);
 		};
@@ -687,7 +696,7 @@ bool ClientNetworkContentSocketHandler::ReceiveServerContent(Packet &p)
 			return false;
 		}
 
-		this->OnDownloadProgress(*this->cur_info, (int)to_read);
+		this->OnDownloadProgress(*this->cur_info, to_read);
 
 		if (to_read == 0) this->AfterDownload();
 	}
@@ -749,7 +758,8 @@ void ClientNetworkContentSocketHandler::OnManifestFailed(uint32_t batch)
 	this->AbortActiveDownloads();
 	/* Retry only this batch, after closing any old TCP file or stream. */
 	this->CloseConnection();
-	uint files, bytes;
+	uint files;
+	uint64_t bytes;
 	this->DownloadSelectedContent(files, bytes, true);
 }
 
@@ -825,6 +835,13 @@ bool ClientNetworkContentSocketHandler::ParseContentManifest(std::string_view bu
 				filename = filename.substr(0, pos);
 			}
 
+			/* Check for the server sneaking in '..' or '\'. '/' are already removed by the loop above. */
+			if (filename.find("..") != std::string::npos ||
+					filename.find('\\') != std::string::npos) {
+				Debug(net, 1, "Invalid filename received [{}]", filename);
+				throw std::exception{};
+			}
+
 			/* Copy the string, without extension, to the filename. */
 			ci->filename = filename;
 
@@ -890,7 +907,8 @@ void ClientNetworkContentSocketHandler::StartNextDownloads()
 	/* The whole batch is done; retry any failed downloads via the fallback system. */
 	if (this->pending_downloads.empty() && this->active_downloads.empty() && this->failed_downloads > 0 && !this->is_cancelled) {
 		this->failed_downloads = 0;
-		uint files, bytes;
+		uint files;
+		uint64_t bytes;
 		this->DownloadSelectedContent(files, bytes, true);
 	}
 }
@@ -1314,7 +1332,7 @@ void ClientNetworkContentSocketHandler::OnReceiveContentInfo(const ContentInfo &
 	}
 }
 
-void ClientNetworkContentSocketHandler::OnDownloadProgress(const ContentInfo &ci, int bytes)
+void ClientNetworkContentSocketHandler::OnDownloadProgress(const ContentInfo &ci, int64_t bytes)
 {
 	for (size_t i = 0; i < this->callbacks.size(); /* nothing */) {
 		ContentCallback *cb = this->callbacks[i];

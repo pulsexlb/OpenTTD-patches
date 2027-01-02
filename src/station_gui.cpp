@@ -2670,6 +2670,7 @@ struct StationViewWindow : public Window {
 
 			case WID_SV_CATCHMENT:
 				SetViewportCatchmentStation(Station::Get(this->window_number), !this->IsWidgetLowered(WID_SV_CATCHMENT));
+				SndClickBeep();
 
 				if (w != nullptr && this->IsWidgetLowered(WID_SV_CATCHMENT)) {
 					if (w->parent->window_class == WindowClass::StationView && w->IsWidgetLowered(WID_QS_MOVE)) SetViewportStationRect(Station::Get(w->parent->window_number), true);
@@ -3006,17 +3007,17 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
 			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
 				auto *below = Station::GetIfValid(StationID{it->second.facility});
 				if (below != nullptr && below->owner == _local_company && std::ranges::find(_stations_nearby_list, below->index) == _stations_nearby_list.end() &&
-						below->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(below->index);
+						CheckStationSpread(below->spread, *ctx).Succeeded()) _stations_nearby_list.push_back(below->index);
 			}
 			auto road_it = _buried_roads.find({z, tile});
 			if (road_it == _buried_roads.end() || road_it->second.facility == UINT16_MAX) continue;
 			auto *road_below = Station::GetIfValid(StationID{road_it->second.facility});
 			if (road_below != nullptr && road_below->owner == _local_company && std::ranges::find(_stations_nearby_list, road_below->index) == _stations_nearby_list.end() &&
-					road_below->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(road_below->index);
+					CheckStationSpread(road_below->spread, *ctx).Succeeded()) _stations_nearby_list.push_back(road_below->index);
 		}
 		Station *deck = GetBridgePlatform(tile);
 		if (deck != nullptr && deck->owner == _local_company && std::ranges::find(_stations_nearby_list, deck->index) == _stations_nearby_list.end() &&
-				deck->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(deck->index);
+				CheckStationSpread(deck->spread, *ctx).Succeeded()) _stations_nearby_list.push_back(deck->index);
 	}
 	/* Check if own station and if we stay within station spread */
 	if (!IsTileType(tile, TileType::Station)) return;
@@ -3026,10 +3027,10 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
 	/* This station is (likely) a waypoint */
 	if (!T::IsValidID(sid)) return;
 
-	BaseStation *st = BaseStation::Get(sid);
+	const BaseStation *st = BaseStation::Get(sid);
 	if (st->owner != _local_company || std::ranges::find(_stations_nearby_list, sid) != _stations_nearby_list.end()) return;
 
-	if (st->rect.BeforeAddRect(ctx->tile, ctx->w, ctx->h, StationRect::ADD_TEST).Succeeded()) {
+	if (CheckStationSpread(st->spread, *ctx).Succeeded()) {
 		_stations_nearby_list.push_back(sid);
 	}
 }
@@ -3056,7 +3057,7 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, Ti
 		for (auto *wp : Waypoint::Iterate()) {
 			if (wp->bridge_ramp != bridge_ramp || wp->owner != _local_company) continue;
 			if (DistanceMax(ta.tile, wp->xy) >= _settings_game.station.station_spread) continue;
-			if (wp->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(wp->index);
+			if (CheckStationSpread(wp->spread, ta).Succeeded()) _stations_nearby_list.push_back(wp->index);
 		}
 		return;
 	}
@@ -3065,7 +3066,7 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, Ti
 		if (!distant_join) {
 			for (const auto id : GetAdjacentBuriedFacilities(ta, level, _local_company, T::IsWaypoint(), pieces)) {
 				auto *st = BaseStation::Get(id);
-				if (T::IsValidBaseStation(st) && st->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(id);
+				if (T::IsValidBaseStation(st) && CheckStationSpread(st->spread, ta).Succeeded()) _stations_nearby_list.push_back(id);
 			}
 			return;
 		}
@@ -3073,7 +3074,7 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, Ti
 			if (!T::IsValidBaseStation(st)) continue;
 			if (Waypoint::IsExpected(st) && Waypoint::From(st)->bridge_ramp != INVALID_TILE) continue;
 			if (st->owner != _local_company || !st->IsInUse()) continue;
-			if (st->rect.BeforeAddRect(ta.tile, ta.w, ta.h, StationRect::ADD_TEST).Succeeded()) _stations_nearby_list.push_back(st->index);
+			if (CheckStationSpread(st->spread, ta).Succeeded()) _stations_nearby_list.push_back(st->index);
 		}
 		return;
 	}

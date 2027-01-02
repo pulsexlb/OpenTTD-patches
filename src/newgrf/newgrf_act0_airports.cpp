@@ -16,6 +16,7 @@
 #include "newgrf_stringmapping.h"
 
 #include <bitset>
+#include <set>
 
 #include "../safeguards.h"
 
@@ -151,7 +152,7 @@ static ChangeInfoResult AirportChangeInfo(uint first, uint last, int prop, const
 				if (subs_id == 0xFF) {
 					/* Instead of defining a new airport, an airport id
 					 * of 0xFF disables the old airport with the current id. */
-					AirportSpec::GetWithoutOverride(id)->enabled = false;
+					if (id < NEW_AIRPORT_OFFSET) AirportSpec::GetWithoutOverride(id)->enabled = false;
 					continue;
 				} else if (subs_id >= NEW_AIRPORT_OFFSET) {
 					/* The substitute id must be one of the original airports. */
@@ -186,37 +187,94 @@ static ChangeInfoResult AirportChangeInfo(uint first, uint last, int prop, const
 					std::bitset<max_airport_tiles> defined_tiles;
 					buf.ReadDWord();  // Total size of the definition, unneeded.
 
-					as->layouts.resize(1);
-					auto &layout = as->layouts[0];
+					/* Keep the substitute intact until all rotations of the replacement are valid. */
+					AirportTileLayout layout = as->layouts.empty() ? AirportTileLayout{} : as->layouts.front();
 					ExtendAirportLayout(layout, num_layouts, buf);
 					[[maybe_unused]] uint num_tiles = layout.size_x * layout.size_y;
 					assert(num_tiles <= max_airport_tiles);
 					assert(layout.tiles.size() == num_tiles);
+					for (auto &offsets : layout.clear_tile_offsets) offsets.clear();
+
+					bool invalid_layout = false;
 
 					for (uint8_t j = 0; j != num_layouts; ++j) {
-						DiagDirection rotation = (DiagDirection)(buf.ReadByte() / 2); // rotation
+						const uint8_t rotation_raw = buf.ReadByte();
+						const bool valid_rotation = rotation_raw / 2 < static_cast<uint8_t>(DiagDirection::End);
+						if (!valid_rotation) {
+							GrfMsg(1, "AirportChangeInfo: Invalid rotation {} for airport {}", rotation_raw, id);
+							invalid_layout = true;
+						}
+						const DiagDirection rotation = valid_rotation ? static_cast<DiagDirection>(rotation_raw / 2) : DiagDirection::NE;
+						std::set<std::pair<int, int>> seen_coords;
+						bool has_entries = false;
 
 						for (;;) {
-							int x = buf.ReadByte(); // Offsets from northernmost tile.
-							int y = buf.ReadByte();
+							int raw_x = buf.ReadByte(); // Offsets from northernmost tile.
+							int raw_y = buf.ReadByte();
 
-							if (x == 0 && y == 0x80) break;
+							if (raw_x == 0 && raw_y == 0x80) break;
+							has_entries = true;
+
+							AirportTiles gfx = static_cast<AirportTiles>(buf.ReadByte());
+
+							if (gfx == 0xFF) {
+								/* Clear tile check: the offset is relative to the top-left tile of the
+								 * rotated airport area. It is stored separately and is not a tile of the
+								 * airport layout, so it may lie outside the layout and does not affect
+								 * the layout size, footprint, cost or noise. */
+								int clear_x = static_cast<int8_t>(static_cast<uint8_t>(raw_x));
+								int clear_y = static_cast<int8_t>(static_cast<uint8_t>(raw_y));
+
+								/* When there were only 256x256 maps, TileIndex was a uint16_t and
+								 * it.ti was just a TileIndexDiff that was added to it.
+								 * As such negative "x" values were shifted into the "y" position.
+								 *   x = -1, y = 1 -> x = 255, y = 0
+								 * Since GRF version 8 the position is interpreted as pair of independent int8.
+								 * For GRF version < 8 we need to emulate the old shifting behaviour. */
+								if (_cur_gps.grffile->grf_version < 8 && clear_x < 0) clear_y += 1;
+
+								if (!seen_coords.insert({clear_x, clear_y}).second) invalid_layout = true;
+								layout.clear_tile_offsets[static_cast<size_t>(rotation)].emplace_back(
+										TileIndexDiffC{static_cast<int16_t>(clear_x), static_cast<int16_t>(clear_y)});
+								continue;
+							}
+
+							if (gfx == 0xFE) { // gfx
+								int local_tile_id = buf.ReadWord(); // use a new tile for this GRFC
+								/* Read the ID from the _airporttile_mngr. */
+								uint16_t tempid = _airporttile_mngr.GetID(local_tile_id, _cur_gps.grffile->grfid);
+
+								if (tempid == INVALID_AIRPORTTILE) {
+									GrfMsg(2, "AirportChangeInfo: Attempt to use airport tile {} with airport id {}, not yet defined. Ignoring.", local_tile_id, id);
+									invalid_layout = true;
+								} else {
+									/* Declared as been valid, can be used */
+									gfx = static_cast<AirportTiles>(tempid);
+								}
+							} else if (gfx >= NEW_AIRPORTTILE_OFFSET) {
+								GrfMsg(2, "AirportChangeInfo: Attempt to use invalid airport tile {} with airport id {}. Ignoring.", gfx, id);
+								invalid_layout = true;
+							}
+
+							if (!seen_coords.insert({raw_x, raw_y}).second) invalid_layout = true;
 
 							// Get the corresponding offset for the non-rotated version.
+							int x = raw_x;
+							int y = raw_y;
 							switch (static_cast<uint>(rotation)) {
 								case 0:
 									break;
 								case 1:
 									std::swap(x, y);
-									x = as->layouts[0].size_x - 1 - x;
+									x = layout.size_x - 1 - x;
 									break;
 								case 2:
-									x = as->layouts[0].size_x - 1 - x;
-									y = as->layouts[0].size_y - 1 - y;
+									x = layout.size_x - 1 - x;
+									y = layout.size_y - 1 - y;
 									break;
 								case 3:
 									std::swap(x, y);
-									y = as->layouts[0].size_y - 1 - y;
+									y = layout.size_y - 1 - y;
 									break;
 								default:
 									NOT_REACHED();
@@ -231,35 +289,28 @@ static ChangeInfoResult AirportChangeInfo(uint first, uint last, int prop, const
 							const uint table_index = in_layout ? layout.size_x * y + x : 0;
 							if (!in_layout) {
 								GrfMsg(1, "AirportChangeInfo: Tile ({}, {}) is outside the {}x{} layout of airport {}, ignoring it", x, y,
-										as->layouts[0].size_x, as->layouts[0].size_y, id);
+										layout.size_x, layout.size_y, id);
 							}
 
 							// Only keep track of first layout.
 							if (j == 0 && in_layout) defined_tiles[table_index] = true;
 
-							AirportTiles gfx = (AirportTiles)buf.ReadByte();
-
-							if (gfx == 0xFE) { // gfx
-								int local_tile_id = buf.ReadWord(); // use a new tile for this GRFC
-								/* Read the ID from the _airporttile_mngr. */
-								uint16_t tempid = _airporttile_mngr.GetID(local_tile_id, _cur_gps.grffile->grfid);
-
-								if (tempid == INVALID_AIRPORTTILE) {
-									GrfMsg(2, "AirportChangeInfo: Attempt to use airport tile {} with airport id {}, not yet defined. Ignoring.", local_tile_id, id);
-								} else {
-									/* Declared as been valid, can be used */
-									gfx = (AirportTiles)tempid;
-								}
-							}
-
 							if (in_layout) layout.tiles[table_index].gfx[static_cast<size_t>(rotation)] = gfx;
 						}
+
+						if (!has_entries) invalid_layout = true;
 					}
 
-					/* Set the empty tiles if any. */
-					for (int i = 0; i < as->layouts[0].size_x * as->layouts[0].size_y; i++) {
-						if (defined_tiles[i]) continue;
-						layout.tiles[i].type = ATT_INVALID;
+					if (invalid_layout || defined_tiles.none()) {
+						GrfMsg(1, "AirportChangeInfo: Invalid airport layout for airport id {}. Ignoring", id);
+					} else {
+						/* Set the empty tiles if any. */
+						for (size_t i = 0; i < layout.tiles.size(); i++) {
+							if (defined_tiles[i]) continue;
+							layout.tiles[i].type = ATT_INVALID;
+						}
+						as->layouts.resize(1);
+						as->layouts.front() = std::move(layout);
 					}
 
 				} else {
@@ -275,7 +326,7 @@ static ChangeInfoResult AirportChangeInfo(uint first, uint last, int prop, const
 				break;
 
 			case 0x0D:
-				as->ttd_airport_type = (TTDPAirportType)buf.ReadByte();
+				as->ttd_airport_type = TTDPAirportType{buf.ReadByte()};
 				break;
 
 			case 0x0E:
@@ -366,12 +417,12 @@ static ChangeInfoResult AirportTilesChangeInfo(uint first, uint last, int prop, 
 			}
 
 			case 0x0E: // Callback mask
-				tsp->callback_mask = static_cast<AirportTileCallbackMasks>(buf.ReadByte());
+				tsp->callback_mask = AirportTileCallbackMasks{buf.ReadByte()};
 				break;
 
 			case 0x0F: // Animation information
 				tsp->animation.frames = buf.ReadByte();
-				tsp->animation.status = static_cast<AnimationStatus>(buf.ReadByte());
+				tsp->animation.status = AnimationStatus{buf.ReadByte()};
 				break;
 
 			case 0x10: // Animation speed
@@ -379,7 +430,7 @@ static ChangeInfoResult AirportTilesChangeInfo(uint first, uint last, int prop, 
 				break;
 
 			case 0x11: // Animation triggers
-				tsp->animation.triggers = static_cast<AirportAnimationTriggers>(buf.ReadByte());
+				tsp->animation.triggers = AirportAnimationTriggers{buf.ReadByte()};
 				break;
 
 			case 0x12: // Badge list

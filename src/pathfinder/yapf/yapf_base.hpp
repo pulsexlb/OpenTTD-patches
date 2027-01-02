@@ -120,9 +120,6 @@ public:
 	/** default constructor */
 	inline CYapfBaseT() : max_search_nodes(PfGetSettings().max_search_nodes) {}
 
-	/** default destructor */
-	~CYapfBaseT() {}
-
 	/**
 	 * Limit how many nodes this search may visit before it gives up. Used to bound the cost of a
 	 * throw-away search, e.g. when comparing several possible starting points.

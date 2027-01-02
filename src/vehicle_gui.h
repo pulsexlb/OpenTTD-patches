@@ -27,7 +27,6 @@ void ShowVehicleCargoTypesWindow(const Vehicle *v, VehicleOrderID order, Window 
 enum TrainDetailsWindowTabs : uint8_t {
 	TDW_TAB_CARGO = 0, ///< Tab with cargo carried by the vehicles
 	TDW_TAB_INFO,      ///< Tab with name and value of the vehicles
-	TDW_TAB_CAPACITY,  ///< Tab with cargo capacity of the vehicles
 	TDW_TAB_TOTALS,    ///< Tab with sum of total cargo transported
 	TDW_TAB_PERF,      ///< Tab with empty/full train performance statistics
 	TDW_TAB_CARRIED,   ///< Tab with the road vehicles this train carries (RoRo), clickable rows

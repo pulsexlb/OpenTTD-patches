@@ -10,6 +10,8 @@
 #ifndef NEWGRF_AIRPORT_H
 #define NEWGRF_AIRPORT_H
 
+#include <array>
+
 #include "airport.h"
 #include "date_type.h"
 #include "newgrf_badge_type.h"
@@ -126,6 +128,12 @@ struct AirportTileLayout {
 	std::vector<AirportTileTable> tiles; ///< List of all tiles in this layout.
 	uint8_t size_x;                        ///< size of airport in x direction
 	uint8_t size_y;                        ///< size of airport in y direction
+	/**
+	 * Signed tile offsets (relative to the airport's top-left tile) which must be clear and flat,
+	 * indexed by the rotation the airport is built with. These offsets are not part of the airport
+	 * footprint: they may lie outside the layout and do not count towards size, cost or noise.
+	 */
+	std::array<std::vector<TileIndexDiffC>, 4> clear_tile_offsets{};
 };
 
 /**

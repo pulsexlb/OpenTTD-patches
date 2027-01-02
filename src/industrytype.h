@@ -20,6 +20,7 @@
 #include "newgrf_badge_type.h"
 #include "newgrf_callbacks.h"
 #include "newgrf_commons.h"
+#include "3rdparty/svector/svector.h"
 #include <array>
 #include <vector>
 #include <variant>
@@ -110,6 +111,61 @@ struct IndustryTileLayoutTile {
 /** A complete tile layout for an industry is a list of tiles */
 using IndustryTileLayout = std::vector<IndustryTileLayoutTile>;
 
+struct IndustryCargoMultipliers {
+	struct Record {
+		uint8_t in;
+		uint8_t out;
+		uint16_t multiplier;
+	};
+
+	ankerl::svector<Record, 3> multipliers;
+
+	IndustryCargoMultipliers() = default;
+
+	/* Constructor used for _origin_industry_specs table. */
+	IndustryCargoMultipliers(uint16_t m1, uint16_t m2, uint16_t m3)
+	{
+		if (m1 != 0) this->multipliers.push_back({ 0, 0, m1 });
+		if (m2 != 0) this->multipliers.push_back({ 1, 0, m2 });
+		if (m3 != 0) this->multipliers.push_back({ 2, 0, m3 });
+	}
+
+	uint16_t Get(uint8_t in, uint8_t out) const
+	{
+		for (const Record &r : this->multipliers) {
+			if (r.in == in && r.out == out) return r.multiplier;
+		}
+		return 0;
+	}
+
+	/* Requires that this multiplier is not already present. */
+	void Append(uint8_t in, uint8_t out, uint16_t multiplier)
+	{
+		if (multiplier != 0) this->multipliers.push_back({ in, out, multiplier });
+	}
+
+	void Set(uint8_t in, uint8_t out, uint16_t multiplier)
+	{
+		for (Record &r : this->multipliers) {
+			if (r.in == in && r.out == out) {
+				if (multiplier == 0) {
+					r = this->multipliers.back();
+					this->multipliers.pop_back();
+				} else {
+					r.multiplier = multiplier;
+				}
+				return;
+			}
+		}
+		this->Append(in, out, multiplier);
+	}
+
+	void Clear()
+	{
+		this->multipliers.clear();
+	}
+};
+
 /**
  * Defines the data structure for constructing industry.
  */
@@ -129,7 +185,7 @@ struct IndustrySpec {
 	 */
 	uint8_t minimal_cargo;
 	std::array<CargoType, INDUSTRY_NUM_INPUTS> accepts_cargo{}; ///< 16 accepted cargoes.
-	uint16_t input_cargo_multiplier[INDUSTRY_NUM_INPUTS][INDUSTRY_NUM_OUTPUTS]; ///< Input cargo multipliers (multiply amount of incoming cargo for the produced cargoes)
+	IndustryCargoMultipliers input_cargo_multiplier; ///< Input cargo multipliers (multiply amount of incoming cargo for the produced cargoes)
 	IndustryLifeTypes life_type;                ///< This is also known as Industry production flag, in newgrf specs
 	LandscapeTypes climate_availability;        ///< Bitmask, giving landscape enums as bit position
 	IndustryBehaviours behaviour;               ///< How this industry will behave, and how others entities can use it
@@ -146,7 +202,7 @@ struct IndustrySpec {
 	IndustryCallbackMasks callback_mask;        ///< Bitmask of industry callbacks that have to be called
 	bool enabled;                               ///< entity still available (by default true).newgrf can disable it, though
 	SubstituteGRFFileProps grf_prop;            ///< properties related to the grf file
-	std::vector<uint8_t> random_sounds;         ///< Random sounds;
+	ankerl::svector<uint8_t, 1> random_sounds;  ///< Random sounds;
 	std::vector<BadgeID> badges;
 
 	std::array<std::variant<CargoLabel, MixedCargoType>, INDUSTRY_ORIGINAL_NUM_OUTPUTS> produced_cargo_label; ///< Cargo labels of produced cargo for default industries.
@@ -175,13 +231,45 @@ struct IndustryTileSpec {
 	 */
 	bool anim_state;
 	/* Newgrf data */
-	IndustryTileCallbackMasks callback_mask;            ///< Bitmask of industry tile callbacks that have to be called
-	AnimationInfo<IndustryAnimationTriggers> animation; ///< Information about the animation (is it looping, how many loops etc)
-	IndustryTileSpecialFlags special_flags; ///< Bitmask of extra flags used by the tile
-	SubstituteGRFFileProps grf_prop;        ///< properties related to the grf file
-	std::vector<BadgeID> badges;
+	IndustryTileCallbackMasks callback_mask{};             ///< Bitmask of industry tile callbacks that have to be called.
+	AnimationInfo<IndustryAnimationTriggers> animation{};  ///< Information about the animation (is it looping, how many loops etc).
+	IndustryTileSpecialFlags special_flags{};              ///< Bitmask of extra flags used by the tile.
+	SubstituteGRFFileProps grf_prop{INVALID_INDUSTRYTILE}; ///< properties related to the grf file
+	std::vector<BadgeID> badges{};                         ///< Badge list.
 
 	std::array<std::variant<CargoLabel, MixedCargoType>, INDUSTRY_ORIGINAL_NUM_INPUTS> accepts_cargo_label; ///< Cargo labels of accepted cargo for default industry tiles.
+
+	IndustryTileSpec() = default;
+
+	/**
+	 * Creates IndustryTileSpec from the properties of an industry tile.
+	 * @param ca1 Acceptance of first cargo.
+	 * @param c1 First type of cargo accepted for this tile.
+	 * @param ca2 Acceptance of second cargo.
+	 * @param c2 Second cargo.
+	 * @param ca3 Acceptance of third cargo.
+	 * @param c3 Third cargo. Those three are in an array.
+	 * @param sl Slope refused upon choosing a place to build.
+	 * @param a1 Animation frame on production.
+	 * @param a2 Next frame of animation.
+	 * @param a3 Chooses between animation or construction stage.
+	 */
+	constexpr IndustryTileSpec(int8_t ca1, std::variant<CargoLabel, MixedCargoType> c1, int8_t ca2, std::variant<CargoLabel, MixedCargoType> c2, int8_t ca3, std::variant<CargoLabel, MixedCargoType> c3, Slope sl, IndustryGfx a1, IndustryGfx a2, bool a3) :
+		accepts_cargo{INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO, INVALID_CARGO},
+		acceptance{ca1, ca2, ca3}, slopes_refused(sl), anim_production(a1), anim_next(a2), anim_state(a3), accepts_cargo_label{c1, c2, c3}
+	{}
+
+	/**
+	 * Creates IndustryTileSpec with some default values.
+	 * @param cargo_acceptance1 Acceptance of first cargo.
+	 * @param cargo1 First type of cargo accepted for this tile.
+	 * @param cargo_acceptance2 Acceptance of second cargo.
+	 * @param cargo2 Second cargo.
+	 * @param is_construction Chooses between animation or construction stage.
+	 */
+	constexpr IndustryTileSpec(int8_t cargo_acceptance1, std::variant<CargoLabel, MixedCargoType> cargo1, int8_t cargo_acceptance2, std::variant<CargoLabel, MixedCargoType> cargo2, bool is_construction) :
+		IndustryTileSpec(cargo_acceptance1, cargo1, cargo_acceptance2, cargo2, 0, CT_INVALID, SLOPE_STEEP, INDUSTRYTILE_NOANIM, INDUSTRYTILE_NOANIM, is_construction)
+	{}
 };
 
 /* industry_cmd.cpp*/

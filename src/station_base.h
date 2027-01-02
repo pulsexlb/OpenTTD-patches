@@ -924,12 +924,6 @@ public:
 	static void RecomputeCatchmentForAll();
 
 	uint GetCatchmentRadius() const;
-	Rect GetCatchmentRectUsingRadius(uint radius) const;
-	inline Rect GetCatchmentRect() const
-	{
-		return GetCatchmentRectUsingRadius(this->GetCatchmentRadius());
-	}
-
 	bool CatchmentCoversTown(TownID t) const;
 	void AddIndustryToDeliver(Industry *ind, TileIndex tile);
 	void RemoveIndustryToDeliver(Industry *ind);
@@ -982,18 +976,13 @@ public:
 		if (!st->TileBelongsToAirport(this->tile)) ++(*this);
 	}
 
-	inline TileIterator& operator ++() override
+	inline AirportTileIterator& operator ++()
 	{
 		this->OrthogonalTileIterator::operator++();
 		while (this->tile != INVALID_TILE && !st->TileBelongsToAirport(this->tile)) {
 			this->OrthogonalTileIterator::operator++();
 		}
 		return *this;
-	}
-
-	std::unique_ptr<TileIterator> Clone() const override
-	{
-		return std::make_unique<AirportTileIterator>(*this);
 	}
 };
 

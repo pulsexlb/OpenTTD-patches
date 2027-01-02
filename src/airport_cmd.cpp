@@ -960,16 +960,9 @@ static CommandCost ChangeAirportTiles(DoCommandFlags flags, TileIndex start_tile
 
 	CommandCost cost(ExpensesType::Construction);
 
-	std::unique_ptr<TileIterator> iter;
-	if (diagonal) {
-		iter = std::make_unique<DiagonalTileIterator>(start_tile, end_tile);
-	} else {
-		iter = std::make_unique<OrthogonalTileIterator>(start_tile, end_tile);
-	}
-
 	Station *st = nullptr;
 	std::vector<TileIndex> changed_tiles;
-	for (; *iter != INVALID_TILE; ++(*iter)) {
+	for (OrthogonalOrDiagonalTileIterator iter(start_tile, end_tile, diagonal); *iter != INVALID_TILE; ++iter) {
 		Tile tile_iter = Tile(*iter);
 		if (!IsAirportTile(tile_iter)) return CMD_ERROR;
 		if (GetTileOwner(tile_iter) != _current_company) return CMD_ERROR;
@@ -1312,14 +1305,7 @@ CommandCost CmdAirportChangeTrackGFX(DoCommandFlags flags, TileIndex start_tile,
 	const AirTypeInfo *ati = GetAirTypeInfo(air_type);
 	if (ati->build_on_water || gfx_index > lengthof(ati->base_sprites.ground) + 1) return CMD_ERROR;
 
-	std::unique_ptr<TileIterator> iter;
-	if (diagonal) {
-		iter = std::make_unique<DiagonalTileIterator>(start_tile, end_tile);
-	} else {
-		iter = std::make_unique<OrthogonalTileIterator>(start_tile, end_tile);
-	}
-
-	for (; *iter != INVALID_TILE; ++(*iter)) {
+	for (OrthogonalOrDiagonalTileIterator iter(start_tile, end_tile, diagonal); *iter != INVALID_TILE; ++iter) {
 		Tile tile = Tile(*iter);
 		if (!IsAirportTile(tile)) continue;
 		if (air_type != GetAirType(tile)) return CommandCost(STR_ERROR_AIRPORT_INCORRECT_AIRTYPE);
@@ -1355,14 +1341,7 @@ CommandCost CmdAirportToggleGround(DoCommandFlags flags, TileIndex start_tile, T
 	const AirTypeInfo *ati = GetAirTypeInfo(air_type);
 	if (ati->build_on_water) return CMD_ERROR;
 
-	std::unique_ptr<TileIterator> iter;
-	if (diagonal) {
-		iter = std::make_unique<DiagonalTileIterator>(start_tile, end_tile);
-	} else {
-		iter = std::make_unique<OrthogonalTileIterator>(start_tile, end_tile);
-	}
-
-	for (; *iter != INVALID_TILE; ++(*iter)) {
+	for (OrthogonalOrDiagonalTileIterator iter(start_tile, end_tile, diagonal); *iter != INVALID_TILE; ++iter) {
 		Tile tile = Tile(*iter);
 		if (!IsAirportTile(tile)) continue;
 		if (air_type != GetAirType(tile)) return CommandCost(STR_ERROR_AIRPORT_INCORRECT_AIRTYPE);
@@ -1455,12 +1434,12 @@ CommandCost RemoveAirportTiles(DoCommandFlags flags, TileIndex start_tile, TileI
 			ClearAirportTileToWater(tile, st);
 			DeleteNewGRFInspectWindow(GrfSpecFeature::AirportTiles, tile.base());
 			DeleteNewGRFInspectWindow(GrfSpecFeature::AirTypes, tile.base());
-			st->rect.AfterRemoveTile(st, tile);
 			MarkTileDirtyByTile(tile);
 		}
 
 		for (const auto &[id, before] : affected_stations) {
 			Station *st = Station::Get(id);
+			MakeStationSpreadAreaSmaller(st);
 			st->airport.type = AT_CUSTOM;
 			st->UpdateAirportDataStructure();
 			if (st->airport.tile == INVALID_TILE) {
@@ -1574,7 +1553,8 @@ static CommandCost AddAirportTiles(DoCommandFlags flags, TileIndex start_tile, T
 	bta.Initialize(new_location);
 	for (TileIndex t : new_location) bta.SetTile(t);
 
-	if (new_location.w > _settings_game.station.station_spread || new_location.h > _settings_game.station.station_spread) return CMD_ERROR;
+	ret = CheckStationSpread({}, new_location);
+	if (ret.Failed()) return ret;
 
 	bool reuse = (station_to_join != StationID::Invalid());
 	if (!reuse) station_to_join = StationID::Invalid();
@@ -1644,7 +1624,7 @@ static CommandCost AddAirportTiles(DoCommandFlags flags, TileIndex start_tile, T
 			/* Initialize an empty station. */
 			st->AddFacility(StationFacility::Airport, tile);
 
-			st->rect.BeforeAddTile(tile, StationRect::ADD_TRY);
+			st->spread.Add(tile);
 			WaterClass wc = WaterClass::Invalid;
 			if (ati->build_on_water && HasTileWaterClass(tile)) wc = GetWaterClass(tile);
 
@@ -1743,9 +1723,8 @@ CommandCost CmdBuildAirport(DoCommandFlags flags, TileIndex tile, uint8_t airpor
 	/* Check we are within map bounds. */
 	if (TileX(tile) + w >= Map::SizeX() || TileY(tile) + h >= Map::SizeY()) return CMD_ERROR;
 
-	if (w > _settings_game.station.station_spread || h > _settings_game.station.station_spread) {
-		return CommandCost(STR_ERROR_STATION_TOO_SPREAD_OUT);
-	}
+	ret = CheckStationSpread({}, airport_area);
+	if (ret.Failed()) return ret;
 
 	BitmapTileArea new_airport_tiles; // New airport tiles to be built.
 	new_airport_tiles.Initialize(airport_area);
@@ -1758,6 +1737,12 @@ CommandCost CmdBuildAirport(DoCommandFlags flags, TileIndex tile, uint8_t airpor
 
 	/* Distant join */
 	if (st == nullptr && distant_join) st = Station::GetIfValid(station_to_join);
+
+	/* Check NewGRF clearance offsets before clearing any land. These tiles are not part of the airport. */
+	for (const auto &offset : as->layouts[layout].clear_tile_offsets[to_underlying(rotation)]) {
+		const TileIndex check = TileAddWrap(tile, offset.x, offset.y);
+		if (check == INVALID_TILE || !IsTileType(check, TileType::Clear) || !IsTileFlat(check)) return CommandCost(STR_ERROR_SITE_UNSUITABLE);
+	}
 
 	cost.AddCost(CheckFlatLandAirport(new_airport_tiles, flags, station_to_join, ati->build_on_water, false));
 	if (cost.Failed()) return cost;
@@ -1805,7 +1790,7 @@ CommandCost CmdBuildAirport(DoCommandFlags flags, TileIndex tile, uint8_t airpor
 		/* The rotation is stored as a diagonal direction, like in the airport tile layout. */
 		st->airport.rotation = static_cast<Direction>(rotation);
 
-		st->rect.BeforeAddRect(tile, w, h, StationRect::ADD_TRY);
+		st->spread.Add(airport_area);
 
 		for (TileIndex t : new_airport_tiles) {
 			uint pos = RotatedAirportSpecPosition(t, new_airport_tiles, rotation);
@@ -1910,7 +1895,7 @@ CommandCost RemoveAirport(TileIndex tile, DoCommandFlags flags)
 		st->airport.psa = nullptr;
 		st->airport.tile_graphics.clear();
 
-		st->rect.AfterRemoveRect(st, st->airport);
+		MakeStationSpreadAreaSmaller(st);
 
 		st->UpdateAirportDataStructure();
 		st->airport.Clear();
@@ -1958,7 +1943,7 @@ void BuildBuiltInHeliport(TileIndex tile)
 	st->build_date = CalTime::CurDate();
 	UpdateStationDockingTiles(st);
 
-	st->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
+	st->spread.Add(tile);
 
 	/* Derive the airport data structure (area, air type, heliports) from the tile. */
 	st->UpdateAirportDataStructure();

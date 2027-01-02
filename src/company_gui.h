@@ -26,7 +26,7 @@ void ShowPassengerTariff(CompanyID company, VehicleID train);
 void ShowCompanyFinances(CompanyID company);
 void ShowCompany(CompanyID company);
 
-void InvalidateCompanyWindows(const Company *c);
+void InvalidateCompanyWindows(const Company *c, bool loan_changed = false);
 void CloseCompanyWindows(CompanyID company);
 void DirtyCompanyInfrastructureWindows(CompanyID company);
 void DirtyAllCompanyInfrastructureWindows();

@@ -82,6 +82,7 @@ enum class CmdTypeID : uint8_t {
 	Uint64,
 	Int64,
 	Bool,
+	TileIndex,
 	String,
 	EncodedString,
 	Invalid,
@@ -93,6 +94,8 @@ constexpr CmdTypeID GetCmdType()
 	/* See: Recv_generic */
 	if constexpr (std::is_same_v<T, bool>) {
 		return CmdTypeID::Bool;
+	} else if constexpr (std::is_same_v<T, TileIndex>) {
+		return CmdTypeID::TileIndex;
 	} else if constexpr (std::is_same_v<T, std::string>) {
 		return CmdTypeID::String;
 	} else if constexpr (std::is_same_v<T, EncodedString>) {
@@ -385,6 +388,10 @@ struct SimpleDescriptorHelper {
 				visitor.template Exec<bool>();
 				break;
 
+			case CmdTypeID::TileIndex:
+				visitor.template Exec<TileIndex>();
+				break;
+
 			case CmdTypeID::Uint16:
 				visitor.template Exec<uint16_t>();
 				break;
@@ -451,6 +458,8 @@ static CommandPayloadBaseUniquePtr SimpleCloner(const CommandPayloadBase *ptr)
 
 			case CmdTypeID::Uint32:
 			case CmdTypeID::Int32:
+			case CmdTypeID::TileIndex:
+				static_assert(sizeof(TileIndex) == sizeof(uint32_t));
 				cch.Exec<uint32_t>();
 				break;
 
@@ -603,6 +612,8 @@ template <typename T>
 constexpr bool CommandFormatDebugUsingDescriptorIsValid()
 {
 	if constexpr (std::is_same_v<T, bool>) {
+		return true;
+	} else if constexpr (std::is_same_v<T, TileIndex>) {
 		return true;
 	} else if constexpr (std::is_integral_v<T>) {
 		return sizeof(T) >= 1 && sizeof(T) <= 8;
@@ -771,9 +782,16 @@ struct PayloadOpsBuilder {
 			}
 		}
 
+		CommandPayloadBase::DeleterFn deleter;
+		if constexpr (std::is_trivially_destructible_v<T>) {
+			deleter = &TrivialDeleter;
+		} else {
+			deleter = &Deleter<T>;
+		}
+
 		return {
 			&Cloner<T>,
-			&Deleter<T>,
+			deleter,
 			serialise,
 			sanitise_strings,
 			GetFormatDebugSummary<T, false>(),
@@ -792,7 +810,11 @@ struct PayloadOpsBuilder {
 		CommandPayloadBase::DeleterFn deleter;
 		if constexpr (!PayloadHasValueTupleCmdDataTag<T>) {
 			cloner = &Cloner<T>; // Need to use instantiated clone method
-			deleter = &Deleter<T>;
+			if constexpr (std::is_trivially_destructible_v<T>) {
+				deleter = &TrivialDeleter;
+			} else {
+				deleter = &Deleter<T>;
+			}
 		} else {
 			static_assert(IsPayloadBaseAtStart<T>());
 			static_assert(sizeof(typename T::TupleCmdDataType) == sizeof(T));
@@ -800,6 +822,7 @@ struct PayloadOpsBuilder {
 				cloner = &SimpleCloner;
 				deleter = &SimpleDeleter;
 			} else {
+				static_assert(std::is_trivially_destructible_v<T>);
 				cloner = &TrivialCloner;
 				deleter = &TrivialDeleter;
 			}

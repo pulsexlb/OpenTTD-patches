@@ -17,7 +17,7 @@ protected:
 		}
 		for (uint i = 0; i < length; i++) {
 			const TileIndex tile = TileXY(x + i, y);
-			station->rect.BeforeAddTile(tile, StationRect::ADD_FORCE);
+			station->spread.Add(tile);
 			MakeRailStation(tile, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
 		}
 		return station;

@@ -242,6 +242,8 @@ static void StationSpreadChanged(int32_t new_value)
 
 static void UpdateConsists(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	for (Train *head : Train::IterateFrontOnly()) {
 		if (head != head->First()) continue;
 		Train *primary = head->Primary();
@@ -500,6 +502,8 @@ static std::pair<int32_t, uint32_t> GetServiceIntervalRange(const IntSettingDesc
 
 static void TrainAccelerationModelChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	for (Train *head : Train::IterateFrontOnly()) {
 		if (head != head->First()) continue;
 		Train *primary = head->Primary();
@@ -553,6 +557,8 @@ static bool CheckTrainBrakingModelChange(int32_t &new_value)
 
 static void TrainBrakingModelChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	UpdateRealisticBrakingTypeCache();
 
 	for (Train *t : Train::Iterate()) {
@@ -637,6 +643,8 @@ static void TrainBrakingModelChanged(int32_t new_value)
  */
 static void TrainSlopeSteepnessChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	for (Train *head : Train::IterateFrontOnly()) {
 		if (head != head->First()) continue;
 		Train *primary = head->Primary();
@@ -654,6 +662,8 @@ static void TrainSlopeSteepnessChanged(int32_t new_value)
  */
 static void RoadVehAccelerationModelChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	if (_settings_game.vehicle.roadveh_acceleration_model != AccelerationModel::Original) {
 		for (RoadVehicle *rv : RoadVehicle::IterateFrontOnly()) {
 			rv->CargoChanged();
@@ -678,6 +688,8 @@ static void RoadVehAccelerationModelChanged(int32_t new_value)
  */
 static void RoadVehSlopeSteepnessChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	for (RoadVehicle *rv : RoadVehicle::IterateFrontOnly()) {
 		rv->CargoChanged();
 	}
@@ -694,6 +706,8 @@ static void ProgrammableSignalsShownChanged(int32_t new_value)
  */
 static void AircraftRangeChanged(int32_t)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	for (Aircraft *v : Aircraft::Iterate()) {
 		v->acache.cached_max_range = Engine::Get(v->engine_type)->GetRange();
 		v->acache.cached_max_range_sqr = v->acache.cached_max_range * v->acache.cached_max_range;
@@ -801,6 +815,7 @@ static void InvalidateCompanyLiveryWindow(int32_t new_value)
 static void ScriptMaxOpsChange(int32_t new_value)
 {
 	if (_networking && !_network_server) return;
+	if (_game_mode == GameMode::Menu) return;
 
 	GameInstance *g = Game::GetInstance();
 	if (g != nullptr && !g->IsDead()) {
@@ -817,6 +832,7 @@ static void ScriptMaxOpsChange(int32_t new_value)
 static bool CheckScriptMaxMemoryChange(int32_t &new_value)
 {
 	if (_networking && !_network_server) return true;
+	if (_game_mode == GameMode::Menu) return true;
 
 	size_t limit = static_cast<size_t>(new_value) << 20;
 
@@ -837,6 +853,7 @@ static bool CheckScriptMaxMemoryChange(int32_t &new_value)
 static void ScriptMaxMemoryChange(int32_t new_value)
 {
 	if (_networking && !_network_server) return;
+	if (_game_mode == GameMode::Menu) return;
 
 	size_t limit = static_cast<size_t>(new_value) << 20;
 
@@ -876,6 +893,8 @@ static void EnableSingleVehSharedOrderGuiChanged(int32_t new_value)
 
 static void CheckYapfRailSignalPenalties(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	extern void YapfCheckRailSignalPenalties();
 	YapfCheckRailSignalPenalties();
 }
@@ -946,6 +965,8 @@ static void ChangeTrackTypeSortMode(int32_t new_value)
 
 static void TrainSpeedAdaptationChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	extern void ClearAllSignalSpeedRestrictions();
 	ClearAllSignalSpeedRestrictions();
 	for (Train *t : Train::Iterate()) {
@@ -956,6 +977,8 @@ static void TrainSpeedAdaptationChanged(int32_t new_value)
 
 static void EngineLifetimeSettingsChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	StartupEngines();
 }
 
@@ -1021,6 +1044,8 @@ static bool CheckRoadSide(int32_t &new_value)
 
 static void RoadSideChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	extern void RecalculateRoadCachedOneWayStates();
 	RecalculateRoadCachedOneWayStates();
 }
@@ -1203,6 +1228,8 @@ static bool CheckMaxHeightLevel(int32_t &new_value)
 
 static void StationCatchmentChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	Station::RecomputeCatchmentForAll();
 	for (Station *st : Station::Iterate()) UpdateStationAcceptance(st, true);
 	MarkWholeScreenDirty();
@@ -1215,6 +1242,8 @@ static bool CheckSharingRail(int32_t &new_value)
 
 static void SharingRailChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	UpdateAllBlockSignals();
 }
 
@@ -1241,6 +1270,10 @@ static void MaxVehiclesChanged(int32_t new_value)
 
 static void ImprovedBreakdownsSettingChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
+	InvalidateWindowClassesData(WindowClass::VehicleDetails);
+
 	if (!_settings_game.vehicle.improved_breakdowns) return;
 
 	for (Vehicle *v : Vehicle::IterateFrontOnly()) {
@@ -1266,6 +1299,8 @@ static void ImprovedBreakdownsSettingChanged(int32_t new_value)
 
 static void DayLengthChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	UpdateEffectiveDayLengthFactor();
 	RecalculateStateTicksOffset();
 
@@ -1287,17 +1322,23 @@ static void DefaultAllowTownGrowthChanged(int32_t new_value)
 
 static void TownZoneModeChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	InvalidateWindowClassesData(WindowClass::GameOptions);
 	UpdateTownRadii();
 }
 
 static void TownZoneCustomValueChanged(int32_t new_value)
 {
+	if (_game_mode == GameMode::Menu) return;
+
 	if (_settings_game.economy.town_zone_calc_mode) UpdateTownRadii();
 }
 
 static bool CheckTTDPatchSettingFlag(uint flag)
 {
+	if (_game_mode == GameMode::Menu) return true;
+
 	extern bool HasTTDPatchFlagBeenObserved(uint flag);
 	if (_networking && HasTTDPatchFlagBeenObserved(flag)) {
 		ShowErrorMessage(GetEncodedString(STR_CONFIG_SETTING_NETWORK_CHANGE_NOT_ALLOWED), GetEncodedString(STR_CONFIG_SETTING_NETWORK_CHANGE_NOT_ALLOWED_NEWGRF), WarningLevel::Error);
