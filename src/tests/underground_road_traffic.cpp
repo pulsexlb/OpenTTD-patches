@@ -11,6 +11,7 @@
 #include "../company_func.h"
 #include "../core/backup_type.hpp"
 #include "../economy_func.h"
+#include "../engine_base.h"
 #include "../landscape.h"
 #include "../map_func.h"
 #include "../network/network.h"
@@ -150,6 +151,8 @@ protected:
 	AutoRestoreBackup<RoadVehicleDrivingSide> side{_settings_game.vehicle.road_side, _settings_game.vehicle.road_side};
 	static constexpr int16_t LEVEL = 0;
 	static constexpr uint8_t BUS_LENGTH = 8;
+	/* Movement can look up the model when updating the bus sprite. Keep it alive until the vehicles are cleared. */
+	std::unique_ptr<Engine> bus_engine{Engine::Create(VehicleType::Road, 0)};
 	RoadVehicle *bus = nullptr;
 
 	BuriedStopFixture()
@@ -178,6 +181,9 @@ protected:
 	void PutBus(TileIndex tile, DiagDirection heading)
 	{
 		if (bus == nullptr) bus = RoadVehicle::Create();
+		bus->engine_type = bus_engine->index;
+		/* Exercise through traffic even if an earlier test initialised passenger cargo. */
+		bus->current_order.SetNonStopType(ONSF_NO_STOP_AT_INTERMEDIATE_STATIONS);
 		bus->owner = ours;
 		bus->SetFrontEngine();
 		bus->roadtype = ROADTYPE_ROAD;
@@ -297,6 +303,7 @@ TEST_CASE_METHOD(BuriedStopFixture, "No stop is built below the ground under a r
 	PutBus(tile, DiagDirection::SW);
 	/* Its rear part counts as well. */
 	RoadVehicle *rear = RoadVehicle::Create();
+	rear->engine_type = bus->engine_type;
 	rear->owner = ours;
 	rear->SetArticulatedPart();
 	rear->buried_level = LEVEL;
