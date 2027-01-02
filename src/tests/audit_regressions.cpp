@@ -415,6 +415,51 @@ static void MakeLoweredGrade(TileIndex t, int16_t low, DiagDirection uphill)
 	}
 }
 
+TEST_CASE_METHOD(AuditRegressionFixture, "Only a connected downward grade exposes its first covered rail bed", "[underground][cut-grade]")
+{
+	const auto t = TileXY(16, 16);
+	const auto low = TileAddByDiagDir(t, DiagDirection::NE);
+	const auto next = TileAddByDiagDir(low, DiagDirection::NE);
+	auto &bed = _buried_tracks[{level, low}] = {low, level, 0, TRACK_BIT_X, _current_company.base()};
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	auto &ramp = _buried_tracks[{level, t}] = {t, level, 0, TRACK_BIT_X, _current_company.base(), DiagDirection::SW};
+	CHECK(GetBuriedRampFootDirections(bed) == DiagDirections{DiagDirection::SW});
+	auto &beyond = _buried_tracks[{level, next}] = {next, level, 0, TRACK_BIT_X, _current_company.base()};
+	CHECK(GetBuriedRampFootDirections(beyond).None());
+	beyond.uphill = DiagDirection::NE;
+	const DiagDirections both{DiagDirection::SW, DiagDirection::NE};
+	CHECK(GetBuriedRampFootDirections(bed) == both);
+	beyond.uphill = DiagDirection::Invalid;
+	bed.bits = TRACK_BIT_Y;
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	bed.bits = TRACK_BIT_X;
+	bed.facility = 1;
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	bed.facility = UINT16_MAX;
+	bed.bits = TRACK_BIT_X | TRACK_BIT_LOWER;
+	CHECK(GetBuriedRampFootDirections(bed) == DiagDirections{DiagDirection::SW});
+	bed.bits = TRACK_BIT_LOWER;
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	bed.bits = TRACK_BIT_X | TRACK_BIT_Y;
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	bed.bits = TRACK_BIT_X;
+	bed.depot = 1;
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	bed.depot = UINT16_MAX;
+	ramp.uphill = DiagDirection::NE;
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	ramp.uphill = DiagDirection::SW;
+	ramp.facility = 1;
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	ramp.facility = UINT16_MAX;
+	_buried_tracks[{level + 1, t}] = {t, level + 1, 0, TRACK_BIT_Y, _current_company.base()};
+	CHECK(GetBuriedRampFootDirections(bed).None());
+	const BuriedTrack *covered = &bed;
+	_buried_tracks[{level + 1, low}] = {low, level + 1, 0, TRACK_BIT_Y, _current_company.base()};
+	CHECK(GetBuriedTrackForView(level + 1, low, &covered).second == TRACK_BIT_Y);
+	CHECK(covered == nullptr);
+}
+
 TEST_CASE_METHOD(AuditRegressionFixture, "Cut grades use both ends without creating a portal", "[underground][cut-grade]")
 {
 	const auto t = TileXY(10, 10);
@@ -481,7 +526,7 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Cut grades use both ends without creat
 	}
 }
 
-TEST_CASE_METHOD(AuditRegressionFixture, "A downhill cut ends at the toe without exposing a flat tile below", "[underground][cut-grade]")
+TEST_CASE_METHOD(AuditRegressionFixture, "The bed under a ramp lip is scenery only on the upper cut", "[underground][cut-grade]")
 {
 	const auto exec = DoCommandFlag::Execute;
 	const bool road = GENERATE(false, true);
@@ -506,8 +551,19 @@ TEST_CASE_METHOD(AuditRegressionFixture, "A downhill cut ends at the toe without
 		CHECK(GetUndergroundViewFloor(level, toe) == level);
 		if (!road) {
 			REQUIRE(CmdBuriedTrack(exec, t, t, RAILTYPE_RAIL, track, level, false).Succeeded());
+			const BuriedTrack *covered = nullptr;
+			CHECK(GetBuriedTrackForView(upper, toe, &covered).first == nullptr);
+			REQUIRE(covered == &_buried_tracks.at({level, toe}));
+			CHECK(GetBuriedRampFootDirections(*covered) == DiagDirections{uphill});
+			auto &bed = _buried_tracks.at({level, toe});
+			const uint8_t straight = bed.bits;
+			bed.bits |= TRACK_BIT_LOWER;
+			CHECK(GetBuriedRampFootDirections(bed) == DiagDirections{uphill});
 			CHECK(GetBuriedTrackForView(upper, toe).first == nullptr);
-			CHECK(GetBuriedTrackForView(level, toe).first != nullptr);
+			CHECK(GetBuriedTrackForView(level, toe).second == (straight | TRACK_BIT_LOWER));
+			bed.bits = straight;
+			CHECK(GetBuriedTrackForView(level, toe, &covered).first != nullptr);
+			CHECK(covered == nullptr);
 			CHECK(GetBuriedTrackForView(upper, t).first == &_buried_tracks.at({level, t}));
 			CHECK(CmdBuriedTrack(exec, toe, toe, RAILTYPE_RAIL, track, upper, true).Failed());
 		} else {

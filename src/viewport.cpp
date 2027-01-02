@@ -2058,14 +2058,38 @@ static int GetViewportY(Point tile)
 }
 
 /** A visible station tile can have no track. Empty terrain markers are not selectable facilities. */
-std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile)
+std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile, const BuriedTrack **covered)
 {
-	if (_buried_tracks.empty()) return {nullptr, TRACK_BIT_NONE};
-	const auto found = FindBuriedRailOnCut(level, tile);
+	const auto found = FindBuriedRailOnCut(level, tile, covered);
 	if (found != _buried_tracks.end() && (found->second.bits != TRACK_BIT_NONE || found->second.HasFacility())) {
 		return {&found->second, static_cast<TrackBits>(found->second.bits)};
 	}
 	return {nullptr, TRACK_BIT_NONE};
+}
+
+/** Return the edges where visible ramps enter the covered bed. Opposing ramps
+ * may share one low tile. Only expose a straight stem, never a switch branch,
+ * an ambiguous crossing, a facility or a covered ramp. */
+DiagDirections GetBuriedRampFootDirections(const BuriedTrack &bed)
+{
+	const auto straight = bed.bits & (TRACK_BIT_X | TRACK_BIT_Y);
+	if (bed.HasFacility() || (straight != TRACK_BIT_X && straight != TRACK_BIT_Y)) return {};
+	DiagDirections edges{};
+	const int plane = bed.level + 1;
+	const DiagDirection first = straight == TRACK_BIT_X ? DiagDirection::NE : DiagDirection::SE;
+	for (const auto uphill : {first, ReverseDiagDir(first)}) {
+		const TileIndex ramp = AddTileIndexDiffCWrap(bed.tile, TileIndexDiffCByDiagDir(uphill));
+		if (!IsValidTile(ramp)) continue;
+		/* Most covered tiles are in the middle of a line. Check the physical
+		 * neighbour before resolving terrain and objects on the upper slice. */
+		const auto it = _buried_tracks.find({bed.level, ramp});
+		if (it == _buried_tracks.end() || it->second.uphill != uphill || it->second.bits != straight) continue;
+		if (IsSurfaceTileVisibleAtLevel(ramp, plane) || it->second.HasFacility()) continue;
+		const int floor = GetUndergroundViewFloor(plane, ramp);
+		if (FindBuriedRailOnCut(floor, ramp) != it) continue;
+		if (GetBuriedRailDisplaySlope(it->second) == InclinedSlope(uphill)) edges.Set(uphill);
+	}
+	return edges;
 }
 
 /**
@@ -2193,7 +2217,8 @@ static void ViewportAddLandscape()
 					const Slope slope = _cur_ti.tileh;
 					const int height = _cur_ti.z / int(TILE_HEIGHT);
 					const int floor = GetUndergroundViewFloor(_rail_slice_level, slope, height);
-					const auto [track, pieces] = GetBuriedTrackForView(floor, _cur_ti.tile);
+					const BuriedTrack *covered;
+					const auto [track, pieces] = GetBuriedTrackForView(floor, _cur_ti.tile, &covered);
 					const auto *road = track == nullptr ? GetBuriedRoadForView(floor, _cur_ti.tile).first : nullptr;
 					/* The edge of a scaled terrain sprite can overlap the neighbouring track
 					 * by several pixels. Finish the cut surface before drawing any road or
@@ -2211,6 +2236,11 @@ static void ViewportAddLandscape()
 					}
 					if (track != nullptr) DrawBuriedTrack(&_cur_ti, *track, pieces);
 					if (road != nullptr) DrawBuriedRoad(&_cur_ti, *road);
+					if (covered != nullptr && road == nullptr && floor == _rail_slice_level) {
+						for (DiagDirection uphill : GetBuriedRampFootDirections(*covered).IterateSetBits()) {
+							DrawBuriedRampFoot(_cur_ti, *covered, uphill);
+						}
+					}
 				}
 				else {
 					/* The portal is drawn on a slope but its neighbours on the cut

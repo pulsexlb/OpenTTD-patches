@@ -99,12 +99,19 @@ inline auto FindBuriedTile(int level, TileIndex tile)
 	return it != _buried_tracks.end() && it->second.uphill != DiagDirection::Invalid ? it : _buried_tracks.end();
 }
 
-/** A legacy grade with a level continuation has no upper end to display or select. */
-inline auto FindBuriedRailOnCut(int floor, TileIndex tile)
+/** A legacy grade with a level continuation has no upper end to display or select.
+ * The renderer can retain the covered bed without a second lookup. It is never a hit target. */
+inline auto FindBuriedRailOnCut(int floor, TileIndex tile, const BuriedTrack **covered = nullptr)
 {
-	const auto it = FindBuriedTile(floor, tile);
-	if (it == _buried_tracks.end() || it->second.level == floor) return it;
-	return it->second.bits != 0 && GetBuriedRailDisplaySlope(it->second) != SLOPE_FLAT ? it : _buried_tracks.end();
+	if (covered != nullptr) *covered = nullptr;
+	if (_buried_tracks.empty()) return _buried_tracks.end();
+	auto it = _buried_tracks.find({floor, tile});
+	if (it != _buried_tracks.end()) return it;
+	it = _buried_tracks.find({floor - 1, tile});
+	if (it == _buried_tracks.end() || it->second.bits == 0) return _buried_tracks.end();
+	if (it->second.uphill != DiagDirection::Invalid && GetBuriedRailDisplaySlope(it->second) != SLOPE_FLAT) return it;
+	if (covered != nullptr) *covered = &it->second;
+	return _buried_tracks.end();
 }
 
 extern std::map<TileIndex, uint32_t> _unfinished_portals;
@@ -176,7 +183,9 @@ void MigrateLegacyRailTunnels(bool during_load = true);
 void RemoveUnfinishedPortal(TileIndex tile);
 struct TileInfo;
 void DrawUnfinishedPortal(TileInfo *ti, uint32_t label, bool buried);
-std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile);
+std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile, const BuriedTrack **covered = nullptr);
+DiagDirections GetBuriedRampFootDirections(const BuriedTrack &bed);
+void DrawBuriedRampFoot(const TileInfo &ti, const BuriedTrack &bed, DiagDirection uphill);
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);
 
 extern bool _underground_rail_view;
