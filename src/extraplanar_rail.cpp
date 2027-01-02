@@ -47,7 +47,7 @@ bool ExtraplanarRouteStep::ConflictsWith(const ExtraplanarRouteStep &other) cons
 ExtraplanarRailPiece *FindExtraplanarRailPiece(int level, TileIndex tile)
 {
 	auto it = FindBuriedTile(level, tile);
-	return it == _buried_tracks.end() ? nullptr : &it->second;
+	return it == _buried_tracks.end() || it->second.IsTracklessStationTile() ? nullptr : &it->second;
 }
 
 const ExtraplanarRailPiece *FindExtraplanarRailPieceConst(int level, TileIndex tile)
@@ -63,7 +63,7 @@ const ExtraplanarRailPiece *FindExtraplanarRailPiece(const ExtraplanarRouteStep 
 const ExtraplanarRailPiece *GetExtraplanarRailPieceExact(int level, TileIndex tile)
 {
 	const auto it = _buried_tracks.find({level, tile});
-	return it == _buried_tracks.end() ? nullptr : &it->second;
+	return it == _buried_tracks.end() || it->second.IsTracklessStationTile() ? nullptr : &it->second;
 }
 
 bool HasExtraplanarRailPiece(int level, TileIndex tile)

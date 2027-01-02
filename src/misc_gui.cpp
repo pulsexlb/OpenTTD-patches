@@ -164,7 +164,7 @@ public:
 			const auto [rail, pieces] = GetBuriedTrackForView(z, this->tile);
 			const auto [road, road_pieces] = GetBuriedRoadForView(z, this->tile);
 			const BaseStation *station = rail == nullptr ? nullptr : BaseStation::GetIfValid(StationID{rail->facility});
-			const bool has_rail = rail != nullptr && pieces != TRACK_BIT_NONE;
+			const bool has_rail = rail != nullptr && (pieces != TRACK_BIT_NONE || station != nullptr);
 			const bool has_road = road != nullptr && road_pieces != ROAD_NONE;
 			StringID description = STR_LAI_CLEAR_DESCRIPTION_BARE_LAND;
 			if (has_rail) {
@@ -197,7 +197,7 @@ public:
 				auto owner_params = GetParamsForOwnedBy(static_cast<Owner>(rail->owner), this->tile);
 				this->landinfo_data.push_back(GetStringWithArgs(STR_LAND_AREA_INFORMATION_OWNER, owner_params));
 				const auto rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail->label));
-				if (rt != INVALID_RAILTYPE) {
+				if (pieces != TRACK_BIT_NONE && rt != INVALID_RAILTYPE) {
 					const auto *info = GetRailTypeInfo(rt);
 					this->landinfo_data.push_back(GetString(STR_LANG_AREA_INFORMATION_RAIL_TYPE, info->strings.name));
 					if (info->max_speed != 0) this->landinfo_data.push_back(GetString(STR_LANG_AREA_INFORMATION_RAIL_SPEED_LIMIT, PackVelocity(info->max_speed, VehicleType::Train)));

@@ -598,7 +598,7 @@ static BlueprintSpecRef CaptureBuriedRoadStopSpec(const BuriedRoad &road)
 static void CopyBuriedRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC offset)
 {
 	const auto it = FindBuriedTile(_rail_slice_level, tile);
-	if (it == _buried_tracks.end() || it->second.owner != _local_company.base() || it->second.bits == 0) return;
+	if (it == _buried_tracks.end() || it->second.owner != _local_company.base()) return;
 	const BuriedTrack &rail = it->second;
 	const RailType railtype = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
 	if (railtype == INVALID_RAILTYPE) return;
@@ -614,7 +614,7 @@ static void CopyBuriedRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDi
 	const StationID facility{rail.facility};
 	if (rail.facility != UINT16_MAX && rail.platform_bits == 0) {
 		const bool waypoint = Waypoint::IsValidID(facility);
-		const Axis axis = HasBit(rail.bits, TRACK_X) ? Axis::X : Axis::Y;
+		const Axis axis = rail.GetPlatformAxis();
 		blueprint.station_tiles.push_back({offset, waypoint, axis, railtype, facility, CaptureBuriedRailSpec(rail)});
 		/* A buried waypoint, unlike a station, requires the track to be laid first. */
 		if (waypoint) blueprint.rail_tracks.push_back({offset, AxisToTrack(axis), railtype});
@@ -1596,7 +1596,7 @@ static StationID FindBlueprintBuriedStationOverlap(const BlueprintBuriedStationP
 		if (GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) != part.rail->railtype) continue;
 		if (part.rail->diagonal_track != INVALID_TRACK) {
 			if (rail.platform_bits != 0 && HasBit(rail.bits, part.rail->diagonal_track)) return id;
-		} else if (rail.platform_bits == 0 && rail.bits == TrackToTrackBits(AxisToTrack(part.rail->axis)) && CaptureBuriedRailSpec(rail) == part.rail->spec) {
+		} else if (rail.platform_bits == 0 && rail.GetPlatformAxis() == part.rail->axis && CaptureBuriedRailSpec(rail) == part.rail->spec) {
 			return id;
 		}
 	}

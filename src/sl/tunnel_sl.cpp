@@ -128,7 +128,13 @@ static void Load_BTRK()
 		} else if (track.depot_facing != DiagDirection::Invalid) {
 			SlErrorCorrupt("Invalid buried workshop facing");
 		}
-		if (track.tile >= Map::Size() || track.level < -16 || track.level > 255 || (track.bits == 0 && track.uphill == DiagDirection::Invalid) || (track.uphill != DiagDirection::Invalid && track.uphill >= DiagDirection::End) || track.bits > 63 ||
+		if (track.IsTracklessStationTile()) {
+			if (!SlXvIsFeaturePresent(XSLFI_UNDERGROUND_RAIL, 26) || track.uphill != DiagDirection::Invalid ||
+					track.platform_bits != 0 || (track.style >> 8) == 0) SlErrorCorrupt("Invalid trackless underground station tile");
+		} else if (track.bits == 0 && track.uphill == DiagDirection::Invalid) {
+			SlErrorCorrupt("Invalid buried track");
+		}
+		if (track.tile >= Map::Size() || track.level < -16 || track.level > 255 || (track.uphill != DiagDirection::Invalid && track.uphill >= DiagDirection::End) || track.bits > 63 ||
 				!_buried_tracks.emplace(std::make_pair(track.level, track.tile), track).second) SlErrorCorrupt("Invalid buried track");
 	}
 	InvalidateBuriedSignalBlocks();

@@ -483,7 +483,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 		const BuriedTrack &from = old->second;
 		/* Older saves kept a trackless copy of the grade after demolishing rail.
 		 * The shared corners already describe it, so it cannot constrain this edit. */
-		if (from.bits == 0 && from.level == old_ground.second && from.uphill == GetInclinedSlopeDirection(old_ground.first)) {
+		if (from.bits == 0 && !from.HasFacility() && from.level == old_ground.second && from.uphill == GetInclinedSlopeDirection(old_ground.first)) {
 			redundant_grades.push_back(old->first);
 			continue;
 		}
