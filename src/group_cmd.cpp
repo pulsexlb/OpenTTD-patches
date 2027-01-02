@@ -19,6 +19,7 @@
 #include "company_func.h"
 #include "core/pool_func.hpp"
 #include "order_backup.h"
+#include "depot_func.h"
 #include "tbtr_template_vehicle.h"
 #include "tracerestrict.h"
 #include "group_cmd.h"
@@ -821,7 +822,7 @@ static void AddVehicleToGroup(Vehicle *v, GroupID new_g)
 			break;
 	}
 
-	SetWindowDirty(WindowClass::VehicleDepot, v->tile.base());
+	SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(v));
 	_group_change_deferred_updates.AddVehicle(v);
 
 	GroupStatistics::CountVehicle(v, 1);

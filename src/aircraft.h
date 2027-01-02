@@ -71,8 +71,8 @@ int GetAircraftFlightLevel(T *v, bool takeoff = false);
 
 /** Variables that are cached to improve performance and such. */
 struct AircraftCache {
-	uint32_t cached_max_range_sqr;   ///< Cached squared maximum range.
-	uint16_t cached_max_range;       ///< Cached maximum range.
+	uint32_t cached_max_range_sqr = 0; ///< Cached squared maximum range.
+	uint16_t cached_max_range = 0;     ///< Cached maximum range.
 
 	bool operator==(const AircraftCache &) const = default;
 };
@@ -284,11 +284,14 @@ struct Aircraft final : public SpecializedVehicle<Aircraft, VehicleType::Aircraf
 	uint16_t landing_brake_speed = 0;           ///< Touchdown speed in ground units (no plane speed factor) the quadratic braking profile starts from; 0 disarmed, saved.
 	uint16_t landing_brake_distance = 0;        ///< Pixels from the touchdown position to where the braking finishes: the centre of the tile that completes the required runway length (or the roll end), saved.
 	uint16_t landing_roll_start_available = 0;  ///< Pixels between the touchdown position and the runway-end stop position, saved.
-	uint16_t crashed_counter;      ///< Timer for handling crash animations.
-	Trackdir trackdir;             ///< Current trackdir while aircraft is on land.
+	/* An item of the pool gets memory with whatever was there before. A field without
+	 * a start value differs between the players of a network game: a new aircraft would
+	 * turn at another moment on each computer. */
+	uint16_t crashed_counter = 0;  ///< Timer for handling crash animations.
+	Trackdir trackdir = INVALID_TRACKDIR; ///< Current trackdir while aircraft is on land.
 	AircraftState state = AS_HANGAR; ///< Current aircraft state. @see AircraftState
 	AircraftState last_cached_state = AS_HANGAR; ///< State at which vcache was last refreshed; cb 36 properties must be re-evaluated on every state change.
-	StationID targetairport;       ///< Airport to go to next.
+	StationID targetairport = StationID::Invalid(); ///< Airport to go to next.
 	StationID external_home_airport = StationID::Invalid();
 	TileIndex external_home_tile = INVALID_TILE;
 	StationID external_return_airport = StationID::Invalid();
@@ -297,12 +300,12 @@ struct Aircraft final : public SpecializedVehicle<Aircraft, VehicleType::Aircraf
 	bool ResumeExternalFlight();
 	void BeginExternalFlight();
 
-	Trackdir next_trackdir;        ///< Desired trackdir when rotating at airport, or entry trackdir to an airport while flying.
+	Trackdir next_trackdir = INVALID_TRACKDIR; ///< Desired trackdir when rotating at airport, or entry trackdir to an airport while flying.
 	AircraftPosition next_pos;     ///< next x_pos and y_pos coordinate.
 
-	Direction last_direction;
-	uint8_t number_consecutive_turns; ///< Protection to prevent the aircraft of making a lot of turns in order to reach a specific point.
-	uint8_t turn_counter;             ///< Ticks between each turn to prevent > 45 degree turns.
+	Direction last_direction = Direction::Invalid;
+	uint8_t number_consecutive_turns = 0; ///< Protection to prevent the aircraft of making a lot of turns in order to reach a specific point.
+	uint8_t turn_counter = 0;         ///< Ticks between each turn to prevent > 45 degree turns.
 	uint8_t flags = 0;                ///< Aircraft flags. @see AirVehicleFlags
 
 	/* VENC also serializes shadows and rotors, which never compute a flight range. */

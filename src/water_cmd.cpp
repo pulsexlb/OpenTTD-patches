@@ -31,6 +31,9 @@
 #include "clear_map.h"
 #include "tree_map.h"
 #include "aircraft.h"
+#include "train.h"
+#include "roadveh.h"
+#include "underground_rail.h"
 #include "air.h"
 #include "air_map.h"
 #include "effectvehicle_func.h"
@@ -181,7 +184,6 @@ CommandCost CmdBuildShipDepot(DoCommandFlags flags, TileIndex tile, Axis axis, b
 
 		MakeShipDepot(tile,  _current_company, depot->index, DepotPart::North, axis, wc1);
 		MakeShipDepot(tile2, _current_company, depot->index, DepotPart::South, axis, wc2);
-		RecordBlueprintUndoShipDepot(tile, axis);
 		CheckForDockingTile(tile);
 		CheckForDockingTile(tile2);
 		MarkTileDirtyByTile(tile);
@@ -460,7 +462,6 @@ static CommandCost DoBuildLock(TileIndex tile, DiagDirection dir, DoCommandFlags
 		}
 
 		MakeLock(tile, _current_company, dir, wc_lower, wc_upper, wc_middle);
-		RecordBlueprintUndoLock(tile, dir);
 		CheckForDockingTile(tile - delta);
 		CheckForDockingTile(tile + delta);
 		MarkTileDirtyByTile(tile);
@@ -619,9 +620,6 @@ CommandCost CmdBuildCanal(DoCommandFlags flags, TileIndex tile, TileIndex start_
 						Company::Get(_current_company)->infrastructure.water++;
 						DirtyCompanyInfrastructureWindows(_current_company);
 					}
-					/* Only a company's canal is undoable; rivers and sea belong to
-					 * the scenario editor and have no owner to undo for. */
-					RecordBlueprintUndoCanal(current_tile);
 					break;
 			}
 			MarkTileDirtyByTile(current_tile);
@@ -654,6 +652,12 @@ Money CanalMaintenanceCost(uint32_t num)
 }
 
 
+/**
+ * Set while a blueprint is pasted and a part of it is built that does not belong on water. A part clears what is in its way, but what stands
+ * in the place of a piece of sea is washed away within seconds. Tracks look after that themselves: #CheckRailSlope.
+ */
+bool _sea_stays_for_blueprint = false;
+
 /** @copydoc ClearTileProc */
 static CommandCost ClearTile_Water(TileIndex tile, DoCommandFlags flags)
 {
@@ -663,6 +667,7 @@ static CommandCost ClearTile_Water(TileIndex tile, DoCommandFlags flags)
 		case WaterTileType::Clear:
 		case WaterTileType::ClearRocks: {
 			if (flags.Test(DoCommandFlag::NoWater)) return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
+			if (_sea_stays_for_blueprint && GetWaterClass(tile) == WaterClass::Sea) return CommandCost(STR_ERROR_CAN_T_BUILD_ON_WATER);
 
 			if (!IsCanal(tile) && _game_mode != GameMode::Editor && !_settings_game.construction.enable_remove_water && !flags.Test(DoCommandFlag::AllowRemoveWater)
 					&& _current_company != OWNER_WATER) {
@@ -1241,6 +1246,8 @@ static void FloodVehicleProc(Vehicle *v, int z)
 	if (v->vehstatus.Test(VehState::Crashed)) return;
 
 	if (v->z_pos > z) return;
+	/* What is below the ground stays dry there, whatever becomes of the land above it. */
+	if (v->type == VehicleType::Train ? IsTrainInUndergroundLayer(Train::From(v)) : RoadVehicle::From(v)->buried_level != INT16_MIN) return;
 	FloodVehicle(v->First());
 }
 

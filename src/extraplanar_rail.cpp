@@ -214,6 +214,13 @@ bool IsExtraplanarPortalExit(const ExtraplanarRouteStep &step)
 	return info.has_value() && info->outward_dir == TrackdirToExitdir(step.direction);
 }
 
+bool IsExtraplanarRailMissing(const ExtraplanarRouteStep &step)
+{
+	if (IsExtraplanarPortal(step)) return false;
+	const auto *rail = FindExtraplanarRailPiece(step);
+	return rail == nullptr || !(rail->bits & TrackToTrackBits(TrackdirToTrack(step.direction)));
+}
+
 bool CanUseExtraplanarEntrance(const Train *train, TileIndex entrance)
 {
 	const auto info = GetExtraplanarPortalInfo(entrance);

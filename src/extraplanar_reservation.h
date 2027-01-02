@@ -763,6 +763,25 @@ public:
 		if (found != this->claims.end()) found->second.suffix_discarded = false;
 	}
 
+	/**
+	 * What a train has planned but not booked yet is no longer possible. It plans anew.
+	 * Behind an outlet it goes on over the surface, and plans when it comes to the next entrance.
+	 */
+	void DropPlan(VehicleID owner)
+	{
+		const auto found = this->claims.find(owner);
+		if (found == this->claims.end() || found->second.end == 0 || !this->DiscardUnreservedSuffix(owner, found->second.end)) return;
+		if (IsExtraplanarPortalExit(found->second.route.back())) this->ClearSuffixDiscarded(owner);
+	}
+
+	/** Track has gone: whoever has planned to go over it plans anew. */
+	void DropPlansOverMissingRail()
+	{
+		for (const auto &[id, claim] : this->claims) {
+			if (std::any_of(claim.route.begin() + claim.end, claim.route.end(), IsExtraplanarRailMissing)) this->DropPlan(id);
+		}
+	}
+
 	/** Trim ahead of a stopped footprint without touching its held pieces. */
 	bool TrimTo(VehicleID owner, size_t last)
 	{

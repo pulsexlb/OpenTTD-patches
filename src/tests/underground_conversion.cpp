@@ -270,3 +270,100 @@ TEST_CASE_METHOD(UndergroundConversionFixture, "Rail exits use the visiting trai
 	SetTileOwner(out, OWNER_NONE);
 	CHECK_FALSE(FindUndergroundConnections(in).exits.contains(out));
 }
+
+TEST_CASE_METHOD(UndergroundConversionFixture, "Rail conversion of a mouth changes the whole passage behind it", "[underground-conversion]")
+{
+	const TileIndex mouth = TileXY(10, 10), other = TileXY(14, 10), middle = TileXY(12, 10);
+	const auto old_label = RailLabel(RAILTYPE_RAIL);
+	BuildMouth(mouth, DiagDirection::SW);
+	BuildMouth(other, DiagDirection::NE);
+	const auto lay = [&](uint32_t mouths) {
+		_unfinished_portals = {{mouth, mouths}, {other, mouths}};
+		_buried_tracks.clear();
+		for (uint x = 11; x <= 13; ++x) _buried_tracks[{0, TileXY(x, 10)}] = {TileXY(x, 10), 0, old_label, TRACK_BIT_X, company->index.base()};
+		_buried_tracks[{-1, middle}] = {middle, -1, old_label, TRACK_BIT_Y, company->index.base()};
+	};
+	/** How many of the five pieces are of a certain kind. */
+	const auto count = [&](RailType type) {
+		uint n = 0;
+		for (TileIndex tile : {mouth, other}) n += _unfinished_portals.at(tile) == RailLabel(type);
+		for (uint x = 11; x <= 13; ++x) n += _buried_tracks.at({0, TileXY(x, 10)}).label == RailLabel(type);
+		return n;
+	};
+	lay(old_label);
+	const bool area = GENERATE(true, false);
+	const auto convert = [&](DoCommandFlags flags, TileIndex from, RailType to) {
+		return area ? CmdConvertRail(flags, from, from, to, false) : CmdConvertRailTrack(flags, from, from, TRACK_X, to);
+	};
+
+	SECTION("From either end, and for the price of all of it") {
+		const TileIndex from = GENERATE_COPY(mouth, other);
+		const auto test = convert({}, from, RAILTYPE_ELECTRIC);
+		REQUIRE(test.Succeeded());
+		CHECK(test.GetCost() == 5 * RailConvertCost(RAILTYPE_RAIL, RAILTYPE_ELECTRIC));
+		CHECK(count(RAILTYPE_RAIL) == 5);
+		const auto exec = convert(DoCommandFlag::Execute, from, RAILTYPE_ELECTRIC);
+		REQUIRE(exec.Succeeded());
+		CHECK(exec.GetCost() == test.GetCost());
+		CHECK(count(RAILTYPE_ELECTRIC) == 5);
+		CHECK(_buried_tracks.at({-1, middle}).label == old_label); // The line below it is another one.
+		CHECK(convert(DoCommandFlag::Execute, from, RAILTYPE_ELECTRIC).GetErrorMessage() == STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
+	}
+	SECTION("Both ends in one drag count once") {
+		const auto exec = area ? CmdConvertRail(DoCommandFlag::Execute, other, mouth, RAILTYPE_ELECTRIC, false) : CmdConvertRailTrack(DoCommandFlag::Execute, other, mouth, TRACK_X, RAILTYPE_ELECTRIC);
+		REQUIRE(exec.Succeeded());
+		CHECK(exec.GetCost() == 5 * RailConvertCost(RAILTYPE_RAIL, RAILTYPE_ELECTRIC));
+		CHECK(count(RAILTYPE_ELECTRIC) == 5);
+	}
+	SECTION("Only the mouths were converted, by an earlier version") {
+		lay(RailLabel(RAILTYPE_ELECTRIC));
+		REQUIRE(convert(DoCommandFlag::Execute, mouth, RAILTYPE_ELECTRIC).Succeeded());
+		CHECK(count(RAILTYPE_ELECTRIC) == 5);
+	}
+	SECTION("A junction makes a railway of its own of it") {
+		_buried_tracks.at({0, middle}).bits |= TRACK_BIT_UPPER;
+		REQUIRE(convert(DoCommandFlag::Execute, mouth, RAILTYPE_ELECTRIC).Succeeded());
+		CHECK(count(RAILTYPE_ELECTRIC) == 1);
+	}
+	SECTION("A line that crosses it changes with it, if its trains can still use it") {
+		_buried_tracks.at({0, middle}).bits |= TRACK_BIT_Y;
+		const RailType to = GENERATE(RAILTYPE_ELECTRIC, RAILTYPE_MONO);
+		REQUIRE(convert(DoCommandFlag::Execute, mouth, to).Succeeded());
+		CHECK(count(to) == (to == RAILTYPE_ELECTRIC ? 5 : 1));
+	}
+	SECTION("A train inside is in the way only if it could not go on") {
+		auto *train = Train::Create();
+		train->owner = company->index;
+		train->railtypes = {RAILTYPE_RAIL};
+		train->compatible_railtypes = {RAILTYPE_RAIL, RAILTYPE_ELECTRIC};
+		AutoRestoreBackup claims{GetExtraplanarReservations(), UndergroundReservations{}};
+		REQUIRE(GetExtraplanarReservations().Restore(train->index, {{middle, TRACKDIR_X_SW, 0, 0}, {TileXY(13, 10), TRACKDIR_X_SW, 0, 0}}, 0));
+		CHECK(convert({}, mouth, RAILTYPE_ELECTRIC).Succeeded());
+		CHECK(convert({}, mouth, RAILTYPE_MONO).GetErrorMessage() == STR_ERROR_TRAIN_IN_THE_WAY);
+		CHECK(convert(DoCommandFlag::Execute, mouth, RAILTYPE_MONO).Failed());
+		CHECK(count(RAILTYPE_RAIL) == 5);
+	}
+}
+
+TEST_CASE_METHOD(UndergroundConversionFixture, "Two passages that cross are converted in one drag for the price of each piece once", "[underground-conversion]")
+{
+	const auto old_label = RailLabel(RAILTYPE_RAIL);
+	const TileIndex cross = TileXY(12, 12);
+	BuildMouth(TileXY(10, 12), DiagDirection::SW);
+	BuildMouth(TileXY(14, 12), DiagDirection::NE);
+	BuildMouth(TileXY(12, 10), DiagDirection::SE);
+	BuildMouth(TileXY(12, 14), DiagDirection::NW);
+	_unfinished_portals = {{TileXY(10, 12), old_label}, {TileXY(14, 12), old_label}, {TileXY(12, 10), old_label}, {TileXY(12, 14), old_label}};
+	for (uint x : {11, 13}) _buried_tracks[{0, TileXY(x, 12)}] = {TileXY(x, 12), 0, old_label, TRACK_BIT_X, company->index.base()};
+	for (uint y : {11, 13}) _buried_tracks[{0, TileXY(12, y)}] = {TileXY(12, y), 0, old_label, TRACK_BIT_Y, company->index.base()};
+	_buried_tracks[{0, cross}] = {cross, 0, old_label, TRACK_BIT_CROSS, company->index.base()};
+	const auto convert = [&](DoCommandFlags flags) { return CmdConvertRail(flags, TileXY(14, 14), TileXY(10, 10), RAILTYPE_ELECTRIC, false); };
+	const auto test = convert({});
+	REQUIRE(test.Succeeded());
+	CHECK(test.GetCost() == 10 * RailConvertCost(RAILTYPE_RAIL, RAILTYPE_ELECTRIC)); // Four mouths, four pieces, and two tracks in the middle.
+	const auto exec = convert(DoCommandFlag::Execute);
+	REQUIRE(exec.Succeeded());
+	CHECK(exec.GetCost() == test.GetCost());
+	for (const auto &[at, rail] : _buried_tracks) CHECK(rail.label == RailLabel(RAILTYPE_ELECTRIC));
+	for (const auto &[at, label] : _unfinished_portals) CHECK(label == RailLabel(RAILTYPE_ELECTRIC));
+}

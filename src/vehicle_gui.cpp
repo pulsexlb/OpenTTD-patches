@@ -5108,7 +5108,7 @@ public:
 				 * There is no point to it except for starting the vehicle.
 				 * For starting the vehicle the player has to open the depot GUI, which is
 				 * most likely already open, but is also visible in the vehicle viewport. */
-				const auto workshop = GetVehicleDepotWorkshop(v);
+				const auto workshop = GetBuriedDepotOf(v);
 				if (!workshop.has_value()) break;
 				if (*workshop != DepotID::Invalid()) {
 					PostBuriedVehicleClone(*Depot::Get(*workshop), *v, _ctrl_pressed, !_ctrl_pressed);

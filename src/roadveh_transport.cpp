@@ -1157,6 +1157,94 @@ struct RVTransportNextLeg {
 	DiagDirection travel_direction = DiagDirection::Invalid; ///< direction to arrive with, if the order asks for one
 };
 
+/** May this execute-schedule order enter its target list? Mirrors the runtime checks in UpdateOrderDest(). */
+static OrderList *RVTransportGetExecuteTarget(const Vehicle *v, const Order *order, const OrderList *list, const OrderList *home)
+{
+	if (order == nullptr || !order->IsExecuteScheduleOrder()) return nullptr;
+	OrderList *target = OrderList::GetIfValid(order->GetDestination().ToOrderListID());
+	if (target == nullptr || target == list || target->GetNumOrders() == 0 || !target->IsPlayerCreated() || !target->IsVisibleToCompany(v->owner)) return nullptr;
+	if (list != home && target == home) return nullptr;
+	if (v->execute_schedule_stack.size() >= 64) return nullptr;
+	for (uint32_t frame : v->execute_schedule_stack) {
+		if (OrderListID{static_cast<uint16_t>(frame)} == target->index) return nullptr;
+	}
+	return target;
+}
+
+/** The real order the runtime advances to after the given one in the primary list. */
+static VehicleOrderID RVTransportNextRealOrderIndex(const OrderList *ol, VehicleOrderID current)
+{
+	const VehicleOrderID count = ol->GetNumOrders();
+	if (count == 0) return INVALID_VEH_ORDER_ID;
+	if (ol->GetNumManualOrders() == 0) return 0;
+	VehicleOrderID next = current;
+	for (uint32_t i = 0; i < count; i++) {
+		next = (next + 1 < count) ? static_cast<VehicleOrderID>(next + 1) : 0;
+		const Order *o = ol->GetOrderAt(next);
+		if (o != nullptr && !o->IsType(OT_IMPLICIT) && !o->IsType(OT_DECOUPLE)) return next;
+	}
+	return current;
+}
+
+/** Walk the orders the runtime would execute, following execute-schedule jumps and the return to the primary list. */
+template <typename Visitor>
+static bool RVTransportWalkOrders(const Vehicle *v, VehicleOrderID start_index, bool include_start, Visitor &&visit)
+{
+	if (v == nullptr || v->orders == nullptr) return false;
+	OrderList *list = v->orders;
+	if (list->GetNumOrders() == 0) return false;
+
+	OrderList *home = list;
+	VehicleOrderID resume = INVALID_VEH_ORDER_ID;
+	if (v->IsExecutingSchedule()) {
+		OrderList *primary = OrderList::GetIfValid(v->primary_order);
+		if (primary != nullptr && primary->GetNumOrders() > 0) {
+			home = primary;
+			resume = v->primary_order_index;
+		}
+	}
+
+	if (start_index >= list->GetNumOrders()) start_index = 0;
+	VehicleOrderID index = start_index;
+	std::set<std::pair<uint32_t, VehicleOrderID>> seen;
+
+	auto advance = [&](const Order *current) -> bool {
+		if (current == nullptr) return false;
+		if (OrderList *target = RVTransportGetExecuteTarget(v, current, list, home); target != nullptr) {
+			if (list == home) resume = RVTransportNextRealOrderIndex(home, index);
+			list = target;
+			index = 0;
+			return true;
+		}
+
+		VehicleOrderID next = static_cast<VehicleOrderID>(index + 1);
+		if (next >= list->GetNumOrders()) {
+			if (list != home && home->GetNumOrders() > 0) {
+				list = home;
+				index = (resume != INVALID_VEH_ORDER_ID && resume < home->GetNumOrders()) ? resume : 0;
+				resume = INVALID_VEH_ORDER_ID;
+				return true;
+			}
+			next = 0;
+		}
+		index = next;
+		return true;
+	};
+
+	if (!include_start) {
+		seen.emplace(list->index.base(), index);
+		if (!advance(list->GetOrderAt(index))) return false;
+	}
+
+	for (;;) {
+		if (!seen.emplace(list->index.base(), index).second) return false;
+		const Order *current = list->GetOrderAt(index);
+		if (current == nullptr) return false;
+		if (visit(current)) return true;
+		if (!advance(current)) return false;
+	}
+}
+
 /**
  * The station a road vehicle drives to once it has been put down at \a drop_st, and the direction it
  * has to arrive with.
@@ -1177,35 +1265,32 @@ static RVTransportNextLeg RVTransportGetNextLeg(const Vehicle *rv, StationID dro
 	/* Orders live on the primary vehicle of the chain, which is not necessarily the chain head
 	 * (a train with its only locomotive at the rear, for instance). */
 	const Vehicle *pv = rv->Primary();
-	const VehicleOrderID num_orders = pv->GetNumOrders();
-	if (num_orders == 0) return leg;
+	if (pv->orders == nullptr || pv->GetNumOrders() == 0) return leg;
 
-	/* Find the order the vehicle is on right now: the "be unloaded here" order for this station. */
-	VehicleOrderID start = 0;
-	bool found_current = false;
-	for (VehicleOrderID i = 0; i < num_orders; i++) {
-		const Order *o = pv->GetOrder(i);
-		if (o == nullptr || !o->IsType(OT_GOTO_STATION)) continue;
-		if (o->GetDestination().ToStationID() != drop_st) continue;
-		if ((o->GetRVTransportFlags() & ORVTF_OWN_UNLOAD) == 0) continue;
-		start = i + 1;
-		found_current = true;
-		break;
-	}
-	if (!found_current) {
-		/* No matching order (an edited schedule, for instance): fall back to the index the vehicle
-		 * is on, even though it can lag behind. */
-		start = (pv->cur_implicit_order_index < num_orders) ? pv->cur_implicit_order_index + 1 : 0;
-	}
-
-	for (VehicleOrderID i = 0; i < num_orders; i++) {
-		const Order *o = pv->GetOrder(static_cast<VehicleOrderID>((start + i) % num_orders));
-		if (o == nullptr) continue;
-		if (!o->IsType(OT_GOTO_STATION) && !o->IsType(OT_GOTO_WAYPOINT)) continue;
+	const VehicleOrderID start = (pv->cur_implicit_order_index < pv->GetNumOrders()) ? pv->cur_implicit_order_index : 0;
+	bool found_drop = false;
+	RVTransportWalkOrders(pv, start, true, [&](const Order *o) {
+		if (!found_drop) {
+			if (o->IsType(OT_GOTO_STATION) && o->GetDestination().ToStationID() == drop_st &&
+					(o->GetRVTransportFlags() & ORVTF_OWN_UNLOAD) != 0) {
+				found_drop = true;
+			}
+			return false;
+		}
+		if (!o->IsType(OT_GOTO_STATION) && !o->IsType(OT_GOTO_WAYPOINT)) return false;
 		leg.station = o->GetDestination().ToStationID();
 		leg.travel_direction = o->GetRoadVehTravelDirection();
-		return leg;
-	}
+		return true;
+	});
+	if (found_drop) return leg;
+
+	/* No matching order (an edited schedule, for instance): use the first leg after the current order. */
+	RVTransportWalkOrders(pv, start, false, [&](const Order *o) {
+		if (!o->IsType(OT_GOTO_STATION) && !o->IsType(OT_GOTO_WAYPOINT)) return false;
+		leg.station = o->GetDestination().ToStationID();
+		leg.travel_direction = o->GetRoadVehTravelDirection();
+		return true;
+	});
 	return leg;
 }
 
@@ -1851,6 +1936,11 @@ bool RVTransportDetachAtStation(Vehicle *carrier, Station *st, bool force)
 			}
 		}
 
+		/* The road here can be of another kind than where it was taken on board. Somebody who joins the game works this out anew. */
+		RoadVehicle *front = RoadVehicle::From(v->First());
+		RoadVehUpdateCache(front);
+		front->CargoChanged();
+
 		RVTransportPayTransportFee(carrier, v, transported_from, st);
 
 		carrier->MarkDirty();
@@ -1895,16 +1985,17 @@ StationID RVTransportGetDeclaredDestination(const Vehicle *rv)
 	/* The vehicle has not been loaded yet, so its current order is the "wait to be transported" one
 	 * (or something else): the station it wants to get off at is the first "be unloaded here" order
 	 * from the order it is executing onwards. */
-	const VehicleOrderID num_orders = rv->GetNumOrders();
-	if (num_orders == 0) return StationID::Invalid();
+	if (rv->orders == nullptr || rv->GetNumOrders() == 0) return StationID::Invalid();
 
-	const VehicleOrderID current_index = (rv->cur_implicit_order_index < num_orders) ? rv->cur_implicit_order_index : 0;
-	for (VehicleOrderID i = 0; i < num_orders; i++) {
-		const Order *o = rv->GetOrder(static_cast<VehicleOrderID>((current_index + i) % num_orders));
-		if (o == nullptr || !o->IsType(OT_GOTO_STATION)) continue;
-		if ((o->GetRVTransportFlags() & ORVTF_OWN_UNLOAD) != 0) return o->GetDestination().ToStationID();
-	}
-	return StationID::Invalid();
+	const VehicleOrderID current_index = (rv->cur_implicit_order_index < rv->GetNumOrders()) ? rv->cur_implicit_order_index : 0;
+	StationID dest = StationID::Invalid();
+	RVTransportWalkOrders(rv, current_index, true, [&](const Order *o) {
+		if (!o->IsType(OT_GOTO_STATION)) return false;
+		if ((o->GetRVTransportFlags() & ORVTF_OWN_UNLOAD) == 0) return false;
+		dest = o->GetDestination().ToStationID();
+		return true;
+	});
+	return dest;
 }
 
 /** How many carried road vehicles of this carrier want to be dropped at this station. */
@@ -1931,14 +2022,19 @@ StationID RVTransportGetNextCarrierStop(const Vehicle *carrier)
 {
 	if (carrier == nullptr) return StationID::Invalid();
 	carrier = carrier->Primary();
-	if (carrier->orders == nullptr) return StationID::Invalid();
-	const OrderList *ol = carrier->orders;
-	const VehicleOrderID num = ol->GetNumOrders();
-	for (VehicleOrderID i = static_cast<VehicleOrderID>(carrier->cur_real_order_index + 1); i < num; i++) {
-		const Order *o = ol->GetOrderAt(i);
-		if (o != nullptr && o->IsType(OT_GOTO_STATION)) return o->GetDestination().ToStationID();
-	}
-	return StationID::Invalid();
+	if (carrier->orders == nullptr || carrier->GetNumOrders() == 0) return StationID::Invalid();
+
+	const VehicleOrderID current_index = (carrier->cur_implicit_order_index < carrier->GetNumOrders()) ? carrier->cur_implicit_order_index : 0;
+	StationID next = StationID::Invalid();
+	RVTransportWalkOrders(carrier, current_index, false, [&](const Order *o) {
+		if (!o->IsType(OT_GOTO_STATION) && !o->IsType(OT_IMPLICIT)) return false;
+		if ((o->GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION) != 0) return false;
+		const StationID dest = o->GetDestination().ToStationID();
+		if (!Station::IsValidID(dest) || dest == carrier->last_station_visited) return false;
+		next = dest;
+		return true;
+	});
+	return next;
 }
 
 /** Total cargo of a (possibly articulated) road vehicle. */

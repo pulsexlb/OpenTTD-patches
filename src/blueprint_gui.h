@@ -32,16 +32,7 @@ struct BlueprintPastePreview {
 };
 
 Window *ShowBlueprintToolbar();
-Window *ShowBlueprintUndoToolbar();
-void ShowBlueprintUndoList();
 TileIndex GetBlueprintPasteOrigin(TileIndex cursor);
 const BlueprintPastePreview *GetBlueprintPastePreview(TileIndex origin);
-
-/* Tiles the selected undo history entries cover, highlighted on the map. */
-bool IsTileInBlueprintUndoHighlight(TileIndex tile);
-
-/* The undo button also sits on the construction toolbars, which reach it through these. */
-bool HasBlueprintUndoRecord();
-void UndoLastBlueprintPaste();
 
 #endif /* BLUEPRINT_GUI_H */

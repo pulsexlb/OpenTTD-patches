@@ -735,6 +735,35 @@ TEST_CASE("External cities - independent cities, boundary regions, ownership and
  CHECK(GetExternalCityAtBoundary(DiagDirection::NE, 31) == ExternalCityID::Invalid());
 }
 
+TEST_CASE("External cities - scenario editor manages unowned cities and boundaries without a company")
+{
+ REQUIRE(Company::GetNumItems() == 0);
+ REQUIRE(ExternalCity::GetNumItems() == 0);
+ REQUIRE(ExternalBoundary::GetNumItems() == 0);
+ AllocateMap(64, 64);
+ AutoRestoreBackup mode(_game_mode, GameMode::Editor);
+ AutoRestoreBackup current(_current_company, OWNER_NONE);
+ AutoRestoreBackup local(_local_company, OWNER_NONE);
+ AutoRestoreBackup editing(_settings_game.vehicle.external_boundary_editing, false);
+ auto cleanup = scope_guard([] {
+  _external_boundary_pool.CleanPool(); _external_city_pool.CleanPool(); _depot_pool.CleanPool(); DeallocateMap();
+ });
+ const DepotID none = DepotID::Invalid();
+ REQUIRE(CmdManageExternalCity(DoCommandFlag::Execute, none, ExternalCityID::Invalid(), ExternalCityOperation::Create, 8, "Scenario City").Succeeded());
+ const ExternalCityID city{0};
+ CHECK(ExternalCity::Get(city)->owner == OWNER_NONE);
+ REQUIRE(CmdManageExternalCity(DoCommandFlag::Execute, none, city, ExternalCityOperation::Rename, 0, "Scenario City Renamed").Succeeded());
+ CHECK(ExternalCity::Get(city)->name == "Scenario City Renamed");
+ CHECK(ExternalCity::Get(city)->owner == OWNER_NONE);
+ REQUIRE(CmdManageExternalCity(DoCommandFlag::Execute, none, city, ExternalCityOperation::SetTime, 15, {}).Succeeded());
+ CHECK(ExternalCity::Get(city)->trip_minutes == 15);
+ CHECK(ExternalCity::Get(city)->owner == OWNER_NONE);
+ REQUIRE(CmdManageExternalCityRegion(DoCommandFlag::Execute, none, city, ExternalCityOperation::SetBoundary, 0, {}, ExternalBoundaryID::Invalid(), DiagDirection::NE, 1, 20).Succeeded());
+ REQUIRE(ExternalBoundary::GetNumItems() == 1);
+ CHECK(ExternalBoundary::Get(ExternalBoundaryID{0})->owner == OWNER_NONE);
+ CHECK(GetExternalCityAtBoundary(DiagDirection::NE, 10) == city);
+}
+
 TEST_CASE("External return entrance - order copies and waiting preserve the chosen return")
 {
  Order order;order.MakeGoToDepot(DepotID{1},{OrderDepotTypeFlag::PartOfOrders});
@@ -1499,6 +1528,7 @@ TEST_CASE_METHOD(TrainDecoupleFixture, "Train - speed inspection preserves claim
 	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, TBM_ORIGINAL);
 	Train *moving = MakeTrain();
 	Train *waiting = MakeTrain();
+	moving->direction = Direction::SW;
 	moving->current_order.MakeGoToCouple();
 	moving->couple_target = waiting->index;
 	waiting->couple_claimant = moving->index;
@@ -10277,37 +10307,6 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - stop once alo
 	}
 }
 
-TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - paste and undo one platform beside an existing one", "[diagonal-station]")
-{
-	AutoRestoreBackup local(_local_company, _current_company);
-	AutoRestoreBackup headless(_network_dedicated, true);
-	AutoRestoreBackup distant(_settings_game.station.distant_join_stations, false);
-	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
-	auto cleanup = scope_guard([] { ClearBlueprintUndoStack(); });
-	const TileIndex source = TileXY(20, 20), target = TileXY(24, 20);
-	for (TileIndex t : {source, target}) {
-		const TrackBits bit = t == source ? TRACK_BIT_RIGHT : TRACK_BIT_LEFT;
-		MakeRailStation(t, _current_company, station->index, Axis::X, 0, RAILTYPE_RAIL);
-		SetDiagonalRailStationTracks(t, bit, bit);
-	}
-	AutoRestoreBackup spread(_settings_game.station.station_spread, uint8_t{32});
-	BlueprintPasteData data;
-	CopyAreaToBlueprint(TileArea(source, 1, 1), data.blueprint);
-	REQUIRE(Command<Commands::PasteBlueprint>::Do(DoCommandFlag::Execute, target, data).Succeeded());
-	CHECK(GetRailStationTrackBits(target) == TRACK_BIT_VERT);
-	CHECK(GetRailStationPlatformBits(target) == TRACK_BIT_VERT);
-	CHECK(GetStationIndex(target) == station->index);
-	const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
-	REQUIRE(record != nullptr);
-	REQUIRE(record->origin == target);
-	BlueprintUndoData undo;
-	undo.built = record->built;
-	REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, target, undo).Succeeded());
-	CHECK(GetRailStationTrackBits(target) == TRACK_BIT_LEFT);
-	CHECK(GetRailStationPlatformBits(target) == TRACK_BIT_LEFT);
-	CHECK(GetStationIndex(target) == station->index);
-}
-
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - a continuous mixed blueprint joins locally", "[diagonal-station]")
 {
 	AutoRestoreBackup local(_local_company, _current_company);
@@ -10319,7 +10318,6 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - a continuous 
 	company->avail_railtypes.Set(RAILTYPE_RAIL);
 	company->clear_limit = 64U << 16;
 	company->money = 100000;
-	auto cleanup = scope_guard([] { ClearBlueprintUndoStack(); });
 	Town *town = Town::Create(TileXY(35, 35));
 	RebuildTownKdtree();
 	auto clear_town = scope_guard([&] {
@@ -10360,12 +10358,6 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Diagonal station - a continuous 
 		REQUIRE(IsRailStationTile(tile));
 		CHECK(GetStationIndex(tile) == pasted);
 	}
-	const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
-	REQUIRE(record != nullptr);
-	BlueprintUndoData undo;
-	undo.built = record->built;
-	REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, target, undo).Succeeded());
-	CHECK_FALSE(IsRailStationTile(first_pasted));
 	CHECK(GetStationIndex(unrelated) == station->index);
 }
 
@@ -11017,8 +11009,10 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train couples at the actual
 
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried waypoint - hold a coupling checkpoint on the occupied layer", "[checkpoint-slot][buried-waypoint]")
 {
-	enum class Arrival { Via, Stop, Reverse };
-	const auto arrival = GENERATE(Arrival::Via, Arrival::Stop, Arrival::Reverse);
+	enum class Arrival { Via, ShortVia, Stop, Reverse };
+	const auto arrival = GENERATE(Arrival::Via, Arrival::ShortVia, Arrival::Stop, Arrival::Reverse);
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, GENERATE(TBM_ORIGINAL, TBM_REALISTIC));
+	CAPTURE(_settings_game.vehicle.train_braking_model);
 	CAPTURE(static_cast<int>(arrival));
 	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
 	const TileIndex approach = PlaceBuried(moving, 24, TILE_SIZE - 1);
@@ -11039,9 +11033,33 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried waypoint - hold a coupling 
 	_buried_tracks.at({level, marker}).facility = wp->index.base();
 
 	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
-	REQUIRE(_underground_reservations.Restore(moving->index, {
+	std::vector<UndergroundRouteStep> route{
 			{approach, TRACKDIR_X_SW, level, level}, {marker, TRACKDIR_X_SW, level, level},
-			{runout, TRACKDIR_X_SW, level, level}}, 0));
+			{runout, TRACKDIR_X_SW, level, level}};
+	if (arrival == Arrival::Via) {
+		/* A rolling probe stops at the normal marker. With three units the rear
+		 * still occupies the approach there; a single unit clears it. */
+		const TileIndex before = TileXY(23, 10);
+		_buried_tracks.emplace(std::pair{int(level), before}, BuriedTrack{before, level, label, TRACK_BIT_X, _current_company.base()});
+		route.insert(route.begin(), UndergroundRouteStep{before, TRACKDIR_X_SW, level, level});
+		Train *last = moving;
+		for (int i = 0; i < 2; ++i) {
+			Train *rear = MakeTrain();
+			rear->owner = moving->owner;
+			rear->tile = moving->tile;
+			rear->direction = moving->direction;
+			rear->x_pos = last->x_pos - int(VEHICLE_LENGTH);
+			rear->y_pos = moving->y_pos;
+			rear->z_pos = moving->z_pos;
+			rear->vehstatus.Set(VehState::Hidden);
+			rear->flags.Set(VehicleRailFlag::OnBuriedTrack);
+			last->SetNext(rear);
+			rear->SetPrimary(moving);
+			last = rear;
+		}
+		moving->gcache.cached_total_length = 3 * VEHICLE_LENGTH;
+	}
+	REQUIRE(_underground_reservations.Restore(moving->index, route, 0));
 	Order probe, couple(moving->current_order);
 	probe.MakeGoToWaypoint(wp->index);
 	probe.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
@@ -11062,7 +11080,18 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried waypoint - hold a coupling 
 	moving->tcache.cached_uncapped_decel = 100;
 	moving->tcache.cached_max_curve_speed = 120;
 
-	for (int i = 0; i < 250 && !IsWaitingAtCoupleCheckpoint(moving); ++i) REQUIRE(moving->Tick());
+	bool rolling = false;
+	for (int i = 0; i < 250 && !IsWaitingAtCoupleCheckpoint(moving); ++i) {
+		REQUIRE(moving->Tick());
+		if (arrival != Arrival::Via && arrival != Arrival::ShortVia) continue;
+		if (TileVirtXY(moving->x_pos, moving->y_pos) != marker) continue;
+		if (moving->cur_speed > 0) rolling = true;
+		const Train *last = moving->GetMovingBack();
+		const int rear = last->x_pos - (last->gcache.cached_veh_length + 1) / 2;
+		const auto &path = _underground_reservations.Claims().at(moving->index);
+		REQUIRE(path.first < path.end);
+		CHECK(path.route[path.first].tile == TileVirtXY(rear, last->y_pos));
+	}
 	CAPTURE(moving->x_pos, moving->cur_speed, moving->reverse_distance, int(moving->current_order.GetType()));
 	REQUIRE(IsWaitingAtCoupleCheckpoint(moving));
 	const auto held = moving->x_pos;
@@ -11071,11 +11100,16 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried waypoint - hold a coupling 
 	CHECK(IsWaitingAtCoupleCheckpoint(moving));
 	CHECK((moving->GetMovingFront()->GetMovingDirection() == Direction::NE) == (arrival == Arrival::Reverse));
 	const auto &claim = _underground_reservations.Claims().at(moving->index);
-	/* A via probe may stop astride the tile edge. Never trim the approach
-	 * beneath its rear, or keep the unused forward route beyond the nose. */
+	/* Never trim the approach while the rear occupies it, retain an empty
+	 * approach after clearance, or keep the unused route beyond the nose. */
+	if (arrival == Arrival::Via || arrival == Arrival::ShortVia) {
+		CHECK(rolling);
+		CHECK(held == 26 * TILE_SIZE - int(VEHICLE_LENGTH) / 2);
+	}
 	REQUIRE(claim.end > claim.first);
 	CHECK(claim.route[claim.end - 1].tile == TileVirtXY(held, moving->y_pos));
 	if (arrival == Arrival::Via) CHECK(claim.route[claim.first].tile == approach);
+	if (arrival == Arrival::ShortVia) CHECK(claim.route[claim.first].tile == marker);
 	CHECK(_underground_reservations.Claims().at(waiting->index).route.front().tile == occupied);
 }
 
@@ -12622,9 +12656,27 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Drive-through buried depots between bac
 	CHECK(ChooseThroughBuriedRailDepot(*slow, *a) == a);
 	CHECK(slow->tile == tile_a);
 
-	/* Full tick run through the pair. */
+	/* Full tick run through the pair. A train that may not flip over goes out with the end first that came in last, and the rest of it has to follow. */
+	const bool longer = GENERATE(false, true);
+	if (longer) {
+		_settings_game.difficulty.train_flip_reverse_allowed = TrainFlipReversingAllowed::None;
+		slow->SetNext(medium);
+		medium->ClearFrontEngine();
+		for (Train *u : {slow, medium}) u->gcache.cached_veh_length = VEHICLE_LENGTH;
+		slow->gcache.cached_total_length = 2 * VEHICLE_LENGTH;
+	}
 	_settings_game.vehicle.drive_through_train_depot = true;
 	set_sheltered(*a);
+	if (longer) {
+		medium->tile = slow->tile;
+		medium->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);
+		medium->track = TRACK_BIT_DEPOT;
+		medium->vehstatus.Set(VehState::Hidden);
+		medium->vehicle_flags.Set(VehicleFlag::DrivingBackwards);
+		medium->x_pos = slow->x_pos;
+		medium->y_pos = slow->y_pos;
+		medium->UpdatePosition();
+	}
 	slow->vehicle_flags.Set(VehicleFlag::DrivingBackwards);
 	slow->flags.Set(VehicleRailFlag::Reversed);
 	slow->current_order.MakeGoToWaypoint(behind->index);
@@ -12636,8 +12688,16 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Drive-through buried depots between bac
 	slow->gcache.cached_weight = 100;
 	slow->vehstatus.Reset(VehState::Stopped);
 	BindTrainPrimary(slow, slow);
+	if (longer) REQUIRE(slow->GetMovingFront() == medium);
 	for (int i = 0; i < 100 && slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot); ++i) {
 		REQUIRE(slow->Tick());
+	}
+	if (longer) {
+		CHECK(slow->GetMovingFront() == slow);
+		CHECK(medium->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
+		for (int i = 0; i < 100 && medium->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot); ++i) REQUIRE(slow->Tick());
+		CHECK_FALSE(medium->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
+		CHECK(medium->tile == tile_b);
 	}
 	CHECK(slow->tile == tile_b);
 	CHECK_FALSE(slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
@@ -13125,7 +13185,6 @@ protected:
 	{
 		/* Don't leave bridge-centre updates pointing into the next fixture's map. */
 		UpdateSignalsInBuffer();
-		ClearBlueprintUndoStack();
 		_vehicle_pool.CleanPool();
 		ResetVehicleHash();
 		_station_pool.CleanPool();
@@ -13215,4 +13274,98 @@ TEST_CASE_METHOD(BridgeDeckTrainFixture, "Train fit - a consist on the bridge ra
 	head->SetNext(tail);
 
 	CHECK_FALSE(TrainFitStation(head));
+}
+
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "A train that is told to turn round and stands astride a mouth goes on", "[underground-movement]")
+{
+	Train *middle = MakeTrain(), *rear = MakeTrain();
+	for (Train *wagon : {middle, rear}) {
+		wagon->ClearEngine();
+		wagon->SetWagon();
+		wagon->owner = moving->owner;
+		wagon->direction = moving->direction;
+		wagon->track = TRACK_BIT_X;
+		wagon->tile = moving->tile;
+		wagon->y_pos = moving->y_pos;
+	}
+	moving->SetNext(middle);
+	middle->SetNext(rear);
+	BindTrainPrimary(moving, moving);
+	PlaceBuried(moving, 20, 12);
+	middle->x_pos = moving->x_pos - VEHICLE_LENGTH;
+	rear->x_pos = middle->x_pos - VEHICLE_LENGTH;
+	for (Train *wagon : {middle, rear}) wagon->z_pos = moving->z_pos;
+	rear->vehstatus.Set(VehState::Hidden);
+	rear->flags.Set(VehicleRailFlag::OnBuriedTrack);
+
+	/* The part in the middle is not inside. The train cannot turn there, and it does not wait there for ever either. */
+	const Direction ahead = moving->GetMovingDirection();
+	moving->flags.Set(VehicleRailFlag::Reversing);
+	REQUIRE(CmdReverseTrainDirection(DoCommandFlag::Execute, moving->index, false).Succeeded());
+	CHECK(moving->GetMovingDirection() == ahead);
+	CHECK_FALSE(moving->flags.Test(VehicleRailFlag::Reversing));
+}
+
+/** A line with a passage below ground in it. A train stands before the passage and has booked its way through it, up to the end of the line. */
+class PassageFixture : public AutomaticYieldFixture {
+protected:
+	static constexpr uint ROW = 20, IN = 10, OUT = 15, END = 40;
+
+	PassageFixture()
+	{
+		for (uint x = 1; x <= END; ++x) if (x < IN || x > OUT) MakeRailNormal(TileXY(x, ROW), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+		for (uint x = IN + 1; x <= OUT; ++x) for (uint y : {ROW, ROW + 1}) SetTileHeight(TileXY(x, y), 1);
+		for (uint x : {IN, OUT}) _unfinished_portals.emplace(TileXY(x, ROW), 0);
+		const auto passage = Passage();
+		REQUIRE(IsBuriedPortal(passage.front()));
+		REQUIRE_FALSE(IsBuriedPortalExit(passage.front()));
+		REQUIRE(IsBuriedPortalExit(passage.back()));
+
+		Place(slow, 5, ROW);
+		for (uint x = 5; x <= END; ++x) if (x < IN || x > OUT) REQUIRE(TryReserveRailTrack(TileXY(x, ROW), TRACK_X));
+		REQUIRE(_underground_reservations.Restore(slow->index, passage, 0));
+		_underground_reservations.SetJoinedExit(slow->index, TileXY(OUT, ROW));
+	}
+
+	~PassageFixture() { _unfinished_portals.clear(); }
+
+	/** The way below ground, from its entrance to its exit. */
+	static std::vector<UndergroundRouteStep> Passage(uint to = OUT)
+	{
+		std::vector<UndergroundRouteStep> passage;
+		for (uint x = IN; x <= to; ++x) passage.push_back({TileXY(x, ROW), TRACKDIR_X_SW, 0, 0});
+		return passage;
+	}
+
+	/** The passage is booked only up to a signal in it, so it has no way out yet, and nothing behind it is the train's. */
+	void BookUpToSignal()
+	{
+		REQUIRE(_underground_reservations.ReleaseThrough(slow->index, OUT - IN + 1));
+		REQUIRE(_underground_reservations.Restore(slow->index, Passage(), 0, 3));
+	}
+
+	void GoBelow(Train *v, uint x)
+	{
+		this->Place(v, x, ROW);
+		v->vehstatus.Set(VehState::Hidden);
+		v->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	}
+
+	/** How many pieces are booked between two tiles of the line. */
+	static uint Booked(uint from, uint to)
+	{
+		uint n = 0;
+		for (uint x = from; x <= to; ++x) if (GetReservedTrackbits(TileXY(x, ROW)) != TRACK_BIT_NONE) ++n;
+		return n;
+	}
+};
+
+TEST_CASE_METHOD(PassageFixture, "A train below the ground keeps its hands off the surface above the depot it came from")
+{
+	this->BookUpToSignal();
+	this->GoBelow(slow, 12);
+	slow->tile = TileXY(25, ROW);
+	const uint booked = Booked(1, END);
+	FreeTrainTrackReservation(slow);
+	CHECK(Booked(1, END) == booked);
 }

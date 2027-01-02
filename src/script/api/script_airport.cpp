@@ -175,6 +175,21 @@ static const Town *GetAirportTown(TileIndex tile, const AirportSpec &spec, uint 
 	return nearest->index;
 }
 
+/* static */ SQInteger ScriptAirport::GetMaintenanceCostFactor(AirportType type)
+{
+	if (!IsAirportInformationAvailable(type)) return 0;
+
+	/* The upkeep of an airport follows its catchment radius, see AirportMaintenanceCost. */
+	return GetAirTypeInfo(::AirportSpec::Get(type)->airtype)->catchment_radius;
+}
+
+/* static */ Money ScriptAirport::GetMonthlyMaintenanceCost(AirportType type)
+{
+	if (!IsAirportInformationAvailable(type)) return -1;
+
+	return (int64_t)GetMaintenanceCostFactor(type) * _price[Price::InfrastructureAirport] >> 3;
+}
+
 /* static */ SQInteger ScriptAirport::GetAirportNumHelipads(AirportType type)
 {
 	if (!IsAirportInformationAvailable(type)) return -1;

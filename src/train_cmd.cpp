@@ -1256,7 +1256,7 @@ static void ApplyLookAheadItem(const Train *v, const TrainReservationLookAheadIt
 	switch (item.type) {
 		case TRLIT_STATION: {
 			const StationID st = static_cast<StationID>(item.data_id);
-			if (order->ShouldStopAtStation(last_station_visited, st, Waypoint::GetIfValid(st) != nullptr)) {
+			if (order->ShouldStopAtStation(last_station_visited, st, Waypoint::GetIfValid(st) != nullptr) || TrainShouldStopAtCoupleCheckpoint(v, st)) {
 				limit_advisory_speed(item.start + PredictStationStoppingLocation(v, order, item.end - item.start, st), 0, item.z_pos);
 				last_station_visited = st;
 			} else if (order->IsType(OT_GOTO_WAYPOINT) && order->GetDestination() == st && order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) {
@@ -2461,7 +2461,8 @@ static std::optional<int> LayeredStationStopDistance(const Train *front)
 	if (IsTrainOnBuriedRail(front) && train->current_order.IsType(OT_GOTO_WAYPOINT) &&
 			train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return {};
 	const BaseStation *st = BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID());
-	if (st == nullptr || !train->current_order.ShouldStopAtStation(train, st->index, Waypoint::IsExpected(st))) return {};
+	if (st == nullptr || (!train->current_order.ShouldStopAtStation(train, st->index, Waypoint::IsExpected(st)) &&
+			!TrainShouldStopAtCoupleCheckpoint(train, st->index))) return {};
 
 	if (IsTrainOnBuriedRail(front)) {
 		const auto piece = GetTrainBuriedPosition(front);
@@ -2892,7 +2893,8 @@ static const Order *GetBuriedApproachOrder(const Train *train, auto &first, cons
 	uint remaining = train->GetNumOrders();
 	while (order->IsType(OT_GOTO_WAYPOINT)) {
 		const auto id = order->GetDestination().ToStationID();
-		if (order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse) || order->ShouldStopAtStation(train, id, true)) break;
+		if (order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse) || order->ShouldStopAtStation(train, id, true) ||
+				(order == &train->current_order && TrainShouldStopAtCoupleCheckpoint(train, id))) break;
 		first = std::find_if(first, end, [&](const auto &step) { return GetBuriedPlatformPosition(step, id.base()).has_value(); });
 		if (first == end) return nullptr;
 		++first;
@@ -2956,7 +2958,8 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 	const BaseStation *station = order == nullptr || order->IsType(OT_GOTO_COUPLE) ? nullptr :
 			(HasBuriedRailStationOrder(*order, train) ? BaseStation::GetIfValid(order->GetDestination().ToStationID()) : nullptr);
 	if (station != nullptr && ((order->IsType(OT_GOTO_WAYPOINT) && order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) ||
-			!order->ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
+			(!order->ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) &&
+					(order != &train->current_order || !TrainShouldStopAtCoupleCheckpoint(train, station->index))) ||
 			LayeredStationStopDistance(front).has_value())) station = nullptr;
 	int stop_distance = INT_MAX;
 	const TrainDecelerationStats stats(train, front->z_pos);
@@ -3184,7 +3187,7 @@ Train::MaxSpeedInfo Train::GetCurrentMaxSpeedInfoInternal(bool update_state) con
 		TileIndex platform_tile = v_platform->tile;
 		if (RailPlatformPosition{platform_tile, v_platform->GetVehicleTrackdir()}.IsPlatform()) {
 			StationID sid = GetStationIndex(platform_tile);
-			if (this->current_order.ShouldStopAtStation(this, sid, IsRailWaypoint(platform_tile))) {
+			if (this->current_order.ShouldStopAtStation(this, sid, IsRailWaypoint(platform_tile)) || TrainShouldStopAtCoupleCheckpoint(this, sid)) {
 				int station_ahead;
 				int station_length;
 				int stop_at = GetTrainStopLocation(sid, platform_tile, v_platform, update_state, &station_ahead, &station_length);
@@ -4062,14 +4065,15 @@ static void RestoreTrainBackup(TrainList &list)
  * multi-part unit.
  *
  * Membership comes from unit_main, which is the only thing that distinguishes
- * two adjacent units. Chain order alone cannot: an articulated base and the base
- * of the next unit are both art == 0, so a walk over the articulated flag merges
- * them. unit_main identifies the unit exactly, and members of one unit are
- * always contiguous, so the run is the maximal neighbourhood of v agreeing on
- * unit_main.
+ * two adjacent units. Chain order alone cannot: an ordinary wagon behind an
+ * articulated one has articulated parts in front of it, and they are not its
+ * own. Members of one unit are always contiguous, so the run is the maximal
+ * neighbourhood of v agreeing on unit_main.
  *
- * The base itself also carries unit_main (self-referencing), so a base-first and
- * a part-first layout both resolve to the same run.
+ * The base itself also carries unit_main (self-referencing) or none, which
+ * means the same, so a base-first and a part-first layout both resolve to the
+ * same run. An ordinary wagon and each half of a dual-headed locomotive are a
+ * run of their own: neither ever has articulated parts.
  *
  * @param v The vehicle to resolve.
  * @param[out] first Set to the first chain member of the run.
@@ -4077,37 +4081,20 @@ static void RestoreTrainBackup(TrainList &list)
  */
 static void GetChainUnitRun(Train *v, Train *&first, Train *&last)
 {
-	first = v;
-	last = v;
+	first = v->GetUnitChainFront();
+	last = v->GetUnitChainLast();
 
-	/* Dual-headed halves keep vanilla one-part semantics, exactly like
-	 * GetFirstEnginePart()/GetLastEnginePart(): the rear half is not an
-	 * articulated part. Folding both halves into one unit would resolve every
-	 * insertion point to the rear half and keep free wagons outside the
-	 * dual-head block, whereas vanilla places them between the two halves. */
-	if (v->IsMultiheaded()) {
-		while (first->Previous() != nullptr && first->Previous()->IsArticulatedPart()) first = Train::From(first->Previous());
-		while (last->Next() != nullptr && last->Next()->IsArticulatedPart()) last = Train::From(last->Next());
-		return;
+	/* Parts that name no base (an old save, or a freshly split block) belong to
+	 * the vehicle in front of them, as in the original game. Behind a unit that
+	 * stores its base last, or behind half of a dual-headed locomotive, they are
+	 * a run of their own: taking only that base along would tear its unit. */
+	auto nameless = [](const Train *t) { return t != nullptr && t->IsArticulatedPart() && !t->HasUnitMain(); };
+	auto single = [](const Train *t) { return !t->IsArticulatedPart() && !t->IsMultiheaded() && t->GetUnitChainFront() == t; };
+	while (nameless(first) && first->Previous() != nullptr && (nameless(first->Previous()) || single(first->Previous()))) {
+		first = Train::From(first->Previous());
 	}
-
-	if (v->HasUnitMain()) {
-		const Vehicle *main = v->GetUnitMain();
-		while (first->Previous() != nullptr && first->Previous()->HasUnitMain() &&
-				first->Previous()->GetUnitMain() == main) {
-			first = Train::From(first->Previous());
-		}
-		while (last->Next() != nullptr && last->Next()->HasUnitMain() &&
-				last->Next()->GetUnitMain() == main) {
-			last = Train::From(last->Next());
-		}
-		return;
-	}
-
-	/* Unresolved unit (old save, or a freshly split block): fall back to the
-	 * articulated run around v, which is what vanilla uses. */
-	while (first->Previous() != nullptr && first->Previous()->IsArticulatedPart()) first = Train::From(first->Previous());
-	while (last->Next() != nullptr && last->Next()->IsArticulatedPart()) last = Train::From(last->Next());
+	if (v->IsMultiheaded()) return;
+	while (nameless(last->Next())) last = Train::From(last->Next());
 }
 
 /**
@@ -4176,8 +4163,9 @@ static void RemoveFromConsist(Train *part, bool chain = false, Train *block_last
 	/* Removing (or moving) any member of a multi-part unit removes the complete
 	 * unit. A reversed unit stores its base at the tail, so the run has to be
 	 * resolved in chain order; walking only towards the tail from the selected
-	 * vehicle would leave the other members behind. */
-	if (!chain && part->HasUnitMain()) {
+	 * vehicle would leave the other members behind. An ordinary wagon goes the
+	 * same way: the articulated parts next to it are those of its neighbour. */
+	if (!chain) {
 		Train *first;
 		Train *last;
 		GetChainUnitRun(part, first, last);
@@ -4190,16 +4178,9 @@ static void RemoveFromConsist(Train *part, bool chain = false, Train *block_last
 		return;
 	}
 
-	Train *tail;
-
-	if (chain) {
-		/* We're moving several vehicles, find the last one in the chain. */
-		tail = part;
-		while (tail->Next() != nullptr) tail = tail->Next();
-	} else {
-		/* We're just moving one vehicle, but make sure we get all the articulated parts. */
-		tail = part->GetLastEnginePart();
-	}
+	/* We're moving several vehicles, find the last one in the chain. */
+	Train *tail = part;
+	while (tail->Next() != nullptr) tail = tail->Next();
 
 	/* Unlink at the front, but make it point to the next
 	 * vehicle after the to be remove part. */
@@ -4245,9 +4226,13 @@ static void InsertInConsist(Train *dst, Train *chain)
  *                          coupling: the absorbed consist's wagons belong
  *                          outside the block and pulling them in corrupts a
  *                          consist that is not safely stopped in a depot.
+ * @param other_head The head of the other train that is being arranged. The half that is
+ *                   missing here may lead that one; then the vehicle behind it does.
  */
-static void NormaliseDualHeads(Train *t, bool pull_in_free_cars)
+static void NormaliseDualHeads(Train *t, bool pull_in_free_cars, Train **other_head)
 {
+	/* An articulated engine that was turned round begins with its parts, and nothing goes in between them. */
+	auto starts_engine = [](const Train *v) { return v->IsEngine() || (v->IsArticulatedPart() && Train::From(v->GetUnitMain())->IsEngine()); };
 	for (; t != nullptr; t = t->GetNextVehicle()) {
 		if (!t->IsMultiheaded() || !t->IsEngine()) continue;
 		Train *other = t->other_multiheaded_part;
@@ -4280,13 +4265,15 @@ static void NormaliseDualHeads(Train *t, bool pull_in_free_cars)
 		 * the next locomotive and separates two dual-headed engines sharing a
 		 * consist. Only our own rear half may be crossed. */
 		Train *u;
-		for (u = t; u->Next() != nullptr && !u->Next()->IsEngine() &&
+		for (u = t; u->Next() != nullptr && !starts_engine(u->Next()) &&
 				(pull_in_free_cars
 					? (u->Next() == t->other_multiheaded_part || !u->Next()->IsMultiheaded())
 					: u->Next() != t->other_multiheaded_part);
 				u = u->Next()) {}
 
 		if (u == t->other_multiheaded_part) continue;
+
+		if (*other_head == t->other_multiheaded_part) *other_head = t->other_multiheaded_part->Next();
 
 		/* Remove the part from the 'wrong' train */
 		RemoveFromConsist(t->other_multiheaded_part);
@@ -4529,7 +4516,7 @@ static void ArrangeTrains(Train **dst_head, Train *dst, Train **src_head, Train 
 		 * that is followed by a rear multihead we do not want to include that. */
 		*src_head = move_chain ? nullptr :
 				(dual_block_last != nullptr ? dual_block_last->Next() :
-					(src->IsMultiheaded() ? src->GetNextUnit() : src->GetNextVehicle()));
+					(src->IsMultiheaded() ? src->GetNextUnit() : block_last->Next()));
 	}
 
 	/* Now it's just simply removing the part that we are going to move from the
@@ -4546,8 +4533,8 @@ static void ArrangeTrains(Train **dst_head, Train *dst, Train **src_head, Train 
 
 	/* Now normalise the dual heads, that is move the dual heads around in such
 	 * a way that the head and rear of a dual head are in the same train */
-	NormaliseDualHeads(*src_head, pull_in_free_cars);
-	NormaliseDualHeads(*dst_head, pull_in_free_cars);
+	NormaliseDualHeads(*src_head, pull_in_free_cars, dst_head);
+	NormaliseDualHeads(*dst_head, pull_in_free_cars, src_head);
 }
 
 /**
@@ -4600,6 +4587,8 @@ void BindTrainPrimary(Train *head, Train *primary)
 	}
 	if (primary->IsEngine()) primary->SetFrontEngine();
 	else if (wagon_identity) primary->SetFrontWagon();
+	/* An engine is built stopped, and a wagon is not. */
+	if (primary->IsVirtual() && primary->IsPrimaryVehicle()) primary->vehstatus.Set(VehState::Stopped);
 	/* Conservative catch-all for primary rebinding: any vehicle in the chain
 	 * in a depot or on a bridge (or an already-flagged primary) requires the
 	 * speed reduction until the next authoritative refresh. */
@@ -4645,11 +4634,11 @@ void MoveTrainIdentity(Train *old_primary, Train *new_primary)
 		new_primary->vehicle_flags.Set(VehicleFlag::HaveSlot);
 		old_primary->vehicle_flags.Reset(VehicleFlag::HaveSlot);
 	}
+	OrderBackup::ClearVehicle(old_primary); // While it still shares its orders with the new one.
 	DeleteVehicleOrders(old_primary);
 	old_primary->execute_schedule_stack.clear();
 	old_primary->dispatch_records.clear();
 	old_primary->vehicle_flags.Reset(VehicleFlag::ReplacementPending);
-	OrderBackup::ClearVehicle(old_primary);
 	SetTrainGroupID(new_primary, group);
 }
 
@@ -5101,6 +5090,18 @@ CommandCost CmdMoveRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleI
 	if (dst_head != nullptr) dst_head = dst_head->First();
 	if (src_head != nullptr && dst_head != nullptr && src_head == dst_head) dst_head = nullptr;
 
+	/* Every vehicle has to stand in one of these two trains now. A row that neither of the heads
+	 * leads would never be normalised: its vehicles would go on naming a train that they have left. */
+	size_t arranged = 0;
+	for (const Train *head : {src_head, dst_head}) {
+		for (const Train *t = head; t != nullptr; t = t->Next()) arranged++;
+	}
+	if (arranged != original_src.size() + (original_dst_head != nullptr ? original_dst.size() : 0)) {
+		RestoreTrainBackup(original_src);
+		RestoreTrainBackup(original_dst);
+		return CommandCost(STR_ERROR_REAR_ENGINE_FOLLOW_FRONT);
+	}
+
 	if (!flags.Test(DoCommandFlag::AutoReplace)) {
 		/* If the autoreplace flag is set we do not need to test for the validity
 		 * because we are going to revert the train to its original state. As we
@@ -5155,6 +5156,7 @@ CommandCost CmdMoveRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleI
 			if (src_primary != nullptr && src_primary->IsPrimaryVehicle() && src_primary->owner == original_src_primary->owner) {
 				MoveTrainIdentity(original_src_primary, src_primary);
 			} else {
+				OrderBackup::ClearVehicle(original_src_primary); // While it still shares its orders.
 				DeleteVehicleOrders(original_src_primary);
 				original_src_primary->ReleaseUnitNumber();
 				original_src_primary->dispatch_records.clear();
@@ -5162,7 +5164,6 @@ CommandCost CmdMoveRailVehicle(DoCommandFlags flags, VehicleID src_veh, VehicleI
 				if (original_src_primary->vehicle_flags.Test(VehicleFlag::HaveSlot)) TraceRestrictRemoveVehicleFromAllSlots(original_src_primary->index);
 				original_src_primary->vehicle_flags.Reset(VehicleFlag::HaveSlot);
 				original_src_primary->vehicle_flags.Reset(VehicleFlag::ReplacementPending);
-				OrderBackup::ClearVehicle(original_src_primary);
 			}
 			if (!_settings_game.vehicle.non_leading_engines_keep_name) original_src_primary->name.clear();
 			SetWindowDirty(WindowClass::Company, _current_company);
@@ -5247,7 +5248,9 @@ CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, 
 	/* A rear-first complete consist is a legal whole-chain sale, but a rear
 	 * half cannot be sold independently of its purchased front half. */
 	if (clicked->IsRearDualheaded() && (!sell_chain || clicked != clicked->First())) return CommandCost(STR_ERROR_REAR_ENGINE_FOLLOW_FRONT);
-	Train *v = clicked->IsMultiheaded() ? clicked : clicked->GetUnitChainFront();
+	Train *v;
+	Train *unit_last;
+	GetChainUnitRun(clicked, v, unit_last);
 	Train *first = v->First();
 	Train *primary = first->Primary();
 	const bool original_primary_vehicle = primary->IsPrimaryVehicle();
@@ -5260,12 +5263,18 @@ CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, 
 	if (sell_chain) {
 		for (Train *part = v; part != nullptr; part = part->Next()) selected.insert(part);
 	} else {
-		const Vehicle *main = clicked->GetUnitMain();
-		for (Train *part : original) if (part->GetUnitMain() == main) selected.insert(part);
+		/* The other half of a dual-headed engine follows below. */
+		for (Train *part = v; ; part = part->Next()) {
+			selected.insert(part);
+			if (part == unit_last) break;
+		}
 	}
 	for (Train *part : original) {
 		const Train *main = Train::From(part->GetUnitMain());
-		if (main->First() != first || (part->IsArticulatedPart() && (main == part || main->IsArticulatedPart() || main->IsRearDualheaded()))) return CMD_ERROR;
+		if (main->First() != first) return CMD_ERROR;
+		/* A part that names no base goes with the vehicle in front of it. Earlier programs could tear an
+		 * articulated vehicle apart, and what they left in a saved game has to be saleable. */
+		if (part->IsArticulatedPart() && part->HasUnitMain() && (main == part || main->IsArticulatedPart() || main->IsRearDualheaded())) return CMD_ERROR;
 		if (!part->IsMultiheaded()) continue;
 		Train *other = part->other_multiheaded_part;
 		if (other == nullptr || other->First() != first || other->other_multiheaded_part != part) return CMD_ERROR;
@@ -5274,6 +5283,10 @@ CommandCost CmdSellRailWagon(DoCommandFlags flags, Vehicle *t, bool sell_chain, 
 		 * with that engine; selecting the front half always sells both halves. */
 		if (selected.count(part) != 0) selected.insert(other);
 		else selected.erase(other);
+	}
+	/* A vehicle is sold with all its parts or not at all: a part that stays would go on naming a base that is gone. */
+	for (Train *part : original) {
+		if (selected.count(part) != selected.count(Train::From(part->GetUnitMain()))) return CMD_ERROR;
 	}
 	TrainList sold, remaining;
 	CommandCost cost(ExpensesType::NewVehicles);
@@ -6101,9 +6114,9 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 		}
 		return;
 	}
-	if (IsRailDepotTile(moving_front->tile)) {
+	if (IsRailDepotTile(moving_front->tile) || moving_front->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
 		if (IsWholeTrainInsideDepot(first)) return;
-		InvalidateWindowData(WindowClass::VehicleDepot, moving_front->tile.base());
+		InvalidateVehicleDepotWindow(moving_front);
 	}
 
 	if (_local_company == consist->owner && (consist->current_order.IsType(OT_LOADING_ADVANCE) || moving_front->flags.Test(VehicleRailFlag::BeyondPlatformEnd))) {
@@ -6153,6 +6166,8 @@ static void ReverseTrainDirection(Train *consist, bool during_split)
 					DebugBuriedTrain(consist, 1, "buried-reverse: still spans a portal; front=({},{},{}) rear=({},{},{})",
 							moving_front->x_pos, moving_front->y_pos, moving_front->z_pos, moving_back->x_pos, moving_back->y_pos, moving_back->z_pos);
 				}
+				/* A train that was asked to turn while it was still moving can come to a stand astride the portal. It would stay there for good: go on instead. */
+				consist->flags.Reset(VehicleRailFlag::Reversing);
 				return;
 			}
 			/* A physical swap must not move a wagon off a curve or a grade. */
@@ -6450,7 +6465,7 @@ CommandCost CmdReverseTrainDirection(DoCommandFlags flags, VehicleID veh_id, boo
 			v->flags.Flip(VehicleRailFlag::Flipped);
 
 			front->ConsistChanged(CCF_ARRANGE);
-			SetWindowDirty(WindowClass::VehicleDepot, front->tile.base());
+			SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(front));
 			SetWindowDirty(WindowClass::VehicleDetails, front->index);
 			SetWindowDirty(WindowClass::VehicleView, front->index);
 			DirtyVehicleListWindowForVehicle(front);
@@ -6462,6 +6477,10 @@ CommandCost CmdReverseTrainDirection(DoCommandFlags flags, VehicleID veh_id, boo
 			const bool front_inside = IsTrainInsideRailTunnel(v->GetMovingFront());
 			const bool rear_inside = IsTrainInsideRailTunnel(v->GetMovingBack());
 			if (front_inside != rear_inside) return CommandCost(STR_UNDERGROUND_REVERSE_STRADDLING_PORTAL);
+			/* One that is on its way into a depot or out of it goes on, too. */
+			const bool front_sheltered = v->GetMovingFront()->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
+			const bool rear_sheltered = v->GetMovingBack()->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
+			if (front_sheltered != rear_sheltered) return CommandCost(STR_UNDERGROUND_REVERSE_STRADDLING_PORTAL);
 		}
 		if (v->vehstatus.Test(VehState::Crashed) || v->flags.Test(VehicleRailFlag::BreakdownStopped)) return CMD_ERROR;
 
@@ -7263,6 +7282,8 @@ static bool ReleaseUnsignalledCrossing(const Train *v, TileIndex &tile, Trackdir
 /** Resolve a physical reservation anchor without guessing a different track on a stale vehicle tile. */
 static Trackdir GetTrainReservationAnchor(const Train *part)
 {
+	/* A train that has left a depot below the ground still has the tile of that depot, and what lies on the surface there is not its own. */
+	if (IsTrainInUndergroundLayer(part)) return INVALID_TRACKDIR;
 	const TileIndex tile = part->tile;
 	if (!IsValidTile(tile)) return INVALID_TRACKDIR;
 	if (part->track == TRACK_BIT_DEPOT) return IsRailDepotTile(tile) ? part->GetVehicleTrackdir() : INVALID_TRACKDIR;
@@ -7692,7 +7713,7 @@ static void HoldWaitingTrainBody(Train *consist, const TrainHoldReservation *bef
 
 	/* Keep every physical body tile held, even if the forward path was ambiguous. */
 	for (Train *u = consist->First(); u != nullptr; u = u->Next()) {
-		if (u->IsVirtualOrCarried() || !IsValidTile(u->tile) || (u->track & (TRACK_BIT_WORMHOLE | TRACK_BIT_DEPOT)) != TRACK_BIT_NONE) continue;
+		if (u->IsVirtualOrCarried() || !IsValidTile(u->tile) || IsTrainInUndergroundLayer(u) || (u->track & (TRACK_BIT_WORMHOLE | TRACK_BIT_DEPOT)) != TRACK_BIT_NONE) continue;
 		const Trackdir td = u->GetVehicleTrackdir();
 		if (!IsValidTrackdir(td)) continue;
 		const Track track = TrackdirToTrack(td);
@@ -11524,6 +11545,31 @@ static Train *GetClaimedCoupleTarget(const Train *moving)
 	return tgt;
 }
 
+/**
+ * Whether a pass-through station or waypoint order needs to be stopped at the
+ * early couple checkpoint because no waiting partner is claimed yet. Such
+ * orders do not normally stop, so they rely on this to get a braking target
+ * before the checkpoint is evaluated.
+ */
+bool TrainShouldStopAtCoupleCheckpoint(const Train *train, StationID station)
+{
+	if (train->type != VehicleType::Train) return false;
+	const Train *prim = Train::From(train)->Primary();
+	const Order &order = prim->current_order;
+	if (order.IsType(OT_GOTO_STATION)) {
+		if (!(order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION)) return false;
+	} else if (!order.IsType(OT_GOTO_WAYPOINT)) {
+		return false;
+	}
+	if (order.GetDestination().ToStationID() != station) return false;
+	const bool waypoint = order.IsType(OT_GOTO_WAYPOINT);
+	if (waypoint && order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return false;
+	if (order.ShouldStopAtStation(prim, station, waypoint)) return false;
+	const Order *couple = GetClaimCoupleOrder(prim);
+	if (couple == nullptr || !couple->HasCoupleCheckPoint() || couple->GetCoupleCheckPoint() != station) return false;
+	return GetClaimedCoupleTarget(prim) == nullptr;
+}
+
 /** A checkpoint is only the release condition. Beyond a via point the
  * destination is the platform of the actual, mutually claimed consist. */
 StationID ClaimedSurfaceCoupleStation(const Train *train, const Order &order)
@@ -11756,7 +11802,7 @@ CoupleCandidateResult GetCoupleCandidateResult(const Train *moving, const Order 
 }
 
 /** The surface tile above a buried checkpoint may belong to a different facility. */
-static bool IsAtCoupleCheckpoint(const Train *front, StationID point)
+bool IsAtCoupleCheckpoint(const Train *front, StationID point)
 {
 	if (IsTrainOnBuriedRail(front)) return GetBuriedPlatformPosition(front, point.base()).has_value();
 	return RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() && GetStationIndex(front->tile) == point;
@@ -12068,21 +12114,34 @@ static void TryClaimAtBlockedCoupleCheckpoint(Train *train)
 }
 
 /** Select and exclusively claim a matching waiting consist, or report that no partner is ready. */
-static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple)
+static void ClearCoupleCheckpointHold(Train *moving)
+{
+	const bool was_stuck = moving->flags.Test(VehicleRailFlag::Stuck);
+	moving->flags.Reset({VehicleRailFlag::CoupleCheckReservationReleased, VehicleRailFlag::Stuck, VehicleRailFlag::WaitingRestriction});
+	if (was_stuck) {
+		moving->wait_counter = 0;
+		SetWindowWidgetDirty(WindowClass::VehicleView, moving->index, WID_VV_START_STOP);
+	}
+}
+
+static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple, bool allow_stop = true)
 {
 	if (GetClaimedCoupleTarget(moving) != nullptr) {
-		moving->flags.Reset(VehicleRailFlag::CoupleCheckReservationReleased);
+		ClearCoupleCheckpointHold(moving);
 		return false;
 	}
 	if (Train *target = FindBestCoupleCheckpointTarget(moving, couple); target != nullptr) {
 		moving->couple_target = target->index;
 		ClaimCoupleTarget(moving, target->Primary(), 0);
 		if (GetClaimedCoupleTarget(moving) != nullptr) {
-			moving->flags.Reset(VehicleRailFlag::CoupleCheckReservationReleased);
+			ClearCoupleCheckpointHold(moving);
 			return false;
 		}
 		moving->couple_target = VehicleID::Invalid();
 	}
+	/* Without an available partner, a moving train only reports the pending
+	 * wait; the checkpoint stop itself is handled by the normal stopping path. */
+	if (!allow_stop) return true;
 	/* The checkpoint can be several orders before the actual couple order.
 	 * Stop and release its existing forward reservation just as an unmatched
 	 * OT_GOTO_COUPLE does, so other trains may use the route while we wait. */
@@ -12099,10 +12158,11 @@ static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple)
 			UpdateCoupleSlotWait(moving);
 		}
 	}
+	MarkTrainAsStuck(moving);
 	return true;
 }
 
-bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, StationID arrived)
+bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, StationID arrived, bool allow_stop)
 {
 	if (at_checkpoint != nullptr) *at_checkpoint = false;
 	if (moving->current_order.IsType(OT_GOTO_DEPOT)) return false;
@@ -12110,7 +12170,8 @@ bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, St
 	const Order *current = moving->GetOrder(moving->cur_real_order_index);
 	if (current == nullptr || (!current->IsType(OT_GOTO_STATION) && !current->IsType(OT_GOTO_WAYPOINT))) return false;
 	const Train *front = moving->GetMovingFront();
-	if (current->IsType(OT_GOTO_WAYPOINT) && current->GetWaypointFlags().Test(OrderWaypointFlag::Stop) && moving->cur_speed != 0) return false;
+	/* A stop waypoint brakes normally; only hold there once it has stopped or arrived. */
+	if (current->IsType(OT_GOTO_WAYPOINT) && current->GetWaypointFlags().Test(OrderWaypointFlag::Stop) && moving->cur_speed != 0 && !allow_stop) return false;
 	const StationID point = current->GetDestination().ToStationID();
 	if (arrived != StationID::Invalid()) {
 		if (arrived != point) return false;
@@ -12131,7 +12192,7 @@ bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, St
 		moving->flags.Set(VehicleRailFlag::CoupleCheckReversePending);
 		return false;
 	}
-	return ClaimOrWaitForCoupleOrder(moving, *couple);
+	return ClaimOrWaitForCoupleOrder(moving, *couple, allow_stop);
 }
 
 Train *ValidateCoupleCandidate(const Train *moving, Train *rep, TileIndex contact_tile,
@@ -12793,6 +12854,7 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		DebugBuriedTrain(v, 1, "buried-couple: coupled to end={} target_unit={} target_company={} target_veh={}",
 				contact != nullptr ? contact->index : u->index, u->unitnumber, u->owner, u->index);
 	}
+	OrderBackup::ClearVehicle(u);
 	DeleteVehicleOrders(u);
 	/* Coupling frees the absorbed consist's order list and its schedule may be replaced. */
 	PassengerServices::ClearTickTimetable(false);
@@ -13582,12 +13644,17 @@ static void TrainEnterStation(Train *consist, StationID station)
 		SetWindowDirty(WindowClass::VehicleView, consist->index);
 		return;
 	}
-	if (consist->current_order.IsType(OT_GOTO_WAYPOINT)) {
-		/* We have reached the stopping point. The tile-entry probe deliberately
-		 * ignores a stop waypoint while the train is still approaching it. */
+	const bool checkpoint_stop_order = consist->current_order.IsType(OT_GOTO_WAYPOINT) ||
+			(consist->current_order.IsType(OT_GOTO_STATION) && (consist->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION));
+	if (checkpoint_stop_order && TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, station, true)) {
 		consist->cur_speed = 0;
 		consist->subspeed = 0;
-		if (TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, station)) return;
+		return;
+	}
+	if (checkpoint_stop_order && !consist->current_order.ShouldStopAtStation(consist, station, consist->current_order.IsType(OT_GOTO_WAYPOINT))) {
+		/* The stop was synthesized only for a pass-through checkpoint check;
+		 * keep the original via order so it can advance normally. */
+		return;
 	}
 	consist->last_station_visited = station;
 	if (consist->current_order.IsType(OT_WAIT_COUPLE) && consist->current_order.HasWaitCoupleStation() && consist->current_order.GetWaitCoupleStation() == station) {
@@ -15930,13 +15997,17 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 					TileIndex crossing = TrainApproachingCrossingTile(v); // We know we are the moving front, so we can check v.
 					if (crossing != INVALID_TILE && HasCrossingReservation(crossing) && _settings_client.sound.ambient) SndPlayTileFx(SND_0E_LEVEL_CROSSING, crossing);
 
-					/* A via waypoint can advance its order while the reservation is
-					 * extended on entry. Hold the moving train on the checkpoint tile
-					 * before that happens, so the selected earlier stop is not skipped. */
-					if ((GetRailStationPlatformBits(gp.new_tile) & chosen_track) != TRACK_BIT_NONE &&
-							TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, GetStationIndex(gp.new_tile))) {
-						consist->cur_speed = 0;
-						consist->subspeed = 0;
+					/* A pass-through checkpoint may need to stop here. Try to claim
+					 * a partner on entry, but leave stopping to the regular braking
+					 * and stop-detection path instead of zeroing the speed here. */
+					if ((GetRailStationPlatformBits(gp.new_tile) & chosen_track) != TRACK_BIT_NONE) {
+						const StationID checkpoint_station = GetStationIndex(gp.new_tile);
+						bool pending = TrainShouldStopAtCoupleCheckpoint(consist, checkpoint_station);
+						if (pending) {
+							TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, checkpoint_station, false);
+							pending = TrainShouldStopAtCoupleCheckpoint(consist, checkpoint_station);
+						}
+						if (!pending) CheckNextTrainTile(v);
 					} else {
 						CheckNextTrainTile(v);
 					}
@@ -16362,7 +16433,10 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		const int length = IsDiagonalTrackdir(buried_waypoint_direction) ? TILE_SIZE : TILE_SIZE / 2;
 		const int remaining = std::clamp(length - GetBuriedPieceProgress(consist->GetMovingFront(), buried_waypoint_direction), 1, length);
 		if (HandleRailWaypointEntry(consist, buried_waypoint, remaining)) return true;
-		if (TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, buried_waypoint)) return true;
+		/* Probe on entry without stopping the train short of its braking target. */
+		if (TrainShouldStopAtCoupleCheckpoint(consist, buried_waypoint)) {
+			TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, buried_waypoint, false);
+		}
 	}
 	/* Arrival can change the vehicle chain. Move its tail before changing it. */
 	if (buried_arrival != StationID::Invalid()) TrainEnterStation(consist, buried_arrival);
@@ -16506,10 +16580,10 @@ static void DeleteLastWagon(Train *v)
 		 * If v == first, then it is updated in PreDestructor(). */
 
 		if (first->track == TRACK_BIT_DEPOT) {
-			SetWindowDirty(WindowClass::VehicleDepot, first->tile.base());
+			SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(first));
 		}
 		if (v->track == TRACK_BIT_DEPOT) {
-			SetWindowDirty(WindowClass::VehicleDepot, v->tile.base());
+			SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(v));
 		}
 		v->last_station_visited = first->last_station_visited; // for PreDestructor
 	}
@@ -17039,6 +17113,13 @@ static bool StillWaitingAtBuriedEntrance(Train *consist)
 		DebugBuriedPortalWait(front, "entry-reservation", gp.new_tile, gp.old_tile, td);
 		return true;
 	}
+	/* The passage is booked for it now. So it does not wait any more: else only the retry of a waiting train could take that mark away again,
+	 * and that one asks for a way behind the end of the booked one. If that ends at the next passage, the train would stand here for good. */
+	if (consist->flags.Test(VehicleRailFlag::Stuck) && GetExtraplanarReservations().Claims().contains(consist->index)) {
+		consist->flags.Reset({VehicleRailFlag::Stuck, VehicleRailFlag::WaitingRestriction});
+		consist->wait_counter = 0;
+		SetWindowWidgetDirty(WindowClass::VehicleView, consist->index, WID_VV_START_STOP);
+	}
 	return false;
 }
 
@@ -17219,6 +17300,11 @@ static bool StayInBuriedWorkshop(Train &train, bool mode)
 		train.SetLastSpeed();
 		return true;
 	}
+	/* It was told to turn round while it drove in. Now the whole train is inside, and there is nothing left to turn. */
+	if (train.flags.Test(VehicleRailFlag::Reversing)) {
+		train.flags.Reset(VehicleRailFlag::Reversing);
+		SetWindowWidgetDirty(WindowClass::VehicleView, train.index, WID_VV_START_STOP);
+	}
 	if (train.gcache.cached_power == 0 || train.IsWaitingForUnbunching()) return true;
 	/* Advance orders and coupling holds only once per tick. Both halves
 	 * count towards the native departure interval once a route is ready. */
@@ -17244,6 +17330,7 @@ static bool StayInBuriedWorkshop(Train &train, bool mode)
 		depot = through;
 		tile = depot->xy;
 		level = depot->buried_level;
+		front = train.GetMovingFront(); // It leaves through the other door, so its other end can go first now.
 	}
 	/* Reaching the ordered buried workshop through a connected pair completes
 	 * arrival here, mirroring the surface re-enter path for the depot tile. */
@@ -17259,6 +17346,9 @@ static bool StayInBuriedWorkshop(Train &train, bool mode)
 			return GetBuriedPlatformPosition(step, id.base()).has_value();
 		}));
 	}
+	VehicleServiceInDepot(&train);
+	train.LeaveUnbunchingDepot();
+	DirtyVehicleListWindowForVehicle(&train);
 	LeaveBuriedWorkshop(*front, route.front());
 	train.wait_counter = 0;
 	train.progress = 0;
@@ -17444,12 +17534,14 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			IsAtCoupleCheckpoint(consist->GetMovingFront(), consist->current_order.GetDestination().ToStationID())) {
 		bool at_checkpoint = false;
 		bool waiting = TrainShouldWaitForCoupleAtCheckpoint(consist, &at_checkpoint);
-		if (at_checkpoint && !waiting) TrainEnterStation(consist, consist->current_order.GetDestination().ToStationID());
+		if (at_checkpoint && !waiting && consist->current_order.ShouldStopAtStation(consist, consist->current_order.GetDestination().ToStationID(), true)) {
+			TrainEnterStation(consist, consist->current_order.GetDestination().ToStationID());
+		}
 	}
 
 	/* A via order can advance as soon as the train enters its tile. Perform the
 	 * optional early couple check first, leaving later route orders untouched. */
-	if ((consist->current_order.IsType(OT_GOTO_WAYPOINT) ||
+	if (consist->cur_speed == 0 && (consist->current_order.IsType(OT_GOTO_WAYPOINT) ||
 			(consist->current_order.IsType(OT_GOTO_STATION) && (consist->current_order.GetNonStopType() & ONSF_NO_STOP_AT_DESTINATION_STATION))) &&
 			TrainShouldWaitForCoupleAtCheckpoint(consist)) {
 		consist->cur_speed = 0;
@@ -17967,6 +18059,9 @@ bool Train::Tick()
 	 * no-swap couple/decouple -- may sit mid-chain instead of at the head. */
 	if (this != this->First()) return true;
 
+	/* One that is only put together in the window for templates stands nowhere, so there is nothing to drive. */
+	if (this->IsVirtual()) return true;
+
 	/* RoRo: end the "waiting to be transported" state when the vehicle was told to do something
 	 * else in the meantime (the player skipped the order, sent it to a depot, ...). */
 	RVTransportTickWaiting(this);
@@ -18192,11 +18287,12 @@ void DeleteVisibleTrain(Train *v)
 	const bool sheltered = front->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot);
 	const bool underground = IsTrainOnBuriedRail(front);
 	/* Only a joined exit can lead from a buried train onto a surface reservation. */
-	const auto claim = GetExtraplanarReservations().Claims().find(v->index);
+	Train *leader = v->Primary()->IsPrimaryVehicle() ? v->Primary() : v; // It has booked the way, and it need not be the first vehicle.
+	const auto claim = GetExtraplanarReservations().Claims().find(leader->index);
 	if (!sheltered && (!underground || (claim != GetExtraplanarReservations().Claims().end() && claim->second.joined_exit != INVALID_TILE))) {
-		FreeTrainTrackReservation(v);
+		FreeTrainTrackReservation(leader);
 	}
-	TileIndex crossing = sheltered || underground ? INVALID_TILE : TrainApproachingCrossingTile(v);
+	TileIndex crossing = sheltered || underground ? INVALID_TILE : TrainApproachingCrossingTile(front);
 
 	/* delete train from back to front */
 	Train *u;
@@ -18806,6 +18902,7 @@ static CommandCost CmdTemplateReplaceVehicle(DoCommandFlags flags, Train *incomi
 	} else SetTrainGroupID(new_primary, new_primary->group_id);
 	for (Train *primary : counted_primaries) {
 		if (primary == new_primary) continue;
+		OrderBackup::ClearVehicle(primary);
 		DeleteVehicleOrders(primary); primary->ReleaseUnitNumber(); primary->name.clear();
 		primary->execute_schedule_stack.clear(); primary->dispatch_records.clear();
 		primary->profit_this_year = primary->profit_last_year = primary->profit_lifetime = 0;

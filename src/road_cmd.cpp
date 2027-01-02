@@ -1054,12 +1054,6 @@ CommandCost CmdBuildRoad(DoCommandFlags flags, TileIndex tile, RoadBits pieces, 
 	Slope tileh = GetTileSlope(tile);
 	RoadTramType rtt = GetRoadTramType(rt);
 
-	/* What is already here, so that an undo removes only the bits this command
-	 * adds. Building over existing road succeeds while adding just the missing
-	 * pieces, and the caller's request is widened in places below, so the
-	 * difference has to be measured rather than assumed. */
-	RoadBits undo_bits_before = GetAnyRoadBits(tile, rtt);
-
 	bool need_to_clear = false;
 	switch (GetTileType(tile)) {
 		case TileType::Road:
@@ -1584,7 +1578,6 @@ do_clear:;
 		}
 
 		MarkTileDirtyByTile(tile);
-		RecordBlueprintUndoRoad(tile, GetAnyRoadBits(tile, rtt) & ~undo_bits_before, rt);
 	}
 	return cost;
 }
@@ -1847,9 +1840,6 @@ CommandCost CmdBuildRoadDepot(DoCommandFlags flags, TileIndex tile, RoadType rt,
 
 			MakeRoadDepot(tile, _current_company, dep->index, dir, rt);
 			MakeDefaultName(dep);
-			/* Only a depot that was actually built is undoable; rotating one that
-			 * was already there must not make it removable. */
-			RecordBlueprintUndoRoadDepot(tile, dir, rt);
 		}
 
 		MarkTileDirtyByTile(tile);
@@ -1890,6 +1880,12 @@ static CommandCost RemoveRoadDepot(TileIndex tile, DoCommandFlags flags)
 }
 
 /** @copydoc ClearTileProc */
+/**
+ * Set while a blueprint is pasted. Its parts are built without DoCommandFlag::Auto, so they clear what is in their way
+ * and then build on the tile without looking at it again.
+ */
+bool _clearing_for_blueprint = false;
+
 static CommandCost ClearTile_Road(TileIndex tile, DoCommandFlags flags)
 {
 	switch (GetRoadTileType(tile)) {
@@ -1915,6 +1911,13 @@ static CommandCost ClearTile_Road(TileIndex tile, DoCommandFlags flags)
 			CommandCost ret(ExpensesType::Construction);
 
 			if (flags.Test(DoCommandFlag::Auto)) return CommandCost(STR_ERROR_MUST_REMOVE_ROAD_FIRST);
+
+			if (_clearing_for_blueprint) {
+				/* The rail is cleared after the road, and stays when it belongs to another company or a train has reserved it.
+				 * It would then be built over: the rail would be gone, but still be counted as infrastructure of its owner. */
+				CommandCost rail = Command<Commands::RemoveRail>::Do(DoCommandFlags{flags}.Reset(DoCommandFlag::Execute), tile, GetCrossingRailTrack(tile));
+				if (rail.Failed()) return rail;
+			}
 
 			/* Must iterate over the roadtypes in a reverse manner because
 			 * tram tracks must be removed before the road bits. */

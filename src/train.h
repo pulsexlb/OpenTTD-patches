@@ -777,12 +777,9 @@ public:
 		/* Dual-headed halves are not articulated parts of one unit; both halves
 		 * carry the same unit_main, but vanilla treats each as a single vehicle.
 		 * Folding them together would move both when only one half is dragged
-		 * and would close every insertion point between the halves. */
-		if (this->IsMultiheaded()) {
-			Train *first = this;
-			while (first->Previous() != nullptr && first->Previous()->IsArticulatedPart()) first = Train::From(first->Previous());
-			return first;
-		}
+		 * and would close every insertion point between the halves. They never
+		 * have articulated parts either: those in front are a neighbour's. */
+		if (this->IsMultiheaded()) return this;
 		const Vehicle *main = this->GetUnitMain();
 		Train *first = this;
 		while (first->Previous() != nullptr && first->Previous()->GetUnitMain() == main) {
@@ -804,11 +801,7 @@ public:
 	inline Train *GetUnitChainLast()
 	{
 		/* Dual-headed halves keep vanilla one-part semantics here too. */
-		if (this->IsMultiheaded()) {
-			Train *last = this;
-			while (last->Next() != nullptr && last->Next()->IsArticulatedPart()) last = Train::From(last->Next());
-			return last;
-		}
+		if (this->IsMultiheaded()) return this;
 		const Vehicle *main = this->GetUnitMain();
 		Train *last = this;
 		while (last->Next() != nullptr && last->Next()->GetUnitMain() == main) {

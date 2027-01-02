@@ -106,7 +106,7 @@ static VehicleEnterTileStates RoadVehicleEnterTile(RoadVehicle *v, TileIndex til
 	const uint old_frame = v->frame;
 	if (entering_tile) v->frame = 0;
 	/* The same moment and conditions as VehicleEnterTile_Station() on the surface. */
-	if (v->IsFrontEngine() && v->state < RVSB_IN_ROAD_STOP && !IsReversingRoadTrackdir((Trackdir)v->state) && v->frame == 0) {
+	if (v->IsFrontEngine() && v->state < RVSB_IN_ROAD_STOP && IsStraightRoadTrackdir((Trackdir)v->state) && v->frame == 0) {
 		RoadStop *rs = GetBuriedRoadStop(tile, level);
 		if (rs != nullptr) { auto ret = rs->Enter(v) ? VehicleEnterTileStates{} : VehicleEnterTileState::CannotEnter; v->frame = old_frame; return ret; }
 	}
@@ -624,6 +624,34 @@ int RoadVehicle::GetEffectiveMaxSpeed() const
 
 	/* clamp speed to be no less than lower of 5mph and 1/8 of base speed */
 	return std::max<uint16_t>(max_speed, std::min<uint16_t>(10, (this->vcache.cached_max_speed + 7) >> 3));
+}
+
+/**
+ * Get the kind of road that a vehicle drives on. Below the ground it is the road there, and what lies on the surface has nothing to do with it.
+ * @param tile The tile.
+ * @param level The level below the ground, or INT16_MIN on the surface.
+ * @param rtt Road or tram.
+ * @return The kind of road, or \c INVALID_ROADTYPE.
+ */
+static RoadType GetRoadTypeAtLevel(TileIndex tile, int16_t level, RoadTramType rtt)
+{
+	if (level == INT16_MIN) {
+		/* The mouth of a tunnel is no tile of road. */
+		if (const auto mouth = _unfinished_road_portals.find(tile); mouth != _unfinished_road_portals.end()) return static_cast<RoadType>(mouth->second);
+		return MayHaveRoad(tile) ? GetRoadType(tile, rtt) : INVALID_ROADTYPE;
+	}
+	const auto road = FindBuriedRoadTile(level, tile);
+	return road != _buried_roads.end() ? static_cast<RoadType>(road->second.roadtype) : INVALID_ROADTYPE;
+}
+
+/**
+ * Get the kind of road that this vehicle drives on, below the ground too.
+ * @return The kind of road.
+ */
+RoadType RoadVehicle::GetRunningRoadType() const
+{
+	const RoadType rt = GetRoadTypeAtLevel(this->tile, this->buried_level, GetRoadTramType(this->roadtype));
+	return rt < ROADTYPE_END ? rt : this->roadtype;
 }
 
 /**
@@ -1581,7 +1609,7 @@ static bool RoadVehLeaveDepot(RoadVehicle *v, bool first)
 	v->x_pos = x;
 	v->y_pos = y;
 	v->UpdatePosition();
-	UpdateRoadVehicleInclination(v, true, true);
+	UpdateRoadVehicleInclination(v, true, true); // Below the ground the height is not that of the surface.
 
 	InvalidateWindowData(WindowClass::VehicleDepot, buried_depot != nullptr ? BuriedDepotWindowNumber(buried_depot->index) : v->tile.base());
 
@@ -2212,13 +2240,17 @@ again:
 			}
 		}
 
+			/* A stop below the ground is entered here already, one step earlier than on the surface, and it keeps the
+			 * state with which it is entered. That has to be the straight way over the new tile: with the bend of the tile
+			 * behind the vehicle would turn back in the stop and leave it on the side on which it has not been counted, and
+			 * a stop behind this one must not make it look as if this one had not been entered. */
 			const uint8_t state_before_enter = v->state;
-			const bool leaving_buried_stop = tile_level != INT16_MIN && v->buried_level != INT16_MIN &&
-					v->state >= RVSB_IN_ROAD_STOP && tile != v->tile;
-			if (leaving_buried_stop) v->state = static_cast<uint8_t>(dir);
-			auto vets = RoadVehicleEnterTile(v, tile, x, y, tile_level, tile_level == INT16_MIN, true);
+			const bool buried_ahead = tile_level != INT16_MIN && tile != v->tile;
+			if (buried_ahead) v->state = to_underlying(DiagDirToDiagTrackdir(diagdir));
+			auto vets = RoadVehicleEnterTile(v, tile, x, y, tile_level, tile_level == INT16_MIN, tile != v->tile);
 			const uint8_t state_after_enter = v->state;
-			if (leaving_buried_stop) v->state = state_before_enter;
+			const bool entered_buried_stop = buried_ahead && IsInsideMM(state_after_enter, RVSB_IN_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END);
+			if (buried_ahead) v->state = state_before_enter;
 		if (vets.Test(VehicleEnterTileState::CannotEnter)) {
 			if (tile_level != INT16_MIN || !IsTileType(tile, TileType::TunnelBridge)) {
 				v->cur_speed = 0;
@@ -2253,22 +2285,16 @@ again:
 
 		if (!vets.Test(VehicleEnterTileState::EnteredWormhole)) {
 			v->InvalidateImageCache();
-			TileIndex old_tile = v->tile;
+			RoadTramType rtt = GetRoadTramType(v->roadtype);
+			const RoadType old_type = GetRoadTypeAtLevel(v->tile, v->buried_level, rtt);
 
 			v->tile = tile;
 			v->state = (uint8_t)dir;
 			/* Keep the stop state the buried stop's entry just set, as the surface keeps it. */
-			if (state_after_enter != state_before_enter && IsInsideMM(state_after_enter, RVSB_IN_ROAD_STOP, RVSB_IN_DT_ROAD_STOP_END)) v->state = state_after_enter;
-			if (state_after_enter != state_before_enter && IsInsideMM(state_after_enter, RVSB_IN_ROAD_STOP, RVSB_IN_ROAD_STOP_END) &&
-					GetBuriedRoadStopKind(tile, tile_level) == 2) {
-				/* A bay was just entered. The stop flag was set on the state of the tile
-				 * behind, which may be a bend; a bay's state encodes the straight entry. */
-				v->state = RVSB_IN_ROAD_STOP | (dir & RVSB_ROAD_STOP_TRACKDIR_MASK) | (state_after_enter & (1 << RVS_USING_SECOND_BAY));
-			}
+			if (entered_buried_stop) v->state = state_after_enter;
 			v->frame = start_frame;
 			v->buried_level = tile_level;
-			RoadTramType rtt = GetRoadTramType(v->roadtype);
-			if (tile_level == INT16_MIN && GetRoadType(old_tile, rtt) != GetRoadType(tile, rtt)) {
+			if (old_type != GetRoadTypeAtLevel(tile, tile_level, rtt)) {
 				if (v->IsFrontEngine()) {
 					RoadVehUpdateCache(v);
 				}

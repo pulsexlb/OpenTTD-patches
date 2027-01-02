@@ -138,7 +138,7 @@ std::optional<CommandCost> ConvertUndergroundRoadType(DoCommandFlags flags, Tile
 CommandCost CmdRoadUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t type, int16_t level);
 CommandCost CmdBuriedRoadStation(DoCommandFlags flags, TileIndex end, TileIndex start, int16_t level,
 		uint8_t kind, uint8_t type, uint8_t stop_type, uint8_t direction, bool remove,
-		RoadStopClassID spec_class, uint16_t spec_index, StationID join = StationID::Invalid());
+		RoadStopClassID spec_class, uint16_t spec_index, StationID join = StationID::Invalid(), bool adjacent = false);
 
 /** Draw the mouth of a surface road portal instead of the owned-land marker. */
 void DrawRoadPortalMouth(TileInfo *ti, DiagDirection dir, [[maybe_unused]] uint8_t roadtype);

@@ -99,7 +99,7 @@ struct RoadVehPathCache {
 	std::array<TileIndex, RV_PATH_CACHE_SEGMENTS> tile;
 	std::array<Trackdir, RV_PATH_CACHE_SEGMENTS> td;
 	/** Cut plane of each cached tile; INT16_MIN on the surface. */
-	std::array<int16_t, RV_PATH_CACHE_SEGMENTS> level;
+	std::array<int16_t, RV_PATH_CACHE_SEGMENTS> level = [] { std::array<int16_t, RV_PATH_CACHE_SEGMENTS> surface; surface.fill(INT16_MIN); return surface; }();
 	uint32_t layout_ctr = 0;
 	uint8_t start = 0;
 	uint8_t count = 0;
@@ -224,6 +224,8 @@ struct RoadVehicle final : public GroundVehicle<RoadVehicle, VehicleType::Road> 
 	}
 
 	void SetRoadVehicleOvertaking(uint8_t overtaking);
+
+	RoadType GetRunningRoadType() const;
 
 	inline RoadVehPathCache &GetOrCreatePathCache()
 	{
@@ -375,9 +377,9 @@ protected: // These functions should not be called outside acceleration code.
 	 * Gets the maximum speed allowed by the track for this vehicle.
 	 * @return Since roads don't limit road vehicle speed, it returns always zero.
 	 */
-	inline uint16_t GetMaxTrackSpeed() const
+	uint16_t GetMaxTrackSpeed() const
 	{
-		return GetRoadTypeInfo(GetRoadType(this->tile, GetRoadTramType(this->roadtype)))->max_speed;
+		return GetRoadTypeInfo(this->GetRunningRoadType())->max_speed;
 	}
 
 	/**

@@ -1309,10 +1309,13 @@ public:
 	/**
 	 * Check if an engine has an articulated part.
 	 * @return True if the engine has an articulated part.
+	 * @note In a train that was turned round the parts stand in front of their
+	 * own vehicle, so the part behind this vehicle can be a neighbour's.
 	 */
 	inline bool HasArticulatedPart() const
 	{
-		return this->Next() != nullptr && this->Next()->IsArticulatedPart();
+		const Vehicle *next = this->Next();
+		return next != nullptr && next->IsArticulatedPart() && (!next->HasUnitMain() || next->GetUnitMain() == this->GetUnitMain());
 	}
 
 	/**
@@ -1340,11 +1343,7 @@ public:
 		}
 
 		uint count = 1;
-		const Vehicle *v = this->Next();
-		while (v != nullptr && v->IsArticulatedPart()) {
-			count++;
-			v = v->Next();
-		}
+		for (const Vehicle *v = this; v->HasArticulatedPart(); v = v->GetNextArticulatedPart()) count++;
 		return count;
 	}
 

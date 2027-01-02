@@ -221,7 +221,7 @@ static void RemoveAndSellVehicle(Vehicle *v, bool give_money)
 	}
 
 	/* take special measures for trains, but not when sharing is disabled or when the train is a free wagon chain */
-	if (IsInfrastructureSharingEnabled(VehicleType::Train) && v->type == VehicleType::Train && Train::From(v)->IsFrontEngine() && !Train::From(v)->IsVirtual()) {
+	if (IsInfrastructureSharingEnabled(VehicleType::Train) && v->type == VehicleType::Train && v->IsPrimaryVehicle() && !Train::From(v)->IsVirtual()) {
  		DeleteVisibleTrain(Train::From(v));
 	} else {
 		delete v;
@@ -231,7 +231,11 @@ static void RemoveAndSellVehicle(Vehicle *v, bool give_money)
 void ConsoleRemoveVehicle(VehicleID id)
 {
 	Vehicle *v = Vehicle::GetIfValid(id);
-	if (v->Previous() == nullptr) RemoveAndSellVehicle(v, false);
+	if (v->Previous() != nullptr) return;
+	/* It is no command, but it changes the world as one does. */
+	BasePersistentStorageArray::SwitchMode(PSM_ENTER_COMMAND);
+	RemoveAndSellVehicle(v, false);
+	BasePersistentStorageArray::SwitchMode(PSM_LEAVE_COMMAND);
 }
 
 /**
@@ -371,33 +375,60 @@ bool CheckSharingChangePossible(VehicleType type, bool new_value)
 	return true;
 }
 
-/** Resolve a booked approach while the disappearing workshop still exists.
- * Return true only when native sharing rules require a compensated sale. */
-static bool HandleRemovedWorkshopApproach(Vehicle &v, Owner owner)
+/** Whether a step of a way below the ground lies on something that goes with a company: its track, its depot or its mouth. */
+static bool GoesWithCompany(const UndergroundRouteStep &step, Owner owner)
+{
+	if (IsBuriedPortal(step)) return GetTileOwner(step.tile) == owner;
+	const auto rail = FindBuriedTile(std::min(step.entry_level, step.exit_level), step.tile);
+	return rail != _buried_tracks.end() && rail->second.owner == owner.base();
+}
+
+/**
+ * A train of another company can have booked or planned its way below the ground over what goes with this one.
+ * @param v The first vehicle of the train.
+ * @param owner The company that goes.
+ * @return Whether the train has to go as well.
+ */
+bool HandleRemovedWayBelowGround(Vehicle &v, Owner owner)
 {
 	if (v.type != VehicleType::Train || !IsInfrastructureSharingEnabled(VehicleType::Train)) return false;
-	const auto it = _underground_reservations.Claims().find(v.index);
-	if (it == _underground_reservations.Claims().end()) return false;
-	const auto &claim = it->second;
-	for (size_t i = claim.first; i < claim.route.size(); ++i) {
-		const auto &step = claim.route[i];
-		if (step.entry_level != step.exit_level) continue;
-		const auto *depot = FindBuriedRailDepot(step.tile, step.entry_level);
-		if (depot == nullptr || GetDepotOwner(*depot) != owner) continue;
+	const VehicleID leader = Train::From(&v)->Primary()->index;
+	const auto &claims = _underground_reservations.Claims();
+	for (auto it = claims.find(leader); it != claims.end(); it = claims.find(leader)) {
+		const auto &claim = it->second;
+		size_t i = claim.first;
+		while (i < claim.route.size() && !GoesWithCompany(claim.route[i], owner)) ++i;
+		if (i == claim.route.size()) return false;
 		/* Like surface PBS, realistic braking cannot shorten a committed
 		 * reservation. Never sell for a merely planned, unreserved step. */
 		if (i < claim.end && _settings_game.vehicle.train_braking_model == TBM_REALISTIC) return true;
+		Train::From(&v)->Primary()->lookahead.reset();
 
-		/* Physical occupants were handled by VehiclePositionIsAllowed.
-		 * At the trailing edge, release only the vanished piece. Ahead,
-		 * keep the intact reserved prefix but discard any stale plan. */
-		if (i == claim.first) {
-			_underground_reservations.ReleaseThrough(v.index, i + 1 < claim.end ? i + 1 : claim.route.size());
-		} else {
-			_underground_reservations.TrimTo(v.index, std::min(i, claim.end) - 1);
+		if (i >= claim.end) {
+			_underground_reservations.DropPlan(leader);
+			return false;
 		}
-		Train::From(&v)->lookahead.reset();
-		break;
+		/* Physical occupants were handled by VehiclePositionIsAllowed. Ahead of the train,
+		 * keep the intact reserved prefix but discard any stale plan. */
+		if (i > claim.first) {
+			_underground_reservations.TrimTo(leader, i - 1);
+			return false;
+		}
+		/* A train that has not come in yet has lost its way in, and what lies behind that is of no use to it. */
+		const auto is_on_its_way = [&v, &claim]() {
+			for (const Vehicle *u = v.First(); u != nullptr; u = u->Next()) {
+				if (std::any_of(claim.route.begin() + claim.first, claim.route.begin() + claim.end, [u](const UndergroundRouteStep &step) { return step.MatchesPosition(TileVirtXY(u->x_pos, u->y_pos), u->z_pos); })) return true;
+			}
+			return false;
+		};
+		if (!is_on_its_way()) {
+			_underground_reservations.ReleaseThrough(leader, claim.route.size());
+			return false;
+		}
+		/* At the trailing edge, release only the vanished piece, and look on. */
+		const size_t first = claim.first;
+		_underground_reservations.ReleaseThrough(leader, i + 1 < claim.end ? i + 1 : claim.route.size());
+		if (const auto left = claims.find(leader); left != claims.end() && left->second.first <= first) return false;
 	}
 	return false;
 }
@@ -418,7 +449,7 @@ void HandleSharingCompanyDeletion(Owner owner)
 		si_v = v;
 		if (!IsCompanyBuildableVehicleType(v)) continue;
 		/* vehicle position */
-		if (v->owner == owner || !VehiclePositionIsAllowed(v, owner) || HandleRemovedWorkshopApproach(*v, owner)) {
+		if (v->owner == owner || !VehiclePositionIsAllowed(v, owner) || HandleRemovedWayBelowGround(*v, owner)) {
 			RemoveAndSellVehicle(v, v->owner != owner);
 			continue;
 		}
@@ -456,7 +487,7 @@ void HandleSharingCompanyDeletion(Owner owner)
 							 */
 							for (Track track : SetTrackBitIterator(bits)) {
 								Train *v = GetTrainForReservation(t, track);
-								if (v != nullptr) RemoveAndSellVehicle(v, v->owner != owner);
+								if (v != nullptr) RemoveAndSellVehicle(v->First(), v->owner != owner); // The one that leads it can stand further back.
 							}
 						}
 					}

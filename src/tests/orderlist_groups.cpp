@@ -26,6 +26,7 @@
 #include "../train.h"
 #include "../engine_base.h"
 #include "../roadveh.h"
+#include "../roadveh_transport.h"
 #include "../core/random_func.hpp"
 #include "../schedule_group_gui.h"
 #include "../depot_base.h"
@@ -988,6 +989,89 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule groups - public schedules keep 
 	CHECK(GetVisibleScheduleTree(other, &matches).size() == 3);
 	public_schedule->SetPublic(false);
 	CHECK(GetVisibleScheduleTree(other).empty());
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule orders - inserting a vehicle's orders copies them into the list", "[schedule-picker]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		DeallocateMap();
+	});
+	const StationID a = Station::Create(TileXY(10, 10))->index;
+	const StationID b = Station::Create(TileXY(15, 10))->index;
+	const StationID c = Station::Create(TileXY(20, 10))->index;
+
+	OrderList *schedule = Create("Import target", OrderListID::Invalid(), false);
+	Order existing;
+	existing.MakeGoToStation(a);
+	schedule->GetOrderVector().push_back(existing);
+	schedule->RecalculateDerivedCounters();
+
+	Order stop_b, stop_c, jump;
+	stop_b.MakeGoToStation(b);
+	stop_c.MakeGoToStation(c);
+	jump.MakeConditional(1);
+	Train *src = Train::Create();
+	src->SetEngine();
+	src->SetFrontEngine();
+	src->owner = owner;
+	OrderList *home = OrderList::Create(std::vector<Order>{stop_b, stop_c, jump}, src);
+	src->orders = home;
+	src->primary_order = home->index;
+
+	CHECK(CmdInsertOrdersFromVehicle({}, OrderTargetType::OrderList, schedule->index.base(), src->index, 0).Succeeded());
+	CHECK(schedule->GetNumOrders() == 1);
+
+	SECTION("inserting before the existing order") {
+		REQUIRE(CmdInsertOrdersFromVehicle(DoCommandFlag::Execute, OrderTargetType::OrderList, schedule->index.base(), src->index, 0).Succeeded());
+		REQUIRE(schedule->GetNumOrders() == 4);
+		CHECK(schedule->GetOrderAt(0)->GetDestination().ToStationID() == b);
+		CHECK(schedule->GetOrderAt(1)->GetDestination().ToStationID() == c);
+		CHECK(schedule->GetOrderAt(2)->IsType(OT_CONDITIONAL));
+		CHECK(schedule->GetOrderAt(2)->GetConditionSkipToOrder() == 1);
+		CHECK(schedule->GetOrderAt(3)->GetDestination().ToStationID() == a);
+	}
+
+	SECTION("appending after the existing order") {
+		REQUIRE(CmdInsertOrdersFromVehicle(DoCommandFlag::Execute, OrderTargetType::OrderList, schedule->index.base(), src->index, 1).Succeeded());
+		REQUIRE(schedule->GetNumOrders() == 4);
+		CHECK(schedule->GetOrderAt(0)->GetDestination().ToStationID() == a);
+		CHECK(schedule->GetOrderAt(1)->GetDestination().ToStationID() == b);
+		CHECK(schedule->GetOrderAt(2)->GetDestination().ToStationID() == c);
+		CHECK(schedule->GetOrderAt(3)->IsType(OT_CONDITIONAL));
+		CHECK(schedule->GetOrderAt(3)->GetConditionSkipToOrder() == 2);
+	}
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule orders - a player-created schedule cannot be shared with a vehicle")
+{
+	OrderList *schedule = Create("Unshareable", OrderListID::Invalid(), false);
+	Train *src = AttachTrain(schedule);
+	Train *dst = Train::Create();
+	dst->SetEngine();
+	dst->SetFrontEngine();
+	dst->owner = owner;
+
+	CHECK(CmdCloneOrder(DoCommandFlag::Execute, CO_SHARE_PRIMARY, dst->index, src->index).Failed());
+	CHECK(dst->orders == nullptr);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule orders - deleting past the last order clears the schedule", "[schedule-picker]")
+{
+	OrderList *schedule = Create("Clearable", OrderListID::Invalid(), false);
+	Order first, second;
+	first.MakeGoToStation(StationID{123});
+	second.MakeGoToStation(StationID{124});
+	schedule->GetOrderVector() = {first, second};
+	schedule->RecalculateDerivedCounters();
+
+	CHECK(CmdDeleteOrder({}, OrderTargetType::OrderList, schedule->index.base(), 2).Succeeded());
+	CHECK(schedule->GetNumOrders() == 2);
+	REQUIRE(CmdDeleteOrder(DoCommandFlag::Execute, OrderTargetType::OrderList, schedule->index.base(), 2).Succeeded());
+	CHECK(schedule->GetNumOrders() == 0);
+	CHECK(OrderList::IsValidID(schedule->index));
 }
 
 TEST_CASE_METHOD(ScheduleGroupFixture, "Schedule picker - identical company sections respect public folders, collapse and filters", "[schedule-picker]")
@@ -2148,4 +2232,210 @@ TEST_CASE_METHOD(ScheduleGroupFixture, "Passenger seat inventory refreshes capac
 	train->ConsistChanged(CCF_COUPLE);
 	CHECK(train->cargo_cap == 40);
 	CHECK(seats.Capacity(*train) == 40);
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Road vehicle transport next carrier stop follows schedule boundaries", "[roadveh][transport]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		DeallocateMap();
+	});
+	const StationID a = Station::Create(TileXY(10, 10))->index;
+	const StationID b = Station::Create(TileXY(15, 10))->index;
+	const StationID c = Station::Create(TileXY(20, 10))->index;
+
+	Order stop_a;
+	stop_a.MakeGoToStation(a);
+	Order stop_b;
+	stop_b.MakeGoToStation(b);
+	Order stop_c;
+	stop_c.MakeGoToStation(c);
+
+	auto make_train = [&](std::vector<Order> orders) {
+		Train *v = Train::Create();
+		v->SetEngine();
+		v->SetFrontEngine();
+		v->owner = owner;
+		OrderList *home = OrderList::Create(std::move(orders), v);
+		v->orders = home;
+		v->primary_order = home->index;
+		return v;
+	};
+	auto make_plan = [&](std::vector<Order> orders) {
+		OrderList *plan = this->Create("Next stop plan", OrderListID::Invalid(), false);
+		plan->GetOrderVector() = std::move(orders);
+		plan->RecalculateDerivedCounters();
+		return plan;
+	};
+
+	SECTION("last order wraps to the first") {
+		Train *carrier = make_train({stop_a, stop_b});
+		carrier->cur_implicit_order_index = carrier->cur_real_order_index = 1;
+		carrier->last_station_visited = b;
+		CHECK(RVTransportGetNextCarrierStop(carrier) == a);
+	}
+
+	SECTION("next order enters an executed schedule") {
+		OrderList *plan = make_plan({stop_b});
+		Order execute;
+		execute.MakeExecuteSchedule();
+		execute.SetDestination(plan->index);
+		Train *carrier = make_train({stop_a, execute, stop_c});
+		carrier->cur_implicit_order_index = carrier->cur_real_order_index = 0;
+		carrier->last_station_visited = a;
+		CHECK(RVTransportGetNextCarrierStop(carrier) == b);
+	}
+
+	SECTION("end of an executed schedule returns to the primary resume order") {
+		OrderList *plan = make_plan({stop_b});
+		Order execute;
+		execute.MakeExecuteSchedule();
+		execute.SetDestination(plan->index);
+		Train *carrier = make_train({stop_a, execute, stop_c});
+		const OrderListID home = carrier->orders->index;
+		carrier->orders = plan;
+		carrier->primary_order = home;
+		carrier->primary_order_index = 2;
+		carrier->cur_implicit_order_index = carrier->cur_real_order_index = 0;
+		carrier->last_station_visited = b;
+		CHECK(RVTransportGetNextCarrierStop(carrier) == c);
+	}
+
+	SECTION("a finished executed schedule with no stop resumes the primary next stop") {
+		Order no_stop;
+		no_stop.MakeDummy();
+		OrderList *plan = make_plan({no_stop});
+		Order execute;
+		execute.MakeExecuteSchedule();
+		execute.SetDestination(plan->index);
+		Train *carrier = make_train({stop_a, execute, stop_c});
+		carrier->cur_implicit_order_index = carrier->cur_real_order_index = 0;
+		carrier->last_station_visited = a;
+		CHECK(RVTransportGetNextCarrierStop(carrier) == c);
+	}
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Road vehicle transport declared destination follows executed schedules", "[roadveh][transport]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		DeallocateMap();
+	});
+	const StationID a = Station::Create(TileXY(10, 10))->index;
+	const StationID b = Station::Create(TileXY(15, 10))->index;
+	const StationID c = Station::Create(TileXY(20, 10))->index;
+
+	auto make_vehicle = [&](std::vector<Order> orders) {
+		Train *v = Train::Create();
+		v->SetEngine();
+		v->SetFrontEngine();
+		v->owner = owner;
+		OrderList *home = OrderList::Create(std::move(orders), v);
+		v->orders = home;
+		v->primary_order = home->index;
+		return v;
+	};
+	auto make_plan = [&](std::vector<Order> orders) {
+		OrderList *plan = this->Create("Declared destination plan", OrderListID::Invalid(), false);
+		plan->GetOrderVector() = std::move(orders);
+		plan->RecalculateDerivedCounters();
+		return plan;
+	};
+
+	SECTION("waiting vehicle enters the schedule and finds its unload order") {
+		Order wait;
+		wait.MakeGoToStation(a);
+		wait.GetRVTransportFlagsRef() = ORVTF_OWN_WAIT;
+		Order unload;
+		unload.MakeGoToStation(b);
+		unload.GetRVTransportFlagsRef() = ORVTF_OWN_UNLOAD;
+		OrderList *plan = make_plan({unload});
+		Order execute;
+		execute.MakeExecuteSchedule();
+		execute.SetDestination(plan->index);
+		Train *rv = make_vehicle({wait, execute});
+		rv->current_order = wait;
+		rv->current_order.MakeLoading(true);
+		rv->cur_implicit_order_index = rv->cur_real_order_index = 0;
+		CHECK(RVTransportGetDeclaredDestination(rv) == b);
+	}
+
+	SECTION("end of an executed schedule returns to the primary unload order") {
+		Order plain;
+		plain.MakeGoToStation(b);
+		OrderList *plan = make_plan({plain});
+		Order execute;
+		execute.MakeExecuteSchedule();
+		execute.SetDestination(plan->index);
+		Order unload;
+		unload.MakeGoToStation(c);
+		unload.GetRVTransportFlagsRef() = ORVTF_OWN_UNLOAD;
+		Train *rv = make_vehicle({execute, unload});
+		const OrderListID home = rv->orders->index;
+		rv->orders = plan;
+		rv->primary_order = home;
+		rv->primary_order_index = 1;
+		rv->cur_implicit_order_index = rv->cur_real_order_index = 0;
+		rv->current_order.MakeDummy();
+		CHECK(RVTransportGetDeclaredDestination(rv) == c);
+	}
+
+	SECTION("waiting vehicle executes a plan and resumes its primary unload order") {
+		Order wait;
+		wait.MakeGoToStation(a);
+		wait.GetRVTransportFlagsRef() = ORVTF_OWN_WAIT;
+		Order plain;
+		plain.MakeGoToStation(b);
+		OrderList *plan = make_plan({plain});
+		Order execute;
+		execute.MakeExecuteSchedule();
+		execute.SetDestination(plan->index);
+		Order unload;
+		unload.MakeGoToStation(c);
+		unload.GetRVTransportFlagsRef() = ORVTF_OWN_UNLOAD;
+		Train *rv = make_vehicle({wait, execute, unload});
+		rv->current_order = wait;
+		rv->current_order.MakeLoading(true);
+		rv->cur_implicit_order_index = rv->cur_real_order_index = 0;
+		CHECK(RVTransportGetDeclaredDestination(rv) == c);
+	}
+}
+
+TEST_CASE_METHOD(ScheduleGroupFixture, "Road vehicle transport settings edit while loading rechecks", "[roadveh][transport]")
+{
+	AllocateMap(64, 64);
+	auto cleanup = scope_guard([] {
+		_vehicle_pool.CleanPool();
+		_station_pool.CleanPool();
+		DeallocateMap();
+	});
+	const StationID a = Station::Create(TileXY(10, 10))->index;
+
+	Order order;
+	order.MakeGoToStation(a);
+	order.GetRVTransportFlagsRef() = ORVTF_LOAD | ORVTF_MATCH_DEST;
+	Train *carrier = Train::Create();
+	carrier->SetEngine();
+	carrier->SetFrontEngine();
+	carrier->owner = owner;
+	OrderList *home = OrderList::Create(std::vector<Order>{order}, carrier);
+	carrier->orders = home;
+	carrier->primary_order = home->index;
+	carrier->cur_implicit_order_index = carrier->cur_real_order_index = 0;
+	carrier->current_order = *home->GetOrderAt(0);
+	carrier->current_order.MakeLoading(true);
+	carrier->load_unload_ticks = 5;
+	carrier->vehicle_flags.Set(VehicleFlag::LoadingFinished);
+
+	const CommandCost result = CmdModifyOrder(DoCommandFlag::Execute, OrderTargetType::Vehicle, carrier->index.base(),
+			0, MOF_RV_TRANSPORT, ORVTF_LOAD, INVALID_CARGO, std::string{});
+	REQUIRE(result.Succeeded());
+	CHECK(home->GetOrderAt(0)->GetRVTransportFlags() == ORVTF_LOAD);
+	CHECK(carrier->current_order.GetRVTransportFlags() == ORVTF_LOAD);
+	CHECK_FALSE(carrier->vehicle_flags.Test(VehicleFlag::LoadingFinished));
+	CHECK(carrier->load_unload_ticks == 1);
 }

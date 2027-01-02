@@ -2662,6 +2662,7 @@ static const OrderConditionVariable _order_conditional_variable[] = {
 	OrderConditionVariable::SlotOccupancy,
 	OrderConditionVariable::VehicleInSlot,
 	OrderConditionVariable::VehicleInSlotGroup,
+	OrderConditionVariable::CoupleTargetSlot,
 	OrderConditionVariable::CounterValue,
 	OrderConditionVariable::TimeDate,
 	OrderConditionVariable::Timetable,
@@ -2878,7 +2879,8 @@ StringID OrderStringForVariable(const Vehicle *v, OrderConditionVariable ocv)
 		STR_ORDER_CONDITIONAL_CARGO_WAITING_AMOUNT_PERCENTAGE,
 		STR_ORDER_CONDITIONAL_TRAIN_IN_SLOT_GROUP,
 		STR_ORDER_CONDITIONAL_DRIVING_BACKWARDS,
-		STR_ORDER_CONDITIONAL_DECOUPLE_PART
+		STR_ORDER_CONDITIONAL_DECOUPLE_PART,
+		STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT
 	};
 	return ocv_names[to_underlying(ocv)];
 }
@@ -3483,6 +3485,33 @@ void DrawOrderString(const Vehicle *v, const Order *order, int order_index, int 
 						order->GetConditionSkipToOrder() + 1,
 						STR_ORDER_CONDITIONAL_COMPARATOR_EQUALS + to_underlying(order->GetConditionComparator()),
 						STR_ORDER_CONDITIONAL_DECOUPLE_PART_NONE + order->GetConditionValue());
+			} else if (ocv == OrderConditionVariable::CoupleTargetSlot) {
+				const StringID comparator = STR_ORDER_CONDITIONAL_COMPARATOR_HAS + to_underlying(order->GetConditionComparator()) - to_underlying(OrderConditionComparator::IsTrue);
+				if (order->GetConditionValue() == to_underlying(CoupleTargetSlotMode::SlotGroup)) {
+					if (TraceRestrictSlotGroup::IsValidID(order->GetXDataLow())) {
+						AppendStringInPlace(line, STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT_GROUP_DISPLAY,
+								order->GetConditionSkipToOrder() + 1,
+								comparator,
+								STR_TRACE_RESTRICT_SLOT_GROUP_NAME,
+								order->GetXDataLow());
+					} else {
+						AppendStringInPlace(line, STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT_GROUP_DISPLAY,
+								order->GetConditionSkipToOrder() + 1,
+								comparator,
+								STR_TRACE_RESTRICT_VARIABLE_UNDEFINED_RED,
+								std::monostate{});
+					}
+				} else if (TraceRestrictSlot::IsValidID(order->GetXDataLow())) {
+					AppendStringInPlace(line, STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT_DISPLAY,
+							order->GetConditionSkipToOrder() + 1,
+							comparator,
+							order->GetXDataLow());
+				} else {
+					AppendStringInPlace(line, STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT_INVALID,
+							order->GetConditionSkipToOrder() + 1,
+							comparator,
+							STR_TRACE_RESTRICT_VARIABLE_UNDEFINED);
+				}
 			} else {
 				OrderConditionComparator occ = order->GetConditionComparator();
 				uint value = order->GetConditionValue();
@@ -4240,6 +4269,7 @@ private:
 		DP_COND_TIMETABLE = 2, ///< Display dropdown for timetable field
 		DP_COND_COUNTER = 3,   ///< Display dropdown widget counters
 		DP_COND_SCHED_SELECT = 4, ///< Display dropdown for scheduled dispatch schedule selection
+		DP_COND_AUX_COUPLE_TARGET_KIND = 5, ///< Display dropdown for the claimed waiting train slot condition target kind
 
 		/* WID_O_SEL_COND_AUX2 */
 		DP_COND_AUX2_VIA = 0, ///< Display via button
@@ -4429,6 +4459,7 @@ private:
 		switch (order->GetConditionVariable()) {
 			case OrderConditionVariable::FreePlatforms:
 			case OrderConditionVariable::CargoWaiting:
+			case OrderConditionVariable::CoupleTargetSlot:
 				return _order_conditional_condition_has;
 
 			case OrderConditionVariable::CargoAcceptance:
@@ -5329,7 +5360,7 @@ public:
 			case WID_O_COND_VARIABLE: {
 				Dimension d = {0, 0};
 				for (const auto &ocv : _order_conditional_variable) {
-					if (this->RefType() != VehicleType::Train && (ocv == OrderConditionVariable::FreePlatforms || ocv == OrderConditionVariable::DecouplePart)) {
+					if (this->RefType() != VehicleType::Train && (ocv == OrderConditionVariable::FreePlatforms || ocv == OrderConditionVariable::DecouplePart || ocv == OrderConditionVariable::CoupleTargetSlot)) {
 						continue;
 					}
 					d = maxdim(d, GetStringBoundingBox(OrderStringForVariable(this->vehicle, ocv)));
@@ -5728,6 +5759,17 @@ public:
 
 						this->GetWidget<NWidgetCore>(WID_O_COND_SLOT_GROUP)->SetString((slot_group_id != INVALID_TRACE_RESTRICT_SLOT_GROUP) ? STR_TRACE_RESTRICT_SLOT_GROUP_NAME : STR_TRACE_RESTRICT_VARIABLE_UNDEFINED);
 						this->GetWidget<NWidgetStacked>(WID_O_SEL_COND_VALUE)->SetDisplayedPlane(DP_COND_VALUE_SLOT_GROUP);
+					} else if (ocv == OrderConditionVariable::CoupleTargetSlot) {
+						const bool group_mode = (order != nullptr && order->GetConditionValue() == to_underlying(CoupleTargetSlotMode::SlotGroup));
+						if (group_mode) {
+							TraceRestrictSlotGroupID slot_group_id = (order != nullptr && TraceRestrictSlotGroup::IsValidID(order->GetXDataLow()) ? TraceRestrictSlotGroupID(order->GetXDataLow()) : INVALID_TRACE_RESTRICT_SLOT_GROUP);
+							this->GetWidget<NWidgetCore>(WID_O_COND_SLOT_GROUP)->SetString((slot_group_id != INVALID_TRACE_RESTRICT_SLOT_GROUP) ? STR_TRACE_RESTRICT_SLOT_GROUP_NAME : STR_TRACE_RESTRICT_VARIABLE_UNDEFINED);
+							this->GetWidget<NWidgetStacked>(WID_O_SEL_COND_VALUE)->SetDisplayedPlane(DP_COND_VALUE_SLOT_GROUP);
+						} else {
+							TraceRestrictSlotID slot_id = (order != nullptr && TraceRestrictSlot::IsValidID(order->GetXDataLow()) ? TraceRestrictSlotID(order->GetXDataLow()) : INVALID_TRACE_RESTRICT_SLOT_ID);
+							this->GetWidget<NWidgetCore>(WID_O_COND_SLOT)->SetString((slot_id != INVALID_TRACE_RESTRICT_SLOT_ID) ? STR_TRACE_RESTRICT_SLOT_NAME : STR_TRACE_RESTRICT_VARIABLE_UNDEFINED);
+							this->GetWidget<NWidgetStacked>(WID_O_SEL_COND_VALUE)->SetDisplayedPlane(DP_COND_VALUE_SLOT);
+						}
 					} else if (is_sched_dispatch) {
 						this->GetWidget<NWidgetStacked>(WID_O_SEL_COND_VALUE)->SetDisplayedPlane(DP_COND_VALUE_SCHED);
 						OrderDispatchConditionModes mode = ODCM_FIRST_LAST;
@@ -5759,6 +5801,10 @@ public:
 						aux_sel->SetDisplayedPlane(DP_COND_TIMETABLE);
 					} else if (is_sched_dispatch) {
 						aux_sel->SetDisplayedPlane(DP_COND_SCHED_SELECT);
+					} else if (ocv == OrderConditionVariable::CoupleTargetSlot) {
+						const bool group_mode = (order != nullptr && order->GetConditionValue() == to_underlying(CoupleTargetSlotMode::SlotGroup));
+						this->GetWidget<NWidgetCore>(WID_O_COND_COUPLE_TARGET_KIND)->SetString(group_mode ? STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_SLOT_GROUP : STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_SLOT);
+						aux_sel->SetDisplayedPlane(DP_COND_AUX_COUPLE_TARGET_KIND);
 					} else {
 						aux_sel->SetDisplayedPlane(SZSP_NONE);
 					}
@@ -6726,7 +6772,7 @@ public:
 					if (this->RefType() == VehicleType::Aircraft && _settings_game.vehicle.external_connections) list.push_back(MakeDropDownListStringItem(STR_EXTERNAL_FLIGHT_MENU, ODDI_EXTERNAL_FLIGHT));
 					list.push_back(MakeDropDownListStringItem((this->RefType() == VehicleType::Aircraft) ? STR_ORDER_GO_TO_NEAREST_HANGAR : STR_ORDER_GO_TO_NEAREST_DEPOT, ODDI_GO_TO_NEAREST_DEPOT, false));
 					list.push_back(MakeDropDownListStringItem(STR_ORDER_CONDITIONAL, ODDI_CONDITIONAL, false));
-					list.push_back(MakeDropDownListStringItem(STR_ORDER_SHARE, ODDI_SHARE, false));
+					if (this->HasVehicle()) list.push_back(MakeDropDownListStringItem(STR_ORDER_SHARE, ODDI_SHARE, false));
 					list.push_back(MakeDropDownListStringItem(STR_ORDER_INSERT_FROM_VEHICLE, ODDI_INSERT_FROM_VEHICLE, false));
 					list.push_back(MakeDropDownListStringItem(STR_ORDER_TRY_ACQUIRE_SLOT_BUTTON, ODDI_TRY_ACQUIRE_SLOT, false));
 					list.push_back(MakeDropDownListStringItem(STR_ORDER_EXECUTE_SCHEDULE_BUTTON, ODDI_EXECUTE_SCHEDULE, false));
@@ -6840,6 +6886,17 @@ public:
 				TraceRestrictSlotGroupID value{order->GetXDataLow()};
 				DropDownList list = GetSlotGroupDropDownList(this->TargetOwner(), value, selected, this->RefType());
 				if (!list.empty()) ShowDropDownList(this, std::move(list), selected, WID_O_COND_SLOT_GROUP, 0, DropDownOptions{}, DDSF_SHARED);
+				break;
+			}
+
+			case WID_O_COND_COUPLE_TARGET_KIND: {
+				const Order *order = OrderAt(this->OrderGetSel());
+				if (order == nullptr) break;
+				DropDownList list;
+				list.push_back(MakeDropDownListStringItem(STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_SLOT, to_underlying(CoupleTargetSlotMode::Slot), false));
+				list.push_back(MakeDropDownListStringItem(STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_SLOT_GROUP, to_underlying(CoupleTargetSlotMode::SlotGroup), false));
+				const int selected = (order->GetConditionValue() == to_underlying(CoupleTargetSlotMode::SlotGroup)) ? to_underlying(CoupleTargetSlotMode::SlotGroup) : to_underlying(CoupleTargetSlotMode::Slot);
+				ShowDropDownList(this, std::move(list), selected, WID_O_COND_COUPLE_TARGET_KIND, 0, DropDownOptions{}, DDSF_SHARED);
 				break;
 			}
 
@@ -7017,7 +7074,7 @@ public:
 				const OrderConditionVariable current_ocv = OrderAt(this->OrderGetSel())->GetConditionVariable();
 				DropDownList list;
 				for (const auto &ocv : _order_conditional_variable) {
-					if (this->RefType() != VehicleType::Train && (ocv == OrderConditionVariable::FreePlatforms || ocv == OrderConditionVariable::DrivingBackwards || ocv == OrderConditionVariable::DecouplePart)) {
+					if (this->RefType() != VehicleType::Train && (ocv == OrderConditionVariable::FreePlatforms || ocv == OrderConditionVariable::DrivingBackwards || ocv == OrderConditionVariable::DecouplePart || ocv == OrderConditionVariable::CoupleTargetSlot)) {
 						continue;
 					}
 					if (current_ocv != ocv) {
@@ -7089,6 +7146,7 @@ public:
 					case OrderConditionVariable::VehicleInSlotGroup:
 					case OrderConditionVariable::DispatchSlot:
 					case OrderConditionVariable::DrivingBackwards:
+					case OrderConditionVariable::CoupleTargetSlot:
 						mask = 0x3F;
 						break;
 
@@ -7834,6 +7892,14 @@ public:
 				this->ModifyOrder(this->OrderGetSel(), MOF_COND_VALUE_2, index);
 				break;
 
+			case WID_O_COND_COUPLE_TARGET_KIND: {
+				const Order *o = OrderAt(this->OrderGetSel());
+				if (o == nullptr || o->GetConditionValue() == index) break;
+				this->ModifyOrder(this->OrderGetSel(), MOF_COND_VALUE, index == to_underlying(CoupleTargetSlotMode::SlotGroup) ? INVALID_TRACE_RESTRICT_SLOT_GROUP.base() : INVALID_TRACE_RESTRICT_SLOT_ID.base());
+				this->ModifyOrder(this->OrderGetSel(), MOF_COND_VALUE_2, index);
+				break;
+			}
+
 			case WID_O_COND_SLOT:
 				if (index == NEW_TRACE_RESTRICT_SLOT_ID) {
 					this->query_text_widget = widget;
@@ -8216,11 +8282,17 @@ public:
 	bool OnVehicleSelect(const Vehicle *v) override
 	{
 		if (!this->HasVehicle()) {
-			/* Standalone lists do not clone orders from vehicles implicitly. */
-			return false;
+			/* A standalone schedule has no vehicle to share with; importing a vehicle's
+			 * orders inserts a copy at the selected position instead. */
+			if (this->goto_type != OPOS_GOTO && this->goto_type != OPOS_INSERT_FROM_VEHICLE) return false;
+			if (Command<Commands::InsertOrdersFromVeh>::Post(STR_ERROR_CAN_T_COPY_ORDER_LIST, CommandCallback::InsertOrdersFromVehicle, this->CmdTile(), OrderTargetType::OrderList, this->list_id.base(), v->index, this->OrderGetSel())) {
+				this->selected_order = -1;
+				ResetObjectToPlace();
+			}
+			return true;
 		}
 		if (this->goto_type == OPOS_INSERT_FROM_VEHICLE) {
-			if (Command<Commands::InsertOrdersFromVeh>::Post(STR_ERROR_CAN_T_COPY_ORDER_LIST, CommandCallback::InsertOrdersFromVehicle, this->vehicle->tile, this->vehicle->index, v->index, this->OrderGetSel())) {
+			if (Command<Commands::InsertOrdersFromVeh>::Post(STR_ERROR_CAN_T_COPY_ORDER_LIST, CommandCallback::InsertOrdersFromVehicle, this->vehicle->tile, OrderTargetType::Vehicle, this->vehicle->index.base(), v->index, this->OrderGetSel())) {
 				this->selected_order = -1;
 				ResetObjectToPlace();
 			}
@@ -8253,13 +8325,18 @@ public:
 	 */
 	bool OnVehicleSelect(VehicleList::const_iterator begin, VehicleList::const_iterator end) override
 	{
-		bool share_order = _ctrl_pressed || this->goto_type == OPOS_SHARE;
-		if (NumOrders() != 0 && !share_order) return false;
+		const bool standalone = !this->HasVehicle();
+		if (standalone && this->goto_type != OPOS_GOTO && this->goto_type != OPOS_INSERT_FROM_VEHICLE) return false;
+
+		const bool insert = this->goto_type == OPOS_INSERT_FROM_VEHICLE;
+		const bool share_order = !standalone && (_ctrl_pressed || this->goto_type == OPOS_SHARE);
+		if (!standalone && NumOrders() != 0 && !share_order && !insert) return false;
 
 		if (!share_order) {
 			/* If CTRL is not pressed: If all the vehicles in this list have the same orders, then copy orders */
-			if (AllEqual(begin, end, [this](const Vehicle *v1, const Vehicle *v2) {
-				return VehiclesHaveSameOrderList(v1, v2, this->goto_type != OPOS_INSERT_FROM_VEHICLE);
+			const bool compare_primary = !standalone && !insert;
+			if (AllEqual(begin, end, [compare_primary](const Vehicle *v1, const Vehicle *v2) {
+				return VehiclesHaveSameOrderList(v1, v2, compare_primary);
 			})) {
 				OnVehicleSelect(*begin);
 			} else {
@@ -8760,6 +8837,8 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_train_widgets
 															SetToolTip(STR_ORDER_CONDITIONAL_COUNTER_TOOLTIP), SetResize(1, 0),
 					NWidget(WWT_DROPDOWN, Colours::Grey, WID_O_COND_SCHED_SELECT), SetMinimalSize(124, 12), SetFill(1, 0),
 															SetToolTip(STR_ORDER_CONDITIONAL_SCHED_SELECT_TOOLTIP), SetResize(1, 0),
+					NWidget(WWT_DROPDOWN, Colours::Grey, WID_O_COND_COUPLE_TARGET_KIND), SetMinimalSize(124, 12), SetFill(1, 0),
+															SetToolTip(STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_TOOLTIP), SetResize(1, 0),
 				EndContainer(),
 				NWidget(NWID_SELECTION, Colours::Invalid, WID_O_SEL_COND_AUX3),
 					NWidget(WWT_TEXTBTN, Colours::Grey, WID_O_COND_AUX_STATION), SetMinimalSize(72, 12),
@@ -8967,6 +9046,8 @@ static constexpr std::initializer_list<NWidgetPart> _nested_orders_widgets = {
 															SetToolTip(STR_ORDER_CONDITIONAL_COUNTER_TOOLTIP), SetResize(1, 0),
 					NWidget(WWT_DROPDOWN, Colours::Grey, WID_O_COND_SCHED_SELECT), SetMinimalSize(124, 12), SetFill(1, 0),
 															SetToolTip(STR_ORDER_CONDITIONAL_SCHED_SELECT_TOOLTIP), SetResize(1, 0),
+					NWidget(WWT_DROPDOWN, Colours::Grey, WID_O_COND_COUPLE_TARGET_KIND), SetMinimalSize(124, 12), SetFill(1, 0),
+															SetToolTip(STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_TOOLTIP), SetResize(1, 0),
 				EndContainer(),
 				NWidget(NWID_SELECTION, Colours::Invalid, WID_O_SEL_COND_AUX3),
 					NWidget(WWT_TEXTBTN, Colours::Grey, WID_O_COND_AUX_STATION), SetMinimalSize(72, 12),
@@ -9177,11 +9258,16 @@ void CcInsertOrder(const CommandCost &result, const InsertOrderCmdData &data)
 	w->ScrollTowardsOrder(*pos);
 }
 
-void CcInsertOrdersFromVehicle(const CommandCost &result, VehicleID veh_dst, VehicleID veh_src, VehicleOrderID insert_pos)
+void CcInsertOrdersFromVehicle(const CommandCost &result, OrderTargetType target_type, uint32_t target_id, VehicleID veh_src, VehicleOrderID insert_pos)
 {
 	if (!result.Succeeded()) return;
 
-	OrdersWindow *w = dynamic_cast<OrdersWindow *>(FindWindowById(WindowClass::VehicleOrders, veh_dst));
+	OrdersWindow *w = nullptr;
+	if (target_type == OrderTargetType::OrderList) {
+		w = dynamic_cast<OrdersWindow *>(FindWindowById(WindowClass::OrderListEditor, target_id));
+	} else {
+		w = dynamic_cast<OrdersWindow *>(FindWindowById(WindowClass::VehicleOrders, VehicleID(target_id)));
+	}
 	if (w == nullptr) return;
 
 	w->ScrollTowardsOrder(insert_pos);

@@ -986,7 +986,6 @@ CommandCost CmdBuildBridge(DoCommandFlags flags, TileIndex tile_end, TileIndex t
 		MarkBridgeDirty(tile_start, tile_end, AxisToDiagDir(direction), z_start);
 		DirtyCompanyInfrastructureWindows(company);
 
-		if (!is_upgrade) RecordBlueprintUndoTunnelBridge(tile_start, tile_end, true, transport_type);
 	}
 
 	if (flags.Test(DoCommandFlag::Execute) && transport_type == TransportType::Rail) {
@@ -1453,7 +1452,6 @@ static CommandCost BuildNativeTunnel(DoCommandFlags flags, TileIndex start_tile,
 		ViewportMapStoreTunnel(tn, ts, height, true);
 		if (_settings_client.gui.show_tunnels_on_map) MarkAllViewportMapLandscapesDirty();
 
-		RecordBlueprintUndoTunnelBridge(start_tile, end_tile, false, transport_type);
 	}
 
 	return cost;
@@ -1496,7 +1494,6 @@ CommandCost CmdUndergroundPortal(DoCommandFlags flags, TileIndex tile, uint8_t t
 	if (clear.Failed()) return clear;
 	if (flags.Test(DoCommandFlag::Execute)) {
 		PlaceSurfaceRailPortal(tile, _current_company, FlattenNewGRFLabel(GetRailTypeInfo(rt)->label));
-		RecordBlueprintUndoPortal(tile, INT16_MIN);
 		NotifyBuriedTrackLayoutChange();
 		MarkTileDirtyByTile(tile);
 		if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
@@ -2205,7 +2202,6 @@ CommandCost CmdUndergroundRail(DoCommandFlags flags, TileIndex start, TileIndex 
 		ViewportMapStoreTunnel(t->tile_n, t->tile_s, height, true);
 		MarkAllViewportMapLandscapesDirty();
 		MarkWholeScreenDirty();
-		RecordBlueprintUndoTunnelBridge(start, end, false, TransportType::Rail);
 	}
 	return cost;
 }

@@ -352,6 +352,7 @@ static nlohmann::ordered_json OrderToJSON(const Order &o, VehicleType vt)
 			case OrderConditionVariable::CounterValue:
 			case OrderConditionVariable::CargoWaitingAmount:
 			case OrderConditionVariable::CargoWaitingAmountPercentage:
+			case OrderConditionVariable::CoupleTargetSlot:
 				json[OFName::CONDITION_VALUE1] = o.GetXDataLow();
 				break;
 
@@ -370,6 +371,7 @@ static nlohmann::ordered_json OrderToJSON(const Order &o, VehicleType vt)
 			case OrderConditionVariable::CargoWaitingAmountPercentage:
 			case OrderConditionVariable::TimeDate:
 			case OrderConditionVariable::Timetable:
+			case OrderConditionVariable::CoupleTargetSlot:
 				json[OFName::CONDITION_VALUE2] = o.GetConditionValue();
 				break;
 
@@ -1169,8 +1171,14 @@ static void ImportJsonOrder(JSONToVehicleCommandParser<JSONToVehicleMode::Order>
 
 		json_importer.TryApplyModifyOrder<OrderConditionComparator>(OFName::CONDITION_COMPARATOR, MOF_COND_COMPARATOR, JOIET_MAJOR);
 		json_importer.TryApplyModifyOrder<StationID>(OFName::CONDITION_STATION, MOF_COND_STATION_ID, JOIET_MAJOR);
-		json_importer.TryApplyModifyOrder<uint16_t>(OFName::CONDITION_VALUE1, MOF_COND_VALUE, JOIET_MAJOR);
-		json_importer.TryApplyModifyOrder<uint16_t>(OFName::CONDITION_VALUE2, MOF_COND_VALUE_2, JOIET_MAJOR);
+		if (condvar == OrderConditionVariable::CoupleTargetSlot) {
+			/* The mode validates the slot or slot group ID, so apply it first. */
+			json_importer.TryApplyModifyOrder<uint16_t>(OFName::CONDITION_VALUE2, MOF_COND_VALUE_2, JOIET_MAJOR);
+			json_importer.TryApplyModifyOrder<uint16_t>(OFName::CONDITION_VALUE1, MOF_COND_VALUE, JOIET_MAJOR);
+		} else {
+			json_importer.TryApplyModifyOrder<uint16_t>(OFName::CONDITION_VALUE1, MOF_COND_VALUE, JOIET_MAJOR);
+			json_importer.TryApplyModifyOrder<uint16_t>(OFName::CONDITION_VALUE2, MOF_COND_VALUE_2, JOIET_MAJOR);
+		}
 		json_importer.TryApplyModifyOrder<uint16_t>(OFName::CONDITION_VALUE3, MOF_COND_VALUE_3, JOIET_MAJOR);
 		json_importer.TryApplyModifyOrder<uint16_t>(OFName::CONDITION_VALUE4, MOF_COND_VALUE_4, JOIET_MAJOR);
 

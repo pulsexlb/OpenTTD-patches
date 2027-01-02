@@ -1792,6 +1792,11 @@ STR_ORDER_CONDITIONAL_TRAIN_IN_SLOT_GROUP                       :Train in slot g
 STR_ORDER_CONDITIONAL_VEHICLE_IN_SLOT                           :Vehicle in slot
 STR_ORDER_CONDITIONAL_VEHICLE_IN_SLOT_GROUP                     :Vehicle in slot group
 
+STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT                        :Couple target train
+STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_SLOT                   :Slot
+STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_SLOT_GROUP             :Slot group
+STR_ORDER_CONDITIONAL_COUPLE_TARGET_KIND_TOOLTIP                :{BLACK}Whether to check a slot or a slot group of the claimed waiting train
+
 STR_ORDER_CONDITIONAL_NEXT_STATION                              :Next station
 STR_ORDER_CONDITIONAL_CARGO_TOOLTIP                             :{BLACK}The cargo to compare the station data against
 STR_ORDER_CONDITIONAL_SLOT_TOOLTIP                              :{BLACK}The slot to check the occupancy of
@@ -1958,6 +1963,9 @@ STR_ORDER_CONDITIONAL_INVALID_SLOT                              :Jump to order {
 STR_ORDER_CONDITIONAL_IN_SLOT                                   :Jump to order {COMMA} when {STRING} slot: {TRSLOT}
 STR_ORDER_CONDITIONAL_IN_INVALID_SLOT                           :Jump to order {COMMA} when {STRING} {PUSH_COLOUR}{RED}{STRING} {POP_COLOUR}
 STR_ORDER_CONDITIONAL_IN_SLOT_GROUP                             :Jump to order {COMMA} when {STRING} any slot in slot group: {STRING1}
+STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT_DISPLAY                :Jump to order {COMMA} when the claimed waiting train {STRING} slot: {TRSLOT}
+STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT_INVALID                :Jump to order {COMMA} when the claimed waiting train {STRING} slot {PUSH_COLOUR}{RED}{STRING}{POP_COLOUR}
+STR_ORDER_CONDITIONAL_COUPLE_TARGET_SLOT_GROUP_DISPLAY          :Jump to order {COMMA} when the claimed waiting train {STRING} any slot in slot group: {STRING1}
 STR_ORDER_CONDITIONAL_LOAD_PERCENTAGE_DISPLAY                   :Jump to order {COMMA} when Load percentage of {STRING} {STRING} {COMMA}
 STR_ORDER_CONDITIONAL_CARGO_WAITING_AMOUNT_DISPLAY              :Jump to order {COMMA} when {STRING} at {STRING1} {STRING} {CARGO_SHORT}
 STR_ORDER_CONDITIONAL_CARGO_WAITING_AMOUNT_VIA_DISPLAY          :Jump to order {COMMA} when {STRING} at {STRING1} via {STRING1} {STRING} {CARGO_SHORT}
@@ -3226,7 +3234,7 @@ STR_FARE_PLAN_CAPTION                                            :{RAW_STRING} �
 STR_FARE_OWN_PLAN                                                :Plan override
 STR_FARE_FROM_PLAN                                               :Plan setting
 STR_FARE_RESET_PLAN                                              :Use plan fare
-STR_FARE_RATE_PRECISION                                          :Enter a price with at most one decimal place
+STR_FARE_RATE_PRECISION                                          :Enter a price with at most two decimal places
 STR_FARE_ERROR                                                   :Could not change passenger fare
 STR_PASSENGER_LOCKED_FARE                                        : · Locked through fare: {CURRENCY_LONG} per passenger
 STR_PASSENGER_PENDING_FARE                                       : · Pending fare (est.): {CURRENCY_LONG} per passenger

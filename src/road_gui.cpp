@@ -839,15 +839,16 @@ struct BuildRoadToolbarWindow : Window {
 		const auto type = static_cast<uint8_t>(stop_type);
 		const auto cls = _roadstop_gui.sel_class;
 		const auto spec = _roadstop_gui.sel_type;
+		const bool adjacent = _ctrl_pressed;
 		if (_remove_button_clicked) {
-			BuriedStopCommand::Post(strings.err_remove_station[stop_type], end, start, level, kind, roadtype, type, dir, true, cls, spec, StationID::Invalid());
+			BuriedStopCommand::Post(strings.err_remove_station[stop_type], end, start, level, kind, roadtype, type, dir, true, cls, spec, StationID::Invalid(), adjacent);
 			return;
 		}
 		const StringID error = strings.err_build_station[stop_type];
 		auto place = [=](bool test, StationID join) {
 			if (test) return BuriedStopCommand::Do(CommandFlagsToDCFlags(GetCommandFlags<Commands::BuriedRoadStation>()),
-					end, start, level, kind, roadtype, type, dir, false, cls, spec, join).Succeeded();
-			return BuriedStopCommand::Post(error, end, start, level, kind, roadtype, type, dir, false, cls, spec, join);
+					end, start, level, kind, roadtype, type, dir, false, cls, spec, join, adjacent).Succeeded();
+			return BuriedStopCommand::Post(error, end, start, level, kind, roadtype, type, dir, false, cls, spec, join, adjacent);
 		};
 		ShowSelectStationIfNeeded(TileArea(start, end), std::move(place), level);
 	}
@@ -1093,7 +1094,9 @@ struct BuildRoadToolbarWindow : Window {
 							break;
 						}
 						if (terrain == 0) {
-							this->PlaceBuriedRoadStop(start_tile, end_tile, RoadStopType::Bus);
+							if (GetIfClassHasNewStopsByType(RoadStopClass::Get(_roadstop_gui.sel_class), RoadStopType::Bus, _cur_roadtype)) {
+								this->PlaceBuriedRoadStop(start_tile, end_tile, RoadStopType::Bus);
+							}
 							break;
 						}
 						/* Exposed ground: fall through to the normal surface stop. */
@@ -1132,7 +1135,9 @@ struct BuildRoadToolbarWindow : Window {
 							break;
 						}
 						if (terrain == 0) {
-							this->PlaceBuriedRoadStop(start_tile, end_tile, RoadStopType::Truck);
+							if (GetIfClassHasNewStopsByType(RoadStopClass::Get(_roadstop_gui.sel_class), RoadStopType::Truck, _cur_roadtype)) {
+								this->PlaceBuriedRoadStop(start_tile, end_tile, RoadStopType::Truck);
+							}
 							break;
 						}
 						/* Exposed ground: fall through to the normal surface stop. */

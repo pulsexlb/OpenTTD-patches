@@ -77,9 +77,18 @@ jobs:
       run: |
         tar -xf source.tar.gz --strip-components=1
 
-    - name: Install lzo2 (x64, from repo)
+    # MSYS2 no longer ships a mingw64 lzo2 package; build it from source.
+    - name: Build lzo2 from source
       run: |
-        pacman --noconfirm -S --needed mingw-w64-x86_64-lzo2
+        curl -sL -o lzo.tar.gz https://www.oberhumer.com/opensource/lzo/download/lzo-2.10.tar.gz
+        tar -xf lzo.tar.gz
+        cmake -B lzo-build -S lzo-2.10 -GNinja \
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DBUILD_SHARED_LIBS=OFF \
+          -DCMAKE_INSTALL_PREFIX=/mingw64
+        cmake --build lzo-build
+        cmake --install lzo-build
 
     - name: Install pandoc
       shell: pwsh

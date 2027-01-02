@@ -286,7 +286,14 @@ enum class OrderConditionVariable : uint8_t {
 	VehicleInSlotGroup           = 21, ///< Test if vehicle is in slot group
 	DrivingBackwards             = 22, ///< Skip when the train is driving backwards, upstream value = 8
 	DecouplePart                 = 23, ///< Skip based on which part of a decoupled train this train is
+	CoupleTargetSlot             = 24, ///< Skip based on whether the claimed waiting train holds a slot or slot group
 	End, ///< End marker.
+};
+
+/** What #OrderConditionVariable::CoupleTargetSlot checks the claimed waiting train for, stored in the condition value. */
+enum class CoupleTargetSlotMode : uint8_t {
+	Slot      = 0, ///< The waiting train holds a specific slot.
+	SlotGroup = 1, ///< The waiting train holds a slot in a specific slot group.
 };
 
 inline bool ConditionVariableHasStationID(OrderConditionVariable ocv)

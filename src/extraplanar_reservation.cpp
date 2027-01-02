@@ -394,6 +394,9 @@ std::optional<ExtraplanarReservations::BlockPlan> ExtraplanarReservations::PlanB
 	};
 	size_t end = NextSignal(route, from);
 	if (!this->FreeForBlock(owner, route, from, end)) return std::nullopt;
+	for (size_t i = from; i < end; ++i) {
+		if (IsExtraplanarRailMissing(route[i])) return reject("missing-track", i);
+	}
 	while (end < route.size()) {
 		const auto &step = route[end];
 		const auto *program = ExtraplanarProgramFacing(step);
@@ -433,8 +436,7 @@ std::optional<ExtraplanarReservations::BlockPlan> ExtraplanarReservations::PlanB
 				if (IsExtraplanarPortalExit(piece) && i + 1 < route.size() && !IsChainedExtraplanarPortalExit(route, i)) return reject("unprotected-outlet", i);
 				continue;
 			}
-			const auto *rail = FindExtraplanarRailPiece(piece);
-			if (rail == nullptr || !(rail->bits & TrackToTrackBits(TrackdirToTrack(piece.direction)))) return reject("missing-track", i);
+			if (IsExtraplanarRailMissing(piece)) return reject("missing-track", i);
 		}
 		if (!ReserveExtraplanarBlockSignal(owner, route, end)) return reject("signal-program", end);
 		end = next;

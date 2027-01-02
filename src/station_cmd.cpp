@@ -1816,9 +1816,9 @@ void RemoveBridgeRoadStop(Station *st, TileIndex tile)
 	for (const RoadStop *left = *primary; left != nullptr; left = left->next) area->Add(left->xy);
 	st->facilities.Reset(truck ? StationFacility::TruckStop : StationFacility::BusStop);
 	if (*primary != nullptr) st->facilities.Set(truck ? StationFacility::TruckStop : StationFacility::BusStop);
-	st->rect.AfterRemoveTile(st, tile);
 	if (Company *owner = Company::GetIfValid(st->owner)) owner->infrastructure.station--;
 	st->IndexBridgeRoadStop(true);
+	st->rect.AfterRemoveTile(st, tile); // It looks for the stops that are left, and finds them only now.
 	MarkTileDirtyByTile(tile, {}, height);
 	st->AfterStationTileSetChange(false, truck ? StationType::Truck : StationType::Bus);
 }
@@ -1982,6 +1982,13 @@ static bool HasBuriedRailPlatformOnLevel(const BaseStation *st, int16_t level)
 	return false;
 }
 
+/** Remember that a platform of this station lies on this level below the ground. Stops for road vehicles do not count, also after loading. */
+static void AddBuriedRailLevel(BaseStation *st, int16_t level)
+{
+	st->buried_levels.insert(level);
+	if (st->buried_level == INT16_MIN || level < st->buried_level) st->buried_level = level;
+}
+
 static bool HasBuriedRoadStopOnLevel(const Station *st, int16_t level)
 {
 	for (const RoadStop *first : {st->bus_stops, st->truck_stops}) {
@@ -2007,10 +2014,7 @@ static void DestroyBuriedDepotIdentity(DepotID id)
 {
 	Depot *d = Depot::GetIfValid(id);
 	if (d == nullptr || !d->IsBuried()) return;
-	CloseBuriedDepotVehicleList(*d);
-	CloseAllWindowsById(WindowClass::DepartureBoard, BuriedDepotBoardNumber(d->index));
-	CloseWindowById(WindowClass::VehicleDepot, BuriedDepotWindowNumber(d->index));
-	CloseWindowById(WindowClass::BuildVehicle, BuriedDepotWindowNumber(d->index));
+	CloseWindowsOfBuriedDepot(*d);
 	delete d;
 }
 
@@ -2684,8 +2688,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 			wp->delete_ctr = 0;
 			facility = wp;
 		}
-		facility->buried_levels.insert(level);
-		facility->buried_level = *facility->buried_levels.begin();
+		AddBuriedRailLevel(facility, level);
 		if (waypoint) facility->facilities.Set(StationFacility::Train);
 		facility->train_station.Add(area.tile);
 		facility->train_station.Add(TileAddXY(area.tile, area.w - 1, area.h - 1));
@@ -2693,18 +2696,13 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		for (TileIndex portal : portals) OpenLaidTunnelForSignals(flags, portal);
 		const int index = AllocateSpecToStation(spec, facility, true);
 		for (TileIndex part : area) {
-			auto [it, inserted] = _buried_tracks.try_emplace({level, part}, BuriedTrack{part, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid});
-			auto &rail = it->second;
-			const bool new_facility = rail.facility == UINT16_MAX;
+			_buried_tracks.try_emplace({level, part}, BuriedTrack{part, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid});
+			auto &rail = _buried_tracks.at({level, part});
 			const uint dx = TileX(part) - TileX(area.tile), dy = TileY(part) - TileY(area.tile);
 			const uint offset = axis == Axis::X ? dy * length + dx : dx * length + dy;
 			rail.style = (index << 8) | (layouts[offset] & ~1u);
 			rail.facility = facility->index.base();
 			if (!waypoint) rail.label = label;
-			if (new_facility) {
-				const RailType rt = waypoint ? GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label)) : requested_type;
-				RecordBlueprintUndoBuriedRailStation(part, level, waypoint, axis, rt, facility->index, INVALID_TRACK, inserted);
-			}
 			MarkTileDirtyByTile(part);
 			YapfNotifyTrackLayoutChange(part, AxisToTrack(axis));
 		}
@@ -2793,7 +2791,10 @@ CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_
 		if (ret.Failed()) return ret;
 		if (!Object::CanAllocateItem(2)) return CMD_ERROR;
 	}
-	if (existing != nullptr) cost.AddCost(_price[Price::ClearDepotTrain]);
+	if (existing != nullptr) {
+		cost.AddCost(_price[Price::ClearDepotTrain]);
+		cost.AddCost(RailBuildCost(type));
+	}
 	cost.AddCost(_price[Price::BuildDepotTrain]);
 	if (!flags.Test(DoCommandFlag::Execute)) return cost;
 
@@ -2811,12 +2812,9 @@ CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_
 		rail.facility = UINT16_MAX;
 		rail.style = 0;
 		MakeDefaultName(d);
-		SetBlueprintUndoGroupLevel(level);
-		RecordBlueprintUndoRailDepot(tile, dir, type);
-		if (!existing_tile) RecordBlueprintUndoRailTrack(tile, piece, type);
 	}
 	rail.depot_facing = dir;
-	MarkTileDirtyByTile(tile);
+	MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, level);
 	YapfNotifyTrackLayoutChange(tile, piece);
 	NotifyBuriedTrackLayoutChange();
 	MarkAllViewportMapLandscapesDirty();
@@ -2888,16 +2886,13 @@ static CommandCost BuildBuriedDiagonalFacility(DoCommandFlags flags, TileIndex s
 			auto &rail = _buried_tracks.at({level, p.tile});
 			rail.facility = st->index.base();
 			rail.platform_bits |= TrackToTrackBits(p.GetTrack());
-			const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
-			RecordBlueprintUndoBuriedRailStation(p.tile, level, false, Axis::X, rt, st->index, p.GetTrack(), false);
 			st->train_station.Add(p.tile);
 			DirtyBuriedPlatformPiece(p.tile, p.GetTrack());
 		}
 		st->AddFacility(StationFacility::Train, start);
 		Company::Get(st->owner)->infrastructure.station += added_tiles;
 		st->rect.BeforeAddRect(area.tile, area.w, area.h, StationRect::ADD_TRY);
-		st->buried_levels.insert(level);
-		st->buried_level = *st->buried_levels.begin();
+		AddBuriedRailLevel(st, level);
 		st->MarkTilesDirty(false);
 		st->AfterStationTileSetChange(true, StationType::Rail);
 		ZoningMarkDirtyStationCoverageArea(st);
@@ -3385,14 +3380,7 @@ CommandCost CmdBuildRailStation(DoCommandFlags flags, TileIndex tile_org, RailTy
 				DeleteAnimatedTile(tile);
 				uint8_t old_specindex = HasStationTileRail(tile) ? GetCustomStationSpecIndex(tile) : 0;
 
-				/* An undo puts the platform's track back rather than clearing the
-				 * tile outright, so note whether this tile had none of its own:
-				 * only then may that track be removed along with the station. */
-				bool undo_had_track = IsPlainRailTile(tile) && HasTrack(tile, track);
-
 				MakeRailStation(tile, st->owner, st->index, axis, layout & ~1, rt);
-				RecordBlueprintUndoStationTile(tile, false, axis, rt);
-				if (!undo_had_track) RecordBlueprintUndoRailTrack(tile, track, rt);
 				/* Free the spec if we overbuild something */
 				if (old_specindex != specindex) DeallocateSpecFromStation(st, old_specindex);
 				if (statspec == nullptr) DeleteNewGRFInspectWindow(GrfSpecFeature::Stations, tile.base());
@@ -3674,7 +3662,6 @@ CommandCost CmdBuildDiagonalRailStation(DoCommandFlags flags, TileIndex start, T
 				signal.Restore(p.tile);
 				++company->infrastructure.station;
 			}
-			RecordBlueprintUndoStationTile(p.tile, false, Axis::X, GetRailTypeByTrack(p.tile, p.GetTrack()), p.GetTrack());
 			RefreshDiagonalRailPlatform(p, st->owner);
 		}
 		for (Train *v : affected) RestoreTrainReservation(v);
@@ -4324,11 +4311,6 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 
 			st->rect.BeforeAddTile(cur_tile, StationRect::ADD_TRY);
 
-			/* What road was here before the stop went in; a stop lays its own on a
-			 * tile that had none, and an undo removes the stop without touching the
-			 * road, so only that has to come out with it. */
-			RoadBits undo_road_before = GetAnyRoadBits(cur_tile, RoadTramType::Road);
-			RoadBits undo_tram_before = GetAnyRoadBits(cur_tile, RoadTramType::Tram);
 			if (is_drive_through) {
 				/* Update company infrastructure counts. If the current tile is a normal road tile, remove the old
 				 * bits first. */
@@ -4349,9 +4331,6 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 				MakeRoadStop(cur_tile, st->owner, st->index, stop_type, road_rt, tram_rt, ddir);
 			}
 
-			RecordBlueprintUndoRoadStop(cur_tile, is_truck_stop ? StationType::Truck : StationType::Bus, is_drive_through, ddir, axis);
-			if (road_rt != INVALID_ROADTYPE) RecordBlueprintUndoRoad(cur_tile, GetAnyRoadBits(cur_tile, RoadTramType::Road) & ~undo_road_before, road_rt);
-			if (tram_rt != INVALID_ROADTYPE) RecordBlueprintUndoRoad(cur_tile, GetAnyRoadBits(cur_tile, RoadTramType::Tram) & ~undo_tram_before, tram_rt);
 			UpdateCompanyRoadInfrastructure(road_rt, road_owner, ROAD_STOP_TRACKBIT_FACTOR);
 			UpdateCompanyRoadInfrastructure(tram_rt, tram_owner, ROAD_STOP_TRACKBIT_FACTOR);
 			Company::Get(st->owner)->infrastructure.station++;
@@ -4911,7 +4890,6 @@ CommandCost CmdBuildDock(DoCommandFlags flags, TileIndex tile, StationID station
 		Company::Get(st->owner)->infrastructure.station += 2;
 
 		MakeDock(tile, st->owner, st->index, direction, wc);
-		RecordBlueprintUndoDock(tile, direction);
 		UpdateStationDockingTiles(st);
 
 		st->AfterStationTileSetChange(true, StationType::Dock);
@@ -6318,7 +6296,8 @@ static VehicleEnterTileStates VehicleEnterTile_Station(Vehicle *v, TileIndex til
 			if (!(prev == nullptr || prev->flags.Test(VehicleRailFlag::BeyondPlatformEnd))) return {};
 		}
 		if (!HasStationTileRail(tile)) return {};
-		if (!consist->current_order.ShouldStopAtStation(consist, station_id, IsRailWaypoint(tile))) return {};
+		if (!consist->current_order.ShouldStopAtStation(consist, station_id, IsRailWaypoint(tile)) &&
+				!TrainShouldStopAtCoupleCheckpoint(consist, station_id)) return {};
 		Trackdir td;
 		if (tile == t->tile) {
 			td = t->GetVehicleTrackdir();

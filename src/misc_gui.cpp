@@ -198,10 +198,12 @@ public:
 						this->landinfo_data.push_back(GetString(STR_DEPOT_NAME, VehicleType::Road, depot->index));
 					}
 				} else if (road->stop_kind != 0 && Station::IsValidID(StationID{road->facility})) {
-					this->landinfo_data.push_back(GetString(road->stop_type == 0 ? STR_LAI_STATION_DESCRIPTION_BUS_STATION : STR_LAI_STATION_DESCRIPTION_TRUCK_LOADING_AREA));
+					this->landinfo_data.push_back(GetString(road->stop_type == static_cast<uint8_t>(RoadStopType::Truck) ?
+							STR_LAI_STATION_DESCRIPTION_TRUCK_LOADING_AREA : STR_LAI_STATION_DESCRIPTION_BUS_STATION));
 					this->landinfo_data.push_back(GetString(STR_STATION_NAME, StationID{road->facility}));
 				} else {
-					this->landinfo_data.push_back(GetString(STR_LAI_ROAD_DESCRIPTION_ROAD));
+					const auto type = static_cast<RoadType>(road->roadtype);
+					this->landinfo_data.push_back(GetString(type < ROADTYPE_END && RoadTypeIsTram(type) ? STR_LAI_ROAD_DESCRIPTION_TRAMWAY : STR_LAI_ROAD_DESCRIPTION_ROAD));
 				}
 				auto owner_params = GetParamsForOwnedBy(static_cast<Owner>(road->owner), this->tile);
 				this->landinfo_data.push_back(GetStringWithArgs(STR_LAND_AREA_INFORMATION_OWNER, owner_params));

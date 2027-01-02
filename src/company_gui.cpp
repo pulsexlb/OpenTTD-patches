@@ -47,6 +47,7 @@
 #include "misc_cmd.h"
 #include "core/backup_type.hpp"
 #include "core/string_consumer.hpp"
+#include "core/utf8.hpp"
 #include "3rdparty/robin_hood/robin_hood.h"
 
 #include "widgets/company_widget.h"
@@ -271,7 +272,7 @@ struct PassengerTariffWindow : Window {
 	}
 	static int ValueWidth()
 	{
-		uint width = GetStringBoundingBox(GetString(STR_FARE_RATE_VALUE, 1000, 1)).width;
+		uint width = GetStringBoundingBox(FormatRate(1000)).width;
 		for (uint i = 0; i < 3; ++i) width = std::max(width, GetStringBoundingBox(STR_FARE_SEAT_ECONOMY + i).width);
 		return width + 2 * WidgetDimensions::scaled.hsep_normal;
 	}
@@ -293,9 +294,22 @@ struct PassengerTariffWindow : Window {
 			size.height = RowHeight() * TariffFields().size();
 		}
 	}
+	/**
+	 * Write a price per tile in the currency of the player. The game keeps it in hundredths of a pound, for all players the same: see #PassengerTariff::Price.
+	 * @param value The price as it is kept.
+	 * @return The price with two decimals.
+	 */
+	static std::string FormatRate(uint value)
+	{
+		const CurrencySpec &currency = GetCurrency();
+		std::string text = GetString(STR_JUST_DECIMAL, static_cast<int64_t>(value) * currency.rate, 2);
+		if (currency.symbol_pos.Test(CurrencySymbolPosition::Prefix)) text.insert(0, currency.prefix);
+		if (currency.symbol_pos.Test(CurrencySymbolPosition::Suffix)) text += currency.suffix;
+		return text;
+	}
 	std::string FormatValue(T::Field, uint value) const
 	{
-		return GetString(STR_FARE_RATE_VALUE, value, 1);
+		return FormatRate(value);
 	}
 	void DrawWidget(const Rect &r, WidgetID id) const override
 	{
@@ -375,8 +389,15 @@ struct PassengerTariffWindow : Window {
 		this->editing_field = this->field;
 		const uint value = id == TF_DISTANCE ? this->distance : this->Effective(this->field);
 		const bool decimal = id == TF_CHART && IsPrice(this->field);
-		ShowQueryString(decimal ? GetString(STR_JUST_DECIMAL, value, 1) : GetString(STR_JUST_INT, value),
-				id == TF_CHART ? STR_FARE_MEDIUM_PRICE : STR_FARE_BUTTON, 6, this,
+		std::string text = GetString(STR_JUST_INT, value);
+		if (decimal) {
+			/* In the currency of the player. It is typed again, so there is nothing between the thousands. */
+			const uint64_t hundredths = static_cast<uint64_t>(value) * GetCurrency().rate;
+			const auto [separator, length] = EncodeUtf8(GetDecimalSeparatorChar());
+			text = fmt::format("{}{}{:02}", hundredths / 100, std::string_view(separator, length), hundredths % 100);
+		}
+		ShowQueryString(text,
+				id == TF_CHART ? STR_FARE_MEDIUM_PRICE : STR_FARE_BUTTON, decimal ? 12 : 6, this,
 				decimal ? CS_NUMERAL_DECIMAL : CS_NUMERAL, QueryStringFlag::AcceptUnchanged);
 	}
 	void OnDropdownSelect(WidgetID id, int value, int) override
@@ -421,20 +442,20 @@ struct PassengerTariffWindow : Window {
 		}
 		if (this->editing == TF_CHART && IsPrice(this->editing_field)) {
 			*input = str_replace_wchar(*input, GetDecimalSeparatorChar(), '.');
-			const auto dot = input->find('.');
-			if (dot == std::string::npos) {
-				input->push_back('0');
-			} else {
-				if (input->size() > dot + 2) {
+			size_t decimals = 0;
+			if (const auto dot = input->find('.'); dot != std::string::npos) {
+				decimals = input->size() - dot - 1;
+				if (decimals > 2) {
 					ShowErrorMessage(GetEncodedString(STR_FARE_RATE_PRECISION), {}, WarningLevel::Error);
 					return;
 				}
-				if (input->size() == dot + 1) input->push_back('0');
 				input->erase(dot, 1);
 			}
+			input->append(2 - decimals, '0');
 		}
 		auto value = ParseInteger<uint>(*input);
 		if (!value) return;
+		if (this->editing == TF_CHART && IsPrice(this->editing_field)) *value = (*value + GetCurrency().rate / 2) / GetCurrency().rate; // The nearest price in hundredths of a pound.
 		if (this->editing == TF_DISTANCE) this->distance = *value;
 		else if (this->owner == _local_company) {
 			this->SetRate(this->editing_field, ClampTo<uint16_t>(*value + 1));

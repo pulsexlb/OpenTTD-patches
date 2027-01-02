@@ -1956,10 +1956,6 @@ static void DrawTileSelection(const TileInfo *ti)
 	/* Highlight tiles inside local authority of selected towns. */
 	HighlightTownLocalAuthorityTiles(ti);
 
-	/* Highlight what the undo history's selection would remove. This sits before
-	 * the early-out below because it is not tied to an active build tool. */
-	if (IsTileInBlueprintUndoHighlight(ti->tile)) DrawTileSelectionRect(ti, PALETTE_SEL_TILE_RED);
-
 	/* Draw a red error square? */
 	bool is_redsq = _thd.redsq == ti->tile;
 	if (is_redsq) DrawTileSelectionRect(ti, PALETTE_TILE_RED_PULSATING);

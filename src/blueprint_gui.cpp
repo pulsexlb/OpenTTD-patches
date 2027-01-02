@@ -362,7 +362,6 @@ struct BlueprintToolbarState {
 	uint8_t slot = 0;              ///< Active blueprint slot within #page (0-based).
 	bool scratch = false;          ///< Work with the scratch buffer rather than with #slot of #page.
 	BlueprintPasteOptions options; ///< Filters, transformation and terraform settings for pasting.
-	bool undo_terrain = true;      ///< Restore the landscape too when undoing a paste, not only remove what was built.
 };
 
 /**
@@ -458,7 +457,6 @@ static void LoadBlueprintStateFromSettings()
 	o.upgrade_bridges = s.blueprint_upgrade_bridges;
 	o.with_stations = s.blueprint_with_stations;
 	o.terraform_mode = static_cast<BlueprintTerraformMode>(std::min<uint8_t>(s.blueprint_terraform_mode, 2));
-	_blueprint_state.undo_terrain = s.blueprint_undo_terrain;
 }
 
 /** Write the toolbar toggles through to their openttd.cfg settings, so they survive a game restart. */
@@ -475,14 +473,7 @@ static void SaveBlueprintStateToSettings()
 	s.blueprint_upgrade_bridges = o.upgrade_bridges;
 	s.blueprint_with_stations = o.with_stations;
 	s.blueprint_terraform_mode = static_cast<uint8_t>(o.terraform_mode);
-	s.blueprint_undo_terrain = _blueprint_state.undo_terrain;
 }
-
-/** What each toolbar's Info entry describes. */
-enum class BlueprintInfoSubject : uint8_t {
-	Blueprint, ///< The blueprint toolbar.
-	Undo,      ///< The undo toolbar.
-};
 
 static constexpr std::initializer_list<NWidgetPart> _nested_blueprint_info_widgets = {
 	NWidget(NWID_HORIZONTAL),
@@ -503,24 +494,21 @@ static WindowDesc _blueprint_info_desc(__FILE__, __LINE__,
 
 /** A short description of what a toolbar is for and how it works. */
 struct BlueprintInfoWindow : Window {
-	BlueprintInfoSubject subject;
-
-	BlueprintInfoWindow(WindowDesc &desc, BlueprintInfoSubject subject) : Window(desc), subject(subject)
+	BlueprintInfoWindow(WindowDesc &desc) : Window(desc)
 	{
-		this->InitNested(static_cast<int>(subject));
+		this->InitNested(0);
 	}
 
 	/** The patch version, then what this toolbar is for. */
 	std::string GetText() const
 	{
-		StringID body = this->subject == BlueprintInfoSubject::Undo ? STR_BLUEPRINT_INFO_TEXT_UNDO : STR_BLUEPRINT_INFO_TEXT_BLUEPRINT;
-		return GetString(STR_BLUEPRINT_INFO_WINDOW_VERSION, std::string{BLUEPRINT_PATCH_VERSION}) + "\n\n" + GetString(body);
+		return GetString(STR_BLUEPRINT_INFO_WINDOW_VERSION, std::string{BLUEPRINT_PATCH_VERSION}) + "\n\n" + GetString(STR_BLUEPRINT_INFO_TEXT_BLUEPRINT);
 	}
 
 	std::string GetWidgetString(WidgetID widget, StringID stringid) const override
 	{
 		if (widget != WID_BIN_CAPTION) return this->Window::GetWidgetString(widget, stringid);
-		return GetString(this->subject == BlueprintInfoSubject::Undo ? STR_BLUEPRINT_INFO_CAPTION_UNDO : STR_BLUEPRINT_INFO_CAPTION_BLUEPRINT);
+		return GetString(STR_BLUEPRINT_INFO_CAPTION_BLUEPRINT);
 	}
 
 	void UpdateWidgetSize(WidgetID widget, Dimension &size, [[maybe_unused]] const Dimension &padding, [[maybe_unused]] Dimension &fill, [[maybe_unused]] Dimension &resize) override
@@ -536,174 +524,11 @@ struct BlueprintInfoWindow : Window {
 	}
 };
 
-/**
- * Show what a toolbar does.
- * @param subject Which toolbar to describe.
- */
-static void ShowBlueprintInfo(BlueprintInfoSubject subject)
+/** Show what the blueprint toolbar does. */
+static void ShowBlueprintInfo()
 {
 	CloseWindowByClass(WindowClass::BlueprintInfo);
-	new BlueprintInfoWindow(_blueprint_info_desc, subject);
-}
-
-/** Window classes carrying the undo button, refreshed together when the stack changes. */
-static const WindowClass BLUEPRINT_UNDO_TOOLBARS[] = {
-	WindowClass::BlueprintToolbar, WindowClass::BlueprintUndoToolbar, WindowClass::BlueprintUndoList,
-};
-
-/** Refresh every toolbar showing the undo button, so it greys out in step with the stack. */
-static void InvalidateBlueprintUndoToolbars()
-{
-	for (WindowClass wc : BLUEPRINT_UNDO_TOOLBARS) InvalidateWindowClassesData(wc, 0, true);
-}
-
-/** Object undo filter, kept for this session like the active blueprint transformation. */
-static bool _blueprint_undo_objects = true;
-
-/** The kinds of infrastructure the undo buttons are currently allowed to remove. */
-static BlueprintUndoFilters GetBlueprintUndoFilters()
-{
-	const GUISettings &g = _settings_client.gui;
-	return {g.blueprint_undo_rail, g.blueprint_undo_road, g.blueprint_undo_water, g.blueprint_undo_air, _blueprint_undo_objects};
-}
-
-/** Is there a paste this company can still undo? */
-bool HasBlueprintUndoRecord()
-{
-	return GetBlueprintUndoRecord() != nullptr;
-}
-
-/**
- * Undo the most recent paste of the local company, if there is one left to undo.
- *
- * Shared by the blueprint toolbar and the construction toolbars, which all offer
- * the same button.
- */
-/**
- * Post an undo command for one record.
- *
- * Takes a copy rather than a reference into the stack: in single player the
- * command runs and its callback consumes the record before this returns, which
- * would leave a reference dangling for a caller undoing several at once.
- *
- * @param record What to undo.
- * @return Whether a command was posted.
- */
-static bool PostBlueprintUndo(const BlueprintUndoRecord record)
-{
-	BlueprintUndoFilters filters = GetBlueprintUndoFilters();
-	if (filters.None()) return false;
-
-	BlueprintUndoData data;
-	data.built = record.built;
-	FilterBlueprintUndoData(data.built, filters);
-	data.restore_terrain = _settings_client.gui.blueprint_undo_terrain;
-	data.underground_level = record.underground_level;
-	data.portals = filters.rail ? record.portals : std::vector<BlueprintPortalUndo>{};
-
-	/* Nothing left to do that the player has not already excluded, either through
-	 * the transport filters or by turning the landscape off.
-	 *
-	 * Blueprint::IsEmpty() counts elements only: for a blueprint the corner
-	 * heights are context rather than content. For an undo record they can be the
-	 * whole of it, so an action that only moved land has to be asked about
-	 * separately or it looks like there is nothing to undo. */
-	bool restores_land = data.restore_terrain && !data.built.corner_heights.empty();
-	if (data.built.IsEmpty() && data.portals.empty() && !restores_land) return false;
-
-	if (_networking && GetBlueprintSerialisedSize(data) > MAX_BLUEPRINT_COMMAND_SIZE) {
-		ShowErrorMessage(GetEncodedString(STR_BLUEPRINT_ERROR_UNDO_TOO_LARGE), {}, WarningLevel::Info);
-		return false;
-	}
-
-	/* The record is consumed by #CcUndoBlueprintPaste once the undo has really
-	 * run, not here: in a network game the command still has to reach the server,
-	 * and an undo that fails for want of money should stay retryable. */
-	Command<Commands::UndoBlueprintPaste>::Post(STR_ERROR_CAN_T_UNDO_BLUEPRINT_PASTE, CommandCallback::UndoBlueprintPaste, record.origin, data);
-	return true;
-}
-
-void UndoLastBlueprintPaste()
-{
-	const BlueprintUndoRecord *record = GetBlueprintUndoRecord();
-	if (record == nullptr || !PostBlueprintUndo(*record)) {
-		ShowErrorMessage(GetEncodedString(STR_BLUEPRINT_ERROR_NOTHING_TO_UNDO), {}, WarningLevel::Info);
-	}
-}
-
-/**
- * Summarise what a record would take back, as a line for the history list.
- *
- * Named per kind rather than per transport type: "1 rail" for a depot, a signal
- * and a piece of track alike says nothing about what pressing undo would do.
- *
- * @param built What the action built.
- * @return Text like "9 track, 1 train depot, 3 signals".
- */
-static std::string DescribeBlueprintUndoRecord(const Blueprint &built, const BlueprintUndoFilters &filters, const std::vector<BlueprintPortalUndo> &portals = {})
-{
-	std::string text;
-	auto add = [&text](StringID str, size_t count) {
-		if (count == 0) return;
-		if (!text.empty()) text += ", ";
-		text += GetString(str, count);
-	};
-
-	uint bridges = 0, tunnels = 0;
-	for (const BlueprintTunnelBridge &tb : built.tunnel_bridges) {
-		/* A bridge or tunnel belongs to whatever it carries, exactly as
-		 * #FilterBlueprintUndoData decides when the undo actually runs. */
-		switch (tb.transport) {
-			case TransportType::Rail: if (!filters.rail) continue; break;
-			case TransportType::Road: if (!filters.road) continue; break;
-			case TransportType::Water: if (!filters.water) continue; break;
-			default: break;
-		}
-		if (tb.is_bridge) {
-			bridges++;
-		} else {
-			tunnels++;
-		}
-	}
-	if (filters.rail) tunnels += static_cast<uint>(portals.size());
-
-	/* Station tiles are recorded one by one; count the platforms they form, which
-	 * is what a player recognises as "a station". */
-	uint stations = 0, waypoints = 0;
-	for (const BlueprintStationRect &rect : GroupStationTiles(built)) {
-		if (rect.is_waypoint) {
-			waypoints++;
-		} else {
-			stations++;
-		}
-	}
-
-	auto rail = [&](size_t count) { return filters.rail ? count : 0; };
-	auto road = [&](size_t count) { return filters.road ? count : 0; };
-	auto water = [&](size_t count) { return filters.water ? count : 0; };
-
-	add(STR_BLUEPRINT_UNDO_LIST_TRACK, rail(built.rail_tracks.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_SIGNAL, rail(built.signals.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_RAIL_DEPOT, rail(built.rail_depots.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_STATION, rail(stations));
-	add(STR_BLUEPRINT_UNDO_LIST_WAYPOINT, rail(waypoints));
-	add(STR_BLUEPRINT_UNDO_LIST_ROAD, road(built.roads.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_ROAD_DEPOT, road(built.road_depots.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_ROAD_STOP, road(built.road_stops.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_BRIDGE, bridges);
-	add(STR_BLUEPRINT_UNDO_LIST_TUNNEL, tunnels);
-	add(STR_BLUEPRINT_UNDO_LIST_CANAL, water(built.canals.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_LOCK, water(built.locks.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_SHIP_DEPOT, water(built.ship_depots.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_DOCK, water(built.docks.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_BUOY, water(built.buoys.size()));
-	add(STR_BLUEPRINT_UNDO_LIST_AIRPORT, filters.air ? built.airports.size() : 0);
-	add(STR_BLUEPRINT_UNDO_LIST_OBJECT, filters.objects ? built.objects.size() : 0);
-	if (!built.corner_heights.empty()) {
-		if (!text.empty()) text += ", ";
-		text += GetString(STR_BLUEPRINT_UNDO_LIST_LAND);
-	}
-	return text;
+	new BlueprintInfoWindow(_blueprint_info_desc);
 }
 
 /** Cached paste preview overlays; rebuilt lazily when #_paste_preview_dirty. */
@@ -2117,7 +1942,7 @@ struct BlueprintToolbarWindow : Window {
 
 			case EIMI_CLEAR_SLOT:
 				/* Slots are the only place a blueprint lives, and clearing one cannot
-				 * be undone, so ask before throwing the contents away. */
+				 * be restored, so ask before throwing the contents away. */
 				ShowQuery(GetEncodedString(STR_BLUEPRINT_QUERY_CLEAR_SLOT_CAPTION), GetEncodedString(STR_BLUEPRINT_QUERY_CLEAR_SLOT),
 						this, BlueprintToolbarWindow::ClearSlotCallback);
 				break;
@@ -2170,7 +1995,7 @@ struct BlueprintToolbarWindow : Window {
 				return;
 
 			case WID_BT_INFO:
-				ShowBlueprintInfo(BlueprintInfoSubject::Blueprint);
+				ShowBlueprintInfo();
 				return;
 
 			case WID_BT_TRANSFORMATION:
@@ -2421,403 +2246,7 @@ static WindowDesc _blueprint_toolbar_desc(__FILE__, __LINE__,
 );
 
 /**
- * The undo toolbar.
- *
- * Undo lives on a toolbar of its own rather than among the blueprint tools: it
- * is not a blueprint action any more once hand-built work is recorded too, and
- * a button sitting on the rail toolbar was read as "undo the track I just laid"
- * during testing.
- */
-struct BlueprintUndoToolbarWindow : Window {
-	BlueprintUndoToolbarWindow(WindowDesc &desc, WindowNumber window_number) : Window(desc)
-	{
-		this->InitNested(window_number);
-	}
-
-	Point OnInitialPosition(int16_t sm_width, [[maybe_unused]] int16_t sm_height, [[maybe_unused]] int window_number) override
-	{
-		/* Sit with the other construction toolbars, but next to the blueprint
-		 * toolbar rather than on top of it when both are open. */
-		Point pt = AlignInitialConstructionToolbar(sm_width);
-		const Window *w = FindWindowById(WindowClass::BlueprintToolbar, 0);
-		if (w != nullptr && w->top == pt.y) {
-			pt.x = w->left + (_current_text_dir == TD_RTL ? w->width : -sm_width);
-		}
-		return pt;
-	}
-
-	void OnPaint() override
-	{
-		this->SetWidgetDisabledState(WID_BUT_UNDO, !HasBlueprintUndoRecord());
-		this->DrawWidgets();
-	}
-
-	/** Entries of the undo-options menu. */
-	enum UndoOptionsMenuItem : int {
-		UOMI_RAIL,    ///< Toggle: undo rail infrastructure.
-		UOMI_ROAD,    ///< Toggle: undo road infrastructure.
-		UOMI_WATER,   ///< Toggle: undo water infrastructure.
-		UOMI_AIR,     ///< Toggle: undo airports.
-		UOMI_OBJECTS, ///< Toggle: undo NewGRF objects.
-		UOMI_TERRAIN, ///< Toggle: restore the landscape too, not only remove what was built.
-	};
-
-	/** Build the undo-options menu, with every entry ticked to match the current settings. */
-	DropDownList BuildUndoOptionsList() const
-	{
-		const GUISettings &g = _settings_client.gui;
-		DropDownList list;
-		list.push_back(MakeDropDownListCheckedItem(g.blueprint_undo_rail, STR_BLUEPRINT_OPTIONS_MENU_RAIL, UOMI_RAIL));
-		list.push_back(MakeDropDownListCheckedItem(g.blueprint_undo_road, STR_BLUEPRINT_OPTIONS_MENU_ROAD, UOMI_ROAD));
-		list.push_back(MakeDropDownListCheckedItem(g.blueprint_undo_water, STR_BLUEPRINT_OPTIONS_MENU_WATER, UOMI_WATER));
-		list.push_back(MakeDropDownListCheckedItem(g.blueprint_undo_air, STR_BLUEPRINT_OPTIONS_MENU_AIR, UOMI_AIR));
-		list.push_back(MakeDropDownListCheckedItem(_blueprint_undo_objects, STR_BLUEPRINT_OPTIONS_MENU_OBJECTS, UOMI_OBJECTS));
-		list.push_back(MakeDropDownListDividerItem());
-		list.push_back(MakeDropDownListCheckedItem(g.blueprint_undo_terrain, STR_BLUEPRINT_OPTIONS_MENU_RESTORE_LAND, UOMI_TERRAIN));
-		return list;
-	}
-
-	/**
-	 * Apply one undo-options menu entry.
-	 * @param index The chosen #UndoOptionsMenuItem.
-	 */
-	void ToggleUndoOption(int index)
-	{
-		GUISettings &g = _settings_client.gui;
-		switch (index) {
-			case UOMI_RAIL: g.blueprint_undo_rail = !g.blueprint_undo_rail; break;
-			case UOMI_ROAD: g.blueprint_undo_road = !g.blueprint_undo_road; break;
-			case UOMI_WATER: g.blueprint_undo_water = !g.blueprint_undo_water; break;
-			case UOMI_AIR: g.blueprint_undo_air = !g.blueprint_undo_air; break;
-			case UOMI_OBJECTS: _blueprint_undo_objects = !_blueprint_undo_objects; break;
-
-			case UOMI_TERRAIN:
-				g.blueprint_undo_terrain = !g.blueprint_undo_terrain;
-				_blueprint_state.undo_terrain = g.blueprint_undo_terrain;
-				break;
-
-			default: return;
-		}
-
-		/* The history re-states what an undo would take back, so it follows the filters. */
-		InvalidateBlueprintUndoToolbars();
-		this->SetDirty();
-	}
-
-	void OnDropdownSelect(WidgetID widget, int index, [[maybe_unused]] int click_result) override
-	{
-		if (widget != WID_BUT_OPTIONS) return;
-		this->ToggleUndoOption(index);
-		/* The menu stays open for the next toggle, so its ticks have to be redrawn. */
-		ReplaceDropDownList(this, this->BuildUndoOptionsList(), -1);
-	}
-
-	void OnClick([[maybe_unused]] Point pt, WidgetID widget, [[maybe_unused]] int click_count) override
-	{
-		switch (widget) {
-			case WID_BUT_UNDO:
-				UndoLastBlueprintPaste();
-				break;
-
-			case WID_BUT_OPTIONS:
-				ShowDropDownList(this, this->BuildUndoOptionsList(), -1, WID_BUT_OPTIONS, 0, DropDownOption::Persist);
-				return;
-
-			case WID_BUT_LIST:
-				ShowBlueprintUndoList();
-				break;
-
-			case WID_BUT_INFO:
-				ShowBlueprintInfo(BlueprintInfoSubject::Undo);
-				return;
-
-			default: return;
-		}
-		this->SetDirty();
-	}
-
-	static EventState BlueprintUndoToolbarGlobalHotkeys(int hotkey)
-	{
-		if (_game_mode != GameMode::Normal) return EventState::NotHandled;
-		Window *w = FindWindowById(WindowClass::BlueprintUndoToolbar, 0);
-		if (w == nullptr) w = ShowBlueprintUndoToolbar();
-		if (w == nullptr) return EventState::NotHandled;
-		return w->OnHotkey(hotkey);
-	}
-
-	static inline HotkeyList hotkeys{"blueprint_undo_toolbar", {
-		Hotkey('Z', "undo", WID_BUT_UNDO),
-	}, BlueprintUndoToolbarGlobalHotkeys};
-};
-
-static constexpr std::initializer_list<NWidgetPart> _nested_blueprint_undo_toolbar_widgets = {
-	NWidget(NWID_HORIZONTAL),
-		NWidget(WWT_CLOSEBOX, Colours::DarkGreen),
-		NWidget(WWT_CAPTION, Colours::DarkGreen), SetStringTip(STR_BLUEPRINT_UNDO_TOOLBAR, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
-		NWidget(WWT_STICKYBOX, Colours::DarkGreen),
-	EndContainer(),
-	NWidget(NWID_HORIZONTAL),
-		NWidget(WWT_PUSHIMGBTN, Colours::DarkGreen, WID_BUT_UNDO), SetToolbarMinimalSize(1),
-								SetFill(0, 1), SetSpriteTip(SPR_BLUEPRINT_UNDO, STR_BLUEPRINT_TOOLTIP_UNDO),
-		NWidget(WWT_PANEL, Colours::DarkGreen), SetToolbarSpacerMinimalSize(), EndContainer(),
-
-		NWidget(WWT_PUSHIMGBTN, Colours::DarkGreen, WID_BUT_LIST), SetToolbarMinimalSize(1),
-								SetFill(0, 1), SetSpriteTip(SPR_BLUEPRINT_UNDO_LIST, STR_BLUEPRINT_TOOLTIP_UNDO_LIST),
-
-		NWidget(WWT_PANEL, Colours::DarkGreen), SetToolbarSpacerMinimalSize(), EndContainer(),
-
-		NWidget(WWT_PUSHIMGBTN, Colours::DarkGreen, WID_BUT_OPTIONS), SetToolbarMinimalSize(1),
-								SetFill(0, 1), SetSpriteTip(SPR_BLUEPRINT_OPTIONS, STR_BLUEPRINT_TOOLTIP_UNDO_OPTIONS),
-
-		NWidget(WWT_PANEL, Colours::DarkGreen), SetToolbarSpacerMinimalSize(), EndContainer(),
-
-		NWidget(WWT_PUSHIMGBTN, Colours::DarkGreen, WID_BUT_INFO), SetToolbarMinimalSize(1),
-								SetFill(0, 1), SetSpriteTip(SPR_IMG_QUERY, STR_BLUEPRINT_TOOLTIP_INFO),
-	EndContainer(),
-};
-
-static WindowDesc _blueprint_undo_toolbar_desc(__FILE__, __LINE__,
-	WindowPosition::Manual, "toolbar_blueprint_undo", 0, 0,
-	WindowClass::BlueprintUndoToolbar, WindowClass::None,
-	WindowDefaultFlag::Construction,
-	_nested_blueprint_undo_toolbar_widgets,
-	&BlueprintUndoToolbarWindow::hotkeys
-);
-
-/** Tiles the selected history entries cover, sorted so a lookup per drawn tile is cheap. */
-static std::vector<uint32_t> _undo_highlight;
-
-/**
- * Is this tile covered by the current undo history selection?
- *
- * Called for every tile the viewport draws, so it has to be cheap when nothing
- * is selected, which is nearly always.
- *
- * @param tile Tile being drawn.
- * @return Whether to highlight it.
- */
-bool IsTileInBlueprintUndoHighlight(TileIndex tile)
-{
-	if (_undo_highlight.empty()) return false;
-	return std::binary_search(_undo_highlight.begin(), _undo_highlight.end(), tile.base());
-}
-
-/**
- * Set the tiles highlighted for the undo history selection.
- * @param tiles Tiles to highlight; may contain duplicates.
- */
-static void SetBlueprintUndoHighlight(std::vector<TileIndex> &&tiles)
-{
-	_undo_highlight.clear();
-	_undo_highlight.reserve(tiles.size());
-	for (TileIndex tile : tiles) _undo_highlight.push_back(tile.base());
-	std::sort(_undo_highlight.begin(), _undo_highlight.end());
-	_undo_highlight.erase(std::unique(_undo_highlight.begin(), _undo_highlight.end()), _undo_highlight.end());
-	MarkWholeScreenDirty();
-}
-
-static constexpr std::initializer_list<NWidgetPart> _nested_blueprint_undo_list_widgets = {
-	NWidget(NWID_HORIZONTAL),
-		NWidget(WWT_CLOSEBOX, Colours::DarkGreen),
-		NWidget(WWT_CAPTION, Colours::DarkGreen), SetStringTip(STR_BLUEPRINT_UNDO_LIST_CAPTION, STR_TOOLTIP_WINDOW_TITLE_DRAG_THIS),
-		NWidget(WWT_SHADEBOX, Colours::DarkGreen),
-		NWidget(WWT_STICKYBOX, Colours::DarkGreen),
-	EndContainer(),
-	NWidget(NWID_HORIZONTAL),
-		NWidget(WWT_MATRIX, Colours::DarkGreen, WID_BUL_LIST), SetMinimalSize(260, 0), SetFill(1, 1), SetResize(1, 1),
-				SetMatrixDataTip(1, 0, STR_BLUEPRINT_TOOLTIP_UNDO_LIST_LIST), SetScrollbar(WID_BUL_SCROLLBAR),
-		NWidget(NWID_VSCROLLBAR, Colours::DarkGreen, WID_BUL_SCROLLBAR),
-	EndContainer(),
-	NWidget(NWID_HORIZONTAL),
-		NWidget(WWT_PUSHTXTBTN, Colours::DarkGreen, WID_BUL_UNDO_SELECTED), SetMinimalSize(0, 12), SetFill(1, 0), SetResize(1, 0),
-				SetStringTip(STR_BLUEPRINT_UNDO_LIST_UNDO_SELECTED, STR_BLUEPRINT_TOOLTIP_UNDO_LIST_UNDO_SELECTED),
-		NWidget(WWT_RESIZEBOX, Colours::DarkGreen),
-	EndContainer(),
-};
-
-static WindowDesc _blueprint_undo_list_desc(__FILE__, __LINE__,
-	WindowPosition::Center, "blueprint_undo_list", 260, 140,
-	WindowClass::BlueprintUndoList, WindowClass::None,
-	{},
-	_nested_blueprint_undo_list_widgets
-);
-
-/**
- * The undo history: what can still be taken back, newest first.
- *
- * Rows are selected the way a file list is - plain click to pick one, Ctrl to
- * add or remove, Shift for a range - and the button undoes everything selected.
- */
-struct BlueprintUndoListWindow : Window {
-	std::set<size_t> selected; ///< Selected rows, as indices into the stack.
-	size_t anchor = 0;         ///< Row a Shift+click extends from.
-	Scrollbar *vscroll = nullptr;
-
-	BlueprintUndoListWindow(WindowDesc &desc, WindowNumber window_number) : Window(desc)
-	{
-		this->CreateNestedTree();
-		this->vscroll = this->GetScrollbar(WID_BUL_SCROLLBAR);
-		this->FinishInitNested(window_number);
-	}
-
-	~BlueprintUndoListWindow()
-	{
-		SetBlueprintUndoHighlight({});
-	}
-
-	/** Redraw the map highlight for whatever is selected now. */
-	void RefreshHighlight() const
-	{
-		const std::vector<BlueprintUndoRecord> &stack = GetBlueprintUndoStack();
-		std::vector<TileIndex> tiles;
-		for (size_t index : this->selected) {
-			if (index < stack.size()) CollectBlueprintUndoTiles(stack[index], GetBlueprintUndoFilters(), tiles);
-		}
-		SetBlueprintUndoHighlight(std::move(tiles));
-	}
-
-	/** Stack index shown on a display row; the newest record is at the top. */
-	size_t RowToIndex(size_t row) const
-	{
-		size_t count = GetBlueprintUndoStack().size();
-		return count - 1 - row;
-	}
-
-	void OnPaint() override
-	{
-		const std::vector<BlueprintUndoRecord> &stack = GetBlueprintUndoStack();
-		this->vscroll->SetCount(stack.size());
-
-		/* The stack changes underneath this window as actions are taken and
-		 * records expire, and a stale index would select the wrong row. */
-		std::erase_if(this->selected, [&](size_t index) { return index >= stack.size(); });
-		this->SetWidgetDisabledState(WID_BUL_UNDO_SELECTED, this->selected.empty());
-		this->DrawWidgets();
-	}
-
-	void UpdateWidgetSize(WidgetID widget, Dimension &size, [[maybe_unused]] const Dimension &padding, [[maybe_unused]] Dimension &fill, [[maybe_unused]] Dimension &resize) override
-	{
-		if (widget != WID_BUL_LIST) return;
-		fill.height = resize.height = GetCharacterHeight(FontSize::Normal) + WidgetDimensions::scaled.matrix.Vertical();
-		size.height = 6 * resize.height;
-	}
-
-	void DrawWidget(const Rect &r, WidgetID widget) const override
-	{
-		if (widget != WID_BUL_LIST) return;
-
-		const std::vector<BlueprintUndoRecord> &stack = GetBlueprintUndoStack();
-		BlueprintUndoFilters filters = GetBlueprintUndoFilters();
-		Rect ir = r.WithHeight(this->resize.step_height).Shrink(WidgetDimensions::scaled.matrix);
-
-		size_t first = this->vscroll->GetPosition();
-		size_t last = std::min(first + this->vscroll->GetCapacity(), stack.size());
-		for (size_t row = first; row < last; row++) {
-			size_t index = this->RowToIndex(row);
-			bool chosen = this->selected.contains(index);
-			if (chosen) GfxFillRect(ir.left - 2, ir.top - 1, ir.right + 2, ir.bottom + 1, PC_DARK_BLUE);
-			std::string text = DescribeBlueprintUndoRecord(stack[index].built, filters, stack[index].portals);
-			TextColour colour = chosen ? TextColour::White : TextColour::Black;
-			if (text.empty()) {
-				/* The filters exclude everything this entry holds, so undoing it would do
-				 * nothing. Say what it holds rather than leaving a blank row, greyed to
-				 * show it is out of reach until a filter is turned back on. */
-				text = DescribeBlueprintUndoRecord(stack[index].built, BlueprintUndoFilters{}, stack[index].portals);
-				colour = chosen ? TextColour::Silver : TextColour::Grey;
-			}
-			DrawString(ir.left, ir.right, ir.top, text, colour);
-			ir = ir.Translate(0, this->resize.step_height);
-		}
-	}
-
-	void OnClick([[maybe_unused]] Point pt, WidgetID widget, [[maybe_unused]] int click_count) override
-	{
-		switch (widget) {
-			case WID_BUL_LIST: {
-				int32_t row = this->vscroll->GetScrolledRowFromWidget(pt.y, this, WID_BUL_LIST);
-				if (row == INT32_MAX) return;
-				size_t index = this->RowToIndex(static_cast<size_t>(row));
-
-				if (_shift_pressed && !this->selected.empty()) {
-					/* Extend from wherever the last plain or Ctrl click landed. */
-					size_t from = std::min(this->anchor, index);
-					size_t to = std::max(this->anchor, index);
-					for (size_t i = from; i <= to; i++) this->selected.insert(i);
-				} else if (_ctrl_pressed) {
-					if (!this->selected.erase(index)) this->selected.insert(index);
-					this->anchor = index;
-				} else {
-					this->selected.clear();
-					this->selected.insert(index);
-					this->anchor = index;
-				}
-				this->RefreshHighlight();
-				this->SetDirty();
-				return;
-			}
-
-			case WID_BUL_UNDO_SELECTED: {
-				/* Copy first: each undo consumes its record, which renumbers the
-				 * stack under us. Newest first, so that later work comes off
-				 * before what it was built on. */
-				const std::vector<BlueprintUndoRecord> &stack = GetBlueprintUndoStack();
-				std::vector<BlueprintUndoRecord> chosen;
-				for (auto it = this->selected.rbegin(); it != this->selected.rend(); ++it) {
-					if (*it < stack.size()) chosen.push_back(stack[*it]);
-				}
-
-				this->selected.clear();
-				this->RefreshHighlight();
-				bool any = false;
-				for (const BlueprintUndoRecord &record : chosen) any |= PostBlueprintUndo(record);
-				if (!any) ShowErrorMessage(GetEncodedString(STR_BLUEPRINT_ERROR_NOTHING_TO_UNDO), {}, WarningLevel::Info);
-				this->SetDirty();
-				return;
-			}
-
-			default: return;
-		}
-	}
-
-	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
-	{
-		if (!gui_scope) return;
-		/* The filters decide both what an entry says and which tiles it marks, so a
-		 * change to them has to redraw the map highlight as well as the list. */
-		this->RefreshHighlight();
-		this->SetDirty();
-	}
-
-	void OnResize() override
-	{
-		this->vscroll->SetCapacityFromWidget(this, WID_BUL_LIST);
-	}
-};
-
-/** Show the undo history. */
-void ShowBlueprintUndoList()
-{
-	if (!Company::IsValidID(_local_company)) return;
-	AllocateWindowDescFront<BlueprintUndoListWindow>(_blueprint_undo_list_desc, 0);
-}
-
-/**
- * Show the undo toolbar.
- * @return The toolbar window if it was (already) open, else \c nullptr.
- */
-Window *ShowBlueprintUndoToolbar()
-{
-	if (!Company::IsValidID(_local_company)) return nullptr;
-	return AllocateWindowDescFront<BlueprintUndoToolbarWindow>(_blueprint_undo_toolbar_desc, 0);
-}
-
-/**
- * Command callback for a paste: play the usual construction sound, and refresh
- * the toolbar so that the undo button lights up.
- *
- * The paste is what creates the undo record, but only #Window::OnPaint reads
- * the stack back, so without this the button would sit greyed out until some
- * unrelated event happened to repaint the toolbar.
+ * Command callback for a paste: play the usual construction sound.
  *
  * @param result Result of the paste command.
  * @param tile Origin of the paste.
@@ -2827,28 +2256,6 @@ extern void CcPlaySound_CONSTRUCTION_OTHER(const CommandCost &result, TileIndex 
 void CcPasteBlueprint(const CommandCost &result, TileIndex tile)
 {
 	CcPlaySound_CONSTRUCTION_OTHER(result, tile);
-	InvalidateBlueprintUndoToolbars();
-}
-
-/**
- * Command callback for undoing a paste: drop the record now that the undo has
- * really run, and play the usual construction sound.
- *
- * Dropping it here rather than when the command is posted means an undo that
- * failed — for want of money, say — leaves the paste undoable, and it keeps a
- * network game's round trip from losing the record on a command the server
- * rejected.
- *
- * @param result Result of the undo command.
- * @param tile Origin of the paste that was undone.
- */
-void CcUndoBlueprintPaste(const CommandCost &result, TileIndex tile)
-{
-	if (result.Failed()) return;
-
-	ConsumeBlueprintUndoRecord(tile, GetBlueprintUndoFilters());
-	CcPlaySound_CONSTRUCTION_OTHER(result, tile);
-	InvalidateBlueprintUndoToolbars();
 }
 
 /**

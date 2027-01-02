@@ -65,6 +65,8 @@
 #include "../underground_road_cmd.h"
 #include "../viewport_kdtree.h"
 #include "../water_map.h"
+#include "../pbs.h"
+#include "../rail_platform_geometry.h"
 
 #include "../safeguards.h"
 
@@ -93,7 +95,6 @@ protected:
 		if (GetRoadTypeInfo(ROADTYPE_ROAD)->label.Empty()) ResetRoadTypes();
 		if (ObjectSpec::Count() == 0) ResetObjects();
 		ResetBridges();
-		ClearBlueprintUndoStack();
 		ClearTraceRestrictMapping();
 		_buried_tracks.clear();
 		_buried_roads.clear();
@@ -122,7 +123,6 @@ protected:
 
 	~AuditRegressionFixture()
 	{
-		ClearBlueprintUndoStack();
 		ClearTraceRestrictMapping();
 		_buried_tracks.clear();
 		_buried_roads.clear();
@@ -970,7 +970,7 @@ TEST_CASE_METHOD(AuditRegressionFixture, "CmdLevelUnderground blocks reserved ra
 
 	/* Attach a signal and TraceRestrictProgram, then lower the buried track by 1 level. */
 	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, t, t, level, TRACK_X, to_underlying(SignalType::Path),
-			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}).Succeeded());
+			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}, to_underlying(INVALID_TRACKDIR), BuildSignalFlags::None, RemoveSignalFlags::None).Succeeded());
 	TraceRestrictProgram *prog = TraceRestrictProgram::Create();
 	auto &rail = _buried_tracks.at({level, t});
 	rail.signal_programs[TRACK_X] = prog->index.base() + 1;
@@ -1027,32 +1027,6 @@ TEST_CASE_METHOD(AuditRegressionFixture, "Company takeover and bankruptcy handle
 	CHECK(_buried_roads.empty());
 	CHECK(GetBridgeRoadStop(TileXY(21, 20)).rs == nullptr);
 	CHECK(GetBridgeRoadStop(TileXY(22, 20)).rs == nullptr);
-}
-
-TEST_CASE_METHOD(AuditRegressionFixture, "CmdUndoBlueprintPaste removes buried signals", "[audit][blueprint]")
-{
-	const TileIndex t = TileXY(12, 12);
-	REQUIRE(CmdBuriedTrack(DoCommandFlag::Execute, t, t, RAILTYPE_RAIL, TRACK_X, level, false).Succeeded());
-	REQUIRE(CmdBuriedSignal(DoCommandFlag::Execute, t, t, level, TRACK_X, to_underlying(SignalType::Path),
-			to_underlying(SignalVariant::Electric), 1, false, 0, false, SignalDragFlags{}).Succeeded());
-	REQUIRE((_buried_tracks.at({level, t}).signals & TrackToTrackdirBits(TRACK_X)) != TRACKDIR_BIT_NONE);
-
-	Blueprint bp;
-	bp.width = 1;
-	bp.height = 1;
-	BlueprintSignal sig{};
-	sig.offset = {0, 0};
-	sig.track = TRACK_X;
-	sig.type = SignalType::Path;
-	sig.variant = SignalVariant::Electric;
-	sig.along = true;
-	bp.signals.push_back(std::move(sig));
-
-	BlueprintUndoData undo;
-	undo.built = bp;
-	undo.underground_level = level;
-	REQUIRE(Command<Commands::UndoBlueprintPaste>::Do(DoCommandFlag::Execute, t, undo).Succeeded());
-	CHECK((_buried_tracks.at({level, t}).signals & TrackToTrackdirBits(TRACK_X)) == TRACKDIR_BIT_NONE);
 }
 
 TEST_CASE("MCF incremental capacity model matches Path::AddFlow on small capacities", "[audit][linkgraph]")
@@ -1313,4 +1287,28 @@ TEST_CASE("Sync history selection keeps newest frames within packet budget")
 	CHECK(SyncHistoryFramesThatFit(counts, frame_3 + frame_5) == 2);
 	CHECK(SyncHistoryFramesThatFit(counts, frame_3) == 1);
 	CHECK(SyncHistoryFramesThatFit(counts, frame_3 - 1) == 0);
+}
+
+TEST_CASE_METHOD(AuditRegressionFixture, "A station that loses a stop on a bridge is the same as after loading", "[audit][station]")
+{
+	BuildFlatRoadBridge(TileXY(20, 20), TileXY(26, 20));
+	const TileIndex first = TileXY(22, 20);
+	REQUIRE(CmdBridgeRoadStop(DoCommandFlag::Execute, first, 3, false, RoadStopType::Bus,
+			NEW_STATION, false, ROADSTOP_CLASS_DFLT, 0).Succeeded());
+	Station *st = Station::Get(GetBridgeRoadStop(first).st->index);
+	REQUIRE(CmdBridgeRoadStop(DoCommandFlag::Execute, first, 1, true, RoadStopType::Bus,
+			StationID::Invalid(), false, ROADSTOP_CLASS_DFLT, 0).Succeeded());
+
+	/* Without bounds the stops that are left would have no catchment. */
+	CHECK(st->rect.left == 23);
+	CHECK(st->rect.right == 24);
+	CHECK(st->rect.top == 20);
+	CHECK(st->rect.bottom == 20);
+
+	/* A player who joins a network game loads it, and is refused when anything here differs. */
+	const DerivedStateDigest running = ComputeDerivedStateDigest();
+	st->rect.MakeEmpty();
+	AfterLoadStations();
+	Station::RecomputeCatchmentForAll();
+	CHECK(running.DifferenceSummary(ComputeDerivedStateDigest()) == "none");
 }

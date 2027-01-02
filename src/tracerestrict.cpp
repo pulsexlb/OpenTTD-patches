@@ -4071,6 +4071,12 @@ bool ClearOrderTraceRestrictSlotIf(Order *o, F cond)
 		o->GetXDataRef() = INVALID_TRACE_RESTRICT_SLOT_ID.base();
 		changed_order = true;
 	}
+	if (o->IsType(OT_CONDITIONAL) && o->GetConditionVariable() == OrderConditionVariable::CoupleTargetSlot &&
+			o->GetConditionValue() == to_underlying(CoupleTargetSlotMode::Slot) &&
+			cond(TraceRestrictSlotID{o->GetXDataLow()})) {
+		o->SetXDataLow(INVALID_TRACE_RESTRICT_SLOT_ID.base());
+		changed_order = true;
+	}
 	if (o->IsType(OT_WAIT_COUPLE) && cond(o->GetWaitCoupleSlot())) {
 		o->SetWaitCoupleSlot(TraceRestrictSlotID::Invalid());
 		changed_order = true;
@@ -4342,6 +4348,12 @@ bool ClearOrderTraceRestrictSlotGroupIf(Order *o, F cond)
 			o->GetConditionVariable() == OrderConditionVariable::VehicleInSlotGroup &&
 			cond(static_cast<TraceRestrictSlotGroupID>(o->GetXData()))) {
 		o->GetXDataRef() = INVALID_TRACE_RESTRICT_SLOT_GROUP.base();
+		changed_order = true;
+	}
+	if (o->IsType(OT_CONDITIONAL) && o->GetConditionVariable() == OrderConditionVariable::CoupleTargetSlot &&
+			o->GetConditionValue() == to_underlying(CoupleTargetSlotMode::SlotGroup) &&
+			cond(TraceRestrictSlotGroupID{o->GetXDataLow()})) {
+		o->SetXDataLow(INVALID_TRACE_RESTRICT_SLOT_GROUP.base());
 		changed_order = true;
 	}
 	if (o->IsType(OT_SLOT_GROUP) && cond(static_cast<TraceRestrictSlotGroupID>(o->GetDestination().base()))) {

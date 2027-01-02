@@ -155,7 +155,8 @@ NLOHMANN_JSON_SERIALIZE_ENUM(OrderConditionVariable, {
 	{OrderConditionVariable::CargoWaitingAmountPercentage, "cargo-waiting-amount-percentage" },
 	{OrderConditionVariable::VehicleInSlotGroup, "vehicle-in-slot-group" },
 	{OrderConditionVariable::DrivingBackwards, "driving-backwards" },
-	{OrderConditionVariable::DecouplePart, "decouple-part" }
+	{OrderConditionVariable::DecouplePart, "decouple-part" },
+	{OrderConditionVariable::CoupleTargetSlot, "couple-target-slot" }
 })
 
 NLOHMANN_JSON_SERIALIZE_ENUM(OrderConditionComparator, {

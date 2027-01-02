@@ -247,7 +247,7 @@ struct ExternalCityWindow : Window {
   if (const auto *region = ExternalBoundary::GetIfValid(region_id)) edge = region->edge;
  }
  ExternalCity *City() const { return ExternalCity::GetIfValid(city_id); }
- bool CanEdit(Owner owner) const { return Company::IsValidID(_local_company) && (!Company::IsValidID(owner) || owner == _local_company); }
+ bool CanEdit(Owner owner) const { return _game_mode == GameMode::Editor || (Company::IsValidID(_local_company) && (!Company::IsValidID(owner) || owner == _local_company)); }
  void OnPaint() override {
   if (!ExternalBoundary::IsValidID(region_id)) region_id = ExternalBoundaryID::Invalid();
   const auto *region = ExternalBoundary::GetIfValid(region_id);
@@ -258,11 +258,12 @@ struct ExternalCityWindow : Window {
   this->SetWidgetLoweredState(EC_SHOW, show_boundaries);
   this->SetWidgetLoweredState(EC_BOUNDARY_TOGGLE, edit_boundaries);
   this->SetWidgetDisabledState(EC_BOUNDARY_TOGGLE, !CanEditBoundaries());
-  this->SetWidgetDisabledState(EC_NEW, !CanEditBoundaries() || !Company::IsValidID(_local_company) || !ExternalCity::CanAllocateItem());
+  const bool can_edit = _game_mode == GameMode::Editor || Company::IsValidID(_local_company);
+  this->SetWidgetDisabledState(EC_NEW, !CanEditBoundaries() || !can_edit || !ExternalCity::CanAllocateItem());
   this->SetWidgetDisabledState(EC_RENAME, city == nullptr || !CanEdit(city->owner));
   this->SetWidgetDisabledState(EC_TIME, city == nullptr || !CanEdit(city->owner));
   this->SetWidgetDisabledState(EC_STOP, city == nullptr || !CanEdit(city->owner));
-  this->SetWidgetDisabledState(EC_DRAW, !CanEditBoundaries() || city == nullptr || !Company::IsValidID(_local_company) || (region != nullptr && !CanEdit(region->owner)));
+  this->SetWidgetDisabledState(EC_DRAW, !CanEditBoundaries() || city == nullptr || !can_edit || (region != nullptr && !CanEdit(region->owner)));
   this->SetWidgetDisabledState(EC_DELETE, !CanEditBoundaries() || region == nullptr || !CanEdit(region->owner));
   this->DrawWidgets();
  }

@@ -232,7 +232,8 @@ void VehicleServiceInDepot(Vehicle *v)
 				u->vcache.cached_max_speed = rvi.max_speed;
 			}
 		}
-		if (t->IsFrontEngine()) {
+		/* A wagon can lead a train as well. */
+		if (t->IsPrimaryVehicle()) {
 			t->flags.Reset(VehicleRailFlag::BreakdownBraking);
 			t->flags.Reset(VehicleRailFlagsIsBroken);
 			/* Cache recomputation always runs on the chain head. */
@@ -446,7 +447,7 @@ uint Vehicle::Crash(bool)
 	InvalidateVehicleListWindows(this->type);
 	SetWindowWidgetDirty(WindowClass::VehicleView, this->index, WID_VV_START_STOP);
 	SetWindowDirty(WindowClass::VehicleDetails, this->index);
-	SetWindowDirty(WindowClass::VehicleDepot, this->GetMovingFront()->tile.base());
+	SetWindowDirty(WindowClass::VehicleDepot, VehicleDepotWindowNumber(this->GetMovingFront()));
 
 	delete this->cargo_payment;
 	assert(this->cargo_payment == nullptr); // cleared by ~CargoPayment
@@ -1296,14 +1297,17 @@ void Vehicle::PreDestructor()
 		}
 	}
 
-	if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) && this->IsPrimaryVehicle()) {
+	/* A trial builds a vehicle and sells it again on this computer alone, as the window for buying does to learn what a refitted one costs.
+	 * Tickets and forecasts belong to the world that all computers share: they never knew of such a vehicle, and nothing of theirs may go with it. */
+	const bool in_service = this->IsPrimaryVehicle() && BasePersistentStorageArray::AreChangesPersistent();
+	if ((this->type == VehicleType::Train || this->type == VehicleType::Aircraft || this->type == VehicleType::Ship) && in_service) {
 		for (CargoPacket *packet : CargoPacket::Iterate()) {
 			if (packet->ticket.train == this->index) packet->SetPassengerTicket({});
 		}
 	}
 	/* The tick's forecast snapshot names vehicles by pool id. Drop it so a later
 	 * sale cannot reuse a schedule built around a departure that no longer exists. */
-	if (this->IsPrimaryVehicle()) PassengerServices::ClearTickTimetable();
+	if (in_service) PassengerServices::ClearTickTimetable();
 
 	SCOPE_INFO_FMT([this], "Vehicle::PreDestructor: {}", VehicleInfoDumper(this));
 
@@ -1936,11 +1940,12 @@ void CallVehicleTicks()
 			}
 
 			if (front->Train::Tick()) {
+				Train *leader = front->Primary(); // It has the speed of the train, and need not stand at the head.
 				for (Train *u = front; u != nullptr; u = u->Next()) {
 					if (record_parts) _tick_train_prefetch.push_back(u);
 					u->tick_counter++;
 					VehicleTickCargoAging(u);
-					if (u->IsEngine() && !(front->vehstatus.Test(VehState::Stopped) && front->cur_speed == 0)) VehicleTickMotion(u, front);
+					if (u->IsEngine() && !(leader->vehstatus.Test(VehState::Stopped) && leader->cur_speed == 0)) VehicleTickMotion(u, leader);
 				}
 			}
 			if (record_parts) _tick_train_prefetch.push_back(nullptr);
@@ -3087,7 +3092,7 @@ bool Vehicle::BeginExternalTrip()
 			!IsExternalPortal(this->tile) || !IsInfraTileUsageAllowed(this->type, this->owner, this->tile)) return false;
 	/* A vehicle may turn through another entrance at a dead end. Only the
 	 * explicitly ordered entrance starts the off-map journey, including trains. */
-	if (this->dest_tile != this->tile || GetVehicleDepotWorkshop(this) != DepotID::Invalid()) return false;
+	if (this->dest_tile != this->tile || GetBuriedDepotOf(this) != DepotID::Invalid()) return false;
 	/* Ground vehicle parts occupy real tiles and must all have cleared the
 	 * entrance. Multipart ships instead have abstract cargo holds without a
 	 * tile or depot state; the physical ship represents their location. */
@@ -4645,6 +4650,7 @@ void Vehicle::HandleWaiting(bool stop_waiting, bool process_orders)
 {
 	switch (this->current_order.GetType()) {
 		case OT_WAITING: {
+			if (this->type == VehicleType::Train && !stop_waiting && TrainShouldWaitForCoupleAtCheckpoint(Train::From(this))) return;
 			uint wait_time = std::max<int>(this->current_order.GetTimetabledWait() - this->lateness_counter, 0);
 			/* Vehicles holds on until waiting Timetabled time expires. */
 			if (!stop_waiting && this->current_order_time < wait_time && this->current_order.GetLeaveType() != OLT_LEAVE_EARLY) {
@@ -4794,22 +4800,6 @@ bool Vehicle::IsWaitingForUnbunching() const
 	return (this->unbunch_state != nullptr) && (this->unbunch_state->depot_unbunching_next_departure > _state_ticks);
 };
 
-/** Keep a broken binding distinct from a vehicle in a surface depot. */
-std::optional<DepotID> GetVehicleDepotWorkshop(const Vehicle *v)
-{
-	if (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
-		if (const auto *depot = GetShelteredBuriedRailDepot(*Train::From(v)); depot != nullptr) return depot->index;
-		return std::nullopt;
-	}
-	if (v->type == VehicleType::Road) {
-		const auto *rv = RoadVehicle::From(v);
-		if (rv->buried_level == INT16_MIN || !rv->IsInDepot()) return DepotID::Invalid();
-		if (const auto *depot = GetShelteredBuriedRoadDepot(*rv); depot != nullptr) return depot->index;
-		return std::nullopt;
-	}
-	return DepotID::Invalid();
-}
-
 /**
  * Send this vehicle to the depot using the given command(s).
  * @param flags   the command flags (like execute and such).
@@ -4837,7 +4827,7 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 	if (this->vehstatus.Test(VehState::Crashed)) return CMD_ERROR;
 	if (this->IsStoppedInDepot()) {
 		if (command.Test(DepotCommandFlag::Sell) && !command.Test(DepotCommandFlag::Cancel) &&
-				(!command.Test(DepotCommandFlag::Specific) || (specific_depot == this->tile && GetVehicleDepotWorkshop(this) == workshop))) {
+				(!command.Test(DepotCommandFlag::Specific) || (specific_depot == this->tile && GetBuriedDepotOf(this) == workshop))) {
 			/* Sell vehicle immediately */
 
 			if (flags.Test(DoCommandFlag::Execute)) {

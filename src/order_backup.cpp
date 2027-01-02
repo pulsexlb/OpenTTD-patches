@@ -13,6 +13,9 @@
 #include "network/network.h"
 #include "network/network_func.h"
 #include "order_backup.h"
+#include "train.h"
+#include "roadveh.h"
+#include "underground_road.h"
 #include "buried_rail_depot.h"
 #include "depot_base.h"
 #include "order_cmd.h"
@@ -75,9 +78,9 @@ OrderBackup::OrderBackup(OrderBackupID index, const Vehicle *v, ClientID user) :
  */
 void OrderBackup::DoRestore(Vehicle *v)
 {
-	/* If we had shared orders, recover that */
+	/* If we had shared orders, recover that. Orders are for trains only, never for a vehicle that has left the lead to another one since. */
 	if (this->clone != nullptr) {
-		Command<Commands::CloneOrder>::Do(DoCommandFlag::Execute, CO_SHARE, v->index, this->clone->index);
+		if (this->clone->Primary() == this->clone) Command<Commands::CloneOrder>::Do(DoCommandFlag::Execute, CO_SHARE, v->index, this->clone->index);
 	} else if (!this->orders.empty() && OrderList::CanAllocateItem()) {
 		v->orders = OrderList::Create(std::move(this->orders), v);
 		v->primary_order = v->orders->index;
@@ -105,6 +108,21 @@ void OrderBackup::DoRestore(Vehicle *v)
 	Command<Commands::AddVehicleToGroup>::Do(DoCommandFlag::Execute, this->group, v->index, false);
 }
 
+std::optional<DepotID> GetBuriedDepotOf(const Vehicle *v)
+{
+	if (v->type == VehicleType::Train && Train::From(v)->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) {
+		if (const auto *depot = GetShelteredBuriedRailDepot(*Train::From(v)); depot != nullptr) return depot->index;
+		return std::nullopt;
+	}
+	if (v->type == VehicleType::Road) {
+		const auto *rv = RoadVehicle::From(v);
+		if (rv->buried_level == INT16_MIN || !rv->IsInDepot()) return DepotID::Invalid();
+		if (const auto *depot = GetShelteredBuriedRoadDepot(*rv); depot != nullptr) return depot->index;
+		return std::nullopt;
+	}
+	return DepotID::Invalid();
+}
+
 /**
  * Create an order backup for the given vehicle.
  * @param v    The vehicle to make a backup of.
@@ -113,7 +131,7 @@ void OrderBackup::DoRestore(Vehicle *v)
  */
 /* static */ void OrderBackup::Backup(const Vehicle *v, ClientID user)
 {
-	const auto workshop = GetVehicleDepotWorkshop(v);
+	const auto workshop = GetBuriedDepotOf(v);
 	if (!workshop) return;
 	/* Don't use reset as that broadcasts over the network to reset the variable,
 	 * which is what we are doing at the moment. */
@@ -135,7 +153,7 @@ void OrderBackup::DoRestore(Vehicle *v)
 {
 	for (OrderBackup *ob : OrderBackup::Iterate()) {
 		if (v->tile != ob->tile || ob->user != user) continue;
-		if (GetVehicleDepotWorkshop(v) != ob->workshop) continue;
+		if (GetBuriedDepotOf(v) != ob->workshop) continue;
 
 		ob->DoRestore(v);
 		delete ob;
@@ -192,9 +210,9 @@ CommandCost CmdClearOrderBackup(DoCommandFlags flags, TileIndex tile, ClientID u
 /**
  * Reset the OrderBackups from GUI/game logic.
  * @param t        The tile of the order backup.
- * @param workshop Match the exact buried depot for a tile-specific reset.
  * @param from_gui Whether the call came from the GUI, i.e. whether
  *                 it must be synced over the network.
+ * @param workshop The depot below the ground at that tile, if it is one.
  */
 /* static */ void OrderBackup::Reset(TileIndex t, bool from_gui, DepotID workshop)
 {
@@ -253,8 +271,9 @@ void OrderBackup::ResetWorkshop(DepotID workshop)
 	assert(v != nullptr);
 	for (OrderBackup *ob : OrderBackup::Iterate()) {
 		if (ob->clone == v) {
-			/* Get another item in the shared list. */
-			ob->clone = (v->FirstShared() == v) ? v->NextShared() : v->FirstShared();
+			/* Get another item in the shared list. A vehicle without orders is in no such list:
+			 * FirstShared() then is the first vehicle of its train, which can be a mere wagon. */
+			ob->clone = v->orders == nullptr ? nullptr : (v->FirstShared() == v) ? v->NextShared() : v->FirstShared();
 			/* But if that isn't there, remove it. */
 			if (ob->clone == nullptr) delete ob;
 		}

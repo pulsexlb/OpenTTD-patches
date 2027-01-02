@@ -409,8 +409,10 @@ static bool DisasterTick_Ufo(DisasterVehicle *ufo)
 		assert(target != nullptr && target->type == VehicleType::Road && target->IsFrontEngine());
 
 		uint dist = Delta(ufo->x_pos, target->x_pos) + Delta(ufo->y_pos, target->y_pos);
+		/* It cannot reach what is in a depot or below the ground. */
+		const bool sheltered = target->vehstatus.Test(VehState::Hidden) || target->buried_level != INT16_MIN;
 
-		if (dist < TILE_SIZE && !target->vehstatus.Test(VehState::Hidden) && target->breakdown_ctr == 0) {
+		if (dist < TILE_SIZE && !sheltered && target->breakdown_ctr == 0) {
 			target->breakdown_type = BREAKDOWN_CRITICAL;
 			target->breakdown_ctr = 3;
 			target->breakdown_delay = 140;
@@ -427,7 +429,7 @@ static bool DisasterTick_Ufo(DisasterVehicle *ufo)
 		 * but we'll still explode the surrounding area ;) */
 		if (z <= target->z_pos) {
 			ufo->age++;
-			if (!target->vehstatus.Test(VehState::Hidden) && target->crashed_ctr == 0) {
+			if (!sheltered && target->crashed_ctr == 0) {
 				uint victims = target->Crash();
 
 				AddTileNewsItem(GetEncodedString(STR_NEWS_DISASTER_SMALL_UFO), NewsType::Accident, target->tile);
