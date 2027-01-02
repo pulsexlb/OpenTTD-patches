@@ -280,9 +280,10 @@ bool GUIPlaceProcDragXY(ViewportDragDropSelectionProcess proc, TileIndex start_t
 				for (OrthogonalOrDiagonalTileIterator it(start_tile, end_tile, _ctrl_pressed); *it != INVALID_TILE; ++it) {
 					if (int(GetTileMaxZ(*it)) <= _rail_slice_level) { surface = true; continue; }
 					buried = true;
-					const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, *it).second, *it);
+					const int floor = GetUndergroundViewFloor(_rail_slice_level, *it);
+					const auto rail = FindBuriedRailOnCut(floor, *it);
 					if (rail != _buried_tracks.end() && rail->second.HasFacility()) confirm = true;
-					const auto road = FindBuriedRoadTile(GetUndergroundGround(_rail_slice_level, *it).second, *it);
+					const auto road = FindBuriedRoadOnCut(floor, *it);
 					if (road != _buried_roads.end() && road->second.HasFacility()) confirm = true;
 				}
 				if (buried && surface) {

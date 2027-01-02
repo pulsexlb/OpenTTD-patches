@@ -22,6 +22,7 @@
 #include "programmable_signals.h"
 #include "error.h"
 #include "infrastructure_func.h"
+#include "network/network.h"
 #include "tunnelbridge.h"
 #include "bridge_signal_map.h"
 #include "newgrf_newsignals.h"
@@ -818,13 +819,74 @@ static uint8_t GetSignalledTunnelBridgeEntranceForwardAspect(TileIndex tile, Til
 	}
 }
 
-uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
+/** A read-only walk for multi-aspect sprites. Never feed the result back into PBS or braking. */
+struct SignalDisplayWalk {
+	Owner owner;
+	int16_t level; ///< Height at the next edge, or INT16_MIN for the surface.
+	bool backwards;
+	bool crossed;
+	TileIndex head = INVALID_TILE;
+	Trackdir facing = INVALID_TRACKDIR;
+	int16_t head_level = INT16_MIN;
+	uint8_t style = 0;
+	uint remaining = 16384; ///< Bound malformed loops and long chains of non-incrementing heads.
+
+	Trackdir Facing(Trackdir travel) const { return this->backwards ? ReverseTrackdir(travel) : travel; }
+
+	/** Follow one real piece, including either side of a portal. A missing result means continue. */
+	std::optional<uint8_t> Buried(TileIndex tile, DiagDirection &travel)
+	{
+		const auto mouth = GetExtraplanarPortalInfo(tile);
+		const BuriedTrack *rail;
+		Trackdir td;
+		if (mouth && (this->level == INT16_MIN || this->level == mouth->level)) {
+			const bool entering = this->level == INT16_MIN;
+			if (travel != (entering ? mouth->inward_dir : mouth->outward_dir) || !IsOneSignalBlock(this->owner, mouth->owner)) return 0;
+			this->level = entering ? mouth->level : INT16_MIN;
+			this->crossed = true;
+			rail = GetExtraplanarRailPieceExact(mouth->level, tile);
+			if (rail == nullptr || rail->owner != mouth->owner.base()) return std::nullopt;
+			td = DiagDirToDiagTrackdir(travel);
+		} else {
+			if (this->level == INT16_MIN) return 0;
+			rail = FindExtraplanarRailPieceConst(this->level, tile);
+			if (rail == nullptr || rail->depot != UINT16_MAX || !IsOneSignalBlock(this->owner, Owner{rail->owner})) return 0;
+			const TrackBits bits = static_cast<TrackBits>(rail->bits);
+			TrackBits tracks = bits & DiagdirReachesTracks(travel);
+			const bool junction = TracksOverlap(bits);
+			if (junction) tracks &= _underground_reservations.GetReservedTracks(tile, rail->level);
+			if (tracks == TRACK_BIT_NONE || !HasAtMostOneBit(tracks)) return 0;
+			td = TrackEnterdirToTrackdir(TrackBitsToTrack(tracks), travel);
+			if (junction && !_underground_reservations.IsDirectionReserved(tile, rail->level, this->Facing(td))) return 0;
+			const auto step = GetBuriedRailStep(*rail, this->level, td);
+			if (!step) return 0;
+			this->level = step->exit_level;
+			travel = TrackdirToExitdir(td);
+		}
+		const Track track = TrackdirToTrack(td);
+		if (!HasBit(rail->signals, this->Facing(td))) {
+			if (HasBit(rail->one_way, track)) return 0;
+			return std::nullopt;
+		}
+		this->head = tile;
+		this->facing = this->Facing(td);
+		this->head_level = rail->level;
+		this->style = rail->signal_styles[track];
+		/* A reservation can be mid-update during invalidation. Only geometry is needed then. */
+		if (this->backwards) return 1;
+		return _underground_reservations.GetSignalAspect(tile, rail->level, this->facing);
+	}
+};
+
+/** Share the native track selection rules. Only the drawing walk may cross a buried edge. */
+template <bool display>
+static uint8_t FollowAspectTrack(TileIndex tile, Trackdir trackdir, SignalDisplayWalk *walk)
 {
-	Owner owner = GetTileOwner(tile);
+	Owner owner = display ? walk->owner : GetTileOwner(tile);
 	DiagDirection exitdir = TrackdirToExitdir(trackdir);
 	DiagDirection enterdir = ReverseDiagDir(exitdir);
 	bool wormhole = false;
-	if (IsTileType(tile, TileType::TunnelBridge) && TrackdirEntersTunnelBridge(tile, trackdir)) {
+	if ((!display || walk->head_level == INT16_MIN) && IsTileType(tile, TileType::TunnelBridge) && TrackdirEntersTunnelBridge(tile, trackdir)) {
 		TileIndex other = GetOtherTunnelBridgeEnd(tile);
 		if (IsTunnelBridgeWithSignalSimulation(tile)) {
 			return GetSignalledTunnelBridgeEntranceForwardAspect(tile, other);
@@ -834,7 +896,18 @@ uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
 	} else {
 		tile += TileOffsByDiagDir(exitdir);
 	}
+	if constexpr (display) walk->head = INVALID_TILE;
 	while (true) {
+		if constexpr (display) {
+			if (walk->remaining == 0 || !IsValidTile(tile)) return 0;
+			--walk->remaining;
+			if (walk->level != INT16_MIN || IsTileType(tile, TileType::Object)) {
+				if (auto aspect = walk->Buried(tile, exitdir)) return *aspect;
+				enterdir = ReverseDiagDir(exitdir);
+				tile += TileOffsByDiagDir(exitdir);
+				continue;
+			}
+		}
 		switch (GetTileType(tile)) {
 			case TileType::Station:
 			case TileType::Railway: {
@@ -863,8 +936,16 @@ uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
 
 				if (HasSignals(tile)) {
 					if (HasSignalOnTrack(tile, track)) { // now check whole track, not trackdir
-						if (HasSignalOnTrackdir(tile, trackdir)) {
-							if (GetSignalStateByTrackdir(tile, trackdir) == SignalState::Red) return 0;
+						const Trackdir facing = display ? walk->Facing(trackdir) : trackdir;
+						if (HasSignalOnTrackdir(tile, facing)) {
+							if (GetSignalStateByTrackdir(tile, facing) == SignalState::Red) return 0;
+							if constexpr (display) {
+								walk->head = tile;
+								walk->facing = facing;
+								walk->head_level = INT16_MIN;
+								walk->style = GetSignalStyle(tile, track);
+								return GetSignalAspect(tile, track);
+							}
 							uint8_t aspect = GetSignalAspect(tile, track);
 							AdjustSignalAspectIfNonIncStyle(tile, track, aspect);
 							return aspect;
@@ -933,6 +1014,85 @@ uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
 	}
 }
 
+uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir)
+{
+	return FollowAspectTrack<false>(tile, trackdir, nullptr);
+}
+
+/** Count consecutive clear heads, stopping at an unselected turnout, red or shunt.
+ * In reverse, invalidate only sprites that can depend on a buried section. */
+static uint8_t WalkSignalDisplays(TileIndex tile, Trackdir facing, int16_t level, uint8_t aspect, bool backwards)
+{
+	const auto *rail = level == INT16_MIN ? nullptr : GetExtraplanarRailPieceExact(level, tile);
+	if (level != INT16_MIN && rail == nullptr) return aspect;
+	SignalDisplayWalk walk{rail != nullptr ? Owner{rail->owner} : GetTileOwner(tile), level, backwards, rail != nullptr};
+	walk.head_level = level;
+	const Track track = TrackdirToTrack(facing);
+	const bool combined = !backwards && HasBit(_signal_style_masks.combined_normal_shunt,
+			rail != nullptr ? rail->signal_styles[track] : GetSignalStyle(tile, track));
+	if (!backwards && ((combined && aspect == 1) || aspect >= GetMaximumSignalAspect() + combined)) return aspect;
+	if (rail != nullptr) {
+		const auto td = walk.Facing(facing);
+		if (auto mouth = GetExtraplanarPortalInfo(tile); mouth && mouth->level == level && mouth->outward_dir == TrackdirToExitdir(td)) {
+			walk.level = INT16_MIN;
+		} else if (rail->uphill != DiagDirection::Invalid) {
+			const auto step = GetBuriedRailStep(*rail, level, td);
+			if (!step) return aspect;
+			walk.level = step->exit_level;
+		}
+	}
+
+	uint count = 1;
+	while (count < GetMaximumSignalAspect()) {
+		uint8_t next = FollowAspectTrack<true>(tile, walk.Facing(facing), &walk);
+		if (next == 0) break;
+		if (walk.head == INVALID_TILE) {
+			/* A native simulated bridge or tunnel supplies its own terminal aspect. */
+			if (!backwards && walk.crossed) aspect = std::max(aspect, IncrementAspectForSignal(ClampAspect(count - 1 + next), combined));
+			break;
+		}
+		tile = walk.head;
+		facing = walk.facing;
+		const bool increment = !HasBit(_signal_style_masks.non_aspect_inc, walk.style);
+		if (backwards) {
+			if (!walk.crossed) break; // Native propagation handles surface neighbours.
+			if (walk.head_level == INT16_MIN) {
+				MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
+			} else {
+				MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, walk.head_level);
+			}
+		} else {
+			if (HasBit(_signal_style_masks.combined_normal_shunt, walk.style)) {
+				if (next == 1) break;
+				next--;
+			}
+			if (!increment) next--;
+			if (walk.crossed) {
+				aspect = std::max(aspect, IncrementAspectForSignal(ClampAspect(count - 1 + next), combined));
+				if (aspect >= GetMaximumSignalAspect() + combined) break;
+			}
+		}
+		if (increment) count++;
+	}
+	return aspect;
+}
+
+uint8_t GetSignalDisplayAspect(TileIndex tile, Trackdir facing, int16_t level)
+{
+	const uint8_t aspect = level == INT16_MIN ? GetSignalAspectGeneric(tile, facing, false) :
+			_underground_reservations.GetSignalAspect(tile, level, facing);
+	if (aspect == 0 || _extra_aspects == 0) return aspect;
+	if (aspect >= GetMaximumSignalAspect() && _signal_style_masks.combined_normal_shunt == 0) return aspect;
+	if (level == INT16_MIN && !HasAnyExtraplanarPortals()) return aspect;
+	return WalkSignalDisplays(tile, facing, level, aspect, false);
+}
+
+void MarkPreviousSignalDisplaysDirty(TileIndex tile, Trackdir facing, int16_t level)
+{
+	if (_extra_aspects == 0 || _network_dedicated || !IsValidTrackdir(facing) || (level == INT16_MIN && !HasAnyExtraplanarPortals())) return;
+	WalkSignalDisplays(tile, facing, level, 0, true);
+}
+
 static uint8_t GetForwardAspect(const SigInfo &info, TileIndex tile, Trackdir trackdir)
 {
 	if (info.flags & (SF_JUNCTION | SF_PBS)) {
@@ -997,6 +1157,7 @@ static void UpdateSignalsAroundSegment(SigInfo info)
 		if (green != HasBit(rail.auto_green, facing)) {
 			AssignBit(rail.auto_green, facing, green);
 			MarkTileDirtyByTile(head_tile, VMDF_NOT_MAP_MODE, 0, level);
+			MarkPreviousSignalDisplaysDirty(head_tile, facing, level);
 		}
 	}
 

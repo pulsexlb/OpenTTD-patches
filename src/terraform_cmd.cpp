@@ -473,6 +473,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 				if (rv->buried_level >= road_low && rv->buried_level <= road_high) return CommandCost(STR_ERROR_ROAD_VEHICLE_IN_THE_WAY);
 			}
 			BuriedRoad to = old_road->second;
+			to.portal_mouth = false;
 			to.level = static_cast<int16_t>(low);
 			to.uphill = GetInclinedSlopeDirection(slope);
 			if (slope != SLOPE_FLAT && (to.uphill == DiagDirection::Invalid ||
@@ -502,6 +503,7 @@ CommandCost CmdLevelUnderground(DoCommandFlags flags, TileIndex end, TileIndex s
 			}
 		}
 		BuriedTrack to = from;
+		to.portal_mouth = false;
 		to.level = low;
 		to.uphill = GetInclinedSlopeDirection(slope);
 		if (slope != SLOPE_FLAT && (to.uphill == DiagDirection::Invalid ||

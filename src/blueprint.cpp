@@ -214,8 +214,7 @@ static void CopyBridgeStations(Blueprint &blueprint, TileIndex origin, TileIndex
 {
 	if (bridge.transport != TransportType::Rail && bridge.transport != TransportType::Road) return;
 	if (!IsTileOwner(end, _local_company)) return;
-	if (_underground_rail_view && GetBridgeHeight(ramp) > _rail_slice_level &&
-			(GetTileMaxZ(ramp) > _rail_slice_level || GetTileMaxZ(end) > _rail_slice_level)) return;
+	if (_underground_rail_view && !IsBridgeDeckVisibleAtLevel(ramp, end, _rail_slice_level)) return;
 
 	const auto step = TileOffsByDiagDir(GetTunnelBridgeDirection(ramp));
 	for (TileIndex tile = ramp + step; tile != end; tile += step) {
@@ -597,7 +596,7 @@ static BlueprintSpecRef CaptureBuriedRoadStopSpec(const BuriedRoad &road)
 
 static void CopyBuriedRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC offset)
 {
-	const auto it = FindBuriedTile(_rail_slice_level, tile);
+	const auto it = FindBuriedRailOnCut(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
 	if (it == _buried_tracks.end() || it->second.owner != _local_company.base()) return;
 	const BuriedTrack &rail = it->second;
 	const RailType railtype = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(rail.label));
@@ -642,7 +641,7 @@ static void CopyBuriedRailTile(Blueprint &blueprint, TileIndex tile, TileIndexDi
 
 static void CopyBuriedRoadTile(Blueprint &blueprint, TileIndex tile, TileIndexDiffC offset)
 {
-	const auto it = FindBuriedRoadTile(_rail_slice_level, tile);
+	const auto it = FindBuriedRoadOnCut(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
 	if (it == _buried_roads.end() || it->second.owner != _local_company.base() || it->second.bits == 0) return;
 	const BuriedRoad &road = it->second;
 	const RoadType roadtype = static_cast<RoadType>(road.roadtype);

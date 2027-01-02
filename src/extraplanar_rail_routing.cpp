@@ -745,12 +745,13 @@ bool WaitForBuriedWaypointRoute(const Train *train)
 		const auto *tr = FindExtraplanarRailPieceConst(pc.entry_level, pc.tile);
 		return tr != nullptr && tr->facility == target.station.base();
 	})) return false;
-	/* Stuck trains are re-examined from the 20-tick PBS retry; its phase may
-	 * never hit this 16-tick modulo, so allow the retry tick through. */
-	const bool stuck_retry = train->flags.Test(VehicleRailFlag::Stuck) && train->wait_counter != 0 &&
-			_settings_game.pf.path_backoff_interval != 0 &&
-			train->wait_counter % _settings_game.pf.path_backoff_interval == 0;
-	if ((train->tick_counter & 15) != 0 && !stuck_retry) return true;
+	/* Throttle only trains still waiting. A successful PBS retry clears Stuck
+	 * before the movement check in the same tick. Applying the 16-tick gate
+	 * again can then hold the train forever when the two periods never align. */
+	if (train->flags.Test(VehicleRailFlag::Stuck) && (train->tick_counter & 15) != 0) {
+		const auto interval = _settings_game.pf.path_backoff_interval;
+		if (interval == 0 || train->wait_counter == 0 || train->wait_counter % interval != 0) return true;
+	}
 	const auto pivot = std::next(head) == end ? head : std::next(head);
 	std::vector<UndergroundRouteStep> route;
 	FindBuriedFacilityRoute(train, front->tile, target, &*pivot, route);

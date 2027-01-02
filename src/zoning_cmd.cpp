@@ -467,7 +467,7 @@ void DrawTileZoning(const TileInfo *ti)
 		if (_underground_rail_view && GetTileMaxZ(ti->tile) > _rail_slice_level) {
 			switch (mode) {
 				case ZEM_CAN_BUILD: {
-					const auto rail = FindBuriedTile(GetUndergroundGround(_rail_slice_level, ti->tile).second, ti->tile);
+					const auto rail = FindBuriedRailOnCut(GetUndergroundViewFloor(_rail_slice_level, ti->tile), ti->tile);
 					return rail != _buried_tracks.end() && rail->second.owner != _local_company.base() ? SPR_ZONING_INNER_HIGHLIGHT_RED : ZONING_INVALID_SPRITE_ID;
 				}
 				case ZEM_BUL_UNSER: case ZEM_IND_UNSER: case ZEM_TRACERESTRICT: case ZEM_ONE_WAY_ROAD:

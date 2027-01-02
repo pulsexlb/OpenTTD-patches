@@ -1748,23 +1748,33 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 		if (!IsValidTile(t)) return CMD_ERROR;
 
 		auto eval_tile = [&]() -> CommandCost {
-			const auto [slope, z] = GetUndergroundGround(level, t);
+			const auto [slope, z] = GetUndergroundWayGround(level, t);
 			const auto dir = GetInclinedSlopeDirection(slope);
-			if (!remove && slope != SLOPE_FLAT && (dir == DiagDirection::Invalid || track != DiagDirToDiagTrack(dir))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
-			/* A flat track needs the level above to keep clear of this level. A slope
-			 * in the level above that reaches down to us means its floor has been dug
-			 * into our space, so there is no room here: the transition has to be made
-			 * with a buried grade from the level above instead. */
+			if (!remove && slope != SLOPE_FLAT && (dir == DiagDirection::Invalid || added_track != DiagDirToDiagTrack(dir))) return CommandCost(STR_UNDERGROUND_GRADE_ERROR);
+			/* An inclined transition uses both levels. A flat track still requires full clearance. */
 			if (!remove && slope == SLOPE_FLAT) {
 				const auto [above_slope, above] = GetUndergroundGround(level + 1, t);
 				if (above < level || (above == level && above_slope != SLOPE_FLAT)) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
 			}
 			auto it = FindBuriedTile(z, t);
+			/* A lowered corner must not make an invisible track below editable. */
+			if (remove && it != _buried_tracks.end() && it != FindBuriedRailOnCut(GetUndergroundViewFloor(level, slope, z), t)) {
+				return CommandCost(STR_ERROR_THERE_IS_NO_RAILROAD_TRACK);
+			}
 			const int high = z + GetSlopeMaxZ(slope);
 			if (!remove && GetTileZ(t) <= high) return CommandCost(STR_ERROR_UNDERGROUND_COVER);
 			if (IsTunnelInWay(t, z, ITIWF_IGNORE_BURIED_TRACK) || (slope != SLOPE_FLAT && IsTunnelInWay(t, z + 1, ITIWF_IGNORE_BURIED_TRACK))) return CommandCost(STR_ERROR_ANOTHER_TUNNEL_IN_THE_WAY);
 			/* No level crossings underground: rail and road never share a tile on one level. A grade counts on both of its levels. */
-			if (!remove && FindBuriedRoadTile(z, t) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
+			if (!remove) {
+				for (int height = z; height <= z + GetSlopeMaxZ(slope); ++height) {
+					if (FindBuriedRoadTile(height, t) != _buried_roads.end()) return CommandCost(STR_ERROR_UNDERGROUND_NO_CROSSING);
+					auto other = FindBuriedTile(height, t);
+					if (other != _buried_tracks.end() && other != it) return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+				}
+				if (dir != DiagDirection::Invalid && it != _buried_tracks.end() && (it->second.level != z || it->second.uphill != dir)) {
+					return CommandCost(STR_ERROR_UNDERGROUND_NO_CLEARANCE);
+				}
+			}
 			if (it != _buried_tracks.end()) {
 				auto owner = CheckOwnership(static_cast<Owner>(it->second.owner));
 				if (owner.Failed()) return owner;
@@ -1811,7 +1821,7 @@ CommandCost CmdBuriedTrack(DoCommandFlags flags, TileIndex end, TileIndex start,
 	if (changes.empty()) return last_error;
 	if (flags.Test(DoCommandFlag::Execute)) {
 		for (auto [t, bits, _] : changes) {
-			const auto [slope, z] = GetUndergroundGround(level, t);
+			const auto [slope, z] = GetUndergroundWayGround(level, t);
 			const auto uphill = GetInclinedSlopeDirection(slope);
 			auto it = FindBuriedTile(z, t);
 			if (it == _buried_tracks.end()) {
@@ -3253,8 +3263,8 @@ static std::optional<CommandCost> ConvertSelectedLayeredRail(DoCommandFlags flag
 	const bool surface = IsSurfaceTileVisibleAtLevel(tile, level);
 	const auto mouth = surface ? _unfinished_portals.find(tile) : _unfinished_portals.end();
 	if (surface && mouth == _unfinished_portals.end()) return std::nullopt;
-	const int floor = surface ? GetTileZ(tile) : GetUndergroundGround(level, tile).second;
-	auto buried = surface ? _buried_tracks.find({floor, tile}) : FindBuriedTile(floor, tile);
+	const int floor = surface ? GetTileZ(tile) : GetUndergroundViewFloor(level, tile);
+	auto buried = surface ? _buried_tracks.find({floor, tile}) : FindBuriedRailOnCut(floor, tile);
 	BuriedTrack *rail = buried == _buried_tracks.end() ? nullptr : &buried->second;
 	const CommandCost no_track(STR_ERROR_NO_SUITABLE_RAILROAD_TRACK);
 	TrackBits bits;
@@ -4354,9 +4364,11 @@ void DrawSingleSignal(TileIndex tile, const RailTypeInfo *rti, Track track, Sign
 		aspect = 1;
 		if (_extra_aspects > 0) {
 			switch (context.ctx_mode) {
-				case CSSC_TRACK:
-					aspect = GetSignalAspect(tile, track);
+				case CSSC_TRACK: {
+					const Trackdir td = TrackToTrackdir(track);
+					aspect = GetSignalDisplayAspect(tile, (pos & 1) ? ReverseTrackdir(td) : td);
 					break;
+				}
 
 				case CSSC_TUNNEL_BRIDGE_ENTRANCE:
 					aspect = GetTunnelBridgeEntranceSignalAspect(tile);
@@ -4501,6 +4513,7 @@ void MarkSingleSignalDirtyIntl(TileIndex tile, Trackdir td, bool opposite, F get
 
 void MarkSingleSignalDirty(TileIndex tile, Trackdir td)
 {
+	MarkPreviousSignalDisplaysDirty(tile, td);
 	if (_signal_sprite_oversized || td >= TRACKDIR_END) {
 		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE);
 		return;
@@ -4745,8 +4758,9 @@ static void DrawTrackBitsOverlay(TileInfo *ti, TrackBits track, const RailTypeIn
 	}
 
 	bool no_combine = ti->tileh == SLOPE_FLAT && rti->flags.Test(RailTypeFlag::NoSpriteCombine);
-	SpriteID overlay = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Overlay);
-	SpriteID ground = GetCustomRailSprite(rti, ti->tile, no_combine ? RailSpriteType::GroundComplete : RailSpriteType::Ground);
+	const auto terrain = buried ? TileContext::Underground : TileContext::Normal;
+	SpriteID overlay = GetCustomRailSprite(rti, ti->tile, RailSpriteType::Overlay, terrain);
+	SpriteID ground = GetCustomRailSprite(rti, ti->tile, no_combine ? RailSpriteType::GroundComplete : RailSpriteType::Ground, terrain);
 	TrackBits pbs = TRACK_BIT_NONE;
 	if (_settings_client.gui.show_track_reservation) {
 		pbs = (buried ? _underground_reservations.GetReservedTracks(ti->tile, ti->z / int(TILE_HEIGHT)) : GetReservedTrackbits(ti->tile)) & track;
@@ -6021,12 +6035,27 @@ extern const TileTypeProcs _tile_type_rail_procs = {
 	.terraform_tile_proc = TerraformTile_Rail,
 };
 
+/** Select just the first connected bed under the return face of a cut. Signals,
+ * wires, reservations and vehicles still belong to the lower slice. */
+SpriteID GetBuriedRampFootSprite(const BuriedTrack &bed, DiagDirection uphill)
+{
+	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(bed.label));
+	if (rt == INVALID_RAILTYPE) return 0;
+	const RailTypeInfo *rti = GetRailTypeInfo(rt);
+	const bool axis_x = DiagDirToDiagTrack(uphill) == TRACK_X;
+	SpriteID image = axis_x ? rti->base_sprites.single_x : rti->base_sprites.single_y;
+	if (rti->UsesOverlay()) {
+		const bool complete = rti->flags.Test(RailTypeFlag::NoSpriteCombine);
+		image = GetCustomRailSprite(rti, bed.tile, complete ? RailSpriteType::GroundComplete : RailSpriteType::Ground, TileContext::Underground);
+		if (image == 0) return 0;
+		/* Both sets start with the single X and Y sprites. Never draw the whole switch. */
+		image += to_underlying(axis_x ? RailTrackOffset::X : RailTrackOffset::Y);
+	}
+	return image;
+}
+
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 {
-	if (track.portal_mouth) {
-		DrawUnfinishedPortal(ti, track.label);
-		return;
-	}
 	const RailType rt = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track.label));
 	if (rt == INVALID_RAILTYPE) return;
 	const RailTypeInfo *rti = GetRailTypeInfo(rt);
@@ -6063,11 +6092,11 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 		for (Trackdir td : SetTrackdirBitIterator(static_cast<TrackdirBits>(track.signals))) {
 			const Track tr = TrackdirToTrack(td);
 			if (!HasTrack(pieces, tr)) continue;
-			const uint8_t aspect = _underground_reservations.GetSignalAspect(track.tile, track.level, td);
+			const uint8_t aspect = GetSignalDisplayAspect(track.tile, td, track.level);
 			const bool green = aspect != 0;
 			const auto type = HasBit(track.one_way,tr) ? SignalType::PathOneWay : SignalType::Path;
 			const SignalVariant variant = HasBit(track.semaphore, tr) ? SignalVariant::Semaphore : SignalVariant::Electric;
-			const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z).sprite;
+			const auto custom = GetCustomSignalSprite(rti, ti->tile, type, variant, aspect, { CSSC_TRACK }, track.signal_styles[tr], GetBuriedSignalProgram(track, tr), ti->z, TileContext::Underground).sprite;
 			const SpriteID sprite = custom.sprite != 0 ? custom.sprite + images[td] : SPR_SIGNALS_BASE - 16 + to_underlying(type) * 16 + HasBit(track.semaphore,tr) * 64 + images[td] * 2 + green + 64;
 			uint x,y;
 			GetSignalXYByTrackdir(track.tile, td, false, x, y);
@@ -6080,7 +6109,7 @@ void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces)
 		return;
 	}
 	const TrackBits reserved = _settings_client.gui.show_track_reservation ? _underground_reservations.GetReservedTracks(track.tile, track.level) & pieces : TRACK_BIT_NONE;
-	if (track.uphill != DiagDirection::Invalid) {
+	if (ti->tileh != SLOPE_FLAT) {
 		DrawGroundSprite(base.single_sloped + _track_sloped_sprites[ti->tileh] - 20, reserved != TRACK_BIT_NONE ? PALETTE_CRASH : PAL_NONE);
 		return;
 	}

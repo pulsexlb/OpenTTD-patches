@@ -14,6 +14,10 @@
 #include "viewport_func.h"
 #include "strings_func.h"
 #include "tunnelbridge.h"
+#include "underground_rail.h"
+#include "underground_road.h"
+#include "buried_rail_depot.h"
+#include "waypoint_base.h"
 #include "tilehighlight_func.h"
 #include "zoom_func.h"
 #include "window_func.h"
@@ -280,17 +284,16 @@ void ShowTownNameTooltip(Window *w, const TileIndex tile)
 	GuiShowTooltips(w, std::move(tooltip_string), TooltipCloseCondition::HoverViewport);
 }
 
-void ShowWaypointViewportTooltip(Window *w, const TileIndex tile)
+static void ShowWaypointViewportTooltip(Window *w, StationID id)
 {
 	if (_settings_client.gui.waypoint_viewport_tooltip_name == WTNM_OFF ||
 			(_settings_client.gui.waypoint_viewport_tooltip_name == WTNM_ON_IF_HIDDEN && _display_opt.Test(DisplayOption::ShowWaypointNames))) return;
 
-	GuiShowTooltips(w, GetEncodedString(STR_WAYPOINT_NAME, GetStationIndex(tile)), TooltipCloseCondition::HoverViewport);
+	GuiShowTooltips(w, GetEncodedString(STR_WAYPOINT_NAME, id), TooltipCloseCondition::HoverViewport);
 }
 
-void ShowStationViewportTooltip(Window *w, const TileIndex tile)
+static void ShowStationViewportTooltip(Window *w, StationID station_id)
 {
-	const StationID station_id = GetStationIndex(tile);
 	const Station *station = Station::GetIfValid(station_id);
 
 	if (station == nullptr) return;
@@ -320,13 +323,37 @@ void ShowStationViewportTooltip(Window *w, const TileIndex tile)
 
 void ShowTooltipForTile(Window *w, const TileIndex tile)
 {
-	extern void ShowDepotTooltip(Window *w, const TileIndex tile);
+	extern void ShowDepotTooltip(Window *w, TileIndex tile, const Depot *buried);
 	extern void ShowIndustryTooltip(Window *w, const TileIndex tile);
+
+	/* Do not leak the overlying station, industry or depot through a cut. */
+	if (!IsSurfaceTileInView(tile)) {
+		const int z = GetUndergroundViewFloor(_rail_slice_level, tile);
+		if (const auto *rail = GetBuriedTrackForView(z, tile).first; rail != nullptr) {
+			if (rail->IsDepot()) {
+				if (const auto *depot = FindBuriedRailDepot(tile, rail->level)) ShowDepotTooltip(w, tile, depot);
+			} else if (rail->facility != UINT16_MAX) {
+				const StationID id{rail->facility};
+				if (Waypoint::IsValidID(id)) ShowWaypointViewportTooltip(w, id);
+				else ShowStationViewportTooltip(w, id);
+			}
+			return;
+		}
+		const auto [road, bits] = GetBuriedRoadForView(z, tile);
+		if (road != nullptr && bits.Any()) {
+			if (road->IsDepot()) {
+				if (const auto *depot = FindBuriedRoadDepot(tile, road->level)) ShowDepotTooltip(w, tile, depot);
+			} else if (road->stop_kind != 0) {
+				ShowStationViewportTooltip(w, StationID{road->facility});
+			}
+		}
+		return;
+	}
 
 	switch (GetTileType(tile)) {
 		case TileType::Road:
 			if (IsRoadDepot(tile)) {
-				ShowDepotTooltip(w, tile);
+				ShowDepotTooltip(w, tile, nullptr);
 				return;
 			}
 			/* FALL THROUGH */
@@ -340,21 +367,21 @@ void ShowTooltipForTile(Window *w, const TileIndex tile)
 		}
 		case TileType::Railway: {
 			if (!IsRailDepot(tile)) return;
-			ShowDepotTooltip(w, tile);
+			ShowDepotTooltip(w, tile, nullptr);
 			break;
 		}
 		case TileType::Water: {
 			if (!IsShipDepot(tile)) return;
-			ShowDepotTooltip(w, tile);
+			ShowDepotTooltip(w, tile, nullptr);
 			break;
 		}
 		case TileType::Station: {
 			if (IsHangarTile(tile)) {
-				ShowDepotTooltip(w, tile);
+				ShowDepotTooltip(w, tile, nullptr);
 			} else if (IsBuoy(tile) || IsRailWaypoint(tile) || IsRoadWaypoint(tile)) {
-				ShowWaypointViewportTooltip(w, tile);
+				ShowWaypointViewportTooltip(w, GetStationIndex(tile));
 			} else {
-				ShowStationViewportTooltip(w, tile);
+				ShowStationViewportTooltip(w, GetStationIndex(tile));
 			}
 			break;
 		}

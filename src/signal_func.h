@@ -183,6 +183,8 @@ void ResetBuriedSignalBlocks();
 void UpdateSignalsInBuffer();
 void UpdateSignalsInBufferIfOwnerNotAddable(Owner owner);
 uint8_t GetForwardAspectFollowingTrack(TileIndex tile, Trackdir trackdir);
+uint8_t GetSignalDisplayAspect(TileIndex tile, Trackdir facing, int16_t level = INT16_MIN);
+void MarkPreviousSignalDisplaysDirty(TileIndex tile, Trackdir facing, int16_t level = INT16_MIN);
 uint8_t GetSignalAspectGeneric(TileIndex tile, Trackdir trackdir, bool check_non_inc_style);
 void PropagateAspectChange(TileIndex tile, Trackdir trackdir, uint8_t aspect);
 void UpdateAspectDeferred(TileIndex tile, Trackdir trackdir);

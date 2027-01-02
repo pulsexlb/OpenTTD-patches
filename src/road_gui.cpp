@@ -226,6 +226,24 @@ void ConnectRoadToStructure(TileIndex tile, DiagDirection direction)
 	}
 }
 
+void CcBuriedRoadDepot(const CommandCost &result, TileIndex tile, int16_t level, RoadType rt, DiagDirection dir)
+{
+	if (result.Failed()) return;
+	if (_settings_client.sound.confirm) SndPlayTileFx(SND_1F_CONSTRUCTION_OTHER, tile);
+	if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
+
+	const TileIndex front = AddTileIndexDiffCWrap(tile, TileIndexDiffCByDiagDir(dir));
+	if (!IsValidTile(front)) return;
+	const auto it = _buried_roads.find({level, front});
+	if (it == _buried_roads.end()) return;
+	const auto &road = it->second;
+	if (road.HasFacility() || road.uphill != DiagDirection::Invalid || road.one_way.Any() ||
+			road.owner != _local_company.base() || road.roadtype != rt) return;
+	const RoadBits connection = DiagDirToRoadBits(ReverseDiagDir(dir));
+	if (road.bits == 0 || static_cast<RoadBits>(road.bits).Any(connection)) return;
+	Command<Commands::BuriedRoad>::Post(front, front, rt, connection.base(), level, false, DRD_NONE);
+}
+
 void CcRoadDepot(const CommandCost &result, TileIndex tile, RoadType rt, DiagDirection dir)
 {
 	if (result.Failed()) return;
@@ -300,7 +318,7 @@ static void PlaceRoadStop(TileIndex start_tile, TileIndex end_tile, RoadStopType
 		}
 	};
 
-	ShowSelectStationIfNeeded(ta, proc);
+	ShowSelectStationIfNeeded(ta, proc, INT16_MIN, {}, true);
 }
 
 /**
@@ -309,6 +327,11 @@ static void PlaceRoadStop(TileIndex start_tile, TileIndex end_tile, RoadStopType
  */
 static void PlaceRoad_Waypoint(TileIndex tile)
 {
+	/* Road waypoints are surface-only. Never probe the road hidden above the cut. */
+	if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
+		ShowErrorMessage(GetEncodedString(_remove_button_clicked ? STR_ERROR_NO_ROAD_WAYPOINT : STR_ERROR_CAN_T_BUILD_ROAD_WAYPOINT), {}, WarningLevel::Error);
+		return;
+	}
 	if (_remove_button_clicked) {
 		VpStartPlaceSizing(tile, VPM_X_AND_Y, DDSP_REMOVE_ROAD_WAYPOINT);
 		return;
@@ -348,6 +371,7 @@ static bool GetBridgeRoadStopArea(TileIndex start, TileIndex end, TileIndex &til
 	if (!IsRoadBridgeDeckTile(start)) return false;
 	const TileIndex north = GetNorthernBridgeEnd(start);
 	const TileIndex south = GetOtherBridgeEnd(north);
+	if (_underground_rail_view && !IsBridgeDeckVisibleAtLevel(north, south, _rail_slice_level)) return false;
 	const bool along_x = GetBridgeAxis(start) == Axis::X;
 	const int lo = along_x ? TileX(north) : TileY(north);
 	const int hi = along_x ? TileX(south) : TileY(south);
@@ -862,7 +886,7 @@ struct BuildRoadToolbarWindow : Window {
 
 			case WID_ROT_DEPOT:
 				if (_underground_rail_view && GetTileMaxZ(tile) > _rail_slice_level) {
-					Command<Commands::BuildBuriedRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::PlaySound_CONSTRUCTION_OTHER,
+					Command<Commands::BuildBuriedRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::RoadDepot,
 							tile, int16_t(_rail_slice_level), _cur_roadtype, _road_depot_orientation);
 				} else {
 					Command<Commands::BuildRoadDepot>::Post(GetRoadTypeInfo(this->roadtype)->strings.err_depot, CommandCallback::RoadDepot,
@@ -1028,6 +1052,10 @@ struct BuildRoadToolbarWindow : Window {
 				case DDSP_BUILD_ROAD_WAYPOINT:
 				case DDSP_REMOVE_ROAD_WAYPOINT:
 					if (this->IsWidgetLowered(WID_ROT_BUILD_WAYPOINT)) {
+						if (_underground_rail_view && this->ClassifyUndergroundRoadArea(start_tile, end_tile) != 1) {
+							ShowErrorMessage(GetEncodedString(_remove_button_clicked ? STR_ERROR_CAN_T_REMOVE_ROAD_WAYPOINT : STR_ERROR_CAN_T_BUILD_ROAD_WAYPOINT), {}, WarningLevel::Error);
+							break;
+						}
 						if (_remove_button_clicked) {
 							Command<Commands::RemoveFromRoadWaypoint>::Post(STR_ERROR_CAN_T_REMOVE_ROAD_WAYPOINT, CommandCallback::PlaySound_CONSTRUCTION_OTHER, end_tile, start_tile);
 						} else {
@@ -1350,12 +1378,12 @@ static WindowDesc _build_tramway_desc(__FILE__, __LINE__,
 );
 
 /** Command callback: a road portal opens the underground view after building. */
-void CcBuildRoadUndergroundPortal(const CommandCost &result, TileIndex tile, [[maybe_unused]] uint8_t type, int16_t level)
+void CcBuildRoadUndergroundPortal(const CommandCost &result, TileIndex tile, [[maybe_unused]] uint8_t type, [[maybe_unused]] int16_t level)
 {
 	if (result.Failed()) return;
 	if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
 	/* A surface portal continues at the elevation of its sloped tile. */
-	const int height = level == INT16_MIN ? int(GetTileZ(tile)) : int(level);
+	const int height = GetTileZ(tile);
 	SetUndergroundRailView(true, std::clamp(height, -16, int(_settings_game.construction.map_height_limit)));
 	ShowUndergroundView(true);
 }
@@ -2389,6 +2417,36 @@ static BuildRoadToolbarWindow *GetRoadToolbarWindowForRoadStop(const RoadStopSpe
 	}
 
 	return dynamic_cast<BuildRoadToolbarWindow *>(CreateRoadTramToolbarForRoadType(rtt_preferred == RoadTramType::Tram ? _last_built_tramtype : _last_built_roadtype, rtt_preferred));
+}
+
+/** Pick the displayed buried road without consulting the tile hidden above. */
+void PickBuriedRoad(const BuriedRoad &road)
+{
+	const auto rt = static_cast<RoadType>(road.roadtype);
+	if (!ValParamRoadType(rt) || RoadTypeIsTram(rt)) return;
+	const int level = _rail_slice_level;
+	Window *w = CreateRoadTramToolbarForRoadType(rt, RoadTramType::Road);
+	if (w == nullptr) return;
+	extern RoadType _last_built_roadtype;
+	_last_built_roadtype = rt;
+	if (!_underground_rail_view || _rail_slice_level != level) {
+		SetUndergroundRailView(true, level);
+		ShowUndergroundView(true);
+	}
+	if (_game_mode != GameMode::Normal) return;
+	if (road.IsDepot()) {
+		if (road.depot_facing >= DiagDirection::End) return;
+		_road_depot_orientation = road.depot_facing;
+		if (!w->IsWidgetLowered(WID_ROT_DEPOT)) w->OnHotkey(WID_ROT_DEPOT);
+		return;
+	}
+	if (road.stop_kind == 0 || road.facility == UINT16_MAX) return;
+	const auto *st = Station::GetIfValid(StationID{road.facility});
+	if (st == nullptr) return;
+	const uint index = road.stop_specindex;
+	const RoadStopSpec *spec = index != 0 && index < st->roadstop_speclist.size() ? st->roadstop_speclist[index].spec : nullptr;
+	_roadstop_gui.orientation = road.stop_kind == 2 ? road.bay_dir : static_cast<DiagDirection>(to_underlying(DiagDirection::End) + road.stop_axis);
+	ShowBuildRoadStopPickerAndSelect(road.stop_type == to_underlying(RoadStopType::Truck) ? StationType::Truck : StationType::Bus, spec, RoadTramType::Road);
 }
 
 void ShowBuildRoadStopPickerAndSelect(StationType station_type, const RoadStopSpec *spec, RoadTramType rtt_preferred)

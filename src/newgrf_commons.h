@@ -27,6 +27,7 @@ enum class TileContext : uint8_t {
 	Normal, ///< Nothing special.
 	UpperHalftile, ///< Querying information about the upper part of a tile with halftile foundation.
 	OnBridge, ///< Querying information about stuff on the bridge (via some bridgehead).
+	Underground, ///< Drawing buried infrastructure beneath the surface tile.
 };
 
 /**

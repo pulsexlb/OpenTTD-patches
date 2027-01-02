@@ -2292,7 +2292,14 @@ static bool IsRoadVehicleVisibleInCut(const Vehicle *v)
 {
 	if (!_underground_rail_view || v->type != VehicleType::Road) return false;
 	const int16_t level = RoadVehicle::From(v)->buried_level;
-	return level != INT16_MIN && level == _rail_slice_level;
+	if (level == INT16_MIN || RoadVehicle::From(v)->IsInDepot()) return false;
+	if (level == _rail_slice_level) return true;
+	/* A vehicle on a ramp is visible from either end, regardless of travel direction. */
+	if (std::abs(level - _rail_slice_level) > 1) return false;
+	const TileIndex tile = TileVirtXY(v->x_pos, v->y_pos);
+	const auto road = FindBuriedRoadOnCut(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
+	/* The vehicle stores its entry level, which is the high edge on a descent. */
+	return road != _buried_roads.end() && road == FindBuriedRoadTile(level, tile);
 }
 
 /** A PXP train changes simulation layer at the tile edge. On the surface,
@@ -2335,11 +2342,10 @@ static bool IsTrainVisibleInCut(const Vehicle *v)
 	if (!_underground_rail_view || v->type != VehicleType::Train || !IsTrainInsideRailTunnel(Train::From(v))) return false;
 	if (GetUndergroundDisplayLevel(v->z_pos) == _rail_slice_level || IsFollowedTrainPartOnAdjacentLevel(Train::From(v))) return true;
 	const TileIndex tile = TileVirtXY(v->x_pos, v->y_pos);
-	const auto [slope, height] = GetUndergroundGround(_rail_slice_level, tile);
-	const auto [rail, visible] = GetBuriedTrackForView(height, tile);
+	const auto [rail, visible] = GetBuriedTrackForView(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
 	if (rail == nullptr || visible == TRACK_BIT_NONE) return false;
 	const int base = rail->level * int(TILE_HEIGHT);
-	return v->z_pos >= base && v->z_pos <= base + (rail->uphill == DiagDirection::Invalid ? 0 : int(TILE_HEIGHT));
+	return v->z_pos >= base && v->z_pos <= base + GetSlopeMaxPixelZ(GetBuriedRailDisplaySlope(*rail));
 }
 
 /** Tunnel transparency is a surface overlay. In a cutaway, only the
@@ -2378,7 +2384,7 @@ void ViewportAddVehiclesIntl(DrawPixelInfo *dpi)
 				const SubSprite *portal_clip = _underground_rail_view ? nullptr : GetSurfaceTrainPortalClip(v);
 				const bool tunnel_train = portal_clip != nullptr || IsTrainVisibleInCut(v);
 				const bool road_cut = IsRoadVehicleVisibleInCut(v);
-				/* Like a train on buried rail: a buried road vehicle is only shown at its own cut plane. */
+				/* In a cut, show a buried road vehicle only on its visible road. */
 				const bool road_hidden = v->type == VehicleType::Road && RoadVehicle::From(v)->buried_level != INT16_MIN && !road_cut;
 				if (road_hidden) { v = v->hash_viewport_next; continue; }
 				if (tunnel_train || road_cut || v->IsDrawn()) {
@@ -2433,6 +2439,22 @@ void ViewportAddVehicles(DrawPixelInfo *dpi, bool update_vehicles)
 	}
 }
 
+/** Surface maps show trains along visible tunnels. Cutaways keep the selected depth. */
+static bool IsVehicleVisibleOnMap(const Vehicle *v)
+{
+	if (v->type != VehicleType::Train) return !v->vehstatus.Test(VehState::Hidden);
+
+	const Train *part = Train::From(v);
+	if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot)) return false;
+	if (_underground_rail_view) return IsVehicleAtViewDepth(v) || IsTrainVisibleInCut(v);
+	if (!v->vehstatus.Test(VehState::Hidden)) return true;
+
+	/* Hidden suppresses full-size sprites. At map zoom, use each part's
+	 * actual tunnel membership, never the head's reservation ahead. */
+	return (_settings_client.gui.show_tunnels_on_map && IsTrainInsideRailTunnel(part)) ||
+			GetSurfaceTrainPortalClip(v) != nullptr;
+}
+
 void ViewportMapDrawVehicles(DrawPixelInfo *dpi, Viewport *vp)
 {
 	/* The save rectangle */
@@ -2453,10 +2475,7 @@ void ViewportMapDrawVehicles(DrawPixelInfo *dpi, Viewport *vp)
 					const Vehicle *v = _vehicle_viewport_hash[x + y]; // already masked & 0xFFF
 
 					while (v != nullptr) {
-						/* Map zooms share the surface tunnel mask even with a depth
-						 * selected. Show only the exposed part at either mouth. */
-						if (v->type != VehicleType::Effect && !v->vehstatus.Test(VehState::Unclickable) &&
-								(!v->vehstatus.Test(VehState::Hidden) || GetSurfaceTrainPortalClip(v) != nullptr)) {
+						if (v->type != VehicleType::Effect && !v->vehstatus.Test(VehState::Unclickable) && IsVehicleVisibleOnMap(v)) {
 							Point pt = { v->coord.left, v->coord.top };
 							if (pt.x >= l && pt.x < r && pt.y >= t && pt.y < b) {
 								const int pixel_x = UnScaleByZoomLower(pt.x - l, dpi->zoom);
@@ -3093,7 +3112,7 @@ bool Vehicle::BeginExternalTrip()
 			!IsExternalPortal(this->tile) || !IsInfraTileUsageAllowed(this->type, this->owner, this->tile)) return false;
 	/* A vehicle may turn through another entrance at a dead end. Only the
 	 * explicitly ordered entrance starts the off-map journey, including trains. */
-	if (this->dest_tile != this->tile) return false;
+	if (this->dest_tile != this->tile || GetBuriedDepotOf(this) != DepotID::Invalid()) return false;
 	/* Ground vehicle parts occupy real tiles and must all have cleared the
 	 * entrance. Multipart ships instead have abstract cargo holds without a
 	 * tile or depot state; the physical ship represents their location. */
@@ -4827,7 +4846,8 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 
 	if (this->vehstatus.Test(VehState::Crashed)) return CMD_ERROR;
 	if (this->IsStoppedInDepot()) {
-		if (command.Test(DepotCommandFlag::Sell) && !command.Test(DepotCommandFlag::Cancel) && (!command.Test(DepotCommandFlag::Specific) || specific_depot == this->tile)) {
+		if (command.Test(DepotCommandFlag::Sell) && !command.Test(DepotCommandFlag::Cancel) &&
+				(!command.Test(DepotCommandFlag::Specific) || (specific_depot == this->tile && GetBuriedDepotOf(this) == workshop))) {
 			/* Sell vehicle immediately */
 
 			if (flags.Test(DoCommandFlag::Execute)) {
@@ -4918,7 +4938,7 @@ CommandCost Vehicle::SendToDepot(DoCommandFlags flags, DepotCommandFlags command
 				IsInfraTileUsageAllowed(this->type, this->owner, specific_depot))) {
 			return CommandCost(no_depot[this->type]);
 		}
-		if ((this->type == VehicleType::Road && (GetPresentRoadTypes(tile) & RoadVehicle::From(this)->compatible_roadtypes).None()) ||
+		if ((this->type == VehicleType::Road && (GetPresentRoadTypes(specific_depot) & RoadVehicle::From(this)->compatible_roadtypes).None()) ||
 				(this->type == VehicleType::Train && !Train::From(this)->compatible_railtypes.Test(GetRailType(specific_depot)))) {
 			return CommandCost(no_depot[this->type]);
 		}

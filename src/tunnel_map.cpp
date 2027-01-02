@@ -28,8 +28,12 @@ UndergroundReservations _underground_reservations;
 void MarkUndergroundReservationDirty(const UndergroundRouteStep &piece)
 {
 	const bool show_reservation = _settings_client.gui.show_track_reservation;
-	if (!_underground_rail_view && !(show_reservation && _unfinished_portals.contains(piece.tile))) return;
 	const int level = std::min(piece.entry_level, piece.exit_level);
+	if (_extra_aspects > 0) {
+		const auto *rail = GetExtraplanarRailPieceExact(level, piece.tile);
+		if (rail != nullptr && HasBit(rail->signals, piece.direction)) MarkPreviousSignalDisplaysDirty(piece.tile, piece.direction, level);
+	}
+	if (!_underground_rail_view && !(show_reservation && _unfinished_portals.contains(piece.tile))) return;
 	if (!show_reservation) {
 		const auto rail = FindBuriedTile(level, piece.tile);
 		if (rail == _buried_tracks.end() || rail->second.signals == 0) return;
@@ -58,6 +62,51 @@ std::pair<Slope, int> GetUndergroundGround(int level, TileIndex tile)
 	return GetTileSlopeGivenHeight(GetUndergroundCorner(level, tile), GetUndergroundCorner(level, TileAddXY(tile, 1, 0)),
 			GetUndergroundCorner(level, TileAddXY(tile, 0, 1)), GetUndergroundCorner(level, TileAddXY(tile, 1, 1)));
 }
+/**
+ * A lowered inclined floor is a single ramp accessible from either of its ends.
+ * Never reinterpret a compound slope, or a separately terraformed lower floor.
+ */
+std::pair<Slope, int> GetUndergroundWayGround(int level, TileIndex tile)
+{
+	const auto ground = GetUndergroundGround(level, tile);
+	if (ground.first != SLOPE_FLAT || ground.second != level || _underground_corners.empty()) return ground;
+	const auto above = GetUndergroundGround(level + 1, tile);
+	if (above.second == level && GetInclinedSlopeDirection(above.first) != DiagDirection::Invalid) return above;
+	return ground;
+}
+
+/** A stored ramp can exist without an excavated floor. Only the return face of
+ * a lowered cut can hide its upper end when the way continues at the bottom. */
+static Slope GetLowContinuationSlope(int level, TileIndex tile, DiagDirection uphill)
+{
+	const auto [cut, height] = GetUndergroundGround(level + 1, tile);
+	const Slope slope = InclinedSlope(uphill);
+	return height == level && cut == slope ? SLOPE_FLAT : slope;
+}
+
+/** Resolve the physical grade for drawing and selecting track on a cut. */
+Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail)
+{
+	if (rail.uphill == DiagDirection::Invalid) return SLOPE_FLAT;
+	/* Old saves may have a decorative mouth on the return face of a depression.
+	 * Use the same low-level continuation as the route step, without changing the saved track. */
+	const auto step = GetExtraplanarRailStep(rail, rail.level, DiagDirToDiagTrackdir(rail.uphill));
+	if (step && step->exit_level == rail.level) {
+		const TileIndex next = AddTileIndexDiffCWrap(rail.tile, TileIndexDiffCByDiagDir(rail.uphill));
+		if (rail.portal_mouth || (IsValidTile(next) && HasExtraplanarRailPiece(rail.level, next))) {
+			return GetLowContinuationSlope(rail.level, rail.tile, rail.uphill);
+		}
+	}
+	return InclinedSlope(rail.uphill);
+}
+
+Slope GetBuriedRoadDisplaySlope(const BuriedRoad &road)
+{
+	if (road.uphill == DiagDirection::Invalid) return SLOPE_FLAT;
+	if (GetBuriedRoadExitLevel(road, road.uphill) == road.level) return GetLowContinuationSlope(road.level, road.tile, road.uphill);
+	return InclinedSlope(road.uphill);
+}
+
 std::map<TileIndex, uint32_t> _unfinished_portals;
 bool _has_laid_tunnels = false;
 static std::map<std::pair<TileIndex, TileIndex>, uint> _laid_tunnel_lengths;

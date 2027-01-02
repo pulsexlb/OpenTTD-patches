@@ -19,7 +19,7 @@
 struct TileInfo;
 void DrawRoadDepotSprite(int x, int y, DiagDirection dir, RoadType rt);
 /** Draw the depot building and canopy for a buried road depot tile. */
-void DrawRoadDepotCanopy(const TileInfo *ti, RoadType rt, DiagDirection dir, Owner owner);
+void DrawRoadDepotCanopy(const TileInfo *ti, const struct BuriedRoad &road);
 bool UpdateNearestTownForRoadTiles(bool invalidate);
 DiagDirection GetExternalRoadConnectionDirection(TileIndex tile, RoadType roadtype);
 

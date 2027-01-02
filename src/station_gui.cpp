@@ -30,6 +30,7 @@
 #include "station_cmd.h"
 #include "airport_cmd.h"
 #include "waypoint_base.h"
+#include "waypoint_func.h"
 #include "tilehighlight_func.h"
 #include "company_base.h"
 #include "sortlist_type.h"
@@ -69,6 +70,28 @@
 #include "vehicle_func.h"
 #include "train.h"
 #include "safeguards.h"
+
+/** Resolve a map pick against the same floor as the viewport, including waypoints. */
+const BaseStation *GetStationForView(TileIndex tile)
+{
+	if (!IsSurfaceTileInView(tile)) {
+		const int level = GetUndergroundViewFloor(_rail_slice_level, tile);
+		const auto *rail = GetBuriedTrackForView(level, tile).first;
+		if (rail != nullptr) {
+			if (rail->facility == UINT16_MAX) return nullptr;
+			return BaseStation::GetIfValid(StationID{rail->facility});
+		}
+		return Station::GetIfValid(GetBuriedRoadStationAt(tile, level));
+	}
+
+	if (IsTileType(tile, TileType::Station)) return BaseStation::GetByTile(tile);
+	if (IsBridgeAboveInView(tile)) {
+		if (const Station *st = GetBridgePlatform(tile)) return st;
+		if (const auto *wp = GetBridgeWaypoint(tile)) return wp;
+		if (const auto stop = GetBridgeRoadStop(tile); stop.rs != nullptr) return stop.st;
+	}
+	return nullptr;
+}
 
 
 enum StationRatingTooltipMode {
@@ -2788,8 +2811,8 @@ struct StationViewWindow : public Window {
 
 	void OnPlaceObject(Point pt, TileIndex tile) override
 	{
-		if (IsTileType(tile, TileType::Station)) {
-			Command<Commands::ExchangeStationNames>::Post(STR_ERROR_CAN_T_EXCHANGE_STATION_NAMES, this->window_number, GetStationIndex(tile));
+		if (const auto *st = GetStationForView(tile); st != nullptr && Station::IsExpected(st)) {
+			Command<Commands::ExchangeStationNames>::Post(STR_ERROR_CAN_T_EXCHANGE_STATION_NAMES, this->window_number, st->index);
 			ResetObjectToPlace();
 		}
 	}
@@ -3002,19 +3025,6 @@ static void AddNearbyStation(TileIndex tile, TileArea *ctx)
 	}
 
 	if constexpr (std::is_same_v<T, StationTypeFilter>) {
-		for (int z = int(GetTileZ(tile)) - 1; z <= int(GetTileZ(tile)); ++z) {
-			auto it = _buried_tracks.find({z, tile});
-			if (it != _buried_tracks.end() && it->second.facility != UINT16_MAX) {
-				auto *below = Station::GetIfValid(StationID{it->second.facility});
-				if (below != nullptr && below->owner == _local_company && std::ranges::find(_stations_nearby_list, below->index) == _stations_nearby_list.end() &&
-						CheckStationSpread(below->spread, *ctx).Succeeded()) _stations_nearby_list.push_back(below->index);
-			}
-			auto road_it = _buried_roads.find({z, tile});
-			if (road_it == _buried_roads.end() || road_it->second.facility == UINT16_MAX) continue;
-			auto *road_below = Station::GetIfValid(StationID{road_it->second.facility});
-			if (road_below != nullptr && road_below->owner == _local_company && std::ranges::find(_stations_nearby_list, road_below->index) == _stations_nearby_list.end() &&
-					CheckStationSpread(road_below->spread, *ctx).Succeeded()) _stations_nearby_list.push_back(road_below->index);
-		}
 		Station *deck = GetBridgePlatform(tile);
 		if (deck != nullptr && deck->owner == _local_company && std::ranges::find(_stations_nearby_list, deck->index) == _stations_nearby_list.end() &&
 				CheckStationSpread(deck->spread, *ctx).Succeeded()) _stations_nearby_list.push_back(deck->index);
@@ -3064,7 +3074,7 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, Ti
 
 	if (level != INT16_MIN) {
 		if (!distant_join) {
-			for (const auto id : GetAdjacentBuriedFacilities(ta, level, _local_company, T::IsWaypoint(), pieces)) {
+			for (const auto id : GetAdjacentBuriedFacilities(ta, level, _local_company, T::IsWaypoint(), pieces, true)) {
 				auto *st = BaseStation::Get(id);
 				if (T::IsValidBaseStation(st) && CheckStationSpread(st->spread, ta).Succeeded()) _stations_nearby_list.push_back(id);
 			}
@@ -3077,6 +3087,17 @@ static void FindStationsNearby(TileArea ta, bool distant_join, int16_t level, Ti
 			if (CheckStationSpread(st->spread, ta).Succeeded()) _stations_nearby_list.push_back(st->index);
 		}
 		return;
+	}
+
+	/* A surface scan used to see only the first layer below the terrain.
+	 * Enumerate each active station once, even if it spans several levels. */
+	if constexpr (std::is_same_v<T, StationTypeFilter>) {
+		for (Station *st : Station::Iterate()) {
+			if (st->owner != _local_company || !st->IsInUse() || (st->buried_levels.empty() && st->buried_road_levels.empty())) continue;
+			if (CheckStationSpread(st->spread, ta).Failed()) continue;
+			if (distant_join || TouchesBuriedStation(*st, ta, pieces)) _stations_nearby_list.push_back(st->index);
+		}
+		if (!_settings_game.station.distant_join_stations) return;
 	}
 
 	/* Look for deleted stations */
@@ -3238,7 +3259,7 @@ struct SelectStationWindow : Window {
 	void OnInvalidateData([[maybe_unused]] int data = 0, [[maybe_unused]] bool gui_scope = true) override
 	{
 		if (!gui_scope) return;
-		const bool distant = this->level == INT16_MIN || _settings_game.station.distant_join_stations;
+		const bool distant = _settings_game.station.distant_join_stations;
 		FindStationsNearby<T>(this->area, distant, this->level, this->bridge_ramp, this->pieces);
 		this->vscroll->SetCount(_stations_nearby_list.size());
 		this->SetDirty();
@@ -3271,10 +3292,10 @@ static WindowDesc _select_station_desc(__FILE__, __LINE__,
  * @param proc Callback to check whether we can build.
  * @return whether we need to show the station selection window.
  */
-static bool StationJoinerNeeded(const StationPickerCmdProc &proc, bool buried)
+static bool StationJoinerNeeded(const StationPickerCmdProc &proc, bool allow_touching)
 {
-	/* On a cut plane, a picker may still select a touching facility. */
-	if (!buried && !_settings_game.station.distant_join_stations) return false;
+	/* Adjacent cross-layer joins are available in either direction. */
+	if (!allow_touching && !_settings_game.station.distant_join_stations) return false;
 
 	/* If a window is already opened and we didn't ctrl-click,
 	 * return true (i.e. just flash the old window) */
@@ -3299,12 +3320,12 @@ static bool StationJoinerNeeded(const StationPickerCmdProc &proc, bool buried)
  * @tparam T the class to find stations for
  */
 template <class T>
-void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE, std::span<const RailPlatformPosition> pieces = {})
+void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int16_t level = INT16_MIN, TileIndex bridge_ramp = INVALID_TILE, std::span<const RailPlatformPosition> pieces = {}, bool allow_buried = false)
 {
 	const bool buried = level != INT16_MIN;
-	if (StationJoinerNeeded(proc, buried)) {
+	if (StationJoinerNeeded(proc, buried || allow_buried)) {
 		FindStationsNearby<T>(ta, false, level, bridge_ramp, pieces);
-		if (!buried || _settings_game.station.distant_join_stations || _stations_nearby_list.size() > 1) {
+		if (_settings_game.station.distant_join_stations || _stations_nearby_list.size() > 1) {
 			if (!_settings_client.gui.persistent_buildingtools) ResetObjectToPlace();
 			new SelectStationWindow<T>(_select_station_desc, ta, std::move(proc), level, bridge_ramp, pieces);
 			return;
@@ -3318,9 +3339,9 @@ void ShowSelectBaseStationIfNeeded(TileArea ta, StationPickerCmdProc&& proc, int
  * @param ta Area to build the station in
  * @param proc Function called to execute the build command.
  */
-void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level, std::span<const RailPlatformPosition> pieces)
+void ShowSelectStationIfNeeded(TileArea ta, StationPickerCmdProc proc, int16_t level, std::span<const RailPlatformPosition> pieces, bool allow_buried)
 {
-	ShowSelectBaseStationIfNeeded<StationTypeFilter>(ta, std::move(proc), level, INVALID_TILE, pieces);
+	ShowSelectBaseStationIfNeeded<StationTypeFilter>(ta, std::move(proc), level, INVALID_TILE, pieces, allow_buried);
 }
 
 /**
@@ -4344,9 +4365,10 @@ struct TicketQueryWindow : Window {
 	}
 	void OnPlaceObject(Point, TileIndex tile) override
 	{
-		if (!IsTileType(tile, TileType::Station)) return;
-		const auto *s = Station::GetByTile(tile);
-		if (!s || !IsPassengerTerminal(*s)) return;
+		const auto *base = GetStationForView(tile);
+		if (base == nullptr || !Station::IsExpected(base)) return;
+		const auto *s = Station::From(base);
+		if (!IsPassengerTerminal(*s)) return;
 		(picking == TQ_FROM_MAP ? from : to) = s->index;
 		ResetObjectToPlace();
 		ResetResults();

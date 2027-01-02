@@ -1526,9 +1526,33 @@ static bool IsDeckStationTileOf(TileIndex tile, StationID station)
 	return (rail != nullptr && rail->index == station) || (road != nullptr && road->index == station);
 }
 
+/** Explicit surface joins use a real platform/stop in the footprint or its one-tile rim.
+ * Height does not imply distance. Check the station's indexed levels, not every level on the map. */
+bool TouchesBuriedStation(const Station &station, TileArea area, std::span<const RailPlatformPosition> pieces)
+{
+	if (station.buried_levels.empty() && station.buried_road_levels.empty()) return false;
+	auto touches = [&](TileArea near) {
+		near.Expand(1);
+		for (TileIndex tile : near) {
+			for (int level : station.buried_levels) {
+				const auto rail = _buried_tracks.find({level, tile});
+				if (rail != _buried_tracks.end() && rail->second.facility == station.index.base()) return true;
+			}
+			for (int level : station.buried_road_levels) {
+				const auto road = _buried_roads.find({level, tile});
+				if (road != _buried_roads.end() && road->second.facility == station.index.base()) return true;
+			}
+		}
+		return false;
+	};
+	if (pieces.empty()) return touches(area);
+	return std::ranges::any_of(pieces, [&](const auto &piece) { return touches(TileArea(piece.tile, 1, 1)); });
+}
+
 /** Explicitly joining a touching rail platform or deck station does not require distant joining. */
 static bool HasRailStationInArea(TileArea ta, StationID station)
 {
+	if (TouchesBuriedStation(*Station::Get(station), ta)) return true;
 	ta.Expand(1);
 	for (TileIndex tile : ta) {
 		if ((IsRailStationTile(tile) && GetStationIndex(tile) == station) || IsDeckStationTileOf(tile, station)) return true;
@@ -2221,10 +2245,11 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 	for (OrthogonalOrDiagonalTileIterator it(start, end, diagonal); *it != INVALID_TILE; ++it) {
 		const TileIndex t = *it;
 		if (int(GetTileMaxZ(t)) <= level) return CommandCost(STR_UNDERGROUND_CLEAR_MIXED);
-		const int z = GetUndergroundGround(level, t).second;
-		const auto rail = FindBuriedTile(z, t);
+		const int z = GetUndergroundViewFloor(level, t);
+		const auto rail = FindBuriedRailOnCut(z, t);
 		if (rail == _buried_tracks.end() || (rail->second.bits == 0 && !rail->second.HasFacility())) {
 			/* Buried road shares the bulldozer with railway; a tile holds either of the two. */
+			if (FindBuriedRoadOnCut(z, t) == _buried_roads.end()) continue;
 			auto ret = ClearBuriedRoadAt({}, t, level);
 			if (ret.Failed()) continue;
 			cost.AddCost(ret.GetCost());
@@ -2318,7 +2343,7 @@ CommandCost CmdClearBuriedArea(DoCommandFlags flags, TileIndex end, TileIndex st
 }
 
 /** Find facilities next to the actual construction footprint, not the empty corners of a diagonal drag. */
-std::vector<StationID> GetAdjacentBuriedFacilities(TileArea area, int level, CompanyID company, bool waypoint, std::span<const RailPlatformPosition> pieces)
+std::vector<StationID> GetAdjacentBuriedFacilities(TileArea area, int level, CompanyID company, bool waypoint, std::span<const RailPlatformPosition> pieces, bool explicit_join)
 {
 	std::set<StationID> nearby;
 	auto consider = [&](StationID id) {
@@ -2330,7 +2355,10 @@ std::vector<StationID> GetAdjacentBuriedFacilities(TileArea area, int level, Com
 	auto scan = [&](TileArea near) {
 		near.Expand(1);
 		for (TileIndex tile : near) {
-			if (IsTileType(tile, TileType::Station) && std::abs(int(GetTileZ(tile)) - level) <= 1 && (!waypoint || IsRailWaypointTile(tile))) {
+			/* An explicit choice can join the surface at any depth. Do not merge
+			 * deep platforms automatically, or relax waypoint matching. */
+			if (IsTileType(tile, TileType::Station) && ((!waypoint && explicit_join) || std::abs(int(GetTileZ(tile)) - level) <= 1) &&
+					(!waypoint || IsRailWaypointTile(tile))) {
 				consider(GetStationIndex(tile));
 			}
 			if (!waypoint) {
@@ -2375,7 +2403,7 @@ static CommandCost FindJoiningBuriedStation(StationID existing, StationID join, 
 		st = Station::GetIfValid(join);
 		if (st == nullptr) return CMD_ERROR;
 	} else {
-		const auto nearby = GetAdjacentBuriedFacilities(area, level, _current_company, false, pieces);
+		const auto nearby = GetAdjacentBuriedFacilities(area, level, _current_company, false, pieces, join != StationID::Invalid());
 		if (join != StationID::Invalid()) {
 			if (std::ranges::find(nearby, join) == nearby.end()) return CMD_ERROR;
 			st = Station::Get(join);
@@ -2533,7 +2561,7 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 		if (auto ret = CheckOwnership(static_cast<Owner>(rail.owner)); ret.Failed()) return ret;
 		if (rail.uphill != DiagDirection::Invalid || (rail.bits != track_bits && !rail.IsTracklessStationTile()) || rail.signals != 0) return CMD_ERROR;
 		if (it == _buried_tracks.end()) {
-			const auto [slope, height] = GetUndergroundGround(level, part);
+			const auto [slope, height] = GetUndergroundWayGround(level, part);
 			if (slope != SLOPE_FLAT || height != level) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
 			auto check = CmdBuriedTrack({}, part, part, requested_type, piece, level, false);
 			if (check.Failed()) return check;
@@ -2688,35 +2716,39 @@ static CommandCost BuildBuriedFacility(DoCommandFlags flags, TileIndex tile, Til
 
 CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_t level, RailType type, DiagDirection dir)
 {
-	if (!IsValidTile(tile) || !IsValidDiagDirection(dir) || level == INT16_MIN || level >= GetTileMaxZ(tile) ||
-			!ValParamRailType(type)) return CMD_ERROR;
+	if (!IsValidTile(tile) || !IsValidDiagDirection(dir) || level < -16 || level > _settings_game.construction.map_height_limit ||
+			level >= GetTileMaxZ(tile) || !ValParamRailType(type)) return CMD_ERROR;
 	const Track piece = DiagDirToDiagTrack(dir);
 	const uint32_t label = FlattenNewGRFLabel(GetRailTypeInfo(type)->label);
 	auto it = _buried_tracks.find({level, tile});
-	CommandCost cost(ExpensesType::Construction);
-	bool rotate_existing_depot = false;
+	Depot *existing = GetBuriedRailDepot(tile, level);
+	if (existing == nullptr && !Depot::CanAllocateItem()) return CMD_ERROR;
 	if (it != _buried_tracks.end()) {
-		auto &rail = it->second;
+		const auto &rail = it->second;
+		if (auto ret = CheckOwnership(static_cast<Owner>(rail.owner)); ret.Failed()) return ret;
 		if (rail.portal_mouth || rail.uphill != DiagDirection::Invalid || rail.label != label ||
 				rail.signals != 0 || rail.facility != UINT16_MAX) return CMD_ERROR;
-		if (auto ret = CheckOwnership(static_cast<Owner>(rail.owner)); ret.Failed()) return ret;
-		if (rail.depot != UINT16_MAX) {
-			/* Same rotation semantics as a surface depot. */
+		if (rail.IsDepot()) {
+			if (existing == nullptr) return CMD_ERROR;
 			if (rail.depot_facing == dir) return CommandCost();
-			for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
-				if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) && part->z_pos == level * int(TILE_HEIGHT)) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
-			}
-			rotate_existing_depot = true;
-			cost.AddCost(_price[Price::ClearDepotTrain]);
 		} else if (rail.bits != TrackToTrackBits(piece)) {
 			return CMD_ERROR;
 		}
 	}
-	if (!rotate_existing_depot && !Depot::CanAllocateItem()) return CMD_ERROR;
-
+	CommandCost cost(ExpensesType::Construction);
 	const BuriedTrack new_track{tile, level, label, static_cast<uint8_t>(TrackToTrackBits(piece)), _current_company.base(), DiagDirection::Invalid};
+	const bool existing_tile = it != _buried_tracks.end();
+	if (existing_tile) {
+		for (const Train *part : VehiclesOnTile<VehicleType::Train>(tile)) {
+			/* Moving underground vehicles may retain the departure tile as their
+			 * hash anchor. Their active and planned route is checked below. */
+			if (part->z_pos != level * int(TILE_HEIGHT)) continue;
+			if (part->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot) ||
+					(IsTrainOnBuriedRail(part) && TileVirtXY(part->x_pos, part->y_pos) == tile)) return CommandCost(STR_ERROR_TRAIN_IN_THE_WAY);
+		}
+	}
 	if (it == _buried_tracks.end()) {
-		const auto [slope, height] = GetUndergroundGround(level, tile);
+		const auto [slope, height] = GetUndergroundWayGround(level, tile);
 		if (slope != SLOPE_FLAT || height != level) return CommandCost(STR_ERROR_FLAT_LAND_REQUIRED);
 		auto check = CmdBuriedTrack({}, tile, tile, type, piece, level, false);
 		if (check.Failed()) return check;
@@ -2736,32 +2768,30 @@ CommandCost CmdBuildBuriedRailDepot(DoCommandFlags flags, TileIndex tile, int16_
 		if (ret.Failed()) return ret;
 		if (!Object::CanAllocateItem(2)) return CMD_ERROR;
 	}
+	if (existing != nullptr) {
+		cost.AddCost(_price[Price::ClearDepotTrain]);
+		cost.AddCost(RailBuildCost(type));
+	}
 	cost.AddCost(_price[Price::BuildDepotTrain]);
-	if (rotate_existing_depot) cost.AddCost(RailBuildCost(type));
 	if (!flags.Test(DoCommandFlag::Execute)) return cost;
 
 	if (portal != INVALID_TILE) OpenLaidTunnelForSignals(flags, portal);
-	if (rotate_existing_depot) {
-		auto &rail = it->second;
-		rail.depot_facing = dir;
-		rail.bits = static_cast<uint8_t>(TrackToTrackBits(piece));
-		Depot::Get(DepotID{rail.depot})->build_date = CalTime::CurDate();
-		MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, level);
-		YapfNotifyTrackLayoutChange(tile, piece);
-		NotifyBuriedTrackLayoutChange();
-		MarkAllViewportMapLandscapesDirty();
-		if (_underground_rail_view) MarkWholeNonMapViewportsDirty();
-		return cost;
-	}
-	Depot *d = Depot::Create(tile);
-	d->buried_level = level;
 	auto &rail = _buried_tracks.try_emplace({level, tile}, new_track).first->second;
-	rail.depot = d->index.base();
+	if (existing != nullptr) {
+		/* Keep identity, name and orders, just like a rotated surface depot. */
+		YapfNotifyTrackLayoutChange(tile, DiagDirToDiagTrack(rail.depot_facing));
+		existing->build_date = CalTime::CurDate();
+		rail.bits = TrackToTrackBits(piece);
+	} else {
+		Depot *d = Depot::Create(tile);
+		d->buried_level = level;
+		rail.depot = d->index.base();
+		rail.facility = UINT16_MAX;
+		rail.style = 0;
+		MakeDefaultName(d);
+	}
 	rail.depot_facing = dir;
-	rail.facility = UINT16_MAX;
-	rail.style = 0;
-	MakeDefaultName(d);
-	MarkTileDirtyByTile(tile);
+	MarkTileDirtyByTile(tile, VMDF_NOT_MAP_MODE, 0, level);
 	YapfNotifyTrackLayoutChange(tile, piece);
 	NotifyBuriedTrackLayoutChange();
 	MarkAllViewportMapLandscapesDirty();
@@ -4188,13 +4218,13 @@ CommandCost CmdBuildRoadStop(DoCommandFlags flags, TileIndex tile, uint8_t width
 		if (!_settings_game.station.distant_join_stations) {
 			TileArea nearby = roadstop_area;
 			nearby.Expand(1);
-			bool touching_deck = false;
+			bool touching_layer = TouchesBuriedStation(*Station::Get(station_to_join), roadstop_area);
 			for (TileIndex part : nearby) {
 				if (!IsDeckStationTileOf(part, station_to_join)) continue;
-				touching_deck = true;
+				touching_layer = true;
 				break;
 			}
-			if (!touching_deck) return CMD_ERROR;
+			if (!touching_layer) return CMD_ERROR;
 		}
 	}
 
@@ -6117,6 +6147,9 @@ bool HandleRailWaypointEntry(Train *consist, StationID station_id, uint clearanc
 			 * is already measured to the leading buffer, not the vehicle centre. */
 			const uint overhang = (front->gcache.cached_veh_length + !front->IsDrivingBackwards()) / 2;
 			consist->reverse_distance -= std::min(length, overhang);
+			/* Unlike a surface tile, entry below ground has no subsequent station
+			 * callback. Arm the checkpoint before MakeWaiting replaces the order. */
+			TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, station_id);
 			const Train *primary = consist->Primary();
 			Debug(buried, 1, "unit={} company={} veh={} buried-reverse: waypoint={} armed at ({},{},{}) order_index={} clearance={} distance={}",
 					primary->unitnumber, primary->owner, primary->index, station_id, front->x_pos, front->y_pos, front->z_pos,

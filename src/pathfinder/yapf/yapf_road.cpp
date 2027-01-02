@@ -825,8 +825,10 @@ FindDepotData YapfRoadVehicleFindNearestDepot(const RoadVehicle *v, int max_dist
 		const auto reach = FindNearestBuriedRoadDepot(v, tile, v->buried_level, travel);
 		if (reach.depot != DepotID::Invalid()) {
 			const uint cost = reach.distance * YAPF_TILE_LENGTH;
-			best = FindDepotData(reach.tile, cost);
-			best.buried_depot = reach.depot;
+			if (max_distance <= 0 || cost <= static_cast<uint>(max_distance)) {
+				best = FindDepotData(reach.tile, cost);
+				best.buried_depot = reach.depot;
+			}
 		}
 		for (const auto &[exit, distance] : network.exits) {
 			const uint underground_cost = distance * YAPF_TILE_LENGTH;

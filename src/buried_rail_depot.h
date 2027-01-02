@@ -38,7 +38,9 @@ bool ValidateBuriedRailDepots();
 
 /** Buried depot windows use the DepotID with the high bit set. */
 inline uint32_t BuriedDepotWindowNumber(DepotID id) { return 0x80000000U | id.base(); }
+const Depot *GetBuriedDepotForView(TileIndex tile);
 void ShowBuriedDepotWindow(const Depot &depot);
+bool PostBuriedVehicleClone(const Depot &depot, const Vehicle &source, bool share_orders, bool open_window);
 void ShowBuriedDepotVehicleList(const Depot &depot);
 void ShowBuriedDepotDepartures(const Depot &depot);
 void CloseBuriedDepotVehicleList(const Depot &depot);

@@ -335,7 +335,7 @@ struct BuriedCatenaryRail {
 static BuriedCatenaryRail GetBuriedCatenaryRail(const BuriedTrack &rail, TrackBits tracks)
 {
 	BuriedCatenaryRail geometry{rail.tile, tracks,
-			rail.uphill == DiagDirection::Invalid ? SLOPE_FLAT : InclinedSlope(rail.uphill), rail.level * int(TILE_HEIGHT)};
+			GetBuriedRailDisplaySlope(rail), rail.level * int(TILE_HEIGHT)};
 	/* Diagonal platforms use the unobstructed stock layout. */
 	if (rail.facility == UINT16_MAX || rail.platform_bits != 0) return geometry;
 	const BaseStation *station = BaseStation::GetIfValid(StationID{rail.facility});
@@ -357,9 +357,9 @@ static std::optional<BuriedCatenaryRail> GetBuriedCatenaryNeighbour(const Buried
 	const TileIndex tile = AddTileIndexDiffCWrap(home.tile, TileIndexDiffCByDiagDir(direction));
 	if (!IsValidTile(tile) || IsSurfaceTileVisibleAtLevel(tile, _rail_slice_level)) return std::nullopt;
 
-	const auto [track, pieces] = GetBuriedTrackForView(GetUndergroundGround(_rail_slice_level, tile).second, tile);
+	const auto [track, pieces] = GetBuriedTrackForView(GetUndergroundViewFloor(_rail_slice_level, tile), tile);
 	/* Portal roofs are separate sprites; they never place a shared pylon. */
-	if (track == nullptr || track->portal_mouth || (pieces & DiagdirReachesTracks(direction)) == TRACK_BIT_NONE) return std::nullopt;
+	if (track == nullptr || (pieces & DiagdirReachesTracks(direction)) == TRACK_BIT_NONE) return std::nullopt;
 	const RailType type = GetRailTypeByLabel(UnflattenNewGRFLabel<RailTypeLabel>(track->label));
 	if (type == INVALID_RAILTYPE || !HasRailCatenary(type)) return std::nullopt;
 	const auto neighbour = GetBuriedCatenaryRail(*track, pieces);

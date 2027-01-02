@@ -140,8 +140,26 @@ DEF_CB_RES_TILE(BuildRailTunnel)
 DEF_CB_RES_TILE_TUPLE(BuildUndergroundPortal, Commands::UndergroundPortal)
 DEF_CB_RES_TILE_TUPLE(BuildRoadUndergroundPortal, Commands::RoadUndergroundPortal)
 DEF_CB_RES_TILE(BuildWagon)
-DEF_CB_RES_TILE_TUPLE(RoadDepot, Commands::BuildRoadDepot)
-DEF_CB_RES_TILE_TUPLE(RailDepot, Commands::BuildRailDepot)
+/* Surface and cutaway depots share callback IDs, but their payloads differ
+ * by the explicit underground level. Dispatch by command, never by the
+ * current viewport, which can change before a network command returns. */
+#define DEF_CB_DEPOT(cb_, surface_, buried_) \
+namespace cmd_detail { \
+	using cc_helper_ ## cb_ = CommandCallbackTupleHelper<surface_, typename CmdPayload<surface_>::Types>; \
+	using cc_helper_Buried ## cb_ = CommandCallbackTupleHelper<buried_, typename CmdPayload<buried_>::Types>; \
+} \
+typename cmd_detail::cc_helper_ ## cb_ ::ResultTileTupleCommandCallback Cc ## cb_; \
+typename cmd_detail::cc_helper_Buried ## cb_ ::ResultTileTupleCommandCallback CcBuried ## cb_; \
+template <> struct CommandCallbackTraits<CommandCallback::cb_> { \
+	static constexpr CommandCallbackTrampoline *handler = [](const CommandCost &result, Commands cmd, TileIndex tile, const CommandPayloadBase &payload, CallbackParameter param) { \
+		if (cmd == buried_) return cmd_detail::cc_helper_Buried ## cb_ ::ResultTileExecute(CcBuried ## cb_, cmd, result, tile, payload); \
+		return cmd_detail::cc_helper_ ## cb_ ::ResultTileExecute(Cc ## cb_, cmd, result, tile, payload); \
+	}; \
+};
+
+DEF_CB_DEPOT(RoadDepot, Commands::BuildRoadDepot, Commands::BuildBuriedRoadDepot)
+DEF_CB_DEPOT(RailDepot, Commands::BuildRailDepot, Commands::BuildBuriedRailDepot)
+#undef DEF_CB_DEPOT
 DEF_CB_RES(PlaceSign)
 DEF_CB_RES_TILE(PlaySound_EXPLOSION)
 DEF_CB_RES_TILE(PlaySound_CONSTRUCTION_OTHER)

@@ -42,7 +42,8 @@ enum class StationNaming : uint8_t {
 StringID GenerateStationName(Station *st, TileIndex tile, StationNaming name_class, bool force_change = false);
 
 struct RailPlatformPosition;
-std::vector<StationID> GetAdjacentBuriedFacilities(TileArea area, int level, CompanyID company, bool waypoint, std::span<const RailPlatformPosition> pieces = {});
+bool TouchesBuriedStation(const Station &station, TileArea area, std::span<const RailPlatformPosition> pieces = {});
+std::vector<StationID> GetAdjacentBuriedFacilities(TileArea area, int level, CompanyID company, bool waypoint, std::span<const RailPlatformPosition> pieces = {}, bool explicit_join = false);
 CommandCost FindAdjacentUndergroundStation(TileArea area, int level, CompanyID company, Station *&st);
 
 DEF_CMD_TUPLE(Commands::ClearBuriedArea, CmdClearBuriedArea, {}, CommandType::LandscapeConstruction, CmdDataT<TileIndex, int16_t, bool>)

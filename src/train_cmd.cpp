@@ -2182,7 +2182,26 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 	 * additionally on a movement update between two such retries. */
 	const bool waiting_signal = train->flags.Test(VehicleRailFlag::Stuck) && EndsBeforeBuriedSignal(claims.at(train->index));
 	const bool near_signal = signal_wait != nullptr && ApproachingBuriedSignal(train, claims.at(train->index));
-	if (stuck_retry || near_signal || (!waiting_signal && (train->tick_counter % RESERVATION_RETRY_TICKS) == 0)) {
+	const auto next_tile = [&](const UndergroundRouteStep &step) {
+		const auto delta = TileIndexDiffCByDiagDir(TrackdirToExitdir(step.direction));
+		return TileVirtXY(front->x_pos + delta.x, front->y_pos + delta.y);
+	};
+	/* The coupling planner requires a stopped train. At an exhausted waypoint
+	 * route, give it a first attempt at rest before starting PBS backoff.
+	 * Never truncate a moving approach or cross an unreserved signal. */
+	bool start_couple = false;
+	if (signal_wait != nullptr && train->current_order.IsType(OT_GOTO_COUPLE) && train->reverse_distance == 0 &&
+			!train->flags.Any({VehicleRailFlag::Stuck, VehicleRailFlag::Reversing})) {
+		const auto &path = claims.at(train->index);
+		const auto &last = path.route.back();
+		if (path.end == path.route.size() && !IsBuriedPortal(last) && last.MatchesPosition(here, front->z_pos) &&
+				(train->cur_speed == 0 || next_tile(last) != here) && GetClaimedCoupleTarget(train) != nullptr) {
+			train->cur_speed = 0;
+			train->subspeed = 0;
+			start_couple = true;
+		}
+	}
+	if (start_couple || stuck_retry || near_signal || (!waiting_signal && (train->tick_counter % RESERVATION_RETRY_TICKS) == 0)) {
 		bool needs_following_block = false;
 		bool found_front = false;
 		{
@@ -2277,7 +2296,7 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 				const bool at_workshop = workshop != nullptr && last.tile == workshop->xy &&
 						last.entry_level == workshop->buried_level && last.exit_level == workshop->buried_level;
 				if (!at_workshop && (couple || depot || (suffix_retry && unassigned) || !GetBuriedPlatformPosition(last, target.base()).has_value() || train->last_station_visited == target)) {
-					ReplanBuriedSuffix(train);
+					ReplanBuriedSuffix(train, start_couple);
 				}
 			}
 			/* Redirection can replace the entire reserved range. Reacquire it. */
@@ -2301,8 +2320,7 @@ static bool WaitAtBuriedSignal(Train *train, bool *signal_wait = nullptr)
 	const auto &path = current->second;
 	const auto &boundary = path.route[path.end - 1];
 	if (!boundary.MatchesPosition(here, front->z_pos)) return false;
-	const auto delta = TileIndexDiffCByDiagDir(TrackdirToExitdir(boundary.direction));
-	const auto next = TileVirtXY(front->x_pos + delta.x, front->y_pos + delta.y);
+	const auto next = next_tile(boundary);
 	if (next == here) return false;
 	if (IsBuriedPortal(boundary)) {
 		if (!IsBuriedPortalExit(boundary) || IsChainedExtraplanarPortalExit(path.route, path.end - 1)) {
@@ -2443,7 +2461,8 @@ static std::optional<int> LayeredStationStopDistance(const Train *front)
 	if (IsTrainOnBuriedRail(front) && train->current_order.IsType(OT_GOTO_WAYPOINT) &&
 			train->current_order.GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) return {};
 	const BaseStation *st = BaseStation::GetIfValid(train->current_order.GetDestination().ToStationID());
-	if (st == nullptr || !train->current_order.ShouldStopAtStation(train, st->index, Waypoint::IsExpected(st))) return {};
+	if (st == nullptr || (!train->current_order.ShouldStopAtStation(train, st->index, Waypoint::IsExpected(st)) &&
+			!TrainShouldStopAtCoupleCheckpoint(train, st->index))) return {};
 
 	if (IsTrainOnBuriedRail(front)) {
 		const auto piece = GetTrainBuriedPosition(front);
@@ -2874,7 +2893,8 @@ static const Order *GetBuriedApproachOrder(const Train *train, auto &first, cons
 	uint remaining = train->GetNumOrders();
 	while (order->IsType(OT_GOTO_WAYPOINT)) {
 		const auto id = order->GetDestination().ToStationID();
-		if (order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse) || order->ShouldStopAtStation(train, id, true)) break;
+		if (order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse) || order->ShouldStopAtStation(train, id, true) ||
+				(order == &train->current_order && TrainShouldStopAtCoupleCheckpoint(train, id))) break;
 		first = std::find_if(first, end, [&](const auto &step) { return GetBuriedPlatformPosition(step, id.base()).has_value(); });
 		if (first == end) return nullptr;
 		++first;
@@ -2938,7 +2958,8 @@ static bool ApplyBuriedBrakingHorizon(const Train *train, int &limit, bool from_
 	const BaseStation *station = order == nullptr || order->IsType(OT_GOTO_COUPLE) ? nullptr :
 			(HasBuriedRailStationOrder(*order, train) ? BaseStation::GetIfValid(order->GetDestination().ToStationID()) : nullptr);
 	if (station != nullptr && ((order->IsType(OT_GOTO_WAYPOINT) && order->GetWaypointFlags().Test(OrderWaypointFlag::Reverse)) ||
-			!order->ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) ||
+			(!order->ShouldStopAtStation(train, station->index, Waypoint::IsExpected(station)) &&
+					(order != &train->current_order || !TrainShouldStopAtCoupleCheckpoint(train, station->index))) ||
 			LayeredStationStopDistance(front).has_value())) station = nullptr;
 	int stop_distance = INT_MAX;
 	const TrainDecelerationStats stats(train, front->z_pos);
@@ -6004,9 +6025,13 @@ static void RecheckSignalsAndTryReserve(Train *consist)
 	 * clearing Reversing and reserves from the new moving front. */
 	if (consist->flags.Any({VehicleRailFlag::Reversing, VehicleRailFlag::SameDirDecouplePending}) || IsHoldingForCouple(consist)) return;
 
+	/* A reverse waypoint may already have advanced to the next order. Until
+	 * the checkpoint claims a partner, update the signals for the reversed
+	 * consist without booking that order's departure path. */
+	const bool waiting_at_checkpoint = IsWaitingAtCoupleCheckpoint(consist);
 	Train *moving_front = consist->GetMovingFront();
 	if (IsTrainOnBuriedRail(moving_front)) {
-		TryPathReserve(consist, false, true);
+		if (!waiting_at_checkpoint) TryPathReserve(consist, false, true);
 		return;
 	}
 
@@ -6016,6 +6041,7 @@ static void RecheckSignalsAndTryReserve(Train *consist)
 	if (IsRailDepotTile(moving_front->tile) || (IsTileType(moving_front->tile, TileType::TunnelBridge) && (moving_front->track & TRACK_BIT_WORMHOLE || dir == GetTunnelBridgeDirection(moving_front->tile)))) dir = DiagDirection::Invalid;
 
 	if (UpdateSignalsOnSegment(moving_front->tile, dir, consist->owner) == SigSegState::Path || _settings_game.pf.reserve_paths) {
+		if (waiting_at_checkpoint) return;
 		/* If we are currently on a tile with conventional signals, we can't treat the
 		 * current tile as a safe tile or we would enter a PBS block without a reservation. */
 		bool first_tile_okay = !HasBlockSignalOnTrackdir(moving_front->tile, moving_front->GetVehicleTrackdir());
@@ -7638,6 +7664,27 @@ void FreeTrainTrackReservation(Train *consist, TileIndex origin, Trackdir orig_t
 static Train *GetValidCoupleClaimant(const Train *carrier);
 static Train *GetClaimedCoupleTarget(const Train *moving);
 
+/** Keep the occupied prefix of this train's claim, including the moving front. */
+static bool TryReleaseBuriedReservationForHold(Train *consist)
+{
+	const auto &claims = GetExtraplanarReservations().Claims();
+	const auto claim = claims.find(consist->index);
+	if (claim == claims.end()) return false;
+
+	const auto &path = claim->second;
+	const auto end = path.route.begin() + path.end;
+	const auto nose = FindTrainBuriedStep(consist->GetMovingFront(), path.route.begin() + path.first, end);
+	if (nose == end) return false;
+
+	const size_t index = nose - path.route.begin();
+	/* A joined surface continuation must be released before dropping the lookahead. */
+	if ((consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) ||
+			path.joined_exit != INVALID_TILE) {
+		FreeTrainTrackReservation(consist);
+	}
+	return GetExtraplanarReservations().TrimTo(consist->index, index);
+}
+
 /** Hold the body and release the forward reservation only after proving the entire path. */
 static void HoldWaitingTrainBody(Train *consist, const TrainHoldReservation *before_split = nullptr, const Train *sibling = nullptr)
 {
@@ -7649,25 +7696,7 @@ static void HoldWaitingTrainBody(Train *consist, const TrainHoldReservation *bef
 	consist->subspeed = 0;
 	const Train *front = consist->GetMovingFront();
 	if (IsTrainOnBuriedRail(front)) {
-		if (!consist->couple_body_hold) {
-			const auto &claims = GetExtraplanarReservations().Claims();
-			const auto claim = claims.find(consist->index);
-			if (claim != claims.end()) {
-				const auto &path = claim->second;
-				const auto end = path.route.begin() + path.end;
-				const auto nose = FindTrainBuriedStep(front, path.route.begin() + path.first, end);
-				if (nose != end) {
-					const size_t index = nose - path.route.begin();
-					/* Release the unused forward block so the partner can reach the body. */
-						/* Release the unused forward block so the partner can reach the body. */
-						if ((consist->lookahead && consist->lookahead->flags.Test(TrainReservationLookAheadFlag::BuriedExitApproach)) ||
-								path.joined_exit != INVALID_TILE) {
-							FreeTrainTrackReservation(consist);
-						}
-						consist->couple_body_hold = GetExtraplanarReservations().TrimTo(consist->index, index);
-				}
-			}
-		}
+		if (!consist->couple_body_hold) consist->couple_body_hold = TryReleaseBuriedReservationForHold(consist);
 		consist->lookahead.reset();
 		return;
 	}
@@ -11431,6 +11460,17 @@ void CancelTrainCoupleCheckpoint(Train *train)
 	LeaveCoupleCheckpoint(train);
 }
 
+/** A checkpoint can hold a stopped train even after its current order changes. */
+bool IsWaitingAtCoupleCheckpoint(const Train *consist)
+{
+	if (!consist->flags.Any({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased}) ||
+			consist->cur_speed != 0 || consist->reverse_distance != 0 || consist->flags.Test(VehicleRailFlag::Reversing) ||
+			consist->current_order.IsType(OT_WAIT_COUPLE)) return false;
+
+	const Order *couple = GetClaimCoupleOrder(consist);
+	return couple != nullptr && couple->HasCoupleCheckPoint() && GetClaimedCoupleTarget(consist) == nullptr;
+}
+
 /**
  * Query whether the train is currently held by (or has claimed a partner for)
  * the early couple check at the checkpoint belonging to \a order.
@@ -11761,6 +11801,13 @@ CoupleCandidateResult GetCoupleCandidateResult(const Train *moving, const Order 
 	return CoupleCandidateResult::Valid;
 }
 
+/** The surface tile above a buried checkpoint may belong to a different facility. */
+bool IsAtCoupleCheckpoint(const Train *front, StationID point)
+{
+	if (IsTrainOnBuriedRail(front)) return GetBuriedPlatformPosition(front, point.base()).has_value();
+	return RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() && GetStationIndex(front->tile) == point;
+}
+
 /** Only compete before departure, after loading/reversal is complete. */
 static const Order *GetReadyCoupleOrder(const Train *train, bool arriving_at_checkpoint = false)
 {
@@ -11782,9 +11829,7 @@ static const Order *GetReadyCoupleOrder(const Train *train, bool arriving_at_che
 	if (couple == nullptr || current == nullptr || !couple->HasCoupleCheckPoint() ||
 			(!current->IsType(OT_GOTO_STATION) && !current->IsType(OT_GOTO_WAYPOINT)) ||
 			current->GetDestination() != couple->GetCoupleCheckPoint()) return nullptr;
-	const Train *front = train->GetMovingFront();
-	if (RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() &&
-			GetStationIndex(front->tile) == couple->GetCoupleCheckPoint()) return couple;
+	if (IsAtCoupleCheckpoint(train->GetMovingFront(), couple->GetCoupleCheckPoint())) return couple;
 	if (train->current_order.IsAnyLoadingType() && train->last_station_visited == couple->GetCoupleCheckPoint()) return couple;
 	return nullptr;
 }
@@ -12051,9 +12096,7 @@ static void TryClaimAtBlockedCoupleCheckpoint(Train *train)
 	const Order &order = train->current_order;
 	if (!order.IsType(OT_GOTO_COUPLE) || !order.HasCoupleCheckPoint() || !order.HasCoupleSlot() ||
 			train->cur_speed != 0 || train->couple_target != VehicleID::Invalid()) return;
-	const Train *front = train->GetMovingFront();
-	if (!RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() ||
-			GetStationIndex(front->tile) != order.GetCoupleCheckPoint()) return;
+	if (!IsAtCoupleCheckpoint(train->GetMovingFront(), order.GetCoupleCheckPoint())) return;
 	const auto *slot = TraceRestrictSlot::GetIfValid(order.GetCoupleSlot());
 	if (slot == nullptr || slot->vehicle_type != VehicleType::Train) return;
 	for (VehicleID id : slot->occupants) {
@@ -12107,8 +12150,10 @@ static bool ClaimOrWaitForCoupleOrder(Train *moving, const Order &couple, bool a
 	/* Only release once. Repeating this walk after another train reserves the
 	 * newly freed route could otherwise clear that train's reservation. */
 	if (!moving->flags.Test(VehicleRailFlag::CoupleCheckReservationReleased)) {
-		moving->lookahead.reset();
-		if (TryReleaseTrainReservationForHold(moving)) {
+		const bool buried = IsTrainOnBuriedRail(moving->GetMovingFront());
+		if (!buried) moving->lookahead.reset();
+		if (buried ? TryReleaseBuriedReservationForHold(moving) : TryReleaseTrainReservationForHold(moving)) {
+			if (buried) moving->lookahead.reset();
 			moving->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased);
 			UpdateCoupleSlotWait(moving);
 		}
@@ -12133,7 +12178,7 @@ bool TrainShouldWaitForCoupleAtCheckpoint(Train *moving, bool *at_checkpoint, St
 	} else if (moving->current_order.IsType(OT_LOADING) && current->IsType(OT_GOTO_STATION) && moving->last_station_visited == point && moving->cur_speed == 0) {
 		/* A long train may have its moving front beyond the platform tile while
 		 * loading. The active station order still identifies the checkpoint. */
-	} else if (!RailPlatformPosition{front->tile, front->GetVehicleTrackdir()}.IsPlatform() || GetStationIndex(front->tile) != point) {
+	} else if (!IsAtCoupleCheckpoint(front, point)) {
 		return false;
 	}
 	const Order *couple = nullptr;
@@ -12902,13 +12947,12 @@ static void Couple(Train *v, Train *u, const Train *contact = nullptr)
 		HoldWaitingTrainBody(consist);
 		return;
 	}
-	/* The surface check deliberately skips buried track. Compare the two
-	 * actual ends only once the merged consist fits one underground platform,
-	 * before committing a forward route in the old approach direction. */
-	const bool reverse_on_platform = buried &&
+	/* The joint already owns a continuous buried footprint. Compare both
+	 * ends even if a far-end stop left the locomotive just off the platform. */
+	const bool reverse_after_coupling = buried &&
 			_settings_game.difficulty.train_flip_reverse_allowed != TrainFlipReversingAllowed::EndOfLineOnly &&
-			TrainFitBuriedStation(consist->First()) && ShouldReverseForBuriedStation(consist);
-	if (reverse_on_platform || CheckReverseTrain(consist)) {
+			ShouldReverseForBuriedStation(consist);
+	if (reverse_after_coupling || CheckReverseTrain(consist)) {
 		consist->flags.Set(VehicleRailFlag::Reversing);
 	} else {
 		/* No turnaround pending: re-check the signals and rebuild the merged
@@ -16389,6 +16433,10 @@ bool TrainController(Train *v, Vehicle *nomove, bool reverse)
 		const int length = IsDiagonalTrackdir(buried_waypoint_direction) ? TILE_SIZE : TILE_SIZE / 2;
 		const int remaining = std::clamp(length - GetBuriedPieceProgress(consist->GetMovingFront(), buried_waypoint_direction), 1, length);
 		if (HandleRailWaypointEntry(consist, buried_waypoint, remaining)) return true;
+		/* Probe on entry without stopping the train short of its braking target. */
+		if (TrainShouldStopAtCoupleCheckpoint(consist, buried_waypoint)) {
+			TrainShouldWaitForCoupleAtCheckpoint(consist, nullptr, buried_waypoint, false);
+		}
 	}
 	/* Arrival can change the vehicle chain. Move its tail before changing it. */
 	if (buried_arrival != StationID::Invalid()) TrainEnterStation(consist, buried_arrival);
@@ -17482,8 +17530,8 @@ static bool TrainLocoHandler(Train *consist, bool mode, bool &depot_departure_ti
 			return true;
 		}
 	}
-	if (consist->cur_speed == 0 && consist->current_order.IsType(OT_GOTO_WAYPOINT) && IsRailWaypointTile(consist->GetMovingFront()->tile) &&
-			GetStationIndex(consist->GetMovingFront()->tile) == consist->current_order.GetDestination().ToStationID()) {
+	if (consist->cur_speed == 0 && consist->current_order.IsType(OT_GOTO_WAYPOINT) &&
+			IsAtCoupleCheckpoint(consist->GetMovingFront(), consist->current_order.GetDestination().ToStationID())) {
 		bool at_checkpoint = false;
 		bool waiting = TrainShouldWaitForCoupleAtCheckpoint(consist, &at_checkpoint);
 		if (at_checkpoint && !waiting && consist->current_order.ShouldStopAtStation(consist, consist->current_order.GetDestination().ToStationID(), true)) {

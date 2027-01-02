@@ -9,11 +9,13 @@
 #include "../3rdparty/catch2/catch.hpp"
 #include "../train.h"
 #include "../newgrf_engine.h"
+#include "../engine_func.h"
 #include "../buried_rail_depot.h"
 #include "../debug_port/train_data.h"
 #include "../vehiclelist.h"
 #include "../vehicle_cmd.h"
 #include "../tbtr_template_vehicle_func.h"
+#include "../tbtr_template_vehicle_cmd.h"
 #include "../waypoint_cmd.h"
 #include "../clear_map.h"
 #include "../debug.h"
@@ -29,6 +31,7 @@
 #include "../network/network.h"
 #include "../tile_cmd.h"
 #include "../order_func.h"
+#include "../order_backup.h"
 #include "../order_cmd.h"
 #include "../company_base.h"
 #include "../company_func.h"
@@ -3123,6 +3126,7 @@ TEST_CASE_METHOD(CouplePowerFixture, "Couple power - checkpoint contenders must 
 	strong->flags.Set(VehicleRailFlag::CoupleCheckReservationReleased, ready);
 	const auto before_flags = strong->flags;
 	GameRandomSeedChecker random_checker;
+	CHECK(IsWaitingAtCoupleCheckpoint(strong) == ready);
 	low->couple_target = waiting->index;
 	ClaimCoupleTarget(low, waiting, 0);
 	CHECK(GetCoupleClaimant(waiting) == (ready ? strong : low));
@@ -3178,9 +3182,11 @@ TEST_CASE_METHOD(CouplePowerFixture, "Couple power - a completed reverse checkpo
 	strong->current_order = point;
 	strong->flags.Set({VehicleRailFlag::CoupleCheckReversePending, VehicleRailFlag::CoupleCheckReservationReleased});
 	strong->reverse_distance = GENERATE(0, 16);
+	CHECK(IsWaitingAtCoupleCheckpoint(strong) == (strong->reverse_distance == 0));
 	low->couple_target = waiting->index;
 	ClaimCoupleTarget(low, waiting, 0);
 	CHECK(GetCoupleClaimant(waiting) == (strong->reverse_distance == 0 ? strong : low));
+	CHECK_FALSE(IsWaitingAtCoupleCheckpoint(strong));
 	CHECK(strong->cur_real_order_index == 1);
 	CHECK(strong->cur_implicit_order_index == 1);
 	CHECK(strong->current_order.IsType(OT_GOTO_STATION));
@@ -9787,6 +9793,56 @@ TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - an unreachable eligible
 	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
 }
 
+TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a reverse checkpoint waits before reserving the next waypoint", "[checkpoint-slot]")
+{
+	AutoRestoreBackup reserve(_settings_game.pf.reserve_paths, true);
+	for (uint x = 3; x < 9; ++x) MakeRailNormal(TileXY(x, 10), _current_company, TRACK_BIT_X, RAILTYPE_RAIL);
+	const TileIndex signal = TileXY(5, 10);
+	SB(_m[signal].m5, 6, 2, to_underlying(RailTileType::Signals));
+	SetPresentSignals(signal, SignalAlongTrackdir(TRACKDIR_X_NE));
+	SetSignalType(signal, TRACK_X, SignalType::Path);
+
+	auto waypoint = [&](uint x) {
+		auto *wp = Waypoint::Create(TileXY(x, 10));
+		wp->owner = _current_company;
+		wp->facilities.Set(StationFacility::Train);
+		wp->train_station = TileArea(wp->xy, 1, 1);
+		MakeRailWaypoint(wp->xy, _current_company, wp->index, Axis::X, 0, RAILTYPE_RAIL);
+		return wp;
+	};
+	auto *checkpoint = waypoint(9);
+	auto *next = waypoint(4);
+	Order reverse, via, couple(moving->current_order);
+	reverse.MakeGoToWaypoint(checkpoint->index);
+	reverse.SetWaypointFlags({OrderWaypointFlag::Reverse});
+	via.MakeGoToWaypoint(next->index);
+	couple.SetCoupleCheckPoint(checkpoint->index);
+	moving->orders = OrderList::Create(std::move(reverse), moving);
+	moving->orders->InsertOrderAt(Order(via), 1);
+	moving->orders->InsertOrderAt(std::move(couple), 2);
+	moving->primary_order = moving->orders->index;
+	moving->cur_real_order_index = moving->cur_implicit_order_index = 1;
+	moving->current_order = via;
+	moving->dest_tile = next->xy;
+	moving->gcache.cached_power = 1000;
+	moving->reverse_distance = 1;
+
+	const bool pending = GENERATE(false, true);
+	if (pending) moving->flags.Set(VehicleRailFlag::CoupleCheckReversePending);
+	REQUIRE_FALSE(TrainController(moving, nullptr, true));
+	REQUIRE(moving->GetMovingFront()->GetVehicleTrackdir() == TRACKDIR_X_NE);
+	CHECK(moving->reverse_distance == 0);
+	CHECK(HasReservedTracks(moving->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(waiting->tile, TRACK_BIT_X));
+	CHECK(HasReservedTracks(TileXY(8, 10), TRACK_BIT_X) == !pending);
+	CHECK_FALSE(moving->flags.Test(VehicleRailFlag::Stuck));
+	CHECK(IsWaitingAtCoupleCheckpoint(moving) == pending);
+	moving->current_order.MakeWaiting();
+	CHECK(IsWaitingAtCoupleCheckpoint(moving) == pending);
+	CancelTrainCoupleCheckpoint(moving);
+	CHECK_FALSE(IsWaitingAtCoupleCheckpoint(moving));
+}
+
 TEST_CASE_METHOD(CoupleBlockingPartnerFixture, "Couple - a blocked checkpoint caller can claim before its PBS retry", "[checkpoint-slot]")
 {
 	AutoRestoreBackup<uint8_t> pbs_wait{_settings_game.pf.wait_for_pbs_path, 20};
@@ -10951,16 +11007,123 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried train couples at the actual
 	CHECK(waiting->x_pos - moving->x_pos == VEHICLE_LENGTH);
 }
 
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried waypoint - hold a coupling checkpoint on the occupied layer", "[checkpoint-slot][buried-waypoint]")
+{
+	enum class Arrival { Via, ShortVia, Stop, Reverse };
+	const auto arrival = GENERATE(Arrival::Via, Arrival::ShortVia, Arrival::Stop, Arrival::Reverse);
+	AutoRestoreBackup<uint8_t> braking(_settings_game.vehicle.train_braking_model, GENERATE(TBM_ORIGINAL, TBM_REALISTIC));
+	CAPTURE(_settings_game.vehicle.train_braking_model);
+	CAPTURE(static_cast<int>(arrival));
+	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
+	const TileIndex approach = PlaceBuried(moving, 24, TILE_SIZE - 1);
+	const TileIndex marker = TileXY(25, 10);
+	const TileIndex runout = TileXY(26, 10);
+	const TileIndex occupied = PlaceBuried(waiting, 27, TILE_SIZE / 2);
+	waiting->current_order.Free();
+	const auto label = _buried_tracks.at({level, approach}).label;
+	for (TileIndex tile : {marker, runout}) {
+		_buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()});
+	}
+	auto *wp = Waypoint::Create(marker);
+	wp->owner = _current_company;
+	wp->facilities.Set(StationFacility::Train);
+	wp->train_station = TileArea(marker, 1, 1);
+	wp->buried_level = level;
+	wp->buried_levels.insert(level);
+	_buried_tracks.at({level, marker}).facility = wp->index.base();
+
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	std::vector<UndergroundRouteStep> route{
+			{approach, TRACKDIR_X_SW, level, level}, {marker, TRACKDIR_X_SW, level, level},
+			{runout, TRACKDIR_X_SW, level, level}};
+	if (arrival == Arrival::Via) {
+		/* A rolling probe stops at the normal marker. With three units the rear
+		 * still occupies the approach there; a single unit clears it. */
+		const TileIndex before = TileXY(23, 10);
+		_buried_tracks.emplace(std::pair{int(level), before}, BuriedTrack{before, level, label, TRACK_BIT_X, _current_company.base()});
+		route.insert(route.begin(), UndergroundRouteStep{before, TRACKDIR_X_SW, level, level});
+		Train *last = moving;
+		for (int i = 0; i < 2; ++i) {
+			Train *rear = MakeTrain();
+			rear->owner = moving->owner;
+			rear->tile = moving->tile;
+			rear->direction = moving->direction;
+			rear->x_pos = last->x_pos - int(VEHICLE_LENGTH);
+			rear->y_pos = moving->y_pos;
+			rear->z_pos = moving->z_pos;
+			rear->vehstatus.Set(VehState::Hidden);
+			rear->flags.Set(VehicleRailFlag::OnBuriedTrack);
+			last->SetNext(rear);
+			rear->SetPrimary(moving);
+			last = rear;
+		}
+		moving->gcache.cached_total_length = 3 * VEHICLE_LENGTH;
+	}
+	REQUIRE(_underground_reservations.Restore(moving->index, route, 0));
+	Order probe, couple(moving->current_order);
+	probe.MakeGoToWaypoint(wp->index);
+	probe.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+	if (arrival == Arrival::Reverse) probe.SetWaypointFlags({OrderWaypointFlag::Reverse});
+	if (arrival == Arrival::Stop) probe.SetWaypointFlags({OrderWaypointFlag::Stop});
+	couple.SetCoupleCheckPoint(wp->index);
+	moving->orders = OrderList::Create(Order(probe), moving);
+	moving->orders->InsertOrderAt(std::move(couple), 1);
+	moving->primary_order = moving->orders->index;
+	moving->current_order = probe;
+	moving->dest_tile = marker;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->cur_speed = 18;
+	moving->acceleration = 8;
+	moving->tcache.cached_deceleration = 100;
+	moving->tcache.cached_uncapped_decel = 100;
+	moving->tcache.cached_max_curve_speed = 120;
+
+	bool rolling = false;
+	for (int i = 0; i < 250 && !IsWaitingAtCoupleCheckpoint(moving); ++i) {
+		REQUIRE(moving->Tick());
+		if (arrival != Arrival::Via && arrival != Arrival::ShortVia) continue;
+		if (TileVirtXY(moving->x_pos, moving->y_pos) != marker) continue;
+		if (moving->cur_speed > 0) rolling = true;
+		const Train *last = moving->GetMovingBack();
+		const int rear = last->x_pos - (last->gcache.cached_veh_length + 1) / 2;
+		const auto &path = _underground_reservations.Claims().at(moving->index);
+		REQUIRE(path.first < path.end);
+		CHECK(path.route[path.first].tile == TileVirtXY(rear, last->y_pos));
+	}
+	CAPTURE(moving->x_pos, moving->cur_speed, moving->reverse_distance, int(moving->current_order.GetType()));
+	REQUIRE(IsWaitingAtCoupleCheckpoint(moving));
+	const auto held = moving->x_pos;
+	for (int i = 0; i < 64; ++i) REQUIRE(moving->Tick());
+	CHECK(moving->x_pos == held);
+	CHECK(IsWaitingAtCoupleCheckpoint(moving));
+	CHECK((moving->GetMovingFront()->GetMovingDirection() == Direction::NE) == (arrival == Arrival::Reverse));
+	const auto &claim = _underground_reservations.Claims().at(moving->index);
+	/* Never trim the approach while the rear occupies it, retain an empty
+	 * approach after clearance, or keep the unused route beyond the nose. */
+	if (arrival == Arrival::Via || arrival == Arrival::ShortVia) {
+		CHECK(rolling);
+		CHECK(held == 26 * TILE_SIZE - int(VEHICLE_LENGTH) / 2);
+	}
+	REQUIRE(claim.end > claim.first);
+	CHECK(claim.route[claim.end - 1].tile == TileVirtXY(held, moving->y_pos));
+	if (arrival == Arrival::Via) CHECK(claim.route[claim.first].tile == approach);
+	if (arrival == Arrival::ShortVia) CHECK(claim.route[claim.first].tile == marker);
+	CHECK(_underground_reservations.Claims().at(waiting->index).route.front().tile == occupied);
+}
+
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried station - select the departure end after coupling before reserving", "[buried-couple-exit]")
 {
 	const bool behind = GENERATE(false, true);
-	CAPTURE(behind);
+	const bool overhang = GENERATE(false, true);
+	CAPTURE(behind, overhang);
 	AutoRestoreBackup allowed(_settings_game.difficulty.train_flip_reverse_allowed, TrainFlipReversingAllowed::All);
 
-	const TileIndex first = PlaceBuried(moving, 24, TILE_SIZE - 1, station->index);
+	const TileIndex first = PlaceBuried(moving, 24, TILE_SIZE - 1, overhang ? StationID::Invalid() : station->index);
 	const TileIndex second = PlaceBuried(waiting, 25, VEHICLE_LENGTH - 1, station->index);
 	const auto label = _buried_tracks.at({level, first}).label;
-	station->train_station.Add(first);
+	if (!overhang) station->train_station.Add(first);
 	station->train_station.Add(second);
 	station->buried_level = level;
 	station->buried_levels.insert(level);
@@ -10995,7 +11158,7 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried station - select the depart
 	CHECK_FALSE(_underground_reservations.Claims().contains(waiting->index));
 	REQUIRE(moving->current_order.IsType(OT_GOTO_STATION));
 	CHECK(moving->current_order.GetDestination() == destination->index);
-	CHECK(TrainFitStation(moving->First()));
+	CHECK(TrainFitStation(moving->First()) == !overhang);
 	/* Compare physical positions. The join can change the primary and may
 	 * finish its reversal before the end of the tick. */
 	const auto start = moving->x_pos + waiting->x_pos;
@@ -11374,6 +11537,72 @@ TEST_CASE_METHOD(BuriedTrainMovementFixture, "Underground via orders do not end 
 	CHECK(moving->dest_tile == marker);
 }
 
+TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried waypoint departure keeps a successful PBS retry on any tick", "[underground-movement][buried-waypoint][buried-retry]")
+{
+	AutoRestoreBackup reverse_at_signals(_settings_game.pf.reverse_at_signals, false);
+	AutoRestoreBackup acceleration(_settings_game.vehicle.train_acceleration_model, AccelerationModel::Original);
+	const TileIndex here = PlaceBuried(moving, 24, TILE_SIZE - 1);
+	const TileIndex signal = TileXY(25, 10);
+	const TileIndex target = TileXY(36, 10);
+	const auto label = _buried_tracks.at({level, here}).label;
+	for (TileIndex tile : {signal, target}) {
+		_buried_tracks.emplace(std::pair{int(level), tile}, BuriedTrack{tile, level, label, TRACK_BIT_X, _current_company.base()});
+	}
+	/* The next via point is in another tunnel, beyond the current underground search. */
+	for (TileIndex tile : {here, target}) {
+		Waypoint *wp = Waypoint::Create(tile);
+		wp->owner = _current_company;
+		wp->facilities.Set(StationFacility::Train);
+		wp->train_station = TileArea(tile, 1, 1);
+		wp->buried_level = level;
+		wp->buried_levels.insert(level);
+		_buried_tracks.at({level, tile}).facility = wp->index.base();
+	}
+	moving->last_station_visited = StationID{_buried_tracks.at({level, here}).facility};
+	const StationID destination{_buried_tracks.at({level, target}).facility};
+	moving->current_order.MakeGoToWaypoint(destination);
+	moving->current_order.SetNonStopType(ONSF_NO_STOP_AT_ANY_STATION);
+	moving->orders = OrderList::Create(Order(moving->current_order), moving);
+	moving->primary_order = moving->orders->index;
+	moving->dest_tile = target;
+	moving->gcache.cached_weight = 100;
+	moving->gcache.cached_power = 1000;
+	moving->gcache.cached_max_track_speed = 120;
+	moving->tcache.cached_max_curve_speed = 120;
+	moving->acceleration = 8;
+
+	const int start = moving->x_pos;
+	const bool occupied = GENERATE(false, true);
+	if (occupied) PlaceBuried(waiting, 25, TILE_SIZE / 2);
+	_buried_tracks.at({level, signal}).signals = TrackdirToTrackdirBits(TRACKDIR_X_SW);
+	REQUIRE(_underground_reservations.ReleaseThrough(moving->index, 1));
+	REQUIRE(_underground_reservations.Restore(moving->index,
+			{{here, TRACKDIR_X_SW, level, level}, {signal, TRACKDIR_X_SW, level, level}}, 0, occupied ? 1 : 2));
+	moving->flags.Set(VehicleRailFlag::Stuck);
+	moving->wait_counter = _settings_game.pf.path_backoff_interval - 1;
+	moving->tick_counter = GENERATE(0, 3, 7, 11, 15);
+	CAPTURE(occupied, moving->tick_counter);
+	REQUIRE(moving->Tick());
+	CHECK(moving->current_order.GetDestination() == destination);
+	CHECK(moving->flags.Test(VehicleRailFlag::Stuck) == occupied);
+	const auto &claims = _underground_reservations.Claims();
+	if (occupied) {
+		CHECK(moving->cur_speed == 0);
+		CHECK(claims.at(moving->index).end == 1);
+		CHECK(claims.at(waiting->index).route.front().tile == signal);
+	} else {
+		CHECK(moving->wait_counter == 0);
+		/* A 1/256 speed increment need not show as a whole speed unit yet. */
+		for (int i = 0; i < 100 && moving->x_pos == start; ++i) {
+			++moving->tick_counter;
+			REQUIRE(moving->Tick());
+		}
+		CAPTURE(moving->subspeed, moving->GetCurrentMaxSpeed());
+		CHECK(moving->cur_speed > 0);
+		CHECK(moving->x_pos > start);
+	}
+}
+
 TEST_CASE_METHOD(BuriedTrainMovementFixture, "Buried reverse waypoint runs and continues the timetable", "[underground-movement]")
 {
 	AutoRestoreBackup braking(_settings_game.vehicle.train_braking_model, uint8_t{TBM_REALISTIC});
@@ -11564,6 +11793,96 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Old underground workshop waypoints reta
 		CHECK(Waypoint::IsValidID(marker));
 		CHECK(rail.facility == marker.base());
 	}
+}
+
+TEST_CASE_METHOD(AutomaticYieldFixture, "Rotate an underground depot without replacing it or disturbing another layer", "[buried-depot-rotate]")
+{
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	Company::Get(_current_company)->avail_railtypes.Set(RAILTYPE_RAIL);
+	Town::Create(TileXY(32, 32));
+	RebuildTownKdtree();
+	auto cleanup = scope_guard([] {
+		_underground_reservations = {};
+		_depot_pool.CleanPool();
+		_buried_tracks.clear();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+	});
+	const auto tile = TileXY(25, 25);
+	const int16_t level = -2;
+	auto *surface = Depot::Create(tile);
+	MakeRailDepot(tile, _current_company, surface->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetDepotReservation(tile, true);
+	const auto exec = DoCommandFlag::Execute;
+	REQUIRE(CmdBuildBuriedRailDepot(exec, tile, -1, RAILTYPE_RAIL, DiagDirection::SW).Succeeded());
+	REQUIRE(CmdBuildBuriedRailDepot(exec, tile, level, RAILTYPE_RAIL, DiagDirection::SW).Succeeded());
+	auto *shop = GetBuriedRailDepot(tile, level);
+	REQUIRE(shop != nullptr);
+	const auto id = shop->index;
+	shop->name = "Deep workshop";
+	Order visit;
+	visit.MakeGoToDepot(id, {OrderDepotTypeFlag::PartOfOrders});
+	auto rotate = [&](DoCommandFlags flags, DiagDirection dir) { return CmdBuildBuriedRailDepot(flags, tile, level, RAILTYPE_RAIL, dir); };
+	const auto &door = _buried_tracks.at({level, tile});
+	for (const auto dir : {DiagDirection::NW, DiagDirection::NE, DiagDirection::SE, DiagDirection::SW}) {
+		const auto before = door.depot_facing;
+		const auto cost = rotate({}, dir);
+		REQUIRE(cost.Succeeded());
+		CHECK(door.depot_facing == before);
+		const auto result = rotate(exec, dir);
+		REQUIRE(result.Succeeded());
+		CHECK(cost.GetCost() == result.GetCost());
+		CHECK(door.depot_facing == dir);
+		CHECK(door.bits == TrackToTrackBits(DiagDirToDiagTrack(dir)));
+		CHECK(GetOrderedBuriedRailDepot(visit) == shop);
+		CHECK(shop->index == id);
+		CHECK(shop->name == "Deep workshop");
+		CHECK(Depot::GetNumItems() == 3);
+		CHECK(ValidateBuriedRailDepots());
+		CHECK(HasDepotReservation(tile));
+		CHECK(GetRailDepotDirection(tile) == DiagDirection::NE);
+		CHECK(_buried_tracks.at({-1, tile}).depot_facing == DiagDirection::SW);
+	}
+	REQUIRE(_underground_reservations.Restore(slow->index, {{tile, TRACKDIR_X_NE, level, level}}, 0));
+	CHECK(rotate(exec, DiagDirection::NE).Failed());
+	CHECK(door.depot_facing == DiagDirection::SW);
+	CHECK(_underground_reservations.Claims().contains(slow->index));
+	_underground_reservations = {};
+	Place(slow, 25, 25);
+	slow->z_pos = level * int(TILE_HEIGHT);
+	slow->track = TRACK_BIT_DEPOT;
+	slow->vehstatus.Set(VehState::Hidden);
+	slow->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);
+	CHECK(rotate(exec, DiagDirection::NE).Failed());
+	CHECK(rotate(exec, DiagDirection::SW).Succeeded());
+	CHECK(rotate(exec, DiagDirection::SW).GetCost() == 0);
+	CHECK(door.depot_facing == DiagDirection::SW);
+	CHECK(CmdBuildBuriedRailDepot(exec, tile, -1, RAILTYPE_RAIL, DiagDirection::NW).Succeeded());
+	CHECK(GetShelteredBuriedRailDepot(*slow) == shop);
+
+	/* A sale can be undone by buying again in the same workshop. Closing
+	 * the surface or the other buried window must not discard its orders. */
+	REQUIRE(OrderBackup::GetNumItems() == 0);
+	auto clear_backup = scope_guard([&] { OrderBackup::ResetWorkshop(id); });
+	OrderBackup::Backup(slow, ClientID::Server);
+	REQUIRE(OrderBackup::GetNumItems() == 1);
+	OrderBackup::Reset(tile, false);
+	OrderBackup::Reset(tile, false, GetBuriedRailDepot(tile, -1)->index);
+	CHECK(OrderBackup::GetNumItems() == 1);
+	OrderBackup::Reset(tile, false, id);
+	CHECK(OrderBackup::GetNumItems() == 0);
+
+	/* After the tail clears the door the stored tile still names the depot. */
+	slow->flags.Reset(VehicleRailFlag::ShelteredInBuriedDepot);
+	slow->flags.Set(VehicleRailFlag::OnBuriedTrack);
+	slow->track = TRACK_BIT_X;
+	slow->x_pos = TileX(tile) * TILE_SIZE + TILE_SIZE / 2;
+	slow->y_pos = TileY(tile) * TILE_SIZE + TILE_SIZE / 2;
+	CHECK(rotate(exec, DiagDirection::NE).Failed());
+	slow->x_pos += 3 * TILE_SIZE;
+	CHECK(rotate(exec, DiagDirection::NE).Succeeded());
+	CHECK(GetOrderedBuriedRailDepot(visit) == shop);
 }
 
 TEST_CASE_METHOD(AutomaticYieldFixture, "Native workshop identities are layer specific and survive reindexing", "[buried-depot-native]")
@@ -12384,6 +12703,88 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "Drive-through buried depots between bac
 	CHECK_FALSE(slow->flags.Test(VehicleRailFlag::ShelteredInBuriedDepot));
 }
 
+TEST_CASE_METHOD(AutomaticYieldFixture, "Cloning a template uses the selected train workshop even below a reserved surface depot", "[buried-template]")
+{
+	REQUIRE(_buried_tracks.empty());
+	REQUIRE(TemplateVehicle::GetNumItems() == 0);
+	AutoRestoreBackup headless(_network_dedicated, true);
+	AutoRestoreBackup rail_label(const_cast<RailTypeInfo *>(GetRailTypeInfo(RAILTYPE_RAIL))->label, RAILTYPE_LABEL_RAIL);
+	AutoRestoreBackup limit(_settings_game.vehicle.max_trains, UnitID{100});
+	AutoRestoreBackup price(_price[Price::BuildVehicleTrain], Money{10000});
+	AutoRestoreBackup funds(_settings_game.difficulty.infinite_money, false);
+	auto *company = Company::Get(_current_company);
+	company->avail_railtypes.Set(RAILTYPE_RAIL);
+	company->money = 1000000;
+	engine->company_avail.Set(_current_company);
+	engine->info.cargo_type = CargoType{0};
+	slow->cargo_type = engine->info.cargo_type;
+	engine->info.climates.Set(_settings_game.game_creation.landscape);
+	engine->VehInfo<RailVehicleInfo>().railtypes.Set(RAILTYPE_RAIL);
+	engine->VehInfo<RailVehicleInfo>().cost_factor = 128;
+	SavedRandomSeeds saved;
+	SaveRandomSeeds(&saved);
+	Town::Create(TileXY(32, 32));
+	RebuildTownKdtree();
+	auto cleanup = scope_guard([&] {
+		RestoreRandomSeeds(saved);
+		_template_pool.CleanPool();
+		_vehicle_pool.CleanPool();
+		_depot_pool.CleanPool();
+		_buried_tracks.clear();
+		_town_pool.CleanPool();
+		RebuildTownKdtree();
+	});
+	const TileIndex tile = TileXY(25, 25);
+	auto *surface = Depot::Create(tile);
+	MakeRailDepot(tile, _current_company, surface->index, DiagDirection::NE, RAILTYPE_RAIL);
+	SetDepotReservation(tile, true);
+	const auto exec = DoCommandFlag::Execute;
+	for (int16_t z : {-1, -2}) REQUIRE(CmdBuildBuriedRailDepot(exec, tile, z, RAILTYPE_RAIL, DiagDirection::SW).Succeeded());
+	const auto *upper = FindBuriedRailDepot(tile, -1);
+	const auto *lower = FindBuriedRailDepot(tile, -2);
+	REQUIRE(upper != nullptr);
+	REQUIRE(lower != nullptr);
+	BindTrainPrimary(slow, slow);
+	const auto *tv = TemplateVehicleFromVirtualTrain(slow);
+	REQUIRE(tv != nullptr);
+	const auto count = Train::GetNumItems();
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, upper->index, tv->index).Failed());
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -1, lower->index, tv->index).Failed());
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, surface->index, tv->index).Failed());
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, lower->index, TemplateID::Invalid()).Failed());
+	CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, TileXY(26, 25), -2, lower->index, tv->index).Failed());
+	REQUIRE(IsEngineBuildable(engine->index, VehicleType::Train, _current_company));
+	SavedRandomSeeds before, after;
+	SaveRandomSeeds(&before);
+	const auto quote = CmdCloneBuriedRailVehicleFromTemplate({}, tile, -2, lower->index, tv->index);
+	SaveRandomSeeds(&after);
+	REQUIRE(quote.Succeeded());
+	REQUIRE(quote.GetCost() > 0);
+	const auto native = CmdCloneVehicleFromTemplate({}, tile, tv->index);
+	REQUIRE(native.Succeeded());
+	CHECK(native.GetCost() == quote.GetCost());
+	CHECK(before.random.state[0] == after.random.state[0]);
+	CHECK(before.random.state[1] == after.random.state[1]);
+	CHECK(Train::GetNumItems() == count);
+	{
+		AutoRestoreBackup insufficient(company->money, Money{0});
+		CHECK(CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, lower->index, tv->index).Failed());
+		CHECK(Train::GetNumItems() == count);
+	}
+	const auto built = CmdCloneBuriedRailVehicleFromTemplate(exec, tile, -2, lower->index, tv->index);
+	REQUIRE(built.Succeeded());
+	CHECK(built.GetCost() == quote.GetCost());
+	REQUIRE(built.GetResultData<VehicleID>().has_value());
+	const auto *copy = Train::Get(*built.GetResultData<VehicleID>());
+	CHECK(GetShelteredBuriedRailDepot(*copy) == lower);
+	CHECK(copy->IsStoppedInDepot());
+	CHECK(copy->engine_type == slow->engine_type);
+	CHECK_FALSE(copy->IsVirtual());
+	CHECK(Train::GetNumItems() == count + 1);
+	CHECK(HasDepotReservation(tile));
+	CHECK(TemplateVehicle::GetNumItems() == 1);
+}
+
 TEST_CASE_METHOD(AutomaticYieldFixture, "Template replacement reuses stock only on the incoming depot layer", "[buried-depot-replacement]")
 {
 	const auto tile = TileXY(25, 25);
@@ -12518,6 +12919,12 @@ TEST_CASE_METHOD(AutomaticYieldFixture, "A sheltered legacy buried depot arrival
 	{
 		AutoRestoreBackup stopped_speed(slow->cur_speed, decltype(slow->cur_speed){0});
 		CHECK(slow->IsChainInDepot());
+		AutoRestoreBackup saved_status(slow->vehstatus, AutoRestoreBackupNoNewValueTag{});
+		slow->vehstatus.Set(VehState::Stopped);
+		REQUIRE(slow->IsStoppedInDepot());
+		const DepotCommandFlags sell{DepotCommandFlag::Specific, DepotCommandFlag::Sell};
+		CHECK(slow->SendToDepot({}, sell, tile).Failed());
+		CHECK(slow->SendToDepot({}, sell, tile, depot->index).Succeeded());
 		tail->flags.Reset(VehicleRailFlag::ShelteredInBuriedDepot);
 		CHECK_FALSE(slow->IsChainInDepot());
 		tail->flags.Set(VehicleRailFlag::ShelteredInBuriedDepot);

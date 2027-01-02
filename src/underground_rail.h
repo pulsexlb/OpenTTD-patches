@@ -11,6 +11,7 @@
 #include "extraplanar_rail.h"
 #include "order_type.h"
 #include "rail_type.h"
+#include "sprite_id_type.h"
 #include "track_type.h"
 #include "tunnel_base.h"
 
@@ -74,13 +75,44 @@ extern std::map<std::pair<int, TileIndex>, int16_t> _underground_corners;
 std::pair<Slope, int> GetTileSlopeGivenHeight(int north, int west, int east, int south);
 int GetUndergroundCorner(int level, TileIndex tile);
 std::pair<Slope, int> GetUndergroundGround(int level, TileIndex tile);
-/** A ramp belongs to both the lower and upper cut planes. */
+std::pair<Slope, int> GetUndergroundWayGround(int level, TileIndex tile);
+Slope GetBuriedRailDisplaySlope(const BuriedTrack &rail);
+
+/** The low corner of a slope is not a window into the level below. Only a
+ * fully lowered floor exposes flat infrastructure on the lower level. */
+inline int GetUndergroundViewFloor(int level, Slope slope, int height)
+{
+	return slope != SLOPE_FLAT && height < level ? level : height;
+}
+
+inline int GetUndergroundViewFloor(int level, TileIndex tile)
+{
+	const auto [slope, height] = GetUndergroundGround(level, tile);
+	return GetUndergroundViewFloor(level, slope, height);
+}
+
+/** Physical lookup for routing and clearance, including both ends of a stored grade. */
 inline auto FindBuriedTile(int level, TileIndex tile)
 {
 	auto it = _buried_tracks.find({level, tile});
 	if (it != _buried_tracks.end()) return it;
 	it = _buried_tracks.find({level - 1, tile});
 	return it != _buried_tracks.end() && it->second.uphill != DiagDirection::Invalid ? it : _buried_tracks.end();
+}
+
+/** A legacy grade with a level continuation has no upper end to display or select.
+ * The renderer can retain the covered bed without a second lookup. It is never a hit target. */
+inline auto FindBuriedRailOnCut(int floor, TileIndex tile, const BuriedTrack **covered = nullptr)
+{
+	if (covered != nullptr) *covered = nullptr;
+	if (_buried_tracks.empty()) return _buried_tracks.end();
+	auto it = _buried_tracks.find({floor, tile});
+	if (it != _buried_tracks.end()) return it;
+	it = _buried_tracks.find({floor - 1, tile});
+	if (it == _buried_tracks.end() || it->second.bits == 0) return _buried_tracks.end();
+	if (it->second.uphill != DiagDirection::Invalid && GetBuriedRailDisplaySlope(it->second) != SLOPE_FLAT) return it;
+	if (covered != nullptr) *covered = &it->second;
+	return _buried_tracks.end();
 }
 
 extern std::map<TileIndex, uint32_t> _unfinished_portals;
@@ -151,13 +183,21 @@ void ChangeOwnerOfBuriedRail(Owner old_owner, Owner new_owner);
 void MigrateLegacyRailTunnels(bool during_load = true);
 void RemoveUnfinishedPortal(TileIndex tile);
 struct TileInfo;
-void DrawUnfinishedPortal(TileInfo *ti, uint32_t label);
-std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile);
+void DrawUnfinishedPortal(TileInfo *ti, uint32_t label, bool buried);
+std::pair<const BuriedTrack *, TrackBits> GetBuriedTrackForView(int level, TileIndex tile, const BuriedTrack **covered = nullptr);
+DiagDirections GetBuriedRampFootDirections(const BuriedTrack &bed);
+bool IsBuriedRampFootOccluded(int level, const BuriedTrack &ramp);
+bool IsBuriedRampFootShoulder(int level, TileIndex tile, Slope slope);
+SpriteID GetBuriedRampFootSprite(const BuriedTrack &bed, DiagDirection uphill);
 void DrawBuriedTrack(TileInfo *ti, const BuriedTrack &track, TrackBits pieces);
 
 extern bool _underground_rail_view;
 extern int _rail_slice_level; ///< Absolute elevation of the local cut plane, in terrain levels.
 bool IsSurfaceTileVisibleAtLevel(TileIndex tile, int level);
+bool IsBridgeDeckVisibleAtLevel(TileIndex ramp, TileIndex other, int level);
+/** Local view only. Simulation commands take explicit layer and object identities. */
+inline bool IsSurfaceTileInView(TileIndex tile) { return !_underground_rail_view || IsSurfaceTileVisibleAtLevel(tile, _rail_slice_level); }
+bool IsBridgeAboveInView(TileIndex tile);
 void SetUndergroundRailView(bool enabled, int level);
 /** A route step actually using a portal, at the elevation of its mouth. */
 bool IsBuriedPortal(const UndergroundRouteStep &step);

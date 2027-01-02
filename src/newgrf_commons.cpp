@@ -333,6 +333,8 @@ uint32_t GetTerrainType(TileIndex tile, TileContext context)
 	switch (_settings_game.game_creation.landscape) {
 		case LandscapeType::Tropic: return to_underlying(GetTropicZone(tile));
 		case LandscapeType::Arctic: {
+			/* A buried piece shares the surface tile index but is sheltered from snowfall. */
+			if (context == TileContext::Underground) return 0;
 			bool has_snow;
 			switch (GetTileType(tile)) {
 				case TileType::Clear:
